@@ -610,8 +610,10 @@ struct Inner {
     stop_bounds: Mutex<StopBounds>,
     /// The bound backend's workspace homes (nodeProtocol 19).
     homes: Mutex<homes::Homes>,
-    /// Home opens run one at a time.
-    home_opens: Arc<tokio::sync::Mutex<()>>,
+    /// One lock per home, held by its open, reopen, push, stop or purge.
+    home_opens: homes::HomeLocks,
+    /// The longest an agent start waits on its home (overridable in tests).
+    home_wait: Mutex<Duration>,
     /// In-flight home lifecycle operations (`home_open` including partial
     /// cleanup, `home_push`, `home_stop`).
     home_ops_in_flight: Arc<std::sync::atomic::AtomicUsize>,
@@ -1762,7 +1764,8 @@ impl Runner {
                 start_timeouts: Mutex::new(StartTimeouts::default()),
                 stop_bounds: Mutex::new(StopBounds::default()),
                 homes: Mutex::new(homes::Homes::default()),
-                home_opens: Arc::new(tokio::sync::Mutex::new(())),
+                home_opens: homes::HomeLocks::default(),
+                home_wait: Mutex::new(homes::HOME_WAIT),
                 home_ops_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 home_relay: std::sync::atomic::AtomicBool::new(false),
                 home_stops: tokio::sync::Mutex::new(()),
@@ -2845,6 +2848,14 @@ impl Runner {
         };
         state.workspaces.insert(agent_id, workspace_id);
         drop(state);
+        tracing::info!(
+            agent = %agent.id,
+            workspace = %agent.workspace_id,
+            provider = %agent.provider,
+            home = ?agent.home.as_ref().map(|home| &home.home_id),
+            shares = ?agent.checkout_of,
+            "node: launch accepted"
+        );
         // caller-binding: allow — node-local journal pump; the node has no service layer
         let pump = tokio::spawn(self.clone().pump(
             (agent.id.clone(), agent.workspace_id.clone()),

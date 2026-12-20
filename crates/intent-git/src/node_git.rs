@@ -1518,12 +1518,76 @@ pub struct Seeded {
     pub failed: usize,
 }
 
+/// How often a wait for the caches' lock logs what holds it.
+const SERIAL_WAIT_REPORT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The caches' machine-wide lock, which knows which operation holds it: a
+/// waiter that waits long logs the holder, so a stalled checkout names what
+/// it waits behind.
+#[derive(Debug, Default)]
+struct SerialLock {
+    lock: tokio::sync::Mutex<()>,
+    holder: std::sync::Mutex<Option<(&'static str, std::time::Instant)>>,
+}
+
+/// Held [`SerialLock`]; clears the holder when dropped.
+struct Serial<'a> {
+    _guard: tokio::sync::MutexGuard<'a, ()>,
+    holder: &'a std::sync::Mutex<Option<(&'static str, std::time::Instant)>>,
+}
+
+impl Drop for Serial<'_> {
+    fn drop(&mut self) {
+        *self
+            .holder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+impl SerialLock {
+    async fn lock(&self, op: &'static str) -> Serial<'_> {
+        let guard = if let Ok(guard) = self.lock.try_lock() {
+            guard
+        } else {
+            let started = std::time::Instant::now();
+            let wait = self.lock.lock();
+            tokio::pin!(wait);
+            loop {
+                if let Ok(guard) = tokio::time::timeout(SERIAL_WAIT_REPORT, &mut wait).await {
+                    break guard;
+                }
+                let holder = *self
+                    .holder
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                tracing::warn!(
+                    op,
+                    waited_s = started.elapsed().as_secs(),
+                    holder = holder.map(|(op, _)| op),
+                    held_s = holder.map(|(_, since)| since.elapsed().as_secs()),
+                    "node git: still waiting for the checkout caches' lock"
+                );
+            }
+        };
+        *self
+            .holder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((op, std::time::Instant::now()));
+        Serial {
+            _guard: guard,
+            holder: &self.holder,
+        }
+    }
+}
+
 /// The node's per-repository bare caches, holding every agent worktree.
 #[derive(Debug)]
 pub struct CheckoutCache {
     root: PathBuf,
     git: NodeGit,
-    lock: tokio::sync::Mutex<()>,
+    lock: SerialLock,
     /// Warm template copies read; deleting an old template writes.
     warm: tokio::sync::RwLock<()>,
 }
@@ -1534,7 +1598,7 @@ impl CheckoutCache {
         Self {
             root,
             git,
-            lock: tokio::sync::Mutex::new(()),
+            lock: SerialLock::default(),
             warm: tokio::sync::RwLock::new(()),
         }
     }
@@ -1572,7 +1636,7 @@ impl CheckoutCache {
         worktree: &Path,
     ) -> Result<Checkout> {
         let cache = self.cache(repo_key)?;
-        let _serial = self.lock.lock().await;
+        let _serial = self.lock.lock("checkout").await;
         self.checkout_repository(&cache, remote, worktree, None)
             .await
     }
@@ -1612,7 +1676,7 @@ impl CheckoutCache {
         // slow GitHub must not hold up other agents' git work. Git takes
         // concurrent fetches into one repository; one that loses the race
         // for the seed ref counts as failed, and head sends the rest.
-        let serial = self.lock.lock().await;
+        let serial = self.lock.lock("seed").await;
         for (cache, url, commit) in wanted {
             if is_cache(&cache) {
                 if self.has_commit(&cache, commit).await {
@@ -1705,7 +1769,7 @@ impl CheckoutCache {
     ) -> Result<Vec<ModuleCheckout>> {
         validate_pins(pins)?;
         hub::component(repo_key)?;
-        let _serial = self.lock.lock().await;
+        let _serial = self.lock.lock("checkout_modules").await;
         let mut added = Vec::new();
         for (index, pin) in pins.iter().enumerate() {
             let context =
@@ -1863,7 +1927,7 @@ impl CheckoutCache {
         remote_url: &str,
         branch: &str,
     ) -> Result<()> {
-        let _serial = self.lock.lock().await;
+        let _serial = self.lock.lock("set_forge").await;
         self.enable_worktree_config(worktree).await?;
         // A relaunch keeps a checkout already on `local`, and leaves one
         // stopped mid-rebase or mid-merge as it is: git would refuse the
@@ -1900,7 +1964,7 @@ impl CheckoutCache {
         remote_url: &str,
         branch: &str,
     ) -> Result<bool> {
-        let _serial = self.lock.lock().await;
+        let _serial = self.lock.lock("set_home_forge").await;
         self.enable_worktree_config(worktree).await?;
         let detached = self
             .git
@@ -1989,7 +2053,7 @@ impl CheckoutCache {
     ///
     /// When a git step fails.
     pub async fn ensure_origin(&self, worktree: &Path, remote_url: &str) -> Result<()> {
-        let _serial = self.lock.lock().await;
+        let _serial = self.lock.lock("ensure_origin").await;
         let has = self
             .git
             .git(worktree, &["config", "--get", "remote.origin.url"])
@@ -2063,7 +2127,7 @@ impl CheckoutCache {
     /// Undo [`Self::set_forge`]'s config in `worktree` (a relaunch without
     /// `forge`): it then has no `origin`. Missing entries are fine.
     pub async fn clear_forge(&self, worktree: &Path, local: &str) {
-        let _serial = self.lock.lock().await;
+        let _serial = self.lock.lock("clear_forge").await;
         let Ok(own) = self
             .git
             .git(
@@ -2095,7 +2159,7 @@ impl CheckoutCache {
     /// Delete the agent-local branch `local` from every repository cache,
     /// once its checkout is gone. Missing branches are fine.
     pub async fn delete_branch(&self, local: &str) {
-        let _serial = self.lock.lock().await;
+        let _serial = self.lock.lock("delete_branch").await;
         let Ok(entries) = std::fs::read_dir(&self.root) else {
             return;
         };
@@ -2279,7 +2343,7 @@ impl CheckoutCache {
     ///
     /// When the caches cannot be listed or git fails.
     pub async fn prune(&self) -> Result<()> {
-        let _serial = self.lock.lock().await;
+        let _serial = self.lock.lock("prune").await;
         let entries = match std::fs::read_dir(&self.root) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -2330,7 +2394,7 @@ impl CheckoutCache {
     /// git can't prune the caches.
     pub async fn remove(&self, repo_key: &str, worktree: &Path) -> Result<()> {
         let cache = self.cache(repo_key)?;
-        let _serial = self.lock.lock().await;
+        let _serial = self.lock.lock("remove").await;
         match std::fs::remove_dir_all(worktree) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

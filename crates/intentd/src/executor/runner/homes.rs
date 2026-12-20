@@ -48,6 +48,29 @@ const STOP_TERMINALS_WAIT: Duration = Duration::from_secs(10);
 /// How long after the last writing home call `home/wip` is pushed.
 pub(super) const WIP_DEBOUNCE: Duration = Duration::from_secs(2);
 
+/// How often an agent start still waiting for its home's setup logs it.
+const SETUP_WAIT_REPORT: Duration = Duration::from_secs(60);
+
+/// The longest an agent start or reopen waits for another operation on the
+/// same home: an open of it ends within [`OPEN_TIMEOUT`], plus the removal
+/// of a checkout it could not finish.
+pub(super) const HOME_WAIT: Duration = Duration::from_secs(6 * 60);
+
+/// One lock per home, held by its open, reopen, push, stop or purge: work on
+/// one home never waits on another's. A single runner-wide lock let a stalled
+/// fresh checkout hold every launch (intent1, 2026-12-20).
+#[derive(Default)]
+pub(super) struct HomeLocks(Mutex<HashMap<HomeId, Arc<tokio::sync::Mutex<()>>>>);
+
+impl HomeLocks {
+    pub(super) fn of(&self, home_id: &HomeId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = lock(&self.0);
+        // An entry only the map holds is neither held nor awaited.
+        locks.retain(|_, held| Arc::strong_count(held) > 1);
+        locks.entry(home_id.clone()).or_default().clone()
+    }
+}
+
 /// The homes of the bound backend.
 #[derive(Default)]
 pub(super) struct Homes {
@@ -123,33 +146,69 @@ impl Runner {
     /// a restart interrupted is journaled as failed.
     pub(in crate::executor) async fn resume_leased_homes(&self, lease: &[HomeRef]) {
         for home in lease {
-            // Under the open lock, so a `homeOpen` resent after the restart
-            // and this reopen never both open the same home.
-            let _opening = self.inner.home_opens.lock().await;
-            if lock(&self.inner.homes).open.contains_key(&home.home_id) {
-                continue;
+            if let Err(error) = self.resume_leased_home(home).await {
+                tracing::warn!(home = %home.home_id, error = %format!("{error:#}"), "node: a leased home was not reopened");
             }
-            let Some(worktree) = self.inner.checkouts.existing_home(&home.home_id) else {
-                continue;
-            };
-            let status = match setup::read_status(&worktree) {
-                Some(status) if status.state == setup::Recorded::Running => {
-                    // What the interrupted setup made stays out of `home/wip`.
-                    let pins = crate::executor::checkout::recorded_pins(&worktree);
-                    setup::exclude_interrupted(&worktree, &pins).await;
-                    Some(status.interrupted())
-                }
-                _ => None,
-            };
-            let (opened, _) = self.insert_home(home.clone(), worktree.clone());
-            if let Some(status) = status {
-                setup::write_status(&worktree, &status);
-                self.journal_setup_finished(home, &status).await;
-            }
-            opened.setup_done.send_replace(true);
-            self.watch_home(&opened);
-            self.make_home_record(&opened);
         }
+    }
+
+    /// Take `home_id`'s lock, waiting at most the home wait.
+    async fn lock_home(&self, home_id: &HomeId) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let held = self.inner.home_opens.of(home_id);
+        if let Ok(guard) = held.clone().try_lock_owned() {
+            return Some(guard);
+        }
+        let wait = *lock(&self.inner.home_wait);
+        tracing::info!(home = %home_id, "node: waiting for another open, push, stop or purge of the home");
+        let guard = tokio::time::timeout(wait, held.lock_owned()).await.ok();
+        if guard.is_none() {
+            tracing::warn!(home = %home_id, wait_s = wait.as_secs(), "node: gave up waiting for the home's lock");
+        }
+        guard
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_home_wait(&self, wait: Duration) {
+        *lock(&self.inner.home_wait) = wait;
+    }
+
+    /// Reopen one leased home left by a restart (see
+    /// [`Self::resume_leased_homes`]); fails when another operation on it
+    /// holds it past the home wait.
+    async fn resume_leased_home(&self, home: &HomeRef) -> anyhow::Result<()> {
+        // Under the home's lock, so a `homeOpen` resent after the restart
+        // and this reopen never both open it.
+        let Some(_opening) = self.lock_home(&home.home_id).await else {
+            anyhow::bail!(
+                "another open, push, stop or purge of home {} did not end within {} s",
+                home.home_id,
+                lock(&self.inner.home_wait).as_secs()
+            );
+        };
+        if lock(&self.inner.homes).open.contains_key(&home.home_id) {
+            return Ok(());
+        }
+        let Some(worktree) = self.inner.checkouts.existing_home(&home.home_id) else {
+            return Ok(());
+        };
+        let status = match setup::read_status(&worktree) {
+            Some(status) if status.state == setup::Recorded::Running => {
+                // What the interrupted setup made stays out of `home/wip`.
+                let pins = crate::executor::checkout::recorded_pins(&worktree);
+                setup::exclude_interrupted(&worktree, &pins).await;
+                Some(status.interrupted())
+            }
+            _ => None,
+        };
+        let (opened, _) = self.insert_home(home.clone(), worktree.clone());
+        if let Some(status) = status {
+            setup::write_status(&worktree, &status);
+            self.journal_setup_finished(home, &status).await;
+        }
+        opened.setup_done.send_replace(true);
+        self.watch_home(&opened);
+        self.make_home_record(&opened);
+        Ok(())
     }
 
     /// Remove the swept homes' checkouts.
@@ -219,9 +278,13 @@ impl Runner {
             OpenState::Closed => {}
         }
         let in_flight = InFlightGuard::enter(&self.inner.home_ops_in_flight);
-        let Ok(opening) =
-            tokio::time::timeout_at(deadline, self.inner.home_opens.clone().lock_owned()).await
+        let Ok(opening) = tokio::time::timeout_at(
+            deadline,
+            self.inner.home_opens.of(&home.home_id).lock_owned(),
+        )
+        .await
         else {
+            tracing::warn!(home = %home.home_id, "node: a home open gave up waiting for another operation on the home");
             return timed_out();
         };
         match self.open_state(&home) {
@@ -267,7 +330,10 @@ impl Runner {
                 HomeOpenOutcome::Failed,
                 Some(format!("{}: {error:#}", codes::CHECKOUT)),
             )),
-            Err(_) => Err(timed_out()),
+            Err(_) => {
+                tracing::warn!(home = %home.home_id, fresh = !existed, "node: a home's checkout did not finish within the open timeout");
+                Err(timed_out())
+            }
         };
         let prepared = match failed {
             Ok(prepared) => prepared,
@@ -345,9 +411,24 @@ impl Runner {
             home
         } else {
             // Serialize with any in-flight `home_open`, `resume_leased_homes`,
-            // or `purge_idle_homes` so a push arriving mid-purge sees either
-            // the live home or the finished `idle-purged` tombstone.
-            let _opening = self.inner.home_opens.lock().await;
+            // or `purge_idle_homes` of this home so a push arriving mid-purge
+            // sees either the live home or the finished `idle-purged`
+            // tombstone.
+            let Ok(_opening) = tokio::time::timeout(
+                PUSH_TIMEOUT,
+                self.inner.home_opens.of(&frame.home_id).lock_owned(),
+            )
+            .await
+            else {
+                return reply(
+                    HomePushOutcome::Failed,
+                    None,
+                    Some(format!(
+                        "node-home-push-failed: another operation on home {} did not end in time",
+                        frame.home_id
+                    )),
+                );
+            };
             if let Some(home) = self.leased_home(&frame.workspace_id, &frame.home_id) {
                 home
             } else {
@@ -455,7 +536,7 @@ impl Runner {
         // races: its watcher ends, no home frame reaches it, and it never
         // pushes `home/head` or `home/wip` on its own again.
         let opened = {
-            let _opening = self.inner.home_opens.lock().await;
+            let _opening = self.inner.home_opens.of(&home.home_id).lock_owned().await;
             let mut homes = lock(&self.inner.homes);
             homes.lease.remove(&home.home_id);
             homes.open.remove(&home.home_id)
@@ -592,14 +673,14 @@ impl Runner {
         resuming: bool,
     ) -> anyhow::Result<(crate::executor::checkout::Prepared, Option<(String, bool)>)> {
         if self.leased_unopened(home) {
-            self.resume_leased_homes(std::slice::from_ref(home)).await;
+            tracing::info!(agent = %agent_id, home = %home.home_id, "node: agent start reopens its leased home");
+            self.resume_leased_home(home).await?;
         }
         let opened = self
             .leased_home(&home.workspace_id, &home.home_id)
             .ok_or_else(|| anyhow::anyhow!("this machine holds no home {}", home.home_id))?;
         self.touch_home_activity(&home.home_id, true);
-        let mut done = opened.setup_done.subscribe();
-        let _ = done.wait_for(|done| *done).await;
+        self.wait_home_setup(agent_id, &opened).await?;
         let home_purge = if resuming {
             self.inner
                 .checkouts
@@ -628,6 +709,37 @@ impl Runner {
             },
             purge_notice,
         ))
+    }
+
+    /// Wait for `home`'s setup to finish (its script has its own timeout),
+    /// logging while it runs; fails when the home closes first.
+    async fn wait_home_setup(
+        &self,
+        agent_id: &intent_core::AgentId,
+        home: &Home,
+    ) -> anyhow::Result<()> {
+        let mut done = home.setup_done.subscribe();
+        if *done.borrow() {
+            return Ok(());
+        }
+        tracing::info!(agent = %agent_id, home = %home.of.home_id, "node: agent start waits for its home's setup");
+        let mut closed = home.closed.subscribe();
+        let started = Instant::now();
+        let mut report = tokio::time::interval_at(
+            tokio::time::Instant::now() + SETUP_WAIT_REPORT,
+            SETUP_WAIT_REPORT,
+        );
+        loop {
+            tokio::select! {
+                _ = done.wait_for(|done| *done) => return Ok(()),
+                _ = closed.wait_for(|closed| *closed) => {
+                    anyhow::bail!("home {} closed before its setup finished", home.of.home_id);
+                }
+                _ = report.tick() => {
+                    tracing::warn!(agent = %agent_id, home = %home.of.home_id, waited_s = started.elapsed().as_secs(), "node: agent start still waits for its home's setup");
+                }
+            }
+        }
     }
 
     /// Whether `home_id` has any active agent, terminal, script, home call, or
@@ -689,7 +801,7 @@ impl Runner {
             }
             let _stopping = self.inner.home_stops.lock().await;
             let (opened, worktree, home_ref) = {
-                let _opening = self.inner.home_opens.lock().await;
+                let _opening = self.inner.home_opens.of(&home_id).lock_owned().await;
                 if self
                     .inner
                     .checkouts
@@ -745,11 +857,11 @@ impl Runner {
                     }
                 }
             }
-            // Hold `home_opens` across removing from `homes.open`, forgetting
-            // hidden records, and deleting the checkout on disk so no
-            // concurrent `home_open` or `resume_leased_homes` can reopen the
-            // home before its worktree is purged.
-            let _opening = self.inner.home_opens.lock().await;
+            // Hold the home's lock across removing from `homes.open`,
+            // forgetting hidden records, and deleting the checkout on disk so
+            // no concurrent `home_open` or `resume_leased_homes` can reopen
+            // the home before its worktree is purged.
+            let _opening = self.inner.home_opens.of(&home_id).lock_owned().await;
             if self
                 .inner
                 .checkouts
@@ -992,7 +1104,7 @@ impl Runner {
             closed: watch::channel(false).0,
             events_watch: Mutex::new(None),
         });
-        // Callers hold `home_opens`; an entry already there is never
+        // Callers hold the home's lock; an entry already there is never
         // replaced, so a home never has two watchers.
         let opened = lock(&self.inner.homes)
             .open
