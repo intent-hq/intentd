@@ -178,9 +178,32 @@ async fn an_outdated_machine_is_update_required_until_it_is_updated() {
         json!({ "workspaceId": ws_id, "agentId": agent_id, "content": "after-update" }),
     )
     .await;
-    // The relaunch first waits out the lost agent's exit record (stop_wait),
-    // longer than an unread socket stays open: read the reply on a new one.
-    stream_end(&mut after, &agent_id).await;
+    // The relaunch first waits out the lost agent's exit record (stop_wait,
+    // 90 s), longer than wait() and than an unread socket stays open: wait
+    // with a budget that covers it, then read the reply on a new socket.
+    timeout(step(Duration::from_secs(120)), async {
+        loop {
+            match after.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    let v: Value = serde_json::from_str(&text).unwrap();
+                    let ev = &v["params"]["event"];
+                    if v["method"] == "events.event"
+                        && ev["type"] == "agent:stream:end"
+                        && ev["data"]["agentId"] == agent_id
+                    {
+                        return;
+                    }
+                }
+                Some(Ok(Message::Ping(p))) => {
+                    let _ = after.send(Message::Pong(p)).await;
+                }
+                Some(Ok(_)) => {}
+                other => panic!("event socket closed: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("no agent:stream:end after the machine was updated");
     let mut fresh = connect(port, cfg.clone()).await;
     let got = ok(
         &mut fresh,
