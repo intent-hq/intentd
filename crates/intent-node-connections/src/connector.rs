@@ -367,7 +367,8 @@ pub struct Shared {
     /// exit never reaches the new runtime (intent-hq/intent#8457).
     stop_exits: Mutex<HashMap<AgentId, StopExit>>,
     /// Agents whose process ended when the machine started again from its
-    /// disk: a `not-running` stop answer for one is final, no exit record
+    /// disk, or that a bind found not running before their stop was ever
+    /// sent: a `not-running` stop answer for one is final, no exit record
     /// is coming.
     lost_processes: Mutex<HashSet<AgentId>>,
     /// The link generation on which each agent's `node-shutting-down` exit
@@ -1242,6 +1243,26 @@ impl Shared {
             .iter()
             .map(|(agent_id, queued)| (agent_id.clone(), *queued))
             .collect()
+    }
+
+    /// Before a bind sends the queued stops: a stop never sent on any link,
+    /// for an agent the machine's welcome does not list as running, can stop
+    /// no process, so a `not-running` answer to it is final even when its
+    /// resender sends it again on this link (no exit record is coming).
+    fn unsent_stops_find_nothing(&self, running: &[AgentId]) {
+        let queued = self.queued_stops();
+        let nothing: Vec<AgentId> = {
+            let exits = lock(&self.stop_exits);
+            queued
+                .into_iter()
+                .map(|(agent_id, _)| agent_id)
+                .filter(|agent_id| {
+                    !running.contains(agent_id)
+                        && exits.get(agent_id) == Some(&StopExit::Pending { sent: false })
+                })
+                .collect()
+        };
+        lock(&self.lost_processes).extend(nothing);
     }
 
     /// Send every queued stop on `link`, which nothing else uses yet, so
@@ -3750,6 +3771,7 @@ async fn run(
             }
             _ => None,
         };
+        shared.unsent_stops_find_nothing(&welcome.running_agents);
         shared.send_queued(&link).await;
         #[cfg(any(test, feature = "test-support"))]
         if let Some(hook) = &shared.tuning.before_publish.0 {

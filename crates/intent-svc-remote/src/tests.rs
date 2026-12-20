@@ -2606,6 +2606,57 @@ mod stop_acks {
         relaunch_survives_a_late_exit(&mut second, &node, &agent, 1, launching).await;
     }
 
+    /// A stop queued while the machine was away, for an agent the machine's
+    /// welcome does not list as running, stopped no process: the bind sends
+    /// it and its resender sends it again on the same link, and the second
+    /// frame's `not-running` ack owes no exit record. The relaunch goes out
+    /// without the stop wait (an updated machine's first turn waited 90 s).
+    #[tokio::test]
+    async fn a_stop_queued_while_away_for_an_agent_not_running_owes_no_exit() {
+        let (mut machine, backend, bare) = exposed().await;
+        bare.shutdown();
+        let mut slow = tuning();
+        slow.stop_wait = Duration::from_secs(60);
+        let node = backend.bare_with(&machine, slow).await;
+        let (agent, runtime, _first) = live(&mut machine, &node).await;
+        machine.stop().await;
+        disconnected(&node).await;
+        runtime.stop().await;
+        machine.restart().await;
+        let mut second = machine.accept().await;
+        second.replay_complete(0).await;
+        let stop_id = second.stop_for(&agent).await;
+        second
+            .ack_stop(stop_id, &agent, StopOutcome::NotRunning)
+            .await;
+        assert_eq!(second.stop_for(&agent).await, stop_id, "resent on the link");
+        second
+            .ack_stop(stop_id, &agent, StopOutcome::NotRunning)
+            .await;
+        confirmed(&node).await;
+        let launching = relaunch(&node, &agent);
+        let launched = tokio::time::timeout(test_timeout(Duration::from_secs(2)), async {
+            second
+                .expect(|frame| match frame {
+                    LinkFrame::Launch(command) if command.agent_id == agent => Some(()),
+                    _ => None,
+                })
+                .await;
+        })
+        .await;
+        assert!(
+            launched.is_ok(),
+            "the relaunch waited for an exit record no process owed"
+        );
+        let relaunched = tokio::time::timeout(wait(), launching)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(relaunched.is_running());
+        node.shutdown();
+    }
+
     /// Review of intentd#2872: a stop queued while a bind is between
     /// sending the queued stops and publishing the link must still go out
     /// on that link, without a reconnect.
