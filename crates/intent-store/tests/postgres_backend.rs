@@ -134,6 +134,8 @@ mod task_projection;
 mod tenant_config;
 #[path = "postgres_backend/tenant_lease.rs"]
 mod tenant_lease;
+#[path = "postgres_backend/tenant_placement.rs"]
+mod tenant_placement;
 #[path = "postgres_backend/tenant_secrets.rs"]
 mod tenant_secrets;
 #[path = "postgres_backend/tenant_state.rs"]

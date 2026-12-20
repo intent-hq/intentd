@@ -305,6 +305,30 @@ impl NatsLink {
         *self.connected.borrow()
     }
 
+    /// Wake-ups for every message on `subject` (the payload is ignored): a
+    /// channel of one, so a burst wakes the reader once. The subscription
+    /// lasts while the receiver does and survives reconnects.
+    ///
+    /// # Errors
+    /// When the subscription cannot be sent.
+    pub async fn nudges(&self, subject: &str) -> Result<mpsc::Receiver<()>> {
+        let mut subscriber = self
+            .client
+            .subscribe(subject.to_owned())
+            .await
+            .map_err(|e| Error::Internal(format!("NATS subscribe {subject}: {e}")))?;
+        let (tx, rx) = mpsc::channel(1);
+        intent_core::spawn_daemon(async move {
+            while subscriber.next().await.is_some() {
+                if tx.is_closed() {
+                    break;
+                }
+                let _ = tx.try_send(());
+            }
+        });
+        Ok(rx)
+    }
+
     /// The link's connection state, updated on every connect and disconnect
     /// (for `server_process.nats_healthy` and `GET /ready`).
     #[must_use]

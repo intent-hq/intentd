@@ -105,6 +105,21 @@ const OTHER_NATS_HEALTHY_SQL: &str = "SELECT EXISTS ( \
 const DEREGISTER_SQL: &str = "DELETE FROM server_process \
     WHERE instance_id = $1 AND internal_addr = $2 AND started_at = $3::timestamptz";
 
+/// Records a dynamic server's placement state while the row still matches
+/// this exact registration and has not expired.
+const SET_PLACEMENT_SQL: &str = "UPDATE server_process \
+    SET max_tenants = $4, served_tenants = $5, draining = $6 \
+    WHERE instance_id = $1 AND internal_addr = $2 AND started_at = $3::timestamptz \
+      AND expires_at > clock_timestamp()";
+
+/// Lists every live dynamic server (`max_tenants` set) speaking router
+/// protocol `$1`, with its placement state.
+const LIVE_PLACEMENT_SQL: &str = "SELECT instance_id, max_tenants, served_tenants, draining \
+    FROM server_process \
+    WHERE expires_at > clock_timestamp() AND router_protocol_version = $1 \
+      AND max_tenants IS NOT NULL \
+    ORDER BY instance_id";
+
 /// Reads a live `server_process` row by `instance_id` (`expires_at > clock_timestamp()`).
 const LIVE_PROCESS_SQL: &str =
     "SELECT instance_id, internal_addr, router_protocol_version, build_commit \
@@ -159,6 +174,26 @@ impl Default for ServerProcessAdvert {
             forwarding: false,
         }
     }
+}
+
+/// A dynamic server's placement state in its `server_process` row
+/// (`INTENTD_SERVER_PLACEMENT=dynamic`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlacementLoad {
+    /// The most tenants it holds at once.
+    pub max_tenants: u32,
+    /// The tenants it serves, or is still handing off.
+    pub served_tenants: u32,
+    /// Whether it is stopping: it claims nothing and is never ranked.
+    pub draining: bool,
+}
+
+/// A live dynamic server as the placement loop sees it
+/// ([`live_placement_processes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacementProcess {
+    pub instance_id: String,
+    pub load: PlacementLoad,
 }
 
 /// Handle representing one active registration in `server_process`.
@@ -441,6 +476,84 @@ pub async fn other_nats_healthy_process_exists(
         .fetch_one(pool)
         .await
         .map_err(|e| pool_err(pool, e))
+}
+
+/// Record this registration's placement state, making it a dynamic server
+/// (a placement candidate) from now on.
+///
+/// Returns `Ok(false)` when the row was deregistered, superseded, or has
+/// expired.
+///
+/// # Errors
+/// `Error::InvalidParams` when a count exceeds the Postgres integer range or
+/// `max_tenants` is 0; `Error::StoreBusy` when no pool connection comes free;
+/// `Error::Internal` on database error.
+pub async fn set_server_process_placement(
+    pool: &PgPool,
+    registration: &ServerProcessRegistration,
+    load: PlacementLoad,
+) -> Result<bool> {
+    let int = |n: u32, what: &str| {
+        i32::try_from(n).map_err(|_| {
+            Error::InvalidParams(format!(
+                "server_process {what} {n} exceeds Postgres integer range"
+            ))
+        })
+    };
+    if load.max_tenants == 0 {
+        return Err(Error::InvalidParams(
+            "server_process max_tenants must be >= 1".to_owned(),
+        ));
+    }
+    let affected = sqlx::query(SET_PLACEMENT_SQL)
+        .bind(&registration.instance_id)
+        .bind(&registration.internal_addr)
+        .bind(&registration.started_at_token)
+        .bind(int(load.max_tenants, "max_tenants")?)
+        .bind(int(load.served_tenants, "served_tenants")?)
+        .bind(load.draining)
+        .execute(pool)
+        .await
+        .map_err(|e| pool_err(pool, e))?
+        .rows_affected();
+    Ok(affected > 0)
+}
+
+/// Every live dynamic server (one that recorded its placement state)
+/// speaking `router_protocol_version`, ordered by `instance_id`. A static
+/// server is never listed.
+///
+/// # Errors
+/// As [`live_server_processes`].
+pub async fn live_placement_processes(
+    pool: &PgPool,
+    router_protocol_version: u32,
+) -> Result<Vec<PlacementProcess>> {
+    let version = check_protocol_version(router_protocol_version)?;
+    let rows: Vec<(String, i32, i32, bool)> = sqlx::query_as(LIVE_PLACEMENT_SQL)
+        .bind(version)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| pool_err(pool, e))?;
+    rows.into_iter()
+        .map(|(instance_id, max, served, draining)| {
+            let count = |n: i32| {
+                u32::try_from(n).map_err(|_| {
+                    Error::Internal(format!(
+                        "postgres: negative placement count {n} for {instance_id}"
+                    ))
+                })
+            };
+            Ok(PlacementProcess {
+                load: PlacementLoad {
+                    max_tenants: count(max)?,
+                    served_tenants: count(served)?,
+                    draining,
+                },
+                instance_id: instance_id.clone(),
+            })
+        })
+        .collect()
 }
 
 /// Delete this registration on clean shutdown.

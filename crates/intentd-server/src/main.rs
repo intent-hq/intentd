@@ -25,6 +25,11 @@
 //! replicas; with [`HANDOFF_ENV`] on it stays open instead (a hand-off), so
 //! a replica claims it and serves it as its owner.
 //!
+//! With `INTENTD_SERVER_PLACEMENT=dynamic` the list is ignored: the process
+//! claims tenants from the cluster-scoped `tenant_placement` table at
+//! runtime, up to `INTENTD_SERVER_MAX_TENANTS`, rebalances on scale-out and
+//! hands every tenant off on SIGTERM (`dynamic`, `intentd_server::placement`).
+//!
 //! Once [`DEFAULT_TENANT`] is served, its clients connect over the local
 //! socket and the WSS listener with `intentd`'s auth (see
 //! `intentd_server::listen` for the environment variables).
@@ -44,6 +49,10 @@ use intent_store::postgres::{
     SecretKeyring, ServerProcessKeeper, PROCESS_HEARTBEAT_INTERVAL, PROCESS_HEARTBEAT_TTL,
 };
 use intent_transport::ROUTER_PROTOCOL_VERSION;
+use intentd_server::placement::{
+    max_tenants_from_env, placement_from_env, rebalance_interval_from_env, Placement,
+    MAX_TENANTS_ENV, PLACEMENT_ENV, REBALANCE_ENV, TENANT_PROVISIONED_SUBJECT,
+};
 use intentd_server::process::{ceiling_from_env, WORKLOAD_MEMORY_ENV};
 use intentd_server::secrets::{keyring_from_env, KEY_ENV};
 use intentd_server::serve::{
@@ -57,6 +66,9 @@ use intentd_server::{
     HANDOFF_ENV, INSTANCE_ENV, INTERNAL_ADDR_ENV, NATS_CREDS_ENV, NATS_URL_ENV,
     PEER_SERVER_NAME_ENV, POSTGRES_URL_ENV, REPLICA_ENV, REQUEST_WRITES_ENV, TENANTS_ENV,
 };
+
+#[cfg(unix)]
+mod dynamic;
 
 /// Connections the shared pool keeps; each tenant writes through it.
 const POOL_CONNECTIONS: u32 = 16;
@@ -311,8 +323,18 @@ async fn serve(
             return Err(format!("{TENANTS_ENV} is not valid UTF-8"));
         }
     };
-    let tenants = tenants_from_env(raw.as_deref())?;
-    if raw.is_none() {
+    // Read once, before anything connects: a bad value claims nothing.
+    let placement = placement_from_env(std::env::var(PLACEMENT_ENV).ok().as_deref())?;
+    let dynamic = placement == Placement::Dynamic;
+    let tenants = if dynamic {
+        if raw.is_some() {
+            tracing::warn!("{PLACEMENT_ENV}=dynamic: {TENANTS_ENV} is ignored");
+        }
+        Vec::new()
+    } else {
+        tenants_from_env(raw.as_deref())?
+    };
+    if raw.is_none() && !dynamic {
         tracing::info!(
             tenant = DEFAULT_TENANT,
             "{TENANTS_ENV} is unset: serving the default tenant"
@@ -324,6 +346,13 @@ async fn serve(
     let instance = instance_id(std::env::var(INSTANCE_ENV).ok().as_deref());
     let internal_addr = internal_addr_from_env(std::env::var(INTERNAL_ADDR_ENV).ok().as_deref())?;
     let claim_wait = claim_wait_from_env(std::env::var(CLAIM_WAIT_ENV).ok().as_deref())?;
+    let max_tenants = max_tenants_from_env(std::env::var(MAX_TENANTS_ENV).ok().as_deref())?;
+    let rebalance = rebalance_interval_from_env(std::env::var(REBALANCE_ENV).ok().as_deref())?;
+    if dynamic && internal_addr.is_none() {
+        return Err(format!(
+            "{PLACEMENT_ENV}=dynamic needs {INTERNAL_ADDR_ENV}: placement ranks the servers in server_process"
+        ));
+    }
     let request_writes =
         request_writes_from_env(std::env::var(REQUEST_WRITES_ENV).ok().as_deref())?;
     if request_writes {
@@ -334,6 +363,11 @@ async fn serve(
     }
     // Read once, before anything connects: a bad value claims nothing.
     let replica = replica_from_env(std::env::var(REPLICA_ENV).ok().as_deref(), request_writes)?;
+    if replica && dynamic {
+        return Err(format!(
+            "{REPLICA_ENV} is not supported with {PLACEMENT_ENV}=dynamic: dynamic tenants are served by their holder only"
+        ));
+    }
     if replica {
         tracing::info!(
             "{REPLICA_ENV} is on: a tenant whose lease another instance holds is served as a replica"
@@ -390,6 +424,8 @@ async fn serve(
     // client keeps retrying.
     // The link's connected state, for server_process.nats_healthy and /ready.
     let mut nats_state: Option<tokio::sync::watch::Receiver<bool>> = None;
+    // A dynamic server's placement loop wakes on each provisioned tenant.
+    let mut nudges: Option<tokio::sync::mpsc::Receiver<()>> = None;
     if let Some(nats) = nats {
         let link = tokio::select! {
             link = NatsLink::connect(&nats, &instance) => {
@@ -405,7 +441,42 @@ async fn serve(
             "{NATS_URL_ENV} is set: tenant events go through NATS"
         );
         nats_state = Some(link.connection_state());
+        if dynamic {
+            match link.nudges(TENANT_PROVISIONED_SUBJECT).await {
+                Ok(rx) => nudges = Some(rx),
+                Err(error) => tracing::warn!(
+                    %error,
+                    "new tenants are found on the next placement tick only"
+                ),
+            }
+        }
         install_nats(link)?;
+    }
+
+    if dynamic {
+        #[cfg(unix)]
+        {
+            let setup = dynamic::Setup {
+                pool,
+                keyring,
+                data_dir,
+                instance,
+                internal_addr: internal_addr.unwrap_or_default(),
+                forwarding,
+                forward_max_inflight,
+                peer_server_name,
+                nats_state,
+                nudges,
+                max_tenants,
+                rebalance,
+            };
+            return dynamic::serve(setup, peer_drain, shutdown.as_mut()).await;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (nudges, max_tenants, rebalance);
+            return Err(format!("{PLACEMENT_ENV}=dynamic needs a Unix host"));
+        }
     }
 
     // Every tenant's report is watched from the moment it opens, startup

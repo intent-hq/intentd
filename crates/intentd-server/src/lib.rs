@@ -46,6 +46,7 @@ pub mod listen;
 #[cfg(feature = "postgres")]
 mod mcp;
 pub mod nats_ready;
+pub mod placement;
 pub mod process;
 #[cfg(feature = "postgres")]
 pub mod secrets;
