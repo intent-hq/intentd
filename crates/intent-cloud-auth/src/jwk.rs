@@ -76,6 +76,11 @@ pub enum KeySetError {
         /// What is wrong.
         reason: &'static str,
     },
+    /// The set has no usable key. Never installed: an empty answer from a
+    /// misconfigured or half-deployed account API would otherwise lock
+    /// every client out.
+    #[error("no usable ES256 key")]
+    Empty,
     /// Two keys share a `kid`.
     #[error("duplicate kid {0:?}")]
     DuplicateKid(String),
@@ -93,7 +98,8 @@ impl KeySet {
     /// verifiers; a malformed EC key is an error.
     ///
     /// # Errors
-    /// [`KeySetError`] for a malformed EC key or a duplicate `kid`.
+    /// [`KeySetError`] for a malformed EC key, a duplicate `kid`, or no
+    /// usable key at all.
     pub fn from_jwks(jwks: &Jwks) -> Result<Self, KeySetError> {
         let mut keys = BTreeMap::new();
         for jwk in &jwks.keys {
@@ -126,6 +132,9 @@ impl KeySet {
             if keys.insert(jwk.kid.clone(), point).is_some() {
                 return Err(KeySetError::DuplicateKid(jwk.kid.clone()));
             }
+        }
+        if keys.is_empty() {
+            return Err(KeySetError::Empty);
         }
         Ok(Self { keys })
     }
@@ -177,6 +186,9 @@ mod tests {
         });
         let set = KeySet::from_jwks(&jwks).unwrap();
         assert_eq!(set.len(), 1);
+        jwks.keys.remove(0);
+        assert_eq!(KeySet::from_jwks(&jwks), Err(KeySetError::Empty));
+        assert_eq!(KeySet::from_jwks(&Jwks::default()), Err(KeySetError::Empty));
         assert_eq!(set.get("k1").unwrap(), signer.public_point());
     }
 

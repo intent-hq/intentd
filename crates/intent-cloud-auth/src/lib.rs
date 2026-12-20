@@ -5,8 +5,8 @@
 //! SHA-256), with the signing key named by the header `kid`. Its audience is
 //! exactly one tenant (`tenant:<id>`). See [`AccessClaims`] for the claims.
 //!
-//! - [`verify`] checks one token against a [`KeySet`]: header `alg` and
-//!   `kid`, the signature, `iss`, `aud`, and `exp` / `nbf` with
+//! - [`verify`] checks one token against a [`KeySet`]: header `alg`, `typ`
+//!   ([`TYP`]) and `kid`, no `crit`, the signature, `iss`, `aud`, and `exp` / `nbf` with
 //!   [`CLOCK_SKEW_SECS`] of skew.
 //! - [`JwksCache`] holds the last good key set and refetches it on an
 //!   unknown `kid`, at most once per [`JwksCache::refetch_interval`], keeping
@@ -31,3 +31,7 @@ pub use verify::{verify, VerifyError, CLOCK_SKEW_SECS};
 
 /// The only JWS algorithm this crate accepts or produces.
 pub const ALG: &str = "ES256";
+
+/// The header `typ` of an access token (RFC 9068), required on verify, so
+/// another JWT the same key might sign later cannot pass as one.
+pub const TYP: &str = "at+jwt";

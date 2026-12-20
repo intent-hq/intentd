@@ -3,13 +3,15 @@
 use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED};
 use serde::Deserialize;
 
-use crate::{b64, tenant_from_audience, AccessClaims, KeySet, ALG, ISSUER};
+use crate::{b64, tenant_from_audience, AccessClaims, KeySet, ALG, ISSUER, TYP};
 
 /// Allowed clock difference, in seconds, for `exp` and `nbf`.
 pub const CLOCK_SKEW_SECS: i64 = 60;
 
 /// Longest token accepted, so a huge header cannot cost a big decode.
 const MAX_TOKEN_LEN: usize = 8 * 1024;
+/// Longest `kid` accepted; a longer one is malformed (and never logged).
+const MAX_KID_LEN: usize = 64;
 
 /// Why a token was refused. Callers answer every variant with the same
 /// bare `401` / `403`; the variant is for logs and tests.
@@ -18,7 +20,8 @@ pub enum VerifyError {
     /// Not a well-formed compact JWS with JSON header and claims.
     #[error("malformed token")]
     Malformed,
-    /// The header `alg` is not ES256.
+    /// The header `alg` is not ES256, or `typ` is not [`crate::TYP`], or the
+    /// header has `crit` (no extension is understood).
     #[error("unsupported alg")]
     UnsupportedAlg,
     /// The key set has no key for the header `kid`.
@@ -45,7 +48,11 @@ pub enum VerifyError {
 struct Header {
     alg: String,
     #[serde(default)]
+    typ: Option<String>,
+    #[serde(default)]
     kid: Option<String>,
+    #[serde(default)]
+    crit: Option<serde_json::Value>,
 }
 
 /// The `kid` of `token`'s header, without verifying anything.
@@ -57,12 +64,12 @@ pub(crate) fn header_kid(token: &str) -> Result<String, VerifyError> {
     let header: Header = b64::decode(header)
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .ok_or(VerifyError::Malformed)?;
-    if header.alg != ALG {
+    if header.alg != ALG || header.typ.as_deref() != Some(TYP) || header.crit.is_some() {
         return Err(VerifyError::UnsupportedAlg);
     }
     header
         .kid
-        .filter(|kid| !kid.is_empty())
+        .filter(|kid| !kid.is_empty() && kid.len() <= MAX_KID_LEN)
         .ok_or(VerifyError::Malformed)
 }
 

@@ -4,7 +4,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_FIXED_SIGNING};
 use serde::Serialize;
 
-use crate::{b64, AccessClaims, Jwk, ALG};
+use crate::{b64, AccessClaims, Jwk, ALG, TYP};
 
 /// Why a key could not be made or used.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -110,7 +110,7 @@ impl Es256Signer {
     pub fn sign(&self, claims: &AccessClaims) -> Result<String, SignError> {
         let header = Header {
             alg: ALG,
-            typ: "JWT",
+            typ: TYP,
             kid: &self.kid,
         };
         let header = serde_json::to_vec(&header).expect("header serializes");

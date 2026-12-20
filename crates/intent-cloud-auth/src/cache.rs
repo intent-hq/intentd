@@ -54,10 +54,11 @@ impl JwksCache {
         Arc::clone(&self.lock().keys)
     }
 
-    /// Replaces the key set with `jwks`. On error the old set stays.
+    /// Replaces the key set with `jwks`. On error (including a set with no
+    /// usable key) the old set stays.
     ///
     /// # Errors
-    /// [`KeySetError`] when `jwks` is malformed.
+    /// [`KeySetError`] when `jwks` is malformed or empty.
     pub fn replace(&self, jwks: &Jwks) -> Result<(), KeySetError> {
         let keys = KeySet::from_jwks(jwks)?;
         self.lock().keys = Arc::new(keys);
@@ -67,6 +68,9 @@ impl JwksCache {
     /// Verifies `token` for `expected_aud` at `now` (Unix seconds). When the
     /// token's `kid` is unknown and no refetch ran within the interval, it
     /// calls `fetch` once, installs a good result, and verifies again.
+    ///
+    /// `fetch` must bound its own time (for example an HTTP timeout): the
+    /// connect that triggered the refetch waits for it.
     ///
     /// # Errors
     /// As [`crate::verify`].
@@ -210,7 +214,16 @@ mod tests {
             std::future::ready(Err::<Jwks, _>(()))
         }))
         .unwrap();
-        assert!(cache.replace(&Jwks::default()).is_ok());
-        assert!(cache.keys().is_empty());
+        // An empty set (a 200 with `{"keys":[]}`) is refused, not installed.
+        assert_eq!(cache.replace(&Jwks::default()), Err(KeySetError::Empty));
+        let empty = block_on(cache.verify(&token(&new), "tenant:t1", NOW, || {
+            std::future::ready(Ok::<_, ()>(Jwks::default()))
+        }));
+        assert_eq!(empty, Err(VerifyError::UnknownKid("new".into())));
+        assert_eq!(cache.keys().len(), 1);
+        block_on(cache.verify(&token(&old), "tenant:t1", NOW, || {
+            std::future::ready(Err::<Jwks, _>(()))
+        }))
+        .unwrap();
     }
 }
