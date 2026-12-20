@@ -185,6 +185,57 @@ async fn routers_and_servers_read_revocations_and_keys() {
     }
 }
 
+/// The shared client the router and server use (`intent-cloud-auth`'s
+/// `client` feature) reads the same endpoints over mTLS, and gets nothing
+/// without a client certificate.
+#[tokio::test]
+async fn the_shared_internal_client_reads_revocations_and_keys() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let alice = user(&h, "alice").await;
+    h.service.disable_user(&alice.user.id).await.unwrap();
+    let i = internal(&h).await;
+    let b = &i.bundle;
+    let base = format!("https://localhost:{}", i.port);
+    let with_cert = (*client(&b.ca, Some((&b.client_cert, &b.client_key)))).clone();
+    let accounts = intent_cloud_auth::InternalAccountsClient::new(&base, with_cert).unwrap();
+    let revocations = accounts.revocations_after(0, 1000).await.unwrap();
+    assert_eq!(revocations.len(), 1);
+    assert_eq!(revocations[0].user.as_deref(), Some(alice.user.id.as_str()));
+    assert!(revocations[0].tenant.is_none() && revocations[0].sid.is_none());
+    assert!(accounts
+        .revocations_after(revocations[0].id, 1000)
+        .await
+        .unwrap()
+        .is_empty());
+    let keys = accounts.jwks().await.unwrap();
+    assert!(!keys.keys.is_empty());
+    // The router's role may not read members: a status error, no body.
+    let err = accounts
+        .get_json::<serde_json::Value>("/internal/v1/tenants/t1/members")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            intent_cloud_auth::ClientError::Status { status: 403, .. }
+        ),
+        "{err}"
+    );
+
+    let anonymous = (*client(&b.ca, None)).clone();
+    let refused = intent_cloud_auth::InternalAccountsClient::new(&base, anonymous)
+        .unwrap()
+        .revocations_after(0, 1000)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, intent_cloud_auth::ClientError::Request { .. }),
+        "{refused}"
+    );
+}
+
 #[tokio::test]
 async fn only_servers_read_tenant_members() {
     let Some(h) = Harness::new().await else {

@@ -70,6 +70,8 @@ zeroize = "1.9"
 nix = { workspace = true }
 
 [dev-dependencies]
+# The router's and server's internal client, against the real listener.
+intent-cloud-auth = { path = "../intent-cloud-auth", features = ["client"] }
 # The tenant database for the provisioner tests (its test seams, as the router and
 # server enable them).
 intent-store = { workspace = true, features = ["test-support"] }

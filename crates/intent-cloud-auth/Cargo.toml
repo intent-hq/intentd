@@ -16,12 +16,37 @@ dist = false
 
 # Kept small on purpose: the router and the server both link this crate.
 # Every dependency here is already in the lockfile through other crates.
+[features]
+# The account API's internal client and the revocation feed (NATS plus
+# catch-up), for the router and the server. The account API itself and the
+# token types need none of it.
+client = [
+    "dep:async-nats",
+    "dep:futures-util",
+    "dep:reqwest",
+    "dep:rustls",
+    "dep:tokio",
+    "dep:tracing",
+    "dep:url",
+]
+
 [dependencies]
 base64 = { workspace = true }
 ring = "0.17"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+async-nats = { version = "0.53", default-features = false, features = ["ring", "nkeys"], optional = true }
+futures-util = { version = "0.3", default-features = false, optional = true }
+reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+url = { version = "2.5", optional = true }
+
+[dev-dependencies]
+intentd-test-support = { path = "../intentd-test-support", features = ["mtls"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
