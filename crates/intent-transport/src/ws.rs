@@ -469,13 +469,14 @@ pub struct WsOptions {
     /// Origin allow-list for WebSocket upgrades; default matches desktop
     /// `intentd` (absent/empty, `file://`, loopback, local hostname).
     pub origin_policy: OriginPolicy,
-    /// Serve a cloud tenant (`intent_core::TenantKind::Cloud`; monorepo
-    /// cloud accounts design §6.8): no legacy owner token, per-principal
-    /// bearer credential or `?token=` is admitted, `/invite` is `404` and
-    /// `/tunnel` is `403`, from the first upgrade on (the bootstrap seat
+    /// The kind of tenant served. A cloud tenant
+    /// (`intent_core::TenantKind::Cloud`; monorepo cloud accounts design
+    /// §6.8) admits no legacy owner token, per-principal
+    /// bearer credential or `?token=`, answers `/invite` with `404` and
+    /// `/tunnel` with `403`, from the first upgrade on (the bootstrap seat
     /// included). The ready services' `WorkspaceApi::tenant_kind` turns the
-    /// same gates on. `false` by default.
-    pub cloud_tenant: bool,
+    /// same gates on. `SelfHosted` by default.
+    pub tenant_kind: intent_core::TenantKind,
     /// Test-only seam: when set, a closing connection's loop parks after it
     /// has left the reverse registry and before the rest of its cleanup runs,
     /// until the watched value becomes `true`. Lets a test hold that window
@@ -508,7 +509,7 @@ impl Default for WsOptions {
             tunnel_limits: crate::tunnel::TunnelLimits::default(),
             guest_limits: SharedGuestLimits::default(),
             origin_policy: OriginPolicy::default(),
-            cloud_tenant: false,
+            tenant_kind: intent_core::TenantKind::SelfHosted,
             cleanup_gate: None,
             heartbeat_gate: None,
             recovery_bulk_gate: None,
@@ -607,8 +608,8 @@ pub(crate) struct WsInner {
     pub enabled: bool,
     pub auth_enabled: bool,
     pub origin_policy: OriginPolicy,
-    /// [`WsOptions::cloud_tenant`].
-    pub cloud_tenant: bool,
+    /// [`WsOptions::tenant_kind`].
+    pub tenant_kind: intent_core::TenantKind,
     /// Resolved connection locality for this listener (§5.14): `true` = local,
     /// `false` = remote. TCP/WSS defaults to remote unless forced via
     /// `WsOptions::locality_override`.
@@ -841,7 +842,7 @@ impl WsApiServer {
             enabled: options.enabled,
             auth_enabled: options.auth_enabled,
             origin_policy: options.origin_policy,
-            cloud_tenant: options.cloud_tenant,
+            tenant_kind: options.tenant_kind,
             // The WSS transport is remote by default; an override forces it
             // local/remote (§5.14).
             locality_is_local: crate::host::resolve_is_local(false, options.locality_override),
@@ -896,7 +897,7 @@ impl WsApiServer {
             enabled: options.enabled,
             auth_enabled: false,
             origin_policy: options.origin_policy,
-            cloud_tenant: options.cloud_tenant,
+            tenant_kind: options.tenant_kind,
             locality_is_local: crate::host::resolve_is_local(false, options.locality_override),
             bind_addresses: options.bind_addresses.clone(),
             bound: Mutex::new(Vec::new()),
@@ -943,7 +944,7 @@ impl WsApiServer {
             enabled: options.enabled,
             auth_enabled: tls.is_some() && options.auth_enabled,
             origin_policy: options.origin_policy,
-            cloud_tenant: options.cloud_tenant,
+            tenant_kind: options.tenant_kind,
             locality_is_local: crate::host::resolve_is_local(false, options.locality_override),
             bind_addresses: options.bind_addresses.clone(),
             bound: Mutex::new(Vec::new()),
@@ -1857,7 +1858,7 @@ impl WsInner {
         // A cloud tenant (monorepo cloud accounts design §6.8) is known from
         // the listener's options before startup finishes, and from the ready
         // services after.
-        let cloud = self.cloud_tenant || cloud_api;
+        let cloud = self.tenant_kind.is_cloud() || cloud_api;
         // Node mode serves only `NODE_MODE_HTTP_PATHS` (health, the JSON-RPC
         // socket and the executor link); the guest invite endpoint and the
         // preview tunnel belong to the orchestration node mode turns off. One

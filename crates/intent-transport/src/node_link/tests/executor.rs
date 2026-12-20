@@ -891,7 +891,7 @@ async fn a_cloud_tenant_bootstrap_seat_refuses_the_owner_token() {
         Some(&tokens),
         WsOptions {
             base_port: 0,
-            cloud_tenant: true,
+            tenant_kind: intent_core::TenantKind::Cloud,
             ..WsOptions::default()
         },
     )

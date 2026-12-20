@@ -703,6 +703,7 @@ fn follow_settings(services: &Services, fence: &TenantFence) -> SettingsFollower
 /// credential pair, which `Services` keeps in a concrete
 /// `FileSecretStore` handle, goes to `secrets` too (`with_backend`): never
 /// a file, and never the process-wide default.
+#[expect(clippy::too_many_arguments)]
 fn tenant_services(
     store: Store,
     bus: EventBus,

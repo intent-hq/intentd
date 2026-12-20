@@ -808,7 +808,7 @@ impl MultiTenantListener {
             rpc_limiter: limiter.clone(),
             guest_limits,
             origin_policy: self.config.router.origin_policy_for_tenant(&tenant),
-            cloud_tenant: cloud,
+            tenant_kind: mount.services.tenant_kind(),
             ..WsOptions::default()
         };
 
