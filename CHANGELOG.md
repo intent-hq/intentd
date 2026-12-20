@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.517] - 2026-12-20
+
+### 🚀 Features
+
+- *(store)* Provision_tenant for cloud tenants ([#4616](https://github.com/intent-hq/intentd/pull/4616))
+- *(server)* Harden cloud tenants: no legacy credentials, invites, tunnel or server-host execution ([#4594](https://github.com/intent-hq/intentd/pull/4594))
+
+
 ## [0.11.516] - 2026-12-20
 
 ### 🚀 Features
