@@ -13,11 +13,12 @@
 #   the path filter skipped; on any other ref, build and smoke-test only, so
 #   no unreviewed code reaches the published packages.
 #
-# Publish: all three images are first pushed as `<sha>-candidate`; only once
-# every candidate is in the registry does each get its `<sha>` tag (a
-# manifest-only copy). So a refused or failed push never leaves a partial
-# `<sha>` set: deployments use `<sha>`, and a re-run completes a set whose
-# final tagging was interrupted.
+# Publish: the three `<sha>` tags are pushed one by one, so for a moment (or
+# after a failed run) only some may exist. The set is complete only once
+# `intentd-server:complete-<sha>` exists: a single tag written last, after
+# all three pushes succeeded. Deployments (the Helm chart and its rollout
+# tooling) must check that record before using a commit's images. A failed
+# run writes no record; a re-run completes the set and then writes it.
 #
 # None of these binaries is in the desktop build or a release: release-plz
 # and cargo-dist ignore them (`publish = false`, `dist = false`).
@@ -234,7 +235,7 @@ jobs:
         run: packaging/server/smoke.sh "$IMAGE_PREFIX" "$TAG"
       # Pushes and manual runs on main only: a manual run on another ref
       # builds and smoke-tests, never publishes.
-      - name: Push the candidates
+      - name: Push the images
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
         shell: bash
         env:
@@ -243,30 +244,27 @@ jobs:
         run: |
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
           for target in intentd-server intentd-router intentd-accounts; do
-            docker tag "$IMAGE_PREFIX/$target:$TAG" "$IMAGE_PREFIX/$target:$TAG-candidate"
-            docker push "$IMAGE_PREFIX/$target:$TAG-candidate"
+            docker push "$IMAGE_PREFIX/$target:$TAG"
           done
-      # Every candidate is in the registry: give each its final tag, a
-      # manifest-only copy, retried on transient registry errors.
-      - name: Tag the set
+      # All three are in the registry: write the one completion record
+      # deployments check (a manifest-only tag), retried on registry errors.
+      - name: Mark the set complete
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
         shell: bash
         run: |
-          for target in intentd-server intentd-router intentd-accounts; do
-            for attempt in 1 2 3; do
-              if docker buildx imagetools create --tag "$IMAGE_PREFIX/$target:$TAG" "$IMAGE_PREFIX/$target:$TAG-candidate"; then
-                break
-              fi
-              if [ "$attempt" = 3 ]; then
-                echo "::error::could not tag $IMAGE_PREFIX/$target:$TAG; re-run this job to complete the set"
-                exit 1
-              fi
-              sleep $((attempt * 10))
-            done
+          for attempt in 1 2 3; do
+            if docker buildx imagetools create --tag "$IMAGE_PREFIX/intentd-server:complete-$TAG" "$IMAGE_PREFIX/intentd-server:$TAG"; then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then
+              echo "::error::could not write $IMAGE_PREFIX/intentd-server:complete-$TAG; the set is not deployable until a re-run writes it"
+              exit 1
+            fi
+            sleep $((attempt * 10))
           done
           {
             echo
-            echo 'Published:'
+            echo 'Published (complete: `'"$IMAGE_PREFIX"'/intentd-server:complete-'"$TAG"'`):'
             for target in intentd-server intentd-router intentd-accounts; do
               echo "- \`$IMAGE_PREFIX/$target:$TAG\`"
             done

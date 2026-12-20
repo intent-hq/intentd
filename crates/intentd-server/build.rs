@@ -1,3 +1,9 @@
+//! Embeds the build commit as `INTENTD_EMBEDDED_BUILD_COMMIT` (`--version`, and
+//! the router's `/health`): `INTENTD_BUILD_COMMIT` when set, else git HEAD in
+//! release builds. intentd-server, intentd-router and intent-accounts keep
+//! identical copies (each package must hold its own build script for
+//! `cargo package`); `intentd-server/tests/build_script_parity.rs` checks it.
+
 use std::process::Command;
 
 const BUILD_COMMIT_OVERRIDE: &str = "INTENTD_BUILD_COMMIT";

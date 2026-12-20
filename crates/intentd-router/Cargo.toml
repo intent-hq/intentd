@@ -8,10 +8,6 @@ license.workspace = true
 description = "Holder-sticky TLS/WebSocket router for multi-tenant intentd-server; never shipped in desktop builds"
 # Not released or packaged: no release-plz entry, no cargo-dist artifact.
 publish = false
-# Embeds the build commit (`--version`; the router's `/health` too) as `INTENTD_EMBEDDED_BUILD_COMMIT`:
-# `INTENTD_BUILD_COMMIT` when set, else git HEAD in release builds. One script
-# for the three server binaries, so their images report the same commit.
-build = "../intentd-server/build.rs"
 
 [package.metadata.dist]
 dist = false
