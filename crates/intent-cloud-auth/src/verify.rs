@@ -226,16 +226,28 @@ mod tests {
     fn refuses_alg_none_wrong_issuer_and_garbage() {
         let signer = Es256Signer::generate("k1").unwrap();
         let keys = keys(&signer);
-        let none_header = b64::encode(br#"{"alg":"none","kid":"k1"}"#);
         let payload = b64::encode(serde_json::to_vec(&claims("t1")).unwrap());
+        for header in [
+            r#"{"alg":"none","typ":"at+jwt","kid":"k1"}"#,
+            r#"{"alg":"ES256","kid":"k1"}"#,
+            r#"{"alg":"ES256","typ":"JWT","kid":"k1"}"#,
+            r#"{"alg":"ES256","typ":"at+jwt","kid":"k1","crit":["exp"]}"#,
+        ] {
+            let encoded = b64::encode(header.as_bytes());
+            assert_eq!(
+                verify(&format!("{encoded}.{payload}.AA"), &keys, "tenant:t1", NOW),
+                Err(VerifyError::UnsupportedAlg),
+                "{header}"
+            );
+        }
+        let long_kid = format!(
+            r#"{{"alg":"ES256","typ":"at+jwt","kid":"{}"}}"#,
+            "k".repeat(65)
+        );
+        let long_kid = b64::encode(long_kid.as_bytes());
         assert_eq!(
-            verify(
-                &format!("{none_header}.{payload}."),
-                &keys,
-                "tenant:t1",
-                NOW
-            ),
-            Err(VerifyError::UnsupportedAlg)
+            verify(&format!("{long_kid}.{payload}.AA"), &keys, "tenant:t1", NOW),
+            Err(VerifyError::Malformed)
         );
         let mut wrong_iss = claims("t1");
         wrong_iss.iss = "https://evil.example".into();
