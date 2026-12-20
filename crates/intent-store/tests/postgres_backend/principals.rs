@@ -1900,3 +1900,132 @@ parity_test!(
         }
     }
 );
+
+fn cloud(sub: &str) -> PrincipalIdentity {
+    PrincipalIdentity {
+        provider: "intent".into(),
+        host: "cloud.intentapp.dev".into(),
+        external_user_id: sub.into(),
+    }
+}
+
+// Members mirrored from the Intent cloud account API (A0 §6.2, §6.3): the
+// role is stored on `host_member`, `admin` resolves to the host owner role,
+// a role change bumps the authorization generation, and a member removed
+// then added again can instruct agents again.
+parity_test!(mirrored_cloud_members_and_roles, |store, tenant| {
+    use intent_core::HostMemberRole::{Admin, Member};
+
+    let ann = person("cm-ann", cloud("u-ann"), tenant, T1);
+    let added = store.mirror_host_member(&ann, Admin).await.unwrap();
+    assert!(added.membership_added && !added.role_changed);
+    assert_eq!(added.principal.id, pid("cm-ann"));
+    assert_eq!(added.role, Admin);
+    assert_eq!(
+        store.get_host_role(&pid("cm-ann")).await.unwrap(),
+        HostRole::Owner,
+        "a cloud admin is a host administrator"
+    );
+    assert_eq!(
+        store
+            .event_delivery_access(&pid("cm-ann"), None, None)
+            .await
+            .unwrap()
+            .host_role,
+        Some(HostRole::Owner)
+    );
+
+    let same = store.mirror_host_member(&ann, Admin).await.unwrap();
+    assert!(!same.membership_added && !same.role_changed);
+
+    let before = store.host_membership_state().await.unwrap();
+    let demoted = store.mirror_host_member(&ann, Member).await.unwrap();
+    assert!(!demoted.membership_added && demoted.role_changed);
+    let after = store.host_membership_state().await.unwrap();
+    assert_eq!(after.revision, before.revision + 1);
+    assert_eq!(
+        after.authorization_generation,
+        before.authorization_generation + 1
+    );
+    assert_eq!(after.member_count, before.member_count);
+    assert_eq!(
+        store.get_host_role(&pid("cm-ann")).await.unwrap(),
+        HostRole::Member
+    );
+
+    // The identity, not the offered id, names the principal; the profile
+    // follows the latest sign-in.
+    let mut renamed = person("cm-ann-again", cloud("u-ann"), tenant, T2);
+    renamed.display_name = Some(format!("Ann R of {tenant}"));
+    let again = store.mirror_host_member(&renamed, Member).await.unwrap();
+    assert_eq!(again.principal.id, pid("cm-ann"));
+    assert_eq!(
+        store
+            .get_principal(&pid("cm-ann"))
+            .await
+            .unwrap()
+            .display_name,
+        Some(format!("Ann R of {tenant}"))
+    );
+    assert!(store.get_principal(&pid("cm-ann-again")).await.is_err());
+
+    let bob = person("cm-bob", cloud("u-bob"), tenant, T1);
+    store.mirror_host_member(&bob, Member).await.unwrap();
+    let listed = store
+        .list_mirrored_host_members("intent", "cloud.intentapp.dev")
+        .await
+        .unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|m| (m.principal_id.as_str(), m.external_user_id.as_str(), m.role))
+            .collect::<Vec<_>>(),
+        vec![("cm-ann", "u-ann", Member), ("cm-bob", "u-bob", Member)]
+    );
+    assert!(store
+        .list_mirrored_host_members("github", "github.com")
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Removal revokes; the account API adding the user back restores them.
+    assert!(store.remove_host_member(&pid("cm-bob")).await.unwrap().removed);
+    assert!(store
+        .principal_instructions_revoked(&pid("cm-bob"))
+        .await
+        .unwrap());
+    assert_eq!(
+        store.get_host_role(&pid("cm-bob")).await.unwrap(),
+        HostRole::Guest
+    );
+    let back = store.mirror_host_member(&bob, Member).await.unwrap();
+    assert!(back.membership_added);
+    assert!(!store
+        .principal_instructions_revoked(&pid("cm-bob"))
+        .await
+        .unwrap());
+
+    // An admin can be removed like any member.
+    store.mirror_host_member(&ann, Admin).await.unwrap();
+    assert!(store.remove_host_member(&pid("cm-ann")).await.unwrap().removed);
+    assert_eq!(
+        store.get_host_role(&pid("cm-ann")).await.unwrap(),
+        HostRole::Guest
+    );
+
+    // Refusals write nothing.
+    let mut primary = store.get_primary_principal().await.unwrap();
+    primary.identity = Some(cloud("u-primary"));
+    assert!(matches!(
+        store.mirror_host_member(&primary, Admin).await,
+        Err(Error::InvalidInput(_))
+    ));
+    let mut nobody = person("cm-nobody", cloud("u-nobody"), tenant, T1);
+    nobody.identity = None;
+    nobody.github_user_id = None;
+    assert!(matches!(
+        store.mirror_host_member(&nobody, Member).await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(store.get_principal(&pid("cm-nobody")).await.is_err());
+});

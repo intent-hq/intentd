@@ -1016,7 +1016,7 @@ impl crate::SqliteStore {
         let mut out = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(32_000) {
             let placeholders = vec!["?"; chunk.len()].join(",");
-            let mut sql = format!("SELECT {PRINCIPAL_COLUMNS}, EXISTS(SELECT 1 FROM host_member h WHERE h.principal_id = principal.id) AS is_member FROM principal WHERE id IN ({placeholders})");
+            let mut sql = format!("SELECT {PRINCIPAL_COLUMNS}, (SELECT h.role FROM host_member h WHERE h.principal_id = principal.id) AS member_role FROM principal WHERE id IN ({placeholders})");
             if viewer.is_some() {
                 sql.push_str(" AND (id = ? OR EXISTS(SELECT 1 FROM principal v WHERE v.id = ? AND (v.is_primary = 1 OR EXISTS(SELECT 1 FROM host_member h WHERE h.principal_id = v.id))))");
             }
@@ -1033,13 +1033,11 @@ impl crate::SqliteStore {
                 .map_err(|e| Error::Internal(format!("read device principals: {e}")))?;
             for row in rows {
                 let person = map_principal_row(&row);
-                let role = if person.is_primary {
-                    intent_core::HostRole::Owner
-                } else if row.get::<bool, _>("is_member") {
-                    intent_core::HostRole::Member
-                } else {
-                    intent_core::HostRole::Guest
-                };
+                let role = crate::host_membership_repo::host_role_of(
+                    &row,
+                    person.is_primary,
+                    "member_role",
+                )?;
                 out.push((person, role));
             }
         }
@@ -1106,7 +1104,7 @@ impl crate::SqliteStore {
 
     pub async fn list_sharing_principals(&self) -> Result<Vec<(Principal, intent_core::HostRole)>> {
         let rows = sqlx::query(
-            "SELECT p.*, h.principal_id IS NOT NULL AS is_host_member \
+            "SELECT p.*, h.role AS member_role \
              FROM principal p LEFT JOIN host_member h ON h.principal_id = p.id \
              WHERE p.is_primary = 0 AND EXISTS (SELECT 1 FROM principal_credential c \
                  WHERE c.principal_id = p.id AND c.revoked_at IS NULL) \
@@ -1115,19 +1113,14 @@ impl crate::SqliteStore {
         .fetch_all(self.read_pool())
         .await
         .map_err(|e| Error::Internal(format!("sharing directory failed: {e}")))?;
-        Ok(rows
-            .iter()
+        rows.iter()
             .map(|r| {
-                (
+                Ok((
                     map_principal_row(r),
-                    if r.get::<bool, _>("is_host_member") {
-                        intent_core::HostRole::Member
-                    } else {
-                        intent_core::HostRole::Guest
-                    },
-                )
+                    crate::host_membership_repo::host_role_of(r, false, "member_role")?,
+                ))
             })
-            .collect())
+            .collect()
     }
 
     pub async fn upsert_principal(&self, p: &Principal) -> Result<()> {
@@ -1294,6 +1287,7 @@ impl crate::SqliteStore {
             "WITH people AS (SELECT principal_id FROM workspace_member WHERE workspace_id = ? \
                  UNION SELECT principal_id FROM host_member WHERE ? <> ?) \
              SELECT p.*, m.role AS direct_role, h.principal_id IS NOT NULL AS is_host_member, \
+                 h.role AS member_role, \
                  CASE WHEN h.principal_id IS NOT NULL AND w.id <> ? THEN h.added_at \
                       ELSE m.added_at END AS member_added_at \
              FROM people x JOIN principal p ON p.id = x.principal_id \
@@ -1321,13 +1315,11 @@ impl crate::SqliteStore {
                     } else {
                         enum_from_db(r.get::<String, _>("direct_role").as_str())?
                     },
-                    host_role: if principal.is_primary {
-                        intent_core::HostRole::Owner
-                    } else if r.get::<bool, _>("is_host_member") {
-                        intent_core::HostRole::Member
-                    } else {
-                        intent_core::HostRole::Guest
-                    },
+                    host_role: crate::host_membership_repo::host_role_of(
+                        r,
+                        principal.is_primary,
+                        "member_role",
+                    )?,
                     principal,
                     added_at: r.get("member_added_at"),
                 })

@@ -301,7 +301,7 @@ pub use hook_job_repo::{
 pub use hook_repo::ActiveHookMetadata;
 pub use host_membership_repo::{
     HostInviteJoinOutcome, HostJoinCredential, HostMemberRemoval, HostMembersSnapshot,
-    OwnerQueuePermit,
+    MirroredHostMember, MirroredMemberRow, OwnerQueuePermit,
 };
 pub use identity_transition_repo::IdentityWriteCheck;
 pub use invite_nonce_repo::{InviteNonce, InviteNonceCaps};

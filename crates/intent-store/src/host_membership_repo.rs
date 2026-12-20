@@ -4,7 +4,8 @@
 //! caches/egress after commit. No workspace grant is synthesized for members.
 
 use intent_core::{
-    now_iso, EventDeliveryAccess, HostInvite, HostMember, HostMembershipState, HostRole, Principal,
+    now_iso, EventDeliveryAccess, HostInvite, HostMember, HostMemberRole, HostMembershipState,
+    HostRole, Principal,
     PrincipalId, PrincipalIdentity, WorkspaceId, WorkspaceRole,
 };
 use sqlx::{sqlite::SqliteRow, Row, SqliteConnection};
@@ -99,12 +100,46 @@ pub struct HostMemberRemoval {
     pub affected_workspaces: Vec<WorkspaceId>,
 }
 
+/// The result of [`Store::mirror_host_member`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirroredHostMember {
+    /// The principal as stored, resolved by its identity.
+    pub principal: Principal,
+    /// The role now stored.
+    pub role: HostMemberRole,
+    /// The principal was not a host member before.
+    pub membership_added: bool,
+    /// The principal was a host member with another role.
+    pub role_changed: bool,
+}
+
+/// One host member of a directory, as [`Store::list_mirrored_host_members`]
+/// returns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirroredMemberRow {
+    pub principal_id: PrincipalId,
+    /// The directory's user id (`principal.external_user_id`).
+    pub external_user_id: String,
+    pub role: HostMemberRole,
+}
+
 #[expect(
     clippy::needless_pass_by_value,
     reason = "Result::map_err passes its owned database error"
 )]
 fn db_error(error: sqlx::Error) -> Error {
     Error::Internal(format!("host membership storage failed: {error}"))
+}
+
+/// The host role from `principal.is_primary` and a `host_member.role`
+/// column (`NULL` when the principal is not a host member).
+pub(crate) fn host_role_of(row: &SqliteRow, is_primary: bool, column: &str) -> Result<HostRole> {
+    let member = row
+        .get::<Option<String>, _>(column)
+        .as_deref()
+        .map(HostMemberRole::from_db)
+        .transpose()?;
+    Ok(HostMemberRole::host_role(is_primary, member))
 }
 
 fn unsigned(row: &SqliteRow, column: &str) -> u64 {
@@ -255,6 +290,39 @@ impl Store {
         dispatch!(self, backend => backend.remove_host_member_by_owner(actor, principal_id).await)
     }
 
+    /// Make `identity` a host member with `role`, as an external directory
+    /// (the Intent cloud account API) says it is: resolve the principal by
+    /// its identity (creating it with `identity`'s id when new), take the
+    /// profile from `identity`, then add the membership or change its role.
+    /// Adding a principal that was removed before clears its instruction
+    /// revocation. A role change bumps the roster revision and the
+    /// authorization generation. Nothing is written when nothing differs.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` for an identity-less or primary principal and
+    /// `Internal` on a database failure.
+    pub async fn mirror_host_member(
+        &self,
+        identity: &Principal,
+        role: HostMemberRole,
+    ) -> Result<MirroredHostMember> {
+        dispatch!(self, backend => backend.mirror_host_member(identity, role).await)
+    }
+
+    /// The host members whose identity is on `(provider, host)`, by
+    /// principal id: the mirror the membership reconcile compares with the
+    /// directory.
+    ///
+    /// # Errors
+    /// Returns `Internal` on a database failure.
+    pub async fn list_mirrored_host_members(
+        &self,
+        provider: &str,
+        host: &str,
+    ) -> Result<Vec<MirroredMemberRow>> {
+        dispatch!(self, backend => backend.list_mirrored_host_members(provider, host).await)
+    }
+
     /// Revoke the caller's own access, whether a guest or an active member.
     /// The membership decision and credentials share one transaction.
     ///
@@ -279,7 +347,7 @@ impl crate::SqliteStore {
 
     pub async fn get_host_role(&self, principal_id: &PrincipalId) -> Result<HostRole> {
         let row = sqlx::query(
-            "SELECT p.is_primary, h.principal_id IS NOT NULL AS is_member \
+            "SELECT p.is_primary, h.role AS member_role \
              FROM principal p LEFT JOIN host_member h ON h.principal_id = p.id WHERE p.id = ?",
         )
         .bind(&principal_id.0)
@@ -287,13 +355,7 @@ impl crate::SqliteStore {
         .await
         .map_err(db_error)?
         .ok_or_else(|| Error::NotFound(format!("principal {principal_id}")))?;
-        Ok(if row.get::<bool, _>("is_primary") {
-            HostRole::Owner
-        } else if row.get::<bool, _>("is_member") {
-            HostRole::Member
-        } else {
-            HostRole::Guest
-        })
+        host_role_of(&row, row.get::<bool, _>("is_primary"), "member_role")
     }
 
     pub async fn event_delivery_access(
@@ -305,7 +367,7 @@ impl crate::SqliteStore {
         let ws_str = workspace_id.map(WorkspaceId::as_str);
         let row = sqlx::query(
             "SELECT p.is_primary, \
-                    h.principal_id IS NOT NULL AS is_host_member, \
+                    h.role AS member_role, \
                     w.id IS NOT NULL AS workspace_exists, \
                     m.role AS direct_role, \
                     s.id IS NOT NULL AS script_is_active_saved \
@@ -332,13 +394,7 @@ impl crate::SqliteStore {
             .get::<Option<String>, _>("direct_role")
             .map(|r| enum_from_db::<WorkspaceRole>(&r))
             .transpose()?;
-        let host_role = if row.get::<bool, _>("is_primary") {
-            HostRole::Owner
-        } else if row.get::<bool, _>("is_host_member") {
-            HostRole::Member
-        } else {
-            HostRole::Guest
-        };
+        let host_role = host_role_of(&row, row.get::<bool, _>("is_primary"), "member_role")?;
         Ok(build_event_delivery_access(
             host_role,
             row.get::<bool, _>("workspace_exists"),
@@ -352,6 +408,7 @@ impl crate::SqliteStore {
         let rows = sqlx::query(
             "SELECT p.id, p.is_primary, p.login, p.display_name, p.avatar_url, \
                     p.identity_provider, p.instance_host, p.external_user_id, \
+                    COALESCE(h.role, 'member') AS member_role, \
                     CASE WHEN p.is_primary = 1 THEN p.created_at ELSE h.added_at END AS added_at, \
                     s.revision \
              FROM principal p LEFT JOIN host_member h ON h.principal_id = p.id \
@@ -365,13 +422,10 @@ impl crate::SqliteStore {
         let revision = rows.first().map_or(0, |row| unsigned(row, "revision"));
         let members = rows
             .iter()
-            .map(|row| HostMember {
+            .map(|row| {
+                Ok(HostMember {
                 principal_id: PrincipalId(row.get("id")),
-                host_role: if row.get::<bool, _>("is_primary") {
-                    HostRole::Owner
-                } else {
-                    HostRole::Member
-                },
+                host_role: host_role_of(row, row.get::<bool, _>("is_primary"), "member_role")?,
                 login: row.get("login"),
                 display_name: row.get("display_name"),
                 avatar_url: row.get("avatar_url"),
@@ -383,8 +437,9 @@ impl crate::SqliteStore {
                         external_user_id: row.get("external_user_id"),
                     }),
                 added_at: row.get("added_at"),
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         Ok(HostMembersSnapshot { members, revision })
     }
 
@@ -625,6 +680,152 @@ impl crate::SqliteStore {
             membership_added,
             revision,
         })
+    }
+
+    pub async fn mirror_host_member(
+        &self,
+        identity: &Principal,
+        role: HostMemberRole,
+    ) -> Result<MirroredHostMember> {
+        let key = identity.identity_key().ok_or_else(|| {
+            Error::InvalidInput("a mirrored host member needs an identity".into())
+        })?;
+        if identity.is_primary {
+            return Err(Error::InvalidInput(
+                "the primary principal is already the host owner".into(),
+            ));
+        }
+        let mut lifecycle = self.repository_lifecycle_write().await?;
+        let mut tx = self
+            .write_pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_error)?;
+        let lookup =
+            format!("SELECT {PRINCIPAL_COLUMNS} FROM principal WHERE {PRINCIPAL_BY_IDENTITY}");
+        let existing = bind_identity(sqlx::query(sqlx::AssertSqlSafe(lookup.as_str())), &key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?
+            .as_ref()
+            .map(map_principal_row);
+        if existing.as_ref().is_some_and(|p| p.is_primary) {
+            return Err(Error::InvalidInput(
+                "the primary principal is already the host owner".into(),
+            ));
+        }
+        let now = now_iso();
+        let was_existing = existing.is_some();
+        let mut principal = existing.clone().unwrap_or_else(|| identity.clone());
+        principal.set_identity(key);
+        principal.login.clone_from(&identity.login);
+        principal.display_name.clone_from(&identity.display_name);
+        principal.avatar_url.clone_from(&identity.avatar_url);
+        let profile_changed = existing.as_ref().is_none_or(|e| {
+            e.login != principal.login
+                || e.display_name != principal.display_name
+                || e.avatar_url != principal.avatar_url
+        });
+        if profile_changed && was_existing {
+            principal.updated_at.clone_from(&now);
+        }
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT role FROM host_member WHERE principal_id = ?")
+                .bind(&principal.id.0)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_error)?;
+        let current = current.as_deref().map(HostMemberRole::from_db).transpose()?;
+        let membership_added = current.is_none();
+        let role_changed = current.is_some_and(|c| c != role);
+        if principal_authority_changes(&mut tx, &principal).await?
+            || membership_added
+            || role_changed
+        {
+            lifecycle.begin(&[crate::RepositoryLifecycleKey::WireAuthority])?;
+        }
+        if profile_changed {
+            let upsert = format!(
+                "INSERT INTO principal ({PRINCIPAL_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?){}",
+                if was_existing {
+                    format!(" ON CONFLICT(id) DO UPDATE SET {PRINCIPAL_UPSERT_SET}")
+                } else {
+                    String::new()
+                }
+            );
+            bind_principal(
+                sqlx::query(sqlx::AssertSqlSafe(upsert.as_str())),
+                &principal,
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        }
+        if membership_added {
+            sqlx::query("INSERT INTO host_member (principal_id, added_at, role) VALUES (?,?,?)")
+                .bind(&principal.id.0)
+                .bind(&now)
+                .bind(role.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+            sqlx::query("DELETE FROM principal_revocation WHERE principal_id = ?")
+                .bind(&principal.id.0)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+        } else if role_changed {
+            sqlx::query("UPDATE host_member SET role = ? WHERE principal_id = ?")
+                .bind(role.as_str())
+                .bind(&principal.id.0)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+            sqlx::query(
+                "UPDATE host_membership_state SET revision = revision + 1, \
+                 authorization_generation = authorization_generation + 1 WHERE id = 1",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        }
+        tx.commit().await.map_err(db_error)?;
+        if profile_changed || membership_added || role_changed {
+            self.bump_auth_epoch();
+        }
+        lifecycle.settle_after_retirement().await?;
+        Ok(MirroredHostMember {
+            principal,
+            role,
+            membership_added,
+            role_changed,
+        })
+    }
+
+    pub async fn list_mirrored_host_members(
+        &self,
+        provider: &str,
+        host: &str,
+    ) -> Result<Vec<MirroredMemberRow>> {
+        let rows = sqlx::query(
+            "SELECT p.id, p.external_user_id, h.role FROM host_member h \
+             JOIN principal p ON p.id = h.principal_id \
+             WHERE p.identity_provider = ? AND p.instance_host = ? ORDER BY p.id",
+        )
+        .bind(provider)
+        .bind(host)
+        .fetch_all(self.read_pool())
+        .await
+        .map_err(db_error)?;
+        rows.iter()
+            .map(|row| {
+                Ok(MirroredMemberRow {
+                    principal_id: PrincipalId(row.get("id")),
+                    external_user_id: row.get("external_user_id"),
+                    role: HostMemberRole::from_db(&row.get::<String, _>("role"))?,
+                })
+            })
+            .collect()
     }
 
     pub async fn remove_host_member(
