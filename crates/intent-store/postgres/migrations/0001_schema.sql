@@ -1886,6 +1886,12 @@ CREATE TABLE IF NOT EXISTS tenant_config (
 -- a non-holder process only when it is true; the default false fails safe, so
 -- a process that never set it (older code) is never a spread target.
 -- Holder-sticky routing never reads it.
+--
+-- max_tenants, served_tenants and draining are a dynamic server's placement
+-- state (INTENTD_SERVER_PLACEMENT=dynamic): its capacity, the tenants it
+-- serves (or is still handing off), and whether it is stopping. A NULL
+-- max_tenants is a static server (INTENTD_POSTGRES_TENANTS), never a
+-- placement candidate. Written by the placement loop every tick.
 CREATE TABLE IF NOT EXISTS server_process (
     instance_id             text PRIMARY KEY,
     internal_addr           text NOT NULL,
@@ -1895,7 +1901,33 @@ CREATE TABLE IF NOT EXISTS server_process (
     expires_at              timestamptz NOT NULL,
     nats_healthy            boolean NOT NULL DEFAULT true,
     forwarding              boolean NOT NULL DEFAULT false,
-    CHECK (router_protocol_version >= 1)
+    max_tenants             integer,
+    served_tenants          integer NOT NULL DEFAULT 0,
+    draining                boolean NOT NULL DEFAULT false,
+    CHECK (router_protocol_version >= 1),
+    CHECK (max_tenants IS NULL OR max_tenants >= 1),
+    CHECK (served_tenants >= 0)
+);
+
+-- Postgres only (cluster-scoped): the tenants dynamic servers place at
+-- runtime. Keyed by `tenant`, not `tenant_id`, so on PlanetScale Neki it lives
+-- on the default shard group beside server_process and a server lists every
+-- row in one single-shard read; no statement joins it with a tenant table.
+-- The tenant lease stays the only authority on who serves a tenant:
+-- holder_hint names the server that last said it holds the tenant (written
+-- after its claim and refreshed while it serves; hint_at on the database
+-- clock), so others can tell an orphaned tenant without reading its shard.
+-- kind tells a cloud tenant from a self-hosted one at mount. status
+-- 'suspended' or 'deleted' makes the holder close and unmount the tenant.
+CREATE TABLE IF NOT EXISTS tenant_placement (
+    tenant      text PRIMARY KEY,
+    kind        text NOT NULL,
+    status      text NOT NULL DEFAULT 'active',
+    holder_hint text,
+    hint_at     timestamptz,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    CHECK (kind IN ('cloud', 'static')),
+    CHECK (status IN ('active', 'suspended', 'deleted'))
 );
 
 -- Postgres only: the tenant writer lock as a row lock. Every Postgres

@@ -442,6 +442,9 @@ struct SharedRouterState {
     /// Drains the `/internal/forward` links this process serves before it
     /// exits ([`crate::forward::drain`]).
     peer_drain: PeerLinkDrain,
+    /// `GET /ready` succeeds with no tenant mounted (a dynamic server, which
+    /// takes clients for whatever it claims next).
+    ready_without_tenants: std::sync::atomic::AtomicBool,
 }
 
 impl ForwardTargetLookup for SharedRouterState {
@@ -631,6 +634,7 @@ impl MultiTenantListener {
             peer_instance_validator: RwLock::new(None),
             nats_readiness: RwLock::new(None),
             peer_drain: PeerLinkDrain::default(),
+            ready_without_tenants: std::sync::atomic::AtomicBool::new(false),
         });
 
         let handles = Arc::new(tokio::sync::Mutex::new(ListenerHandles::default()));
@@ -727,6 +731,14 @@ impl MultiTenantListener {
             .nats_readiness
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(readiness);
+    }
+
+    /// Report ready (`GET /ready`) with no tenant mounted: a dynamic server
+    /// (`INTENTD_SERVER_PLACEMENT=dynamic`) is ready once it listens.
+    pub fn set_ready_without_tenants(&self) {
+        self.shared
+            .ready_without_tenants
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Mount (or replace) `mount.tenant` on this listener.
@@ -1388,6 +1400,14 @@ async fn write_ready<W: AsyncWrite + Unpin>(
     shared: &SharedRouterState,
 ) -> std::io::Result<()> {
     let (tenants, _, _) = shared.health_counts();
+    let tenants = if shared
+        .ready_without_tenants
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        tenants.max(1)
+    } else {
+        tenants
+    };
     // A process holding a tenant lease is never made unready for NATS: it
     // serves its own tenants' events without NATS, and taking the holder out
     // of rotation would blackhole them (today's holder-sticky routing sends
@@ -1448,6 +1468,7 @@ mod tests {
             peer_instance_validator: RwLock::new(None),
             nats_readiness: RwLock::new(None),
             peer_drain: PeerLinkDrain::default(),
+            ready_without_tenants: std::sync::atomic::AtomicBool::new(false),
         };
 
         // Mount snapshots `initial` (loopback only) and builds its headless server.
@@ -1489,5 +1510,40 @@ mod tests {
             vec![IpAddr::from([127, 0, 0, 1]), recovered]
         );
         ws.stop().await;
+    }
+
+    async fn ready_status(shared: &SharedRouterState) -> String {
+        let mut out: Vec<u8> = Vec::new();
+        write_ready(&mut out, shared).await.unwrap();
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_dynamic_server_is_ready_before_it_serves_any_tenant() {
+        let shared = SharedRouterState {
+            router: PublicRouterConfig::default(),
+            forwarding_enabled: false,
+            public_bound_addresses: Mutex::new(Vec::new()),
+            tenants: RwLock::new(HashMap::new()),
+            last_client_ip: Mutex::new(None),
+            peer_instance_validator: RwLock::new(None),
+            nats_readiness: RwLock::new(None),
+            peer_drain: PeerLinkDrain::default(),
+            ready_without_tenants: std::sync::atomic::AtomicBool::new(false),
+        };
+        assert_eq!(
+            ready_status(&shared).await,
+            "HTTP/1.1 503 Service Unavailable",
+            "a static server with no tenant is still starting"
+        );
+        shared
+            .ready_without_tenants
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(ready_status(&shared).await, "HTTP/1.1 200 OK");
     }
 }

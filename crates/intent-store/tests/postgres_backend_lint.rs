@@ -94,6 +94,11 @@ const NON_TENANT_TABLES: &[(&str, &str)] = &[
         "cluster-scoped registry of live intentd-server processes on Neki's default shard group, \
          queried in a separate single-shard step after resolving the tenant lease holder",
     ),
+    (
+        "tenant_placement",
+        "cluster-scoped list of the tenants dynamic intentd-server processes place, on Neki's \
+         default shard group, read and written alone (never with a tenant table)",
+    ),
 ];
 
 fn non_tenant_tables() -> Vec<&'static str> {

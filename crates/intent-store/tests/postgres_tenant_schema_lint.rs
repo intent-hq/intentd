@@ -57,8 +57,9 @@ const ONE_ROW_PER_TENANT: &[&str] = &[
 /// Cluster-scoped tables that intentionally omit `tenant_id` and live on
 /// Neki's default shard group (`server_process`: live `intentd-server`
 /// process addresses, queried in a separate single-shard step after
-/// resolving the tenant lease holder).
-const CLUSTER_TABLES: &[&str] = &["server_process"];
+/// resolving the tenant lease holder; `tenant_placement`: the tenants
+/// dynamic servers place, listed in one single-shard read).
+const CLUSTER_TABLES: &[&str] = &["server_process", "tenant_placement"];
 
 /// Postgres-only columns that export never reads: the tenant key, the
 /// rowid order (`row_seq`) and the multi-process claim leases.
