@@ -188,8 +188,9 @@ impl AccountService {
     }
 
     /// Resolves at the next [`Self::tenant_created_now`] (or at once when
-    /// one came since the last wait).
-    pub(crate) async fn tenant_created(&self) {
+    /// one came since the last wait). Only the provisioner should wait on
+    /// it: a waiter takes the wake from it.
+    pub async fn tenant_created(&self) {
         self.tenant_created.notified().await;
     }
 

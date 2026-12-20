@@ -104,7 +104,7 @@ async fn a_new_tenant_is_provisioned_once_and_announced() {
     let fake = Fake::default();
     let pass = h
         .service
-        .provision_pending(&fake, &options(), &[])
+        .provision_pending(&fake, &options(), &[], &[])
         .await
         .unwrap();
     assert_eq!(
@@ -116,7 +116,7 @@ async fn a_new_tenant_is_provisioned_once_and_announced() {
     // Nothing left to do.
     let again = h
         .service
-        .provision_pending(&fake, &options(), &[])
+        .provision_pending(&fake, &options(), &[], &[])
         .await
         .unwrap();
     assert_eq!(
@@ -139,7 +139,7 @@ async fn a_failed_provision_stays_provisioning_and_is_retried() {
     };
     let pass = h
         .service
-        .provision_pending(&fake, &options(), &[])
+        .provision_pending(&fake, &options(), &[], &[])
         .await
         .unwrap();
     assert_eq!(
@@ -150,10 +150,22 @@ async fn a_failed_provision_stays_provisioning_and_is_retried() {
     assert_eq!(nudges(&h, &tenant).await, 0);
     // No tokens for a tenant that is not provisioned.
     assert!(h.service.mint_tenant_token(&owner, &tenant).await.is_err());
+    // While it backs off, a pass leaves it alone.
+    let skip = [tenant.clone()];
+    let pass = h
+        .service
+        .provision_pending(&fake, &options(), &skip, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        pass,
+        intent_accounts::provisioning::ProvisionPass::default()
+    );
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
 
     let pass = h
         .service
-        .provision_pending(&fake, &options(), &[])
+        .provision_pending(&fake, &options(), &[], &[])
         .await
         .unwrap();
     assert_eq!(
@@ -180,7 +192,7 @@ async fn a_second_provisioner_skips_a_tenant_being_seeded() {
         let (service, first) = (Arc::clone(&h.service), Arc::clone(&first));
         async move {
             service
-                .provision_pending(first.as_ref(), &options(), &[])
+                .provision_pending(first.as_ref(), &options(), &[], &[])
                 .await
         }
     });
@@ -189,7 +201,7 @@ async fn a_second_provisioner_skips_a_tenant_being_seeded() {
     let second = Fake::default();
     let pass = h
         .service
-        .provision_pending(&second, &options(), &[])
+        .provision_pending(&second, &options(), &[], &[])
         .await
         .unwrap();
     assert_eq!(
@@ -268,7 +280,7 @@ async fn a_tenant_suspended_after_the_pass_listed_it_is_not_seeded() {
     };
     let pass = h
         .service
-        .provision_pending(&fake, &one_at_a_time, &[])
+        .provision_pending(&fake, &one_at_a_time, &[], &[])
         .await
         .unwrap();
     assert_eq!(pass.provisioned, vec![first.clone()]);
@@ -293,7 +305,7 @@ async fn a_hung_seed_times_out_and_frees_the_tenant() {
     };
     let pass = h
         .service
-        .provision_pending(&fake, &quick, &[])
+        .provision_pending(&fake, &quick, &[], &[])
         .await
         .unwrap();
     assert_eq!(
@@ -339,6 +351,9 @@ async fn tenants_that_keep_failing_do_not_starve_newer_ones() {
         fail: fail.clone(),
         ..Fake::default()
     });
+    // Take the wake the creations left, so the runner's passes come only
+    // from its retry timers, all due together.
+    h.service.tenant_created().await;
     let runner = tokio::spawn(run_provisioner(
         Arc::clone(&h.service),
         Arc::clone(&fake) as Arc<dyn TenantProvisioner>,
@@ -349,6 +364,56 @@ async fn tenants_that_keep_failing_do_not_starve_newer_ones() {
     for tenant in &fail {
         assert_eq!(status(&h, tenant).await, "provisioning");
     }
+}
+
+#[tokio::test]
+async fn a_wake_does_not_retry_a_tenant_that_is_backing_off() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let (owner, failing) = new_tenant(&h).await;
+    let org: String = sqlx::query_scalar("SELECT org_id FROM tenant WHERE id = $1")
+        .bind(&failing)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    let fake = Arc::new(Fake {
+        fail: HashSet::from([failing.clone()]),
+        ..Fake::default()
+    });
+    let runner = tokio::spawn(run_provisioner(
+        Arc::clone(&h.service),
+        Arc::clone(&fake) as Arc<dyn TenantProvisioner>,
+        ProvisionOptions {
+            first_retry: Duration::from_secs(3600),
+            ..options()
+        },
+    ));
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            while fake.calls.load(Ordering::SeqCst) == 0 {
+                // timing-guard: polls until the first pass tried the failing tenant.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("the provisioner never tried the failing tenant");
+    // A new tenant wakes the loop; its pass leaves the failing one alone.
+    let newer = h
+        .service
+        .create_tenant(&owner, &org, "Newer")
+        .await
+        .unwrap()
+        .id;
+    wait_active(&h, &newer).await;
+    runner.abort();
+    assert_eq!(
+        fake.calls.load(Ordering::SeqCst),
+        2,
+        "retried during its backoff"
+    );
 }
 
 #[tokio::test]
@@ -365,7 +430,7 @@ async fn the_store_provisioner_makes_the_tenant_reachable() {
     store.provision(&tenant).await.unwrap();
     let pass = h
         .service
-        .provision_pending(&store, &options(), &[])
+        .provision_pending(&store, &options(), &[], &[])
         .await
         .unwrap();
     assert_eq!(

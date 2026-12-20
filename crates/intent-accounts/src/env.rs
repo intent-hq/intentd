@@ -488,8 +488,8 @@ impl ServeSettings {
             providers,
             keys,
             nats,
-            internal,
             tenant_database,
+            internal,
         })
     }
 }

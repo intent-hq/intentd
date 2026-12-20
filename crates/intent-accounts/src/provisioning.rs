@@ -17,8 +17,9 @@
 //!
 //! Provisioning is idempotent end to end. A seed that fails or times out
 //! leaves the tenant `provisioning`; the loop retries it with its own
-//! backoff and leaves it out of the passes in between, so tenants that keep
-//! failing never crowd out newer ones. A seed that succeeded before a crash
+//! backoff, leaves it out of the passes in between and puts it after
+//! tenants that never failed, so tenants that keep failing never crowd out
+//! newer ones. A seed that succeeded before a crash
 //! runs again harmlessly.
 
 use std::collections::HashMap;
@@ -40,8 +41,8 @@ pub const TENANT_PROVISIONED_SUBJECT: &str = "intent.tenant.provisioned";
 
 /// Tenants one pass seeds at most.
 const BATCH: i64 = 50;
-/// The first wait before a failed tenant is tried again; it doubles per
-/// failure up to [`MAX_BACKOFF`].
+/// The first wait after a failed pass; it doubles per failure up to
+/// [`MAX_BACKOFF`].
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 /// The longest wait before a failed tenant (or a failed pass) is retried.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -55,6 +56,9 @@ pub struct ProvisionOptions {
     /// How often the loop looks without being woken (a tenant created
     /// through another replica).
     pub idle_poll: Duration,
+    /// The first wait before a failed tenant is tried again; it doubles per
+    /// failure up to a minute. Passes in between leave the tenant out.
+    pub first_retry: Duration,
     /// Tenants seeded at once. Each holds an account-database connection and
     /// a tenant-database connection while it seeds.
     pub concurrency: usize,
@@ -65,6 +69,7 @@ impl Default for ProvisionOptions {
         Self {
             seed_timeout: Duration::from_secs(15),
             idle_poll: Duration::from_secs(60),
+            first_retry: Duration::from_secs(1),
             concurrency: 4,
         }
     }
@@ -126,8 +131,10 @@ enum Outcome {
 }
 
 impl AccountService {
-    /// Seeds up to 50 `provisioning` tenants not in `skip`, oldest first,
-    /// and activates each that seeded.
+    /// Seeds up to 50 `provisioning` tenants not in `skip`, and activates
+    /// each that seeded. Tenants that never failed come first, oldest
+    /// first; those in `retrying` (failed before) after them, so a full
+    /// batch of tenants that keep failing cannot keep a new one out.
     ///
     /// # Errors
     /// Account-database errors. A failed seed is reported, not returned.
@@ -136,13 +143,15 @@ impl AccountService {
         provisioner: &dyn TenantProvisioner,
         options: &ProvisionOptions,
         skip: &[String],
+        retrying: &[String],
     ) -> Result<ProvisionPass> {
         let pending: Vec<String> = sqlx::query(
             "SELECT id FROM tenant WHERE status = 'provisioning' AND id <> ALL($2) \
-             ORDER BY created_at, id LIMIT $1",
+             ORDER BY id = ANY($3), created_at, id LIMIT $1",
         )
         .bind(BATCH)
         .bind(skip)
+        .bind(retrying)
         .fetch_all(self.pool())
         .await?
         .iter()
@@ -296,13 +305,11 @@ pub async fn run_provisioner(
     let mut pass_backoff = FIRST_BACKOFF;
     loop {
         let now = Instant::now();
-        let waiting: Vec<String> = retries
-            .iter()
-            .filter(|(_, r)| r.at > now)
-            .map(|(id, _)| id.clone())
-            .collect();
+        let (due, waiting): (Vec<_>, Vec<_>) = retries.iter().partition(|(_, r)| r.at <= now);
+        let due: Vec<String> = due.into_iter().map(|(id, _)| id.clone()).collect();
+        let waiting: Vec<String> = waiting.into_iter().map(|(id, _)| id.clone()).collect();
         let wait = match service
-            .provision_pending(provisioner.as_ref(), &options, &waiting)
+            .provision_pending(provisioner.as_ref(), &options, &waiting, &due)
             .await
         {
             Ok(pass) => {
@@ -314,7 +321,7 @@ pub async fn run_provisioner(
                 for tenant in pass.failed {
                     let retry = retries.entry(tenant).or_insert(Retry {
                         at: now,
-                        backoff: FIRST_BACKOFF,
+                        backoff: options.first_retry,
                     });
                     retry.at = now + retry.backoff;
                     retry.backoff = (retry.backoff * 2).min(MAX_BACKOFF);
