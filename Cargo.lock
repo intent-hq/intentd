@@ -2836,8 +2836,10 @@ dependencies = [
 name = "intentd-router"
 version = "0.0.0"
 dependencies = [
+ "async-nats",
  "base64 0.23.1",
  "futures-util",
+ "intent-cloud-auth",
  "intent-core",
  "intent-store",
  "intent-transport",
@@ -2853,6 +2855,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "zeroize",
 ]

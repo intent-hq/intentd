@@ -24,8 +24,10 @@ required-features = ["postgres"]
 postgres = ["intent-store/postgres"]
 
 [dependencies]
+async-nats = { version = "0.53", default-features = false, features = ["ring", "nkeys"] }
 base64 = { workspace = true }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+intent-cloud-auth = { path = "../intent-cloud-auth", version = "0.0.0", features = ["client"] }
 intent-core = { workspace = true }
 intent-store = { workspace = true }
 intent-transport = { workspace = true }
@@ -37,6 +39,7 @@ tokio-rustls = { workspace = true }
 tokio-tungstenite = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+url = "2.5"
 zeroize = "1.9"
 
 # `prctl(PR_SET_DUMPABLE, 0)`: keep same-uid processes out of /proc/<pid>/environ and mem.
