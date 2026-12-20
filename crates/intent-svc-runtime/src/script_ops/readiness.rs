@@ -122,7 +122,6 @@ pub(crate) fn project(
     };
     let readiness = match state.status {
         ScriptStatus::Idle | ScriptStatus::Exited => ScriptReadiness::default(),
-        ScriptStatus::Starting | ScriptStatus::Restarting => pending,
         ScriptStatus::Running if check.attempt.is_some() && check.attempt == pty => {
             ScriptReadiness {
                 state: if check.ready {
@@ -135,7 +134,7 @@ pub(crate) fn project(
                 last_error: check.last_error.map(str::to_owned),
             }
         }
-        ScriptStatus::Running => pending,
+        ScriptStatus::Starting | ScriptStatus::Restarting | ScriptStatus::Running => pending,
     };
     state.ready = Some(readiness.state == ScriptReadinessState::Ready);
     state.readiness = Some(readiness);
