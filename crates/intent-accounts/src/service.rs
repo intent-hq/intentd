@@ -116,6 +116,8 @@ pub struct AccountService {
     keys: SigningKeys,
     /// Woken after a transaction writes to the outbox.
     outbox: Arc<tokio::sync::Notify>,
+    /// Woken after a tenant is created (for the provisioner).
+    tenant_created: Arc<tokio::sync::Notify>,
 }
 
 /// The session an account access token names.
@@ -176,7 +178,20 @@ impl AccountService {
             clock,
             keys: SigningKeys::new(keyring),
             outbox: Arc::new(tokio::sync::Notify::new()),
+            tenant_created: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Wakes the provisioner; call after committing a new tenant.
+    pub(crate) fn tenant_created_now(&self) {
+        self.tenant_created.notify_one();
+    }
+
+    /// Resolves at the next [`Self::tenant_created_now`] (or at once when
+    /// one came since the last wait). Only the provisioner should wait on
+    /// it: a waiter takes the wake from it.
+    pub async fn tenant_created(&self) {
+        self.tenant_created.notified().await;
     }
 
     /// Wakes the outbox publisher; call after committing a revocation.

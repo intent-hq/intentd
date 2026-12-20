@@ -576,6 +576,7 @@ impl AccountService {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        self.tenant_created_now();
         Ok(TenantView {
             host: format!("{id}.{}", self.config().cloud_domain),
             id,
@@ -584,23 +585,6 @@ impl AccountService {
             status: TenantStatus::Provisioning,
             role: TenantRole::Admin,
         })
-    }
-
-    /// Opens a provisioned tenant; `false` when it is not `provisioning`
-    /// (already open, or suspended meanwhile). Called by the provisioner.
-    ///
-    /// # Errors
-    /// Database failures.
-    pub async fn mark_tenant_provisioned(&self, tenant_id: &str) -> Result<bool> {
-        let done = sqlx::query(
-            "UPDATE tenant SET status = 'active', provisioned_at = $2 \
-             WHERE id = $1 AND status = 'provisioning'",
-        )
-        .bind(tenant_id)
-        .bind(self.now())
-        .execute(self.pool())
-        .await?;
-        Ok(done.rows_affected() == 1)
     }
 
     /// The tenants the caller can open, with their role.

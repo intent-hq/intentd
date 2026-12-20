@@ -26,6 +26,8 @@ postgres = [
     "sqlx/postgres",
     "dep:async-nats",
     "dep:futures-util",
+    "dep:intent-store",
+    "intent-store/postgres",
     "dep:rustls",
     "dep:tokio-rustls",
     "dep:x509-parser",
@@ -42,6 +44,8 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["server-graceful", "tokio"] }
 intent-cloud-auth = { path = "../intent-cloud-auth", version = "0.0.0" }
+# Tenant provisioning (`postgres` only): `intent_store::postgres::provision_tenant`.
+intent-store = { workspace = true, optional = true }
 reqwest = { workspace = true }
 ring = "0.17"
 # The internal listener's mTLS (`postgres` only).
@@ -66,6 +70,9 @@ zeroize = "1.9"
 nix = { workspace = true }
 
 [dev-dependencies]
+# The tenant database for the provisioner tests (its test seams, as the router and
+# server enable them).
+intent-store = { workspace = true, features = ["test-support"] }
 # Paused-clock tests of the connection timeouts.
 tokio = { workspace = true, features = ["test-util"] }
 # The desktop-isolation test finds the workspace root with it.

@@ -19,8 +19,10 @@ use std::sync::Arc;
 use intent_accounts::env::{
     secret_vars, InternalSettings, NatsSettings, ServeSettings, DATABASE_URL_ENV, INTERNAL_CA_ENV,
     INTERNAL_CERT_ENV, INTERNAL_KEY_ENV, INTERNAL_LISTEN_ENV, NATS_CREDS_ENV, NATS_URL_ENV,
+    TENANT_DATABASE_URL_ENV,
 };
 use intent_accounts::keys::Keyring;
+use intent_accounts::provisioning::StoreProvisioner;
 use intent_accounts::{
     AccountService, AccountsConfig, GithubClient, GithubEndpoints, GoogleClient, GoogleEndpoints,
     Provider, ProviderClient, SystemClock,
@@ -234,6 +236,34 @@ async fn serve(pool: sqlx::PgPool, settings: ServeSettings) -> Result<(), String
         );
         None
     };
+    let provisioner = if let Some(tenant_database) = &settings.tenant_database {
+        // The store's parser: it maps `sslrootcert=system` (PlanetScale) to
+        // the bundled roots. No session options: behind a transaction pooler
+        // they may be refused or lost, so each seed is bounded on this side
+        // by `ProvisionOptions::seed_timeout` instead.
+        let options = intent_store::postgres::connect_options(tenant_database.expose())
+            .map_err(|e| format!("{TENANT_DATABASE_URL_ENV}: {e}"))?;
+        let provisioning = intent_accounts::provisioning::ProvisionOptions::default();
+        let tenant_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(u32::try_from(provisioning.concurrency).unwrap_or(u32::MAX))
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            // Connect on first use: a tenant database outage at start delays
+            // provisioning instead of stopping serve.
+            .connect_lazy_with(options);
+        Some(tokio::spawn(
+            intent_accounts::provisioning::run_provisioner(
+                Arc::clone(&service),
+                Arc::new(StoreProvisioner::new(tenant_pool)),
+                provisioning,
+            ),
+        ))
+    } else {
+        tracing::warn!(
+            "{TENANT_DATABASE_URL_ENV} is unset: new tenants stay provisioning (no tokens) \
+             until a provisioner seeds them"
+        );
+        None
+    };
     let listener = tokio::net::TcpListener::bind(settings.listen)
         .await
         .map_err(|e| format!("listen on {}: {e}", settings.listen))?;
@@ -257,6 +287,9 @@ async fn serve(pool: sqlx::PgPool, settings: ServeSettings) -> Result<(), String
     rotation.abort();
     if let Some(publisher) = publisher {
         publisher.abort();
+    }
+    if let Some(provisioner) = provisioner {
+        provisioner.abort();
     }
     tracing::info!("intentd-accounts stopped");
     Ok(())
