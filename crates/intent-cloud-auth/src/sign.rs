@@ -4,7 +4,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_FIXED_SIGNING};
 use serde::Serialize;
 
-use crate::{b64, AccessClaims, Jwk, ALG, TYP};
+use crate::{b64, AccessClaims, AccountClaims, Jwk, ALG, TYP};
 
 /// Why a key could not be made or used.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -100,14 +100,23 @@ impl Es256Signer {
         Jwk::from_uncompressed_point(&self.kid, self.public_point())
     }
 
-    /// `claims` as a signed compact JWT.
+    /// Signs a tenant access token.
     ///
     /// # Errors
-    /// [`SignError::Random`] when the signing nonce cannot be drawn.
-    ///
-    /// # Panics
-    /// Never in practice: the header and claims are plain JSON structs.
+    /// [`SignError::Random`] when the random source fails.
     pub fn sign(&self, claims: &AccessClaims) -> Result<String, SignError> {
+        self.sign_json(claims)
+    }
+
+    /// Signs an account access token.
+    ///
+    /// # Errors
+    /// [`SignError::Random`] when the random source fails.
+    pub fn sign_account(&self, claims: &AccountClaims) -> Result<String, SignError> {
+        self.sign_json(claims)
+    }
+
+    fn sign_json(&self, claims: &impl Serialize) -> Result<String, SignError> {
         let header = Header {
             alg: ALG,
             typ: TYP,

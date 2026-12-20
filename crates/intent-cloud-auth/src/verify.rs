@@ -3,7 +3,10 @@
 use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED};
 use serde::Deserialize;
 
-use crate::{b64, tenant_from_audience, AccessClaims, KeySet, ALG, ISSUER, TYP};
+use crate::{
+    b64, tenant_from_audience, AccessClaims, AccountClaims, KeySet, ACCOUNTS_AUDIENCE, ALG, ISSUER,
+    TYP,
+};
 
 /// Allowed clock difference, in seconds, for `exp` and `nbf`.
 pub const CLOCK_SKEW_SECS: i64 = 60;
@@ -84,6 +87,50 @@ pub fn verify(
     expected_aud: &str,
     now: i64,
 ) -> Result<AccessClaims, VerifyError> {
+    let claims: AccessClaims = verified_payload(token, keys)?;
+    if claims.iss != ISSUER {
+        return Err(VerifyError::WrongIssuer);
+    }
+    if claims.aud != expected_aud || tenant_from_audience(&claims.aud) != Some(claims.tid.as_str())
+    {
+        return Err(VerifyError::WrongAudience);
+    }
+    check_times(claims.exp, claims.nbf, now)?;
+    Ok(claims)
+}
+
+/// Checks an account access token: as [`verify`], with the audience
+/// [`ACCOUNTS_AUDIENCE`]. A tenant token is refused here, and an account
+/// token by [`verify`].
+///
+/// # Errors
+/// A [`VerifyError`] naming the first check that failed.
+pub fn verify_account(token: &str, keys: &KeySet, now: i64) -> Result<AccountClaims, VerifyError> {
+    let claims: AccountClaims = verified_payload(token, keys)?;
+    if claims.iss != ISSUER {
+        return Err(VerifyError::WrongIssuer);
+    }
+    if claims.aud != ACCOUNTS_AUDIENCE {
+        return Err(VerifyError::WrongAudience);
+    }
+    check_times(claims.exp, claims.nbf, now)?;
+    Ok(claims)
+}
+
+/// The `kid` a token's header names, after the header checks of
+/// [`verify`], so a caller can pick or reload its key set.
+///
+/// # Errors
+/// [`VerifyError::Malformed`] or [`VerifyError::UnsupportedAlg`].
+pub fn token_kid(token: &str) -> Result<String, VerifyError> {
+    header_kid(token)
+}
+
+/// The header checks and the signature; returns the decoded payload.
+fn verified_payload<T: serde::de::DeserializeOwned>(
+    token: &str,
+    keys: &KeySet,
+) -> Result<T, VerifyError> {
     if token.len() > MAX_TOKEN_LEN {
         return Err(VerifyError::Malformed);
     }
@@ -100,23 +147,19 @@ pub fn verify(
     UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point)
         .verify(&token.as_bytes()[..signing_input_len], &signature)
         .map_err(|_| VerifyError::BadSignature)?;
-    let claims: AccessClaims = b64::decode(payload)
+    b64::decode(payload)
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .ok_or(VerifyError::Malformed)?;
-    if claims.iss != ISSUER {
-        return Err(VerifyError::WrongIssuer);
-    }
-    if claims.aud != expected_aud || tenant_from_audience(&claims.aud) != Some(claims.tid.as_str())
-    {
-        return Err(VerifyError::WrongAudience);
-    }
-    if claims.exp.saturating_add(CLOCK_SKEW_SECS) <= now {
+        .ok_or(VerifyError::Malformed)
+}
+
+fn check_times(exp: i64, nbf: i64, now: i64) -> Result<(), VerifyError> {
+    if exp.saturating_add(CLOCK_SKEW_SECS) <= now {
         return Err(VerifyError::Expired);
     }
-    if claims.nbf.saturating_sub(CLOCK_SKEW_SECS) > now {
+    if nbf.saturating_sub(CLOCK_SKEW_SECS) > now {
         return Err(VerifyError::NotYetValid);
     }
-    Ok(claims)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -263,5 +306,55 @@ mod tests {
                 "{garbage:.20}"
             );
         }
+    }
+
+    fn account_claims() -> AccountClaims {
+        AccountClaims {
+            iss: ISSUER.into(),
+            aud: ACCOUNTS_AUDIENCE.into(),
+            sub: "01JUSER".into(),
+            sid: "sess".into(),
+            iat: NOW,
+            nbf: NOW,
+            exp: NOW + 900,
+            jti: "jti".into(),
+        }
+    }
+
+    #[test]
+    fn account_and_tenant_tokens_are_not_interchangeable() {
+        let signer = Es256Signer::generate("k1").unwrap();
+        let keys = keys(&signer);
+        let account = signer.sign_account(&account_claims()).unwrap();
+        assert_eq!(
+            verify_account(&account, &keys, NOW + 1).unwrap(),
+            account_claims()
+        );
+        // An account token never opens a tenant: it names no tenant.
+        assert!(verify(&account, &keys, "tenant:t1", NOW + 1).is_err());
+        assert!(verify(&account, &keys, ACCOUNTS_AUDIENCE, NOW + 1).is_err());
+        // A tenant token is not an account bearer.
+        let tenant = signer.sign(&claims("t1")).unwrap();
+        assert_eq!(
+            verify_account(&tenant, &keys, NOW + 1),
+            Err(VerifyError::WrongAudience)
+        );
+        let mut forged = account_claims();
+        forged.aud = "tenant:accounts".into();
+        let forged = signer.sign_account(&forged).unwrap();
+        assert_eq!(
+            verify_account(&forged, &keys, NOW + 1),
+            Err(VerifyError::WrongAudience)
+        );
+        assert_eq!(
+            verify_account(&account, &keys, NOW + 900 + CLOCK_SKEW_SECS),
+            Err(VerifyError::Expired)
+        );
+        let other = Es256Signer::generate("k1").unwrap();
+        assert_eq!(
+            verify_account(&other.sign_account(&account_claims()).unwrap(), &keys, NOW),
+            Err(VerifyError::BadSignature)
+        );
+        assert_eq!(token_kid(&account).unwrap(), "k1");
     }
 }

@@ -5,6 +5,10 @@
 //! SHA-256), with the signing key named by the header `kid`. Its audience is
 //! exactly one tenant (`tenant:<id>`). See [`AccessClaims`] for the claims.
 //!
+//! An account access token ([`AccountClaims`], audience
+//! [`ACCOUNTS_AUDIENCE`]) is a short-lived bearer for the account API itself;
+//! [`verify_account`] checks it, and [`verify`] refuses it.
+//!
 //! - [`verify`] checks one token against a [`KeySet`]: header `alg`, `typ`
 //!   ([`TYP`]) and `kid`, no `crit`, the signature, `iss`, `aud`, and `exp` / `nbf` with
 //!   [`CLOCK_SKEW_SECS`] of skew.
@@ -24,10 +28,13 @@ mod sign;
 mod verify;
 
 pub use cache::{JwksCache, DEFAULT_REFETCH_INTERVAL};
-pub use claims::{audience_for, tenant_from_audience, AccessClaims, TenantRole, ISSUER};
+pub use claims::{
+    audience_for, tenant_from_audience, AccessClaims, AccountClaims, TenantRole, ACCOUNTS_AUDIENCE,
+    ISSUER,
+};
 pub use jwk::{Jwk, Jwks, KeySet, KeySetError};
 pub use sign::{Es256Signer, SignError};
-pub use verify::{verify, VerifyError, CLOCK_SKEW_SECS};
+pub use verify::{token_kid, verify, verify_account, VerifyError, CLOCK_SKEW_SECS};
 
 /// The only JWS algorithm this crate accepts or produces.
 pub const ALG: &str = "ES256";
