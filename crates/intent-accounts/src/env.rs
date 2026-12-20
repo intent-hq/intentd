@@ -47,6 +47,18 @@ pub const NATS_URL_ENV: &str = "INTENTD_ACCOUNTS_NATS_URL";
 /// Optional path to the `.creds` file (JWT and `NKey`) for [`NATS_URL_ENV`].
 pub const NATS_CREDS_ENV: &str = "INTENTD_ACCOUNTS_NATS_CREDS";
 
+/// The internal listener (A0 §2): `host:port` for routers and servers,
+/// never behind the public load balancer. Set it with
+/// [`INTERNAL_CERT_ENV`], [`INTERNAL_KEY_ENV`] and [`INTERNAL_CA_ENV`], or
+/// none of them (no internal listener).
+pub const INTERNAL_LISTEN_ENV: &str = "INTENTD_ACCOUNTS_INTERNAL_LISTEN";
+/// PEM certificate chain the internal listener presents.
+pub const INTERNAL_CERT_ENV: &str = "INTENTD_ACCOUNTS_INTERNAL_CERT";
+/// PEM private key for [`INTERNAL_CERT_ENV`].
+pub const INTERNAL_KEY_ENV: &str = "INTENTD_ACCOUNTS_INTERNAL_KEY";
+/// PEM cluster CA that issues router and server client certificates.
+pub const INTERNAL_CA_ENV: &str = "INTENTD_ACCOUNTS_INTERNAL_CA";
+
 /// Loopback by default; a deployment sets `0.0.0.0:<port>` behind its
 /// load balancer.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
@@ -95,6 +107,65 @@ pub struct ServeSettings {
     pub keys: KeySource,
     /// Where revocations are published, if anywhere.
     pub nats: Option<NatsSettings>,
+    /// The internal listener, if any.
+    pub internal: Option<InternalSettings>,
+}
+
+/// The internal listener's address and mTLS files (read at start; a
+/// renewed certificate takes a restart).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InternalSettings {
+    /// Where to listen.
+    pub listen: SocketAddr,
+    /// PEM certificate chain.
+    pub cert: PathBuf,
+    /// PEM private key.
+    pub key: PathBuf,
+    /// PEM CA for client certificates.
+    pub ca: PathBuf,
+}
+
+impl InternalSettings {
+    fn from_env(
+        nonempty: impl Fn(&str) -> Option<String>,
+        public: SocketAddr,
+    ) -> Result<Option<Self>, String> {
+        let names = [
+            INTERNAL_LISTEN_ENV,
+            INTERNAL_CERT_ENV,
+            INTERNAL_KEY_ENV,
+            INTERNAL_CA_ENV,
+        ];
+        let values = names.map(nonempty);
+        if values.iter().all(Option::is_none) {
+            return Ok(None);
+        }
+        if let Some(missing) = names.iter().zip(&values).find(|(_, v)| v.is_none()) {
+            return Err(format!(
+                "{} is unset: set all of {} or none",
+                missing.0,
+                names.join(", ")
+            ));
+        }
+        let [Some(listen), Some(cert), Some(key), Some(ca)] = values else {
+            unreachable!("every value is set");
+        };
+        let listen: SocketAddr = listen
+            .parse()
+            .map_err(|e| format!("{INTERNAL_LISTEN_ENV}: {listen:?} is not host:port: {e}"))?;
+        if listen.port() == public.port() {
+            return Err(format!(
+                "{INTERNAL_LISTEN_ENV}: port {} is the public listener's",
+                listen.port()
+            ));
+        }
+        Ok(Some(Self {
+            listen,
+            cert: cert.into(),
+            key: key.into(),
+            ca: ca.into(),
+        }))
+    }
 }
 
 /// The NATS servers the revocation outbox publishes to.
@@ -373,6 +444,7 @@ impl ServeSettings {
         if providers.is_empty() {
             return Err("no sign-in provider is configured".into());
         }
+        let internal = InternalSettings::from_env(nonempty, listen)?;
         let keys = KeySource::from_env(nonempty)?;
         let nats = NatsSettings::parse(
             nonempty(NATS_URL_ENV).as_deref(),
@@ -385,6 +457,7 @@ impl ServeSettings {
             providers,
             keys,
             nats,
+            internal,
         })
     }
 }
@@ -639,6 +712,63 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(with.nats.unwrap().servers, ["nats://127.0.0.1:4222"]);
+    }
+
+    #[test]
+    fn the_internal_listener_needs_all_four_settings_or_none() {
+        let base = [
+            ("INTENTD_ACCOUNTS_GITHUB_CLIENT_ID", "id"),
+            ("INTENTD_ACCOUNTS_GITHUB_CLIENT_SECRET", "s"),
+        ];
+        assert!(read(&base).unwrap().internal.is_none());
+        let all = [
+            (INTERNAL_LISTEN_ENV, "0.0.0.0:8081"),
+            (INTERNAL_CERT_ENV, "/tls/tls.crt"),
+            (INTERNAL_KEY_ENV, "/tls/tls.key"),
+            (INTERNAL_CA_ENV, "/tls/ca.crt"),
+        ];
+        let with: Vec<_> = base.iter().chain(&all).copied().collect();
+        let internal = read(&with).unwrap().internal.unwrap();
+        assert_eq!(internal.listen, "0.0.0.0:8081".parse().unwrap());
+        assert_eq!(internal.cert, PathBuf::from("/tls/tls.crt"));
+        assert_eq!(internal.key, PathBuf::from("/tls/tls.key"));
+        assert_eq!(internal.ca, PathBuf::from("/tls/ca.crt"));
+        for missing in 0..all.len() {
+            let some: Vec<_> = base
+                .iter()
+                .chain(
+                    all.iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != missing)
+                        .map(|(_, v)| v),
+                )
+                .copied()
+                .collect();
+            let error = read(&some).unwrap_err();
+            assert!(error.contains(all[missing].0), "{error}");
+        }
+        let bad: Vec<_> = with
+            .iter()
+            .map(|&(k, v)| {
+                if k == INTERNAL_LISTEN_ENV {
+                    (k, "nope")
+                } else {
+                    (k, v)
+                }
+            })
+            .collect();
+        assert!(read(&bad).unwrap_err().contains(INTERNAL_LISTEN_ENV));
+        let same: Vec<_> = with
+            .iter()
+            .map(|&(k, v)| {
+                if k == INTERNAL_LISTEN_ENV {
+                    (k, DEFAULT_LISTEN)
+                } else {
+                    (k, v)
+                }
+            })
+            .collect();
+        assert!(read(&same).unwrap_err().contains(INTERNAL_LISTEN_ENV));
     }
 
     #[test]

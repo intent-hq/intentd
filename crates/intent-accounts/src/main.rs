@@ -17,7 +17,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use intent_accounts::env::{
-    secret_vars, NatsSettings, ServeSettings, DATABASE_URL_ENV, NATS_CREDS_ENV, NATS_URL_ENV,
+    secret_vars, InternalSettings, NatsSettings, ServeSettings, DATABASE_URL_ENV, INTERNAL_CA_ENV,
+    INTERNAL_CERT_ENV, INTERNAL_KEY_ENV, INTERNAL_LISTEN_ENV, NATS_CREDS_ENV, NATS_URL_ENV,
 };
 use intent_accounts::keys::Keyring;
 use intent_accounts::{
@@ -223,17 +224,69 @@ async fn serve(pool: sqlx::PgPool, settings: ServeSettings) -> Result<(), String
         );
         None
     };
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let internal = if let Some(internal) = &settings.internal {
+        Some(start_internal(internal, Arc::clone(&service), stopped.clone()).await?)
+    } else {
+        tracing::warn!(
+            "{INTERNAL_LISTEN_ENV} is unset: no internal listener, so routers and servers \
+             cannot catch up on revocations or read tenant members"
+        );
+        None
+    };
     let listener = tokio::net::TcpListener::bind(settings.listen)
         .await
         .map_err(|e| format!("listen on {}: {e}", settings.listen))?;
     tracing::info!(addr = %settings.listen, "intentd-accounts listening");
-    intent_accounts::http::serve_with(listener, service, settings.limits, shutdown_signal()).await;
+    let public_stopped = {
+        let mut stopped = stopped.clone();
+        async move {
+            let _ = stopped.wait_for(|stop| *stop).await;
+        }
+    };
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = stop.send(true);
+    });
+    intent_accounts::http::serve_with(listener, service, settings.limits, public_stopped).await;
+    if let Some(internal) = internal {
+        if let Err(error) = internal.await {
+            tracing::error!(%error, "the internal listener panicked");
+        }
+    }
     rotation.abort();
     if let Some(publisher) = publisher {
         publisher.abort();
     }
     tracing::info!("intentd-accounts stopped");
     Ok(())
+}
+
+/// Binds the internal listener and serves it until `stopped` turns true.
+async fn start_internal(
+    internal: &InternalSettings,
+    service: Arc<AccountService>,
+    mut stopped: tokio::sync::watch::Receiver<bool>,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    let read = |name: &str, path: &std::path::Path| {
+        std::fs::read_to_string(path).map_err(|e| format!("{name} {}: {e}", path.display()))
+    };
+    let cert = read(INTERNAL_CERT_ENV, &internal.cert)?;
+    let key = zeroize::Zeroizing::new(read(INTERNAL_KEY_ENV, &internal.key)?);
+    let ca = read(INTERNAL_CA_ENV, &internal.ca)?;
+    let tls = intent_accounts::internal::internal_tls_config(&cert, &key, &ca)?;
+    let listener = tokio::net::TcpListener::bind(internal.listen)
+        .await
+        .map_err(|e| format!("{INTERNAL_LISTEN_ENV} {}: {e}", internal.listen))?;
+    tracing::info!(addr = %internal.listen, "internal listener (mTLS) listening");
+    Ok(tokio::spawn(intent_accounts::internal::serve_internal(
+        listener,
+        tls,
+        service,
+        async move {
+            let _ = stopped.wait_for(|stop| *stop).await;
+        },
+    )))
 }
 
 /// A NATS client that keeps reconnecting, including on its first connect,

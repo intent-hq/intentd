@@ -247,6 +247,24 @@ async fn bump_org_tenants(conn: &mut PgConnection, org_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Bumps the generation of every tenant of every org `user_id` belongs to
+/// (a superset of the tenants they can open), locking the rows in id order.
+/// A mint locks the tenant row before it reads the user, so a caller that
+/// changes the user runs this first.
+pub(crate) async fn bump_user_tenants(conn: &mut PgConnection, user_id: &str) -> Result<()> {
+    sqlx::query(
+        "WITH locked AS (SELECT t.id FROM tenant t \
+         JOIN org_member m ON m.org_id = t.org_id AND m.user_id = $1 \
+         ORDER BY t.id FOR UPDATE OF t) \
+         UPDATE tenant SET member_generation = member_generation + 1 \
+         WHERE id IN (SELECT id FROM locked)",
+    )
+    .bind(user_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// A tenant row and the caller's effective role on it.
 struct TenantAccess {
     org_id: String,
@@ -907,4 +925,94 @@ async fn list_tenant_members(
         })
     })
     .collect()
+}
+
+/// A tenant as the internal members endpoint shows it to a server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InternalTenant {
+    /// Tenant id.
+    pub id: String,
+    /// Lifecycle state; a server serves only an `active` tenant.
+    pub status: TenantStatus,
+    /// The tenant's `member_generation`: a server applies a member list
+    /// only when it is newer than the one it holds.
+    pub generation: i64,
+}
+
+/// One user who can open a tenant now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InternalMember {
+    /// User id.
+    pub user: String,
+    /// Effective role (`admin` for org owners and admins).
+    pub role: TenantRole,
+}
+
+/// The internal members answer: the tenant and who can open it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InternalTenantMembers {
+    /// The tenant.
+    pub tenant: InternalTenant,
+    /// Its members, by user id; disabled accounts are left out.
+    pub members: Vec<InternalMember>,
+}
+
+impl AccountService {
+    /// The tenant's members for a server's reconcile (the internal
+    /// listener); `None` for an unknown tenant. The tenant row is
+    /// share-locked first, and every change to who can open it (disabling
+    /// an account included) locks that row to bump the generation, so the
+    /// list matches the generation it is returned with. No caller check: the internal listener authenticates
+    /// the peer.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub async fn internal_tenant_members(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Option<InternalTenantMembers>> {
+        let mut tx = self.pool().begin().await?;
+        // Share-locked, as a mint reads it: a membership change commits
+        // wholly before or after this read, with its generation.
+        let Some(row) =
+            sqlx::query("SELECT status, member_generation FROM tenant WHERE id = $1 FOR SHARE")
+                .bind(tenant_id)
+                .fetch_optional(&mut *tx)
+                .await?
+        else {
+            return Ok(None);
+        };
+        let status: String = row.get("status");
+        let members = sqlx::query(
+            "SELECT m.user_id, \
+             CASE WHEN m.role IN ('owner', 'admin') THEN 'admin' ELSE tm.role END AS role \
+             FROM tenant t JOIN org_member m ON m.org_id = t.org_id \
+             JOIN account_user u ON u.id = m.user_id \
+             LEFT JOIN tenant_member tm ON tm.tenant_id = t.id AND tm.user_id = m.user_id \
+             WHERE t.id = $1 AND u.status <> 'disabled' \
+             AND (m.role IN ('owner', 'admin') OR tm.role IS NOT NULL) \
+             ORDER BY m.user_id",
+        )
+        .bind(tenant_id)
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(|r| {
+            let role: String = r.get("role");
+            Ok(InternalMember {
+                user: r.get("user_id"),
+                role: parse_tenant_role(&role)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+        tx.commit().await?;
+        Ok(Some(InternalTenantMembers {
+            tenant: InternalTenant {
+                id: tenant_id.to_owned(),
+                status: TenantStatus::parse(&status)?,
+                generation: row.get("member_generation"),
+            },
+            members,
+        }))
+    }
 }

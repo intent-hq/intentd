@@ -2185,8 +2185,10 @@ dependencies = [
  "intent-cloud-auth",
  "intentd-test-support",
  "nix 0.32.0",
+ "rcgen",
  "reqwest 0.12.28",
  "ring",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -2194,10 +2196,12 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
  "url",
  "uuid",
+ "x509-parser",
  "zeroize",
 ]
 
