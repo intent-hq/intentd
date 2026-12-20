@@ -1,0 +1,241 @@
+# Builds, smoke-tests and (on main) publishes the server-side container
+# images from one intentd commit (packaging/server/Dockerfile):
+#
+#   ghcr.io/intent-hq/intentd-server:<sha>
+#   ghcr.io/intent-hq/intentd-router:<sha>
+#   ghcr.io/intent-hq/intentd-accounts:<sha>
+#
+# - Pull requests that touch the server, router, account API or store
+#   crates (or this packaging): build and smoke-test, push nothing.
+# - Pushes to main that can change the binaries: the same, then push all
+#   three tags, only after all three pass the smoke test.
+# - By hand (workflow_dispatch) on any ref: the same as a push, for a commit
+#   the path filter skipped.
+#
+# None of these binaries is in the desktop build or a release: release-plz
+# and cargo-dist ignore them (`publish = false`, `dist = false`).
+#
+# Two jobs, so the compile keeps the CI caches of the other Rust jobs: `build`
+# compiles the three release binaries on a routed Rust runner (sccache plus
+# the prebuilt-dependency cache, flavor `server-images`), and `image` packages
+# them on a hosted runner, which has Docker and the Postgres service: the
+# Dockerfile's `prebuilt` stage copies them in, then packaging/server/smoke.sh
+# runs each image against Postgres.
+#
+# Pushes use the workflow's GITHUB_TOKEN (packages: write). GHCR creates each
+# package private on its first push; an organization owner links it to
+# intent-hq/intentd once (package settings, Manage Actions access) if a later
+# push is refused.
+name: Server images
+
+on:
+  pull_request:
+    paths:
+      - crates/intentd-server/**
+      - crates/intentd-router/**
+      - crates/intent-accounts/**
+      - crates/intent-store/**
+      - packaging/server/**
+      - .github/workflows/server-images.yml
+  push:
+    branches: [main]
+    paths:
+      - crates/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .cargo/**
+      - vendor/**
+      - packaging/server/**
+      - .github/workflows/server-images.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a PR supersedes its run; main runs each commit in order.
+concurrency:
+  group: server-images-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE_PREFIX: ghcr.io/intent-hq
+
+jobs:
+  runner-route:
+    # Fork PRs get no paid runners or cache credentials; same-repo PRs only.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    uses: ./.github/workflows/runner-route.yml
+    with:
+      slot_jobs: >-
+        [{"key":"server-images","label":"gh-linux-8x","rust":true,"minutes":15}]
+    permissions:
+      contents: read
+      actions: read
+    secrets:
+      CI_QUEUE_READ_TOKEN: ${{ secrets.CI_QUEUE_READ_TOKEN }}
+
+  build:
+    name: Build server binaries
+    needs: [runner-route]
+    # A failed route still builds on the burst label.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ${{ fromJSON(needs.runner-route.outputs.slots || '{}')['server-images'] || fromJSON('["warp-ubuntu-2404-x64-8x"]') }}
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: 0
+      # Keep symbol names for backtraces, drop the rest of the debug info.
+      CARGO_PROFILE_RELEASE_STRIP: debuginfo
+      # The commit `--version` reports (crates/intentd-server/build.rs).
+      INTENTD_BUILD_COMMIT: ${{ github.sha }}
+      # crates.io resilience, as in ci.yml (scripts/test-ci-cargo-network.py).
+      CARGO_HTTP_MULTIPLEXING: "false"
+      CARGO_NET_RETRY: "10"
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Configure the self-hosted compiler cache
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
+      - name: Install libssl-dev if missing
+        run: |
+          if ! pkg-config --exists openssl; then
+            ./scripts/apt-retry.sh libssl-dev
+          fi
+      - name: Resolve pinned Rust channel
+        id: toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-10-16 (PR 187 env-passed inputs, PR 186 install retry)
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+      - name: Fetch locked crates (retries crates.io network errors)
+        run: python3 -I -B scripts/fetch-locked-crates.py
+      - name: Restore prebuilt Cargo dependencies
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py restore --flavor server-images --profile release
+      - name: Build the three binaries
+        id: build
+        shell: bash
+        run: |
+          start=$SECONDS
+          ./scripts/ci-lld-retry.sh cargo build --locked --release \
+            -p intentd-server -p intentd-router -p intent-accounts \
+            --features intentd-server/postgres,intentd-router/postgres,intent-accounts/postgres
+          echo "seconds=$((SECONDS - start))" >> "$GITHUB_OUTPUT"
+          mkdir -p dist
+          cp target/release/intentd-server target/release/intentd-router target/release/intentd-accounts dist/
+          ls -l dist
+      - name: Save prebuilt Cargo dependencies
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py save --flavor server-images --profile release
+      - name: Record the build time
+        shell: bash
+        env:
+          BUILD_SECONDS: ${{ steps.build.outputs.seconds }}
+        run: |
+          echo "Release build of the three binaries: ${BUILD_SECONDS} s" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: server-binaries
+          path: dist/
+          retention-days: 3
+          if-no-files-found: error
+
+  image:
+    name: Package, smoke-test and publish
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      TAG: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: server-binaries
+          path: dist
+      - name: Build the images
+        shell: bash
+        run: |
+          chmod 0755 dist/*
+          for target in intentd-server intentd-router intentd-accounts; do
+            start=$SECONDS
+            docker build --file packaging/server/Dockerfile \
+              --build-arg BINARIES=prebuilt --target "$target" \
+              --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+              --label "org.opencontainers.image.revision=${TAG}" \
+              --tag "$IMAGE_PREFIX/$target:$TAG" dist
+            echo "$target: packaged in $((SECONDS - start)) s"
+          done
+      - name: Record the image sizes
+        shell: bash
+        run: |
+          {
+            echo '| Image | Size (uncompressed) |'
+            echo '|---|---|'
+            for target in intentd-server intentd-router intentd-accounts; do
+              bytes=$(docker image inspect --format '{{.Size}}' "$IMAGE_PREFIX/$target:$TAG")
+              echo "| $target:$TAG | $((bytes / 1048576)) MiB |"
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Smoke-test against Postgres
+        env:
+          PG_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+          EXPECT_COMMIT: ${{ github.sha }}
+        run: packaging/server/smoke.sh "$IMAGE_PREFIX" "$TAG"
+      - name: Push the images
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+          for target in intentd-server intentd-router intentd-accounts; do
+            docker push "$IMAGE_PREFIX/$target:$TAG"
+          done
+          {
+            echo
+            echo 'Pushed:'
+            for target in intentd-server intentd-router intentd-accounts; do
+              echo "- \`$IMAGE_PREFIX/$target:$TAG\`"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
