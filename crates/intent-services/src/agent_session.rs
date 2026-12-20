@@ -1200,6 +1200,14 @@ mod transcript {
                     }
                     if let Some(meta) = block.get_mut("metadata").and_then(Value::as_object_mut) {
                         meta.insert("status".to_string(), Value::String(tc.status.to_string()));
+                        // A later update that names the MCP identity sets it;
+                        // one without keeps the earlier value (§7.1 `mcp`).
+                        if let Some(mcp) = &tc.mcp {
+                            meta.insert(
+                                "mcp".to_string(),
+                                crate::tool_block::mcp_identity_json(mcp),
+                            );
+                        }
                     }
                     self.dirty_blocks.push(i);
                     i
@@ -1220,6 +1228,10 @@ mod transcript {
                             &tc.tool_call_id,
                             tc.tool_kind,
                             tc.status,
+                            tc.mcp
+                                .as_ref()
+                                .map(crate::tool_block::mcp_identity_json)
+                                .as_ref(),
                         )));
                     self.tool_use_index.insert(tc.tool_call_id.clone(), index);
                     index
@@ -9228,7 +9240,7 @@ impl Services {
                 // the row live, and `tool_delta`'s rebuilt block stays
                 // byte-identical to the persisted one (§7.1). First-sight
                 // events carry the mapped fields verbatim, as before.
-                let (tool_name, title, tool_kind, input) = if known {
+                let (tool_name, title, tool_kind, input, mcp) = if known {
                     let block = transcript
                         .block_at(block_index)
                         .expect("recorded tool block exists");
@@ -9244,6 +9256,7 @@ impl Services {
                             .unwrap_or(tc.tool_kind)
                             .to_string(),
                         block["input"].clone(),
+                        block["metadata"].get("mcp").cloned(),
                     )
                 } else {
                     (
@@ -9251,6 +9264,7 @@ impl Services {
                         tc.title.clone(),
                         tc.tool_kind.to_string(),
                         tc.input.clone(),
+                        tc.mcp.as_ref().map(crate::tool_block::mcp_identity_json),
                     )
                 };
                 // D4: enrich additively — keep the existing fields, add agentId,
@@ -9267,6 +9281,9 @@ impl Services {
                     "blockIndex": block_index,
                     "blockId": transcript.block_id(block_index),
                 });
+                if let Some(mcp) = mcp {
+                    data["mcp"] = mcp;
+                }
                 let created_prs = match (&tc.output, tc.status) {
                     (Some(output), "completed" | "error") => {
                         crate::pr_ops::created_pr_refs(&data["input"], output)

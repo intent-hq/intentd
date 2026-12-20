@@ -2059,6 +2059,7 @@ fn rebuild_block_from_event(data: &Value) -> Value {
         data["toolCallId"].as_str().expect("toolCallId"),
         data["toolKind"].as_str().expect("toolKind"),
         data["status"].as_str().expect("status"),
+        data.get("mcp"),
     )
 }
 
@@ -2127,6 +2128,82 @@ async fn status_only_update_keeps_title_name_and_input_on_event() {
     let persisted = &messages[0].content[1];
     assert_eq!(persisted["type"], json!("tool_use"));
     assert_eq!(&rebuild_block_from_event(update), persisted);
+}
+
+/// Claude Code (claude-agent-acp 0.118.1) names the real tool in
+/// `_meta.claudeCode.toolName`. The event and the persisted block carry it as
+/// `mcp` (§7.1), whatever the title says, and a later status-only update keeps
+/// it.
+#[tokio::test]
+async fn claude_code_mcp_identity_reaches_event_and_block() {
+    let (_tmp, services, bus, agent_id, workspace_id) = setup().await;
+    let frame = |update: Value| {
+        json!({ "jsonrpc": "2.0", "method": "session/update",
+            "params": { "sessionId": ACP_SID, "update": update } })
+        .to_string()
+    };
+    let updates = vec![
+        frame(
+            json!({ "sessionUpdate": "tool_call", "toolCallId": "toolu_1",
+            "title": "github: list_issues", "kind": "other", "status": "pending",
+            "rawInput": { "repo": "intent-hq/intent" },
+            "_meta": { "claudeCode": { "toolName": "mcp__github__list_issues" } } }),
+        ),
+        frame(
+            json!({ "sessionUpdate": "tool_call_update", "toolCallId": "toolu_1",
+            "status": "completed", "rawOutput": "[]" }),
+        ),
+    ];
+    let (conn, mut note_rx, _agent) = connect_with(updates);
+    let mut sub = bus.subscribe(SubscriptionFilter::default());
+    services
+        .run_connection_prompt_turn(
+            &conn,
+            &mut note_rx,
+            &agent_id,
+            &workspace_id,
+            ACP_SID,
+            vec![text_block("go")],
+            None,
+        )
+        .await
+        .expect("turn completes");
+
+    let mut tool_events = Vec::new();
+    while tool_events.len() < 2 {
+        let batch = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(2)),
+            sub.recv(),
+        )
+        .await
+        .expect("recv timed out")
+        .expect("subscription open");
+        tool_events.extend(
+            batch
+                .into_iter()
+                .filter(|e| e.event_type == "agent:tool:call")
+                .map(|e| e.data.clone()),
+        );
+    }
+    let mcp = json!({ "server": "github", "tool": "list_issues" });
+    for data in &tool_events {
+        assert_eq!(data["mcp"], mcp);
+        assert_eq!(data["toolName"], json!("github_list_issues"));
+    }
+    let messages = bus
+        .store()
+        .get_agent_messages(&agent_id, None)
+        .await
+        .expect("read messages");
+    let persisted = messages[0]
+        .content
+        .as_array()
+        .expect("content array")
+        .iter()
+        .find(|b| b["type"] == json!("tool_use"))
+        .expect("tool_use block");
+    assert_eq!(persisted["metadata"]["mcp"], mcp);
+    assert_eq!(&rebuild_block_from_event(&tool_events[1]), persisted);
 }
 
 /// A richer title/input arriving on a later `tool_call_update` must be

@@ -2348,6 +2348,7 @@ impl ChatDeltaState {
             &tool_call_id,
             d.get("toolKind").and_then(Value::as_str).unwrap_or(""),
             status,
+            d.get("mcp"),
         );
         // A slim subscription bounds the live blocks too (§5.5) — the event
         // payload carries the FULL tool input/output, and forwarding it

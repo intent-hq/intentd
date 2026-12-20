@@ -190,11 +190,32 @@ pub(crate) fn attach_acp_title(input: Value, title: &str) -> Value {
     Value::Object(obj)
 }
 
-/// Build the full `tool_use` block matching docs/protocol/07-agent-streaming.md §7.1's persisted shape:
-/// `{ type, id, name, input, toolCallId, metadata:{ toolKind, status } }`.
-/// `name` is the real tool name (already derived, §6.6 `toolName`); `title`
-/// is the raw ACP title echoed as `input._acpTitle`.
+/// The §7.1 `mcp` object for an adapter-reported identity.
+pub(crate) fn mcp_identity_json(mcp: &intent_acp::session::McpIdentity) -> Value {
+    json!({ "server": mcp.server, "tool": mcp.tool })
+}
+
+/// The `{ server, tool }` object of §7.1 `mcp`, or `None` when `value` is not
+/// one (absent, or missing a non-empty string field).
 #[must_use]
+pub fn mcp_identity_value(value: Option<&Value>) -> Option<Value> {
+    let obj = value?.as_object()?;
+    let field = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    Some(json!({ "server": field("server")?, "tool": field("tool")? }))
+}
+
+/// Build the full `tool_use` block matching docs/protocol/07-agent-streaming.md §7.1's persisted shape:
+/// `{ type, id, name, input, toolCallId, metadata:{ toolKind, status, mcp? } }`.
+/// `name` is the real tool name (already derived, §6.6 `toolName`); `title`
+/// is the raw ACP title echoed as `input._acpTitle`; `mcp` is the adapter's
+/// `{ server, tool }` identity, stamped as `metadata.mcp` when present.
+#[must_use]
+#[expect(clippy::too_many_arguments)]
 pub fn build_tool_use_block(
     block_id: &str,
     name: &str,
@@ -203,14 +224,19 @@ pub fn build_tool_use_block(
     tool_call_id: &str,
     tool_kind: &str,
     status: &str,
+    mcp: Option<&Value>,
 ) -> Value {
+    let mut metadata = json!({ "toolKind": tool_kind, "status": status });
+    if let Some(mcp) = mcp_identity_value(mcp) {
+        metadata["mcp"] = mcp;
+    }
     json!({
         "type": "tool_use",
         "id": block_id,
         "name": name,
         "input": attach_acp_title(input, title),
         "toolCallId": tool_call_id,
-        "metadata": { "toolKind": tool_kind, "status": status },
+        "metadata": metadata,
     })
 }
 
@@ -763,6 +789,7 @@ mod tests {
             "tc-1",
             "other",
             "started",
+            None,
         );
         assert_eq!(block["name"], "sub-agent-explore");
         assert_eq!(
@@ -775,11 +802,45 @@ mod tests {
     }
 
     #[test]
+    fn mcp_identity_lands_in_metadata_only_when_well_formed() {
+        let mcp = json!({ "server": "github", "tool": "list_issues" });
+        let block = build_tool_use_block(
+            "m:1",
+            "github_list_issues",
+            "github: list_issues",
+            json!({}),
+            "tc-7",
+            "other",
+            "started",
+            Some(&mcp),
+        );
+        assert_eq!(block["metadata"]["mcp"], mcp);
+        for bad in [
+            json!({ "server": "github" }),
+            json!({ "server": "", "tool": "t" }),
+            json!("x"),
+        ] {
+            let block = build_tool_use_block(
+                "m:1",
+                "n",
+                "t",
+                json!({}),
+                "tc-8",
+                "other",
+                "started",
+                Some(&bad),
+            );
+            assert!(block["metadata"].get("mcp").is_none(), "{bad}");
+        }
+    }
+
+    #[test]
     fn title_absent_still_produces_object_input_and_no_marker() {
         // A missing / empty title cannot be echoed as `_acpTitle`, and a
         // `Null` input is coerced to `{}` so downstream renderers see an
         // object regardless of whether the provider sent raw args.
-        let block = build_tool_use_block("m:1", "", "", Value::Null, "tc-2", "file", "started");
+        let block =
+            build_tool_use_block("m:1", "", "", Value::Null, "tc-2", "file", "started", None);
         assert_eq!(block["name"], "");
         assert!(block["input"].is_object());
         assert!(block["input"].get("_acpTitle").is_none());
@@ -796,6 +857,7 @@ mod tests {
             "tc-3",
             "other",
             "started",
+            None,
         );
         assert_eq!(block["name"], "sub-agent-explore");
         assert_eq!(
@@ -816,6 +878,7 @@ mod tests {
             "tc-6",
             "terminal",
             "started",
+            None,
         );
         assert!(block["input"].is_array());
     }
