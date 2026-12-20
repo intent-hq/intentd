@@ -103,4 +103,6 @@ pub mod fake_api;
 #[cfg(any(test, feature = "nomac-fake"))]
 pub mod fake_server;
 #[cfg(test)]
+mod live_tests;
+#[cfg(test)]
 mod tests;
