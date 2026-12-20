@@ -836,6 +836,13 @@ pub(crate) async fn verify_forwarded_caller(
             host_role,
             session,
         } => {
+            // The session names the tenant it was admitted on: never let it
+            // run on another (its revocations would not match there).
+            if session.tenant != envelope.tenant_id {
+                return Err(ForwardReply::AuthRevoked {
+                    reason: "cloud session for another tenant".to_owned(),
+                });
+            }
             let current = api
                 .cloud_credential_current(principal_id.clone(), session.clone(), *host_role)
                 .await;

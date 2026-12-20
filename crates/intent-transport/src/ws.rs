@@ -2062,7 +2062,10 @@ impl WsInner {
         // the primary user, a hashed per-principal credential its principal.
         // Identity is never taken from `client.hello`. The insecure dev seat
         // (auth off) is the local user, exactly like UDS.
-        // Subscribe before admission so an upgrade racing revocation cannot miss it.
+        // Subscribe before admission so an upgrade racing revocation cannot
+        // miss it. A cloud sign-in was admitted earlier, before this
+        // subscription: its session and role re-check, every 2 s, covers
+        // that gap.
         let revocations = self.api.subscribe_principal_revocations();
         let admitted = if let Some(admission) = cloud_admission {
             Some(crate::auth::AdmittedCredential::cloud(admission))

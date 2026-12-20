@@ -2120,5 +2120,24 @@ async fn cloud_sign_ins_bind_mirrored_members_over_the_router_hop_only() {
     assert_eq!(refused_status(&err), Some(401), "a revoked session");
     result(&ws_rpc(&mut admin_ws, 3, "host.members.list", json!({})).await);
 
+    // A newer token says the admin is now a member: signing in with it
+    // moves the mirrored role, and the connection admitted as an
+    // administrator closes.
+    let demoted = fixture.token("cloud", "u-admin", "s-admin-2", false);
+    let mut demoted_ws = dial(routed(&demoted), None)
+        .await
+        .expect("demoted admitted");
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
+        common::ws_ends(&mut admin_ws),
+    )
+    .await
+    .expect("the connection admitted under the old role closes");
+    let refused = ws_rpc(&mut demoted_ws, 4, "host.members.list", json!({})).await;
+    assert!(
+        refused.get("error").is_some(),
+        "the demoted user is not an administrator: {refused}"
+    );
+
     listener.stop().await;
 }

@@ -127,6 +127,7 @@ pub fn install_cloud_authority(authority: Arc<dyn CloudAuthority>) -> Result<(),
 }
 
 /// The installed cloud authority, if any.
+#[cfg(feature = "postgres")]
 pub(crate) fn cloud_authority() -> Option<Arc<dyn CloudAuthority>> {
     CLOUD_AUTHORITY.get().cloned()
 }
@@ -206,8 +207,8 @@ mod tests {
     async fn a_forged_expired_or_revoked_token_is_unauthorized() {
         let signer = Es256Signer::generate("k1").unwrap();
         let auth = authority(&signer, never());
-        let forger = Es256Signer::generate("k1").unwrap();
-        let forged = forger.sign(&claims("t1", TenantRole::Admin)).unwrap();
+        let impostor = Es256Signer::generate("k1").unwrap();
+        let forged = impostor.sign(&claims("t1", TenantRole::Admin)).unwrap();
         assert_eq!(
             auth.verify(&forged, "t1").await,
             Err(CloudRefusal::Unauthorized)

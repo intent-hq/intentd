@@ -109,6 +109,15 @@ impl Services {
         if !self.tenant_kind.is_cloud() || authority.is_revoked(&session) {
             return Ok(false);
         }
+        // The principal is the one mirrored for the session's user.
+        let principal = match self.store.get_principal(&principal_id).await {
+            Ok(principal) => principal,
+            Err(intent_core::Error::NotFound(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if principal.identity != Some(cloud_identity(&session.user)) {
+            return Ok(false);
+        }
         Ok(self.store.get_host_role(&principal_id).await? == admitted_role)
     }
 }
