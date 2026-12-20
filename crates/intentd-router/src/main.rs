@@ -12,6 +12,15 @@ const POOL_CONNECTIONS: u32 = 16;
 fn main() -> ExitCode {
     intent_transport::init_build_commit(option_env!("INTENTD_EMBEDDED_BUILD_COMMIT"));
 
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!(
+            "intentd-router {} ({})",
+            env!("CARGO_PKG_VERSION"),
+            intent_transport::build_commit().unwrap_or("unknown commit")
+        );
+        return ExitCode::SUCCESS;
+    }
+
     if let Err(error) = harden_process() {
         eprintln!("intentd-router: {error}");
         return ExitCode::FAILURE;

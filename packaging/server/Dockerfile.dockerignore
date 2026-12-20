@@ -1,0 +1,7 @@
+# Build context filter for packaging/server/Dockerfile (BuildKit reads
+# <Dockerfile>.dockerignore). The `build` stage needs the sources only; the
+# `prebuilt` context holds just the three binaries, which nothing here matches.
+.git
+target
+**/node_modules
+.dev

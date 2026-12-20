@@ -28,6 +28,12 @@
 //! Once [`DEFAULT_TENANT`] is served, its clients connect over the local
 //! socket and the WSS listener with `intentd`'s auth (see
 //! `intentd_server::listen` for the environment variables).
+//!
+//! ```text
+//! intentd-server             # serve (any other argument also serves)
+//! intentd-server migrate     # apply the tenant schema migrations, then exit
+//! intentd-server --version   # or -V: the version and build commit
+//! ```
 
 use std::process::ExitCode;
 
@@ -119,12 +125,38 @@ const _: () = assert!(
     "the job runner's stop must fit inside the drain"
 );
 
+/// What the command line asks for besides serving.
+enum Command {
+    Serve,
+    Version,
+    Migrate,
+}
+
+/// `intentd-server [--version | -V | migrate]`; anything else serves, as
+/// before these existed.
+fn command() -> Command {
+    match std::env::args().nth(1).as_deref() {
+        Some("--version" | "-V") => Command::Version,
+        Some("migrate") => Command::Migrate,
+        _ => Command::Serve,
+    }
+}
+
 fn main() -> ExitCode {
     intent_transport::init_build_commit(option_env!("INTENTD_EMBEDDED_BUILD_COMMIT"));
     // The PTY workload shim: a contained terminal runs as
     // `/proc/self/exe cgroup-exec …`, which joins its cgroup and execs.
     if let Some(code) = intent_core::workload::dispatch_shim() {
         return code;
+    }
+    let command = command();
+    if matches!(command, Command::Version) {
+        println!(
+            "intentd-server {} ({})",
+            env!("CARGO_PKG_VERSION"),
+            intent_transport::build_commit().unwrap_or("unknown commit")
+        );
+        return ExitCode::SUCCESS;
     }
     // Before reading any secret from the environment: same-user processes
     // (tenant workloads) must not read this one's environ or memory.
@@ -145,6 +177,13 @@ fn main() -> ExitCode {
     std::env::remove_var(POSTGRES_URL_ENV);
     let keyring = keyring_from_env(|name| std::env::var(name).ok());
     std::env::remove_var(KEY_ENV);
+    if matches!(command, Command::Migrate) {
+        let Ok(url) = url else {
+            tracing::error!("{POSTGRES_URL_ENV} is unset");
+            return ExitCode::FAILURE;
+        };
+        return migrate(&url);
+    }
     let ceiling =
         std::env::var_os(WORKLOAD_MEMORY_ENV).map(|value| value.into_string().unwrap_or_default());
     let ceiling = match ceiling_from_env(ceiling.as_deref()) {
@@ -187,6 +226,46 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(error) => {
             tracing::error!(%error, "orchestrator stopped");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `intentd-server migrate`: the one-shot migrate job a rollout runs before
+/// the servers start, since a serving process only checks the schema. The
+/// URL needs a session connection (`pg_advisory_lock`): the direct port,
+/// not the transaction pooler. Safe to run again; see
+/// [`intent_store::postgres::migrate`].
+fn migrate(url: &str) -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            tracing::error!(%error, "could not start the async runtime");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(async {
+        let pool = intent_store::postgres::connect(url, 2)
+            .await
+            .map_err(|e| format!("connect: {e}"))?;
+        intent_store::postgres::migrate(&pool)
+            .await
+            .map_err(|e| format!("migrate: {e}"))
+    });
+    match result {
+        Ok(report) => {
+            tracing::info!(
+                applied = ?report.applied,
+                retried = report.transient_errors.len(),
+                "the tenant schema is current"
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            tracing::error!(%error, "intentd-server migrate failed");
             ExitCode::FAILURE
         }
     }
