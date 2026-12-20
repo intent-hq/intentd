@@ -22,7 +22,14 @@ path = "src/main.rs"
 required-features = ["postgres"]
 
 [features]
-postgres = ["sqlx/postgres", "dep:async-nats", "dep:futures-util"]
+postgres = [
+    "sqlx/postgres",
+    "dep:async-nats",
+    "dep:futures-util",
+    "dep:rustls",
+    "dep:tokio-rustls",
+    "dep:x509-parser",
+]
 
 [dependencies]
 # The revocation outbox publisher (`postgres` only).
@@ -37,6 +44,8 @@ hyper-util = { version = "0.1", features = ["server-graceful", "tokio"] }
 intent-cloud-auth = { path = "../intent-cloud-auth", version = "0.0.0" }
 reqwest = { workspace = true }
 ring = "0.17"
+# The internal listener's mTLS (`postgres` only).
+rustls = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.11"
@@ -44,10 +53,12 @@ sqlx = { workspace = true }
 subtle = "2"
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true, optional = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = "2.5"
 uuid = { workspace = true }
+x509-parser = { version = "0.18.1", optional = true }
 zeroize = "1.9"
 
 # `prctl(PR_SET_DUMPABLE, 0)`: keep same-uid processes out of /proc/<pid>/environ and mem.
@@ -58,7 +69,10 @@ nix = { workspace = true }
 # Paused-clock tests of the connection timeouts.
 tokio = { workspace = true, features = ["test-util"] }
 # The desktop-isolation test finds the workspace root with it.
-intentd-test-support = { path = "../intentd-test-support" }
+intentd-test-support = { path = "../intentd-test-support", features = ["mtls"] }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
 
 [lints]
 workspace = true

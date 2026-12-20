@@ -67,6 +67,8 @@ mod conn_watch;
 #[cfg(feature = "postgres")]
 pub mod http;
 #[cfg(feature = "postgres")]
+pub mod internal;
+#[cfg(feature = "postgres")]
 pub mod keys;
 #[cfg(feature = "postgres")]
 pub mod orgs;
