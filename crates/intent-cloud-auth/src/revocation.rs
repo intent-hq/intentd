@@ -76,9 +76,11 @@ impl RevocationEvent {
 #[derive(Debug, Default, Clone)]
 pub struct RevocationSet {
     by_id: BTreeMap<i64, RevocationEvent>,
-    /// Highest id the catch-up read has returned (or that pruning dropped).
+    /// Highest id the catch-up read has returned.
     cursor: i64,
-    /// Highest id pruned: a repeat of an id at or below it is old news.
+    /// Repeats of ids at or below this are old news: the highest pruned id,
+    /// but never above the cursor, so an id NATS delivered and pruning
+    /// dropped never hides a lower id catch-up has not read yet.
     pruned_through: i64,
 }
 
@@ -125,10 +127,11 @@ impl RevocationSet {
     pub fn prune(&mut self, older_than: i64) -> usize {
         let before = self.by_id.len();
         let mut pruned_through = self.pruned_through;
+        let cursor = self.cursor;
         self.by_id.retain(|id, e| {
             let keep = e.not_before >= older_than;
             if !keep {
-                pruned_through = pruned_through.max(*id);
+                pruned_through = pruned_through.max((*id).min(cursor));
             }
             keep
         });
@@ -214,6 +217,7 @@ mod tests {
     fn insert_drops_repeats_pruned_ids_and_unscoped_events() {
         let mut set = RevocationSet::new();
         assert!(set.insert(event(5, Some("u1"), None, None)));
+        set.record_caught_up(5);
         assert!(!set.insert(event(5, Some("u1"), None, None)), "repeat");
         assert!(!set.insert(event(6, None, None, None)), "unscoped");
         assert!(set.is_revoked("u1", "t", "s", 0));
@@ -231,6 +235,27 @@ mod tests {
         );
         assert!(set.insert(event(9, Some("u1"), None, None)));
         assert_eq!(set.prune(1000), 0, "not_before == cutoff is kept");
+    }
+
+    #[test]
+    fn pruning_an_event_above_the_cursor_never_loses_an_unread_one() {
+        let mut set = RevocationSet::new();
+        set.record_caught_up(90);
+        // NATS delivers 100 (already old), before catch-up reads 95..99.
+        let mut old = event(100, Some("u"), None, None);
+        old.not_before = 10;
+        assert!(set.insert(old));
+        assert_eq!(set.prune(500), 1);
+        for id in 95..100 {
+            assert!(
+                set.insert(event(id, Some("u"), None, None)),
+                "id {id} was never read"
+            );
+        }
+        assert!(
+            !set.insert(event(90, Some("u"), None, None)),
+            "at or below the cursor: old"
+        );
     }
 
     #[test]

@@ -10,7 +10,16 @@
 //!
 //! The feed fails open: when the account API cannot be read, the set keeps
 //! what it has and new upgrades are checked against that (A0 §13 Q9). The
-//! account API cannot issue revocations while it is down anyway.
+//! account API cannot issue revocations while it is down anyway. Until the
+//! first read succeeds, though, the set may lack revocations from before
+//! the process started: [`SharedRevocations::is_caught_up`] tells, so a
+//! caller can hold its readiness on it (A0 §11, router restart).
+//!
+//! A reconnect is noticed by the client's connect count, so an outage
+//! shorter than [`FeedConfig::reconnect_check_interval`] still triggers a
+//! catch-up. async-nats may report the connection before it has sent the
+//! subscription again; an event published in that gap waits for the
+//! timer, at most [`FeedConfig::catch_up_interval`].
 
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -68,14 +77,52 @@ impl Default for FeedConfig {
 }
 
 /// A [`RevocationSet`] shared by the feed and the connections that check it.
-#[derive(Debug, Default, Clone)]
-pub struct SharedRevocations(Arc<Mutex<RevocationSet>>);
+///
+/// **Check after registering.** A connection must be findable by the
+/// callback that closes covered connections *before* it calls
+/// [`Self::is_revoked`] (or call it again once registered): an event that
+/// lands between an earlier check and the registration finds nothing to
+/// close, but is already in the set when the later check runs.
+#[derive(Debug, Clone)]
+pub struct SharedRevocations {
+    set: Arc<Mutex<RevocationSet>>,
+    caught_up: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Default for SharedRevocations {
+    fn default() -> Self {
+        Self {
+            set: Arc::default(),
+            caught_up: Arc::new(tokio::sync::watch::channel(false).0),
+        }
+    }
+}
 
 impl SharedRevocations {
     /// An empty shared set.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether a catch-up read has succeeded since start: until then the
+    /// set may lack revocations from before this process started, so a
+    /// caller can hold readiness on it.
+    #[must_use]
+    pub fn is_caught_up(&self) -> bool {
+        *self.caught_up.borrow()
+    }
+
+    /// Waits until [`Self::is_caught_up`].
+    pub async fn wait_caught_up(&self) {
+        let mut rx = self.caught_up.subscribe();
+        let _ = rx.wait_for(|up| *up).await;
+    }
+
+    /// Records that a catch-up read succeeded.
+    pub fn mark_caught_up(&self) {
+        self.caught_up
+            .send_if_modified(|up| !std::mem::replace(up, true));
     }
 
     /// Whether a held event ends a token with these claims.
@@ -102,7 +149,7 @@ impl SharedRevocations {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RevocationSet> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.set.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -123,6 +170,11 @@ pub async fn catch_up<S: RevocationSource>(
         let page = source.revocations_after(after, page_limit).await?;
         let full = u32::try_from(page.len()).unwrap_or(u32::MAX) >= page_limit;
         let last = page.last().map(|e| e.id);
+        if full && last.is_some_and(|last| last <= after) {
+            // A full page that does not move the cursor would be asked for
+            // again forever.
+            return Err(ClientError::Stuck { after });
+        }
         let fresh: Vec<RevocationEvent> = set.with(|s| {
             let fresh = page.into_iter().filter(|e| s.insert(e.clone())).collect();
             if let Some(last) = last {
@@ -135,6 +187,7 @@ pub async fn catch_up<S: RevocationSource>(
             on_new(event);
         }
         if !full || last.is_none() {
+            set.mark_caught_up();
             return Ok(added);
         }
     }
@@ -161,10 +214,10 @@ pub async fn run_revocation_feed<S, F>(
 {
     tokio::pin!(shutdown);
     let mut subscriber = None;
-    let mut was_connected = false;
+    let mut connects = 0;
     if let Some(client) = &nats {
         subscriber = subscribe(client, &config.subject).await;
-        was_connected = is_connected(client);
+        connects = connect_count(client);
     }
     let run_catch_up = |why: &'static str| {
         let source = Arc::clone(&source);
@@ -188,25 +241,30 @@ pub async fn run_revocation_feed<S, F>(
         () = &mut shutdown => return,
         () = run_catch_up("start") => {}
     }
-    let mut timed = tokio::time::interval(config.catch_up_interval);
+    let mut timed = tokio::time::interval(at_least(config.catch_up_interval));
     timed.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     timed.reset();
-    let mut state_check = tokio::time::interval(config.reconnect_check_interval);
+    let mut state_check = tokio::time::interval(at_least(config.reconnect_check_interval));
     state_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        tokio::select! {
+        // Every arm's work races shutdown, so a long catch-up never holds
+        // the stop up.
+        let why = tokio::select! {
             () = &mut shutdown => return,
-            _ = timed.tick() => run_catch_up("timer").await,
+            _ = timed.tick() => "timer",
             _ = state_check.tick(), if nats.is_some() => {
                 let Some(client) = &nats else { continue };
                 if subscriber.is_none() {
                     subscriber = subscribe(client, &config.subject).await;
                 }
-                let connected = is_connected(client);
-                if connected && !was_connected {
-                    run_catch_up("nats reconnect").await;
+                // Every (re)connect counts, however short the outage was
+                // between two checks.
+                let now = connect_count(client);
+                if now == connects {
+                    continue;
                 }
-                was_connected = connected;
+                connects = now;
+                "nats reconnect"
             }
             message = next_message(&mut subscriber) => {
                 let Some(message) = message else {
@@ -222,13 +280,27 @@ pub async fn run_revocation_feed<S, F>(
                     }
                     Err(error) => tracing::warn!(%error, "malformed revocation message dropped"),
                 }
+                continue;
             }
+        };
+        tokio::select! {
+            () = &mut shutdown => return,
+            () = run_catch_up(why) => {}
         }
     }
 }
 
-fn is_connected(client: &async_nats::Client) -> bool {
-    client.connection_state() == async_nats::connection::State::Connected
+/// Successful connects of `client` so far (the first one included).
+fn connect_count(client: &async_nats::Client) -> u64 {
+    client
+        .statistics()
+        .connects
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `tokio::time::interval` panics on zero.
+fn at_least(period: Duration) -> Duration {
+    period.max(Duration::from_millis(10))
 }
 
 async fn subscribe(client: &async_nats::Client, subject: &str) -> Option<async_nats::Subscriber> {
@@ -247,5 +319,44 @@ async fn next_message(
     match subscriber {
         Some(sub) => sub.next().await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A broken source that returns the same full page forever.
+    struct Stuck;
+
+    impl RevocationSource for Stuck {
+        async fn revocations_after(
+            &self,
+            _after: i64,
+            _limit: u32,
+        ) -> Result<Vec<RevocationEvent>, ClientError> {
+            Ok(vec![RevocationEvent {
+                id: 1,
+                user: Some("u".into()),
+                tenant: None,
+                sid: None,
+                not_before: 0,
+                reason: "r".into(),
+            }])
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_that_does_not_move_the_cursor_ends_the_catch_up() {
+        let set = SharedRevocations::new();
+        set.with(|s| s.record_caught_up(5));
+        let read = tokio::time::timeout(
+            Duration::from_secs(5), // fixed-deadline: allow — a hang guard on an in-memory loop
+            catch_up(&Stuck, &set, 1, &|_: &RevocationEvent| {}),
+        )
+        .await
+        .expect("catch-up returned");
+        assert!(read.is_err(), "a stuck page is an error, not a loop");
+        assert_eq!(set.cursor(), 5);
     }
 }

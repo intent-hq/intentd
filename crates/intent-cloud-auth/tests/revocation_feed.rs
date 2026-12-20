@@ -165,39 +165,79 @@ async fn start_reads_every_page_then_nats_delivers_once() {
 }
 
 #[tokio::test]
-async fn a_reconnect_catches_up_what_nats_missed() {
+async fn a_quick_reconnect_catches_up_what_nats_missed() {
     let Some(server) = NatsServer::start().await else {
         return;
     };
     let proxy = FaultProxy::start(server.addr()).await;
     let source = Arc::new(FakeSource::default());
-    let nats = async_nats::ConnectOptions::new()
-        .retry_on_initial_connect()
-        .connect(proxy.url())
-        .await
-        .unwrap();
-    let mut feed = start(Some(nats.clone()), Arc::clone(&source), config(&server));
-    // Wait for the start read so the cut below is a reconnect.
+    // Connected before the feed starts, so its first connect is not
+    // mistaken for a reconnect.
+    let nats = async_nats::connect(proxy.url()).await.unwrap();
+    let mut config = config(&server);
+    // Longer than the outage below: sampling the connection state would
+    // see "connected" both times and miss it.
+    config.reconnect_check_interval = Duration::from_millis(500);
+    let mut feed = start(Some(nats.clone()), Arc::clone(&source), config);
     tokio::time::timeout(test_timeout(Duration::from_secs(10)), async {
         while source.reads.lock().unwrap().is_empty() {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await; // timing-guard: polls a fake's counter
         }
     })
     .await
     .unwrap();
+    let reads_before = source.reads.lock().unwrap().len();
+    let connects_before = nats
+        .statistics()
+        .connects
+        .load(std::sync::atomic::Ordering::Relaxed);
 
-    // The connection drops; meanwhile a revocation is written but never
-    // reaches this subscriber over NATS.
-    proxy.set_down(true);
-    proxy.cut();
+    // A revocation this subscriber never gets over NATS (the timer is an
+    // hour), then a short drop of the connection.
     source.add(event(1, "u1"));
-    proxy.set_down(false);
+    proxy.cut();
     assert_eq!(
         next_seen(&mut feed).await,
         1,
         "caught up after the reconnect"
     );
+    assert!(
+        nats.statistics()
+            .connects
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > connects_before
+    );
+    assert!(source.reads.lock().unwrap().len() > reads_before);
     assert!(feed.set.is_revoked("u1", "t1", "s", now() - 10));
+}
+
+#[tokio::test]
+async fn the_set_reports_caught_up_only_after_a_good_read() {
+    let source = Arc::new(FakeSource::default());
+    *source.down.lock().unwrap() = true;
+    let feed = start(
+        None,
+        Arc::clone(&source),
+        FeedConfig {
+            catch_up_interval: Duration::from_millis(50),
+            ..FeedConfig::default()
+        },
+    );
+    tokio::time::timeout(test_timeout(Duration::from_secs(10)), async {
+        while source.reads.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await; // timing-guard: polls a fake's counter
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!feed.set.is_caught_up());
+    *source.down.lock().unwrap() = false;
+    tokio::time::timeout(
+        test_timeout(Duration::from_secs(10)),
+        feed.set.wait_caught_up(),
+    )
+    .await
+    .expect("caught up once the account API answers");
 }
 
 #[tokio::test]

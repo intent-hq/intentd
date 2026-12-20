@@ -36,6 +36,16 @@ pub enum ClientError {
         /// What went wrong.
         message: String,
     },
+    /// Catch-up got a full page that did not move the cursor (an account
+    /// API bug); reading on would ask for the same page forever.
+    #[error("account API revocations after {after}: a full page did not move the cursor")]
+    Stuck {
+        /// The cursor the page was read after.
+        after: i64,
+    },
+    /// The path does not start with `/`.
+    #[error("account API path must start with /")]
+    BadPath,
     /// The account API answered something other than `200`.
     #[error("account API {path}: status {status}")]
     Status {
@@ -64,7 +74,11 @@ impl InternalAccountsClient {
     pub fn new(base_url: &str, tls: rustls::ClientConfig) -> Result<Self, ClientError> {
         let base = base_url.trim().trim_end_matches('/').to_owned();
         let parsed = reqwest::Url::parse(&base)
-            .map_err(|_| ClientError::BadUrl(base.clone(), "not a URL"))?;
+            .map_err(|_| ClientError::BadUrl(String::new(), "not a URL"))?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            // Never repeat credentials in the error.
+            return Err(ClientError::BadUrl(String::new(), "has user info"));
+        }
         let loopback = match parsed.host() {
             Some(url::Host::Domain(host)) => host == "localhost",
             Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
@@ -126,6 +140,9 @@ impl InternalAccountsClient {
     /// # Errors
     /// A [`ClientError`].
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
+        if !path.starts_with('/') || path.starts_with("//") {
+            return Err(ClientError::BadPath);
+        }
         let shown = path.split('?').next().unwrap_or(path).to_owned();
         let request_error = |e: reqwest::Error| ClientError::Request {
             path: shown.clone(),
@@ -166,6 +183,22 @@ mod tests {
         .with_no_client_auth()
     }
 
+    #[tokio::test]
+    async fn get_json_needs_an_absolute_path() {
+        let client = InternalAccountsClient::new("https://accounts.internal", tls()).unwrap();
+        for bad in ["@evil.example/x", "internal/v1/jwks", "//evil.example/x"] {
+            assert!(
+                matches!(
+                    client.get_json::<serde_json::Value>(bad).await,
+                    Err(ClientError::BadPath)
+                ),
+                "{bad}"
+            );
+        }
+        let err = InternalAccountsClient::new("https://user:secret@a", tls()).unwrap_err();
+        assert!(!err.to_string().contains("secret"), "{err}");
+    }
+
     #[test]
     fn refuses_plain_http_off_loopback_and_odd_urls() {
         for ok in [
@@ -181,6 +214,7 @@ mod tests {
             "http://accounts.internal",
             "ftp://127.0.0.1",
             "https://a/?x=1",
+            "https://user:secret@accounts.internal",
             "not a url",
             "",
         ] {
