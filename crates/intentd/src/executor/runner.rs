@@ -623,6 +623,9 @@ struct Inner {
     /// The longest a launch waits for its checkout's removal (overridable in
     /// tests).
     checkout_removal_wait: Mutex<Duration>,
+    /// Held while a launch takes idle local agents back and then starts:
+    /// one at a time, so a launch keeps the slot its reclaim freed.
+    reclaims: Arc<tokio::sync::Mutex<()>>,
     /// In-flight home lifecycle operations (`home_open` including partial
     /// cleanup, `home_push`, `home_stop`).
     home_ops_in_flight: Arc<std::sync::atomic::AtomicUsize>,
@@ -877,6 +880,8 @@ pub(super) struct PendingLaunch {
     wait: LaunchWait,
     /// The exit to journal instead of starting: the wait gave up.
     failed: Option<JournalEntry>,
+    /// This launch's turn to take idle agents back, held until it starts.
+    reclaim_turn: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl PendingLaunch {
@@ -1810,6 +1815,7 @@ impl Runner {
                 home_opens: homes::HomeLocks::default(),
                 home_wait: Mutex::new(homes::HOME_WAIT),
                 checkout_removal_wait: Mutex::new(CHECKOUT_REMOVAL_WAIT),
+                reclaims: Arc::default(),
                 home_ops_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 home_relay: std::sync::atomic::AtomicBool::new(false),
                 home_stops: homes::HomeLocks::default(),
@@ -2613,17 +2619,13 @@ impl Runner {
     /// up no frame for another agent; [`Self::launch_resume`] then finishes
     /// the launch, under the gate again.
     pub(super) async fn launch_step(&self, command: LaunchCommand) -> LaunchStep {
-        // A launch brings an ended agent back (a restored agent keeps its
-        // id): it may hold secrets again.
-        lock(&self.inner.head_session)
-            .ended
-            .remove(&command.agent_id);
         if !self.try_claim_checkout(&command.agent_id) {
             tracing::info!(agent = %command.agent_id, "node: launch waits for the removal of its agent's checkout");
             return LaunchStep::Wait(Box::new(PendingLaunch {
                 command,
                 wait: LaunchWait::CheckoutRemoval,
                 failed: None,
+                reclaim_turn: None,
             }));
         }
         self.launch_claimed(command).await
@@ -2633,6 +2635,12 @@ impl Runner {
     /// remaining obstacle is the shared limits, which idle local agents may
     /// free (then wait for that first).
     async fn launch_claimed(&self, command: LaunchCommand) -> LaunchStep {
+        // A launch brings an ended agent back (a restored agent keeps its
+        // id): it may hold secrets again. After the claim, as a sweep that
+        // removed its checkout ends its secrets.
+        lock(&self.inner.head_session)
+            .ended
+            .remove(&command.agent_id);
         // Provider discovery reads the filesystem; keep it off the runtime.
         let launch = self.inner.launch.clone();
         let provider = command.provider.clone();
@@ -2645,6 +2653,7 @@ impl Runner {
                 command,
                 wait: LaunchWait::Reclaim(Box::new(resolved)),
                 failed: None,
+                reclaim_turn: None,
             }));
         }
         if let Some(refusal) = refusal {
@@ -2680,10 +2689,14 @@ impl Runner {
                 }
             }
             LaunchWait::Reclaim(_) => {
-                if tokio::time::timeout(RECLAIM_WAIT, self.inner.admission.reclaim_idle())
-                    .await
-                    .is_err()
-                {
+                // One reclaim at a time, kept until this launch has taken
+                // the slot it freed (released when `pending` is dropped).
+                pending.reclaim_turn = Some(self.inner.reclaims.clone().lock_owned().await);
+                // On its own task: a kill cut off at the bound would leave
+                // its slot charged.
+                // caller-binding: allow — node-local reclaim of idle local agents for one launch
+                let reclaim = tokio::spawn(self.inner.admission.reclaim_idle());
+                if tokio::time::timeout(RECLAIM_WAIT, reclaim).await.is_err() {
                     tracing::warn!(agent = %agent_id, waited_s = RECLAIM_WAIT.as_secs(), "node: taking back idle local agents for a launch did not end in time");
                 }
             }
@@ -2696,6 +2709,7 @@ impl Runner {
             command,
             wait,
             failed,
+            reclaim_turn: _reclaim_turn,
         } = *pending;
         if let Some(failed) = failed {
             self.append(failed).await;
@@ -2709,6 +2723,7 @@ impl Runner {
                         command,
                         wait: LaunchWait::CheckoutRemoval,
                         failed: None,
+                        reclaim_turn: None,
                     }));
                 }
                 self.launch_claimed(command).await

@@ -202,6 +202,19 @@ impl FencedFrame {
         }
     }
 
+    /// The agent whose checkout a launch works in, when another agent's:
+    /// it must not start ahead of that agent's waiting launch.
+    fn shared_owner(&self) -> Option<&AgentId> {
+        let Self::Launch(command) = self else {
+            return None;
+        };
+        if let Some(intent_core::node_link::CheckoutOf::Agent(owner)) = &command.checkout_of {
+            Some(owner)
+        } else {
+            None
+        }
+    }
+
     /// The agent the frame acts for, whose frames must keep their order.
     fn agent(&self) -> Option<&AgentId> {
         use intent_core::node_link::CheckoutOwner;
@@ -867,57 +880,91 @@ impl LaneLink {
     }
 }
 
-/// The agents whose launch waits off the link, each with the frames for it
-/// that arrived since, in order. A frame for any other agent (or for none)
-/// is applied at once, so one launch's wait holds up only its own agent.
+/// The agents whose launch waits off the link, each lane with the frames
+/// that arrived for it since, in order. A launch into another agent's
+/// checkout joins that agent's lane, and its own agent's later frames
+/// follow it there. A frame for any other agent (or for none) is applied at
+/// once, so one launch's wait holds up only the agents it concerns.
 #[derive(Clone, Default)]
-struct AgentLanes(
-    std::sync::Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<AgentId, std::collections::VecDeque<FencedFrame>>,
-        >,
-    >,
-);
+struct AgentLanes(std::sync::Arc<std::sync::Mutex<LaneMap>>);
+
+#[derive(Default)]
+struct LaneMap {
+    lanes: std::collections::HashMap<u64, std::collections::VecDeque<FencedFrame>>,
+    agents: std::collections::HashMap<AgentId, u64>,
+    next_id: u64,
+}
 
 impl AgentLanes {
-    fn lock(
-        &self,
-    ) -> std::sync::MutexGuard<
-        '_,
-        std::collections::HashMap<AgentId, std::collections::VecDeque<FencedFrame>>,
-    > {
+    fn lock(&self) -> std::sync::MutexGuard<'_, LaneMap> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Queue `frame` behind its agent's waiting launch, or hand it back
-    /// when that agent has none.
-    fn queue(&self, frame: FencedFrame) -> Option<FencedFrame> {
-        let Some(agent_id) = frame.agent() else {
-            return Some(frame);
-        };
-        let mut lanes = self.lock();
-        match lanes.get_mut(agent_id) {
-            Some(queued) => {
-                tracing::info!(agent = %agent_id, frame = frame.label(), "node: frame waits for its agent's launch");
-                queued.push_back(frame);
-                None
-            }
-            None => Some(frame),
-        }
+    /// Open a lane for `agent_id`'s waiting launch.
+    fn open(&self, agent_id: AgentId) -> u64 {
+        let mut map = self.lock();
+        let id = map.next_id;
+        map.next_id += 1;
+        map.lanes.insert(id, std::collections::VecDeque::new());
+        map.agents.insert(agent_id, id);
+        id
     }
 
-    /// The next frame queued for `agent_id`; `None` closes its lane.
-    fn next(&self, agent_id: &AgentId) -> Option<FencedFrame> {
-        let mut lanes = self.lock();
-        let frame = lanes
-            .get_mut(agent_id)
+    /// Queue `frame` behind a waiting launch it concerns, or hand it back
+    /// when there is none.
+    fn queue(&self, frame: FencedFrame) -> Option<FencedFrame> {
+        let mut map = self.lock();
+        let lane = frame
+            .agent()
+            .into_iter()
+            .chain(frame.shared_owner())
+            .find_map(|agent_id| map.agents.get(agent_id).copied());
+        let Some(lane) = lane else {
+            return Some(frame);
+        };
+        if let Some(agent_id) = frame.agent() {
+            tracing::info!(agent = %agent_id, frame = frame.label(), "node: frame waits for a launch it depends on");
+            map.agents.entry(agent_id.clone()).or_insert(lane);
+        }
+        map.lanes.entry(lane).or_default().push_back(frame);
+        None
+    }
+
+    /// The next frame queued on `lane`; `None` closes it.
+    fn next(&self, lane: u64) -> Option<FencedFrame> {
+        let mut map = self.lock();
+        let frame = map
+            .lanes
+            .get_mut(&lane)
             .and_then(std::collections::VecDeque::pop_front);
         if frame.is_none() {
-            lanes.remove(agent_id);
+            Self::close_locked(&mut map, lane);
         }
         frame
+    }
+
+    fn close(&self, lane: u64) {
+        Self::close_locked(&mut self.lock(), lane);
+    }
+
+    fn close_locked(map: &mut LaneMap, lane: u64) {
+        map.lanes.remove(&lane);
+        map.agents.retain(|_, id| *id != lane);
+    }
+}
+
+/// Closes a lane however its task ends, a panic included, so its agents'
+/// later frames are applied again rather than queued for good.
+struct LaneGuard {
+    lanes: AgentLanes,
+    lane: u64,
+}
+
+impl Drop for LaneGuard {
+    fn drop(&mut self) {
+        self.lanes.close(self.lane);
     }
 }
 
@@ -946,15 +993,12 @@ async fn dispatch_fenced(
         );
     }
     if let FencedOutcome::Deferred(pending) = outcome {
-        let agent_id = pending.agent_id().clone();
-        lanes
-            .lock()
-            .insert(agent_id.clone(), std::collections::VecDeque::new());
+        let lane = lanes.open(pending.agent_id().clone());
         let (lanes, runner, binding, link) =
             (lanes.clone(), runner.clone(), binding.clone(), link.clone());
         // caller-binding: allow — node-local lane of one agent's frames behind its waiting launch
         tokio::spawn(async move {
-            run_lane(&lanes, &runner, &binding, &link, &agent_id, pending).await;
+            run_lane(&lanes, &runner, &binding, &link, lane, pending).await;
         });
         return;
     }
@@ -968,15 +1012,19 @@ async fn run_lane(
     runner: &Runner,
     binding: &LeaseBinding,
     link: &LaneLink,
-    agent_id: &AgentId,
+    lane: u64,
     pending: Box<PendingLaunch>,
 ) {
+    let _guard = LaneGuard {
+        lanes: lanes.clone(),
+        lane,
+    };
     let mut waiting = Some(pending);
     loop {
         if let Some(pending) = waiting.take() {
             finish_launch(runner, binding, link, pending).await;
         }
-        let Some(frame) = lanes.next(agent_id) else {
+        let Some(frame) = lanes.next(lane) else {
             return;
         };
         match apply_fenced(runner, binding, link.session(), frame).await {

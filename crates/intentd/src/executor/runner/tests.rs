@@ -1946,6 +1946,42 @@ async fn node_runner_a_stalled_home_stop_holds_up_no_idle_purge_of_another_home(
     stalled.finish().await;
 }
 
+/// A home stop whose sharing agent does not stop within the sharers' wait
+/// answers no ack; the resend then removes the home.
+#[tokio::test]
+async fn node_runner_a_home_stop_whose_sharer_outlasts_the_wait_is_not_acknowledged() {
+    use intent_core::node_link::{CheckoutOf, HomeRef, HomeStopOutcome};
+    let Some(h) = harness(2, &[]) else { return };
+    let home_id = open_home(&h, "home-a").await;
+    let mut cmd = launch("a1");
+    cmd.checkout_of = Some(CheckoutOf::Home(HomeRef {
+        workspace_id: WorkspaceId::from("ws-1"),
+        home_id: home_id.clone(),
+    }));
+    h.runner.launch(cmd).await;
+    wait_for(&h.runner, "started", started("a1")).await;
+
+    lock(&h.runner.inner.stop_bounds).home_sharers = Duration::ZERO;
+    let ack = tokio::time::timeout(
+        wait(),
+        h.runner.home_stop(home_stop_frame("ws-1", "home-a")),
+    )
+    .await
+    .expect("the home stop gave up waiting for its sharer");
+    assert!(ack.is_none(), "{ack:?}");
+
+    lock(&h.runner.inner.stop_bounds).home_sharers = wait();
+    let ack = tokio::time::timeout(
+        wait(),
+        h.runner.home_stop(home_stop_frame("ws-1", "home-a")),
+    )
+    .await
+    .expect("the resent home stop ended")
+    .expect("the resent home stop is acknowledged");
+    assert_eq!(ack.outcome, HomeStopOutcome::Removed, "{ack:?}");
+    assert!(h.checkouts.existing_home(&home_id).is_none());
+}
+
 /// A home stop whose home stays busy past the home wait answers no ack, so
 /// the backend resends it, instead of waiting without end.
 #[tokio::test]

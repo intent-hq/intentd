@@ -1030,9 +1030,22 @@ async fn a_launch_waiting_for_its_checkouts_removal_holds_up_only_its_own_agent(
     tokio::time::timeout(step, entered).await.unwrap().unwrap();
 
     let lanes = AgentLanes::default();
-    let (replies, _replies) = tokio::sync::mpsc::unbounded_channel();
-    let link = LaneLink::Test(replies);
-    for frame in [launch("a1"), launch("a1"), launch("a2")] {
+    let (reply_tx, mut acks) = tokio::sync::mpsc::unbounded_channel();
+    let link = LaneLink::Test(reply_tx);
+    // b1 works in a1's checkout: it waits behind a1's launch, and so do
+    // b1's own later frames.
+    let mut sharer = launch("b1");
+    if let LinkFrame::Launch(command) = &mut sharer {
+        command.checkout_of = Some(intent_core::node_link::CheckoutOf::Agent(AgentId::from(
+            "a1",
+        )));
+    }
+    let stop_b1 = LinkFrame::Stop {
+        agent_id: AgentId::from("b1"),
+        stop_id: intent_core::node_link::StopId::new_v4(),
+        final_stop: false,
+    };
+    for frame in [launch("a1"), sharer, stop_b1, launch("a2")] {
         tokio::time::timeout(
             step,
             dispatch_fenced(&lanes, &h.runner, &current, &link, fenced(frame)),
@@ -1042,9 +1055,21 @@ async fn a_launch_waiting_for_its_checkouts_removal_holds_up_only_its_own_agent(
     }
     let all = wait_records(&h.runner, 1).await;
     assert_eq!(exited_agents(&all), ["a2"]);
+    assert!(
+        acks.try_recv().is_err(),
+        "b1's stop waits behind a1's launch"
+    );
 
     release.send(()).unwrap();
     tokio::time::timeout(step, sweeping).await.unwrap().unwrap();
-    let all = wait_records(&h.runner, 3).await;
-    assert_eq!(exited_agents(&all), ["a2", "a1", "a1"]);
+    let ack = tokio::time::timeout(step, acks.recv())
+        .await
+        .expect("b1's stop is acknowledged once the lane drains")
+        .unwrap();
+    assert!(
+        matches!(&ack, LinkFrame::StopAck { agent_id, .. } if agent_id.0 == "b1"),
+        "{ack:?}"
+    );
+    let all = records(&h.runner).await;
+    assert_eq!(exited_agents(&all), ["a2", "a1", "b1"]);
 }
