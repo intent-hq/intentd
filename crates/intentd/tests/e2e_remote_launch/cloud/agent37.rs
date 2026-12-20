@@ -451,7 +451,7 @@ async fn life(instance_type: &str, region: &str, prefix: &str) {
     );
     assert_eq!(
         listed["providerKinds"],
-        json!(["e2b", "northflank", "agent37", "vercel"])
+        json!(["e2b", "northflank", "agent37", "vercel", "nomac"])
     );
     assert_eq!(listed["diskSettings"], disk_settings(), "{listed}");
 

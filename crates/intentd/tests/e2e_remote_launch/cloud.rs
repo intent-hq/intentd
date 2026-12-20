@@ -27,6 +27,7 @@ use super::*;
 mod agent37;
 mod entries;
 mod homes;
+mod nomac;
 mod northflank;
 mod relay;
 mod sub_agents;
@@ -1464,7 +1465,7 @@ async fn an_agent_placed_on_e2b_runs_on_its_own_sandbox() {
     let after = ok(&mut rpc_ws, 403, "cloudMachines.list", json!({})).await;
     assert_eq!(
         after,
-        json!({ "providers": [], "machines": [], "providerKinds": ["e2b", "northflank", "agent37", "vercel"], "diskSettings": disk_settings() }),
+        json!({ "providers": [], "machines": [], "providerKinds": ["e2b", "northflank", "agent37", "vercel", "nomac"], "diskSettings": disk_settings() }),
         "{after}"
     );
 

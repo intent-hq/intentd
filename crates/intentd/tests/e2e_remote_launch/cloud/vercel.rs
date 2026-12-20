@@ -465,7 +465,7 @@ async fn configure_refusals(fake: &FakeVercel, rpc_ws: &mut common::TlsWs) {
     );
     assert_eq!(
         listed["providerKinds"],
-        json!(["e2b", "northflank", "agent37", "vercel"])
+        json!(["e2b", "northflank", "agent37", "vercel", "nomac"])
     );
     assert!(fake.api().sandboxes.is_empty());
 }

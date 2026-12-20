@@ -492,13 +492,17 @@ pub const CLOUD_PROVIDER_AGENT37_NAME: &str = "Agent37";
 /// The Vercel Sandbox cloud machine provider (listed in `providerKinds`).
 pub const CLOUD_PROVIDER_VERCEL: &str = "vercel";
 pub const CLOUD_PROVIDER_VERCEL_NAME: &str = "Vercel";
+/// The NoMac cloud Mac provider (listed in `providerKinds`).
+pub const CLOUD_PROVIDER_NOMAC: &str = "nomac";
+pub const CLOUD_PROVIDER_NOMAC_NAME: &str = "NoMac";
 /// The providers this backend can configure, in the order clients offer
 /// them (`cloudMachines.list` `providerKinds`).
-pub const CLOUD_PROVIDER_KINDS: [&str; 4] = [
+pub const CLOUD_PROVIDER_KINDS: [&str; 5] = [
     CLOUD_PROVIDER_E2B,
     CLOUD_PROVIDER_NORTHFLANK,
     CLOUD_PROVIDER_AGENT37,
     CLOUD_PROVIDER_VERCEL,
+    CLOUD_PROVIDER_NOMAC,
 ];
 
 /// The display name of cloud provider `kind`, for messages.
@@ -508,6 +512,7 @@ pub fn cloud_provider_name(kind: &str) -> &'static str {
         CLOUD_PROVIDER_NORTHFLANK => CLOUD_PROVIDER_NORTHFLANK_NAME,
         CLOUD_PROVIDER_AGENT37 => CLOUD_PROVIDER_AGENT37_NAME,
         CLOUD_PROVIDER_VERCEL => CLOUD_PROVIDER_VERCEL_NAME,
+        CLOUD_PROVIDER_NOMAC => CLOUD_PROVIDER_NOMAC_NAME,
         _ => CLOUD_PROVIDER_E2B_NAME,
     }
 }
@@ -527,7 +532,7 @@ fn legacy_entry() -> String {
 
 /// A cloud sandbox size, `<vCPU>x<GiB>`. Each provider offers some of
 /// them: [`Self::E2B`], [`Self::NORTHFLANK`], [`Self::AGENT37`],
-/// [`Self::VERCEL`].
+/// [`Self::VERCEL`], [`Self::NOMAC`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CloudMachineSize {
     #[serde(rename = "2x4")]
@@ -542,17 +547,20 @@ pub enum CloudMachineSize {
     S4x16,
     #[serde(rename = "4x32")]
     S4x32,
+    #[serde(rename = "6x10")]
+    S6x10,
 }
 
 impl CloudMachineSize {
     /// Every size.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::S2x4,
         Self::S4x8,
         Self::S8x16,
         Self::S16x32,
         Self::S4x16,
         Self::S4x32,
+        Self::S6x10,
     ];
     /// The sizes an E2B entry offers (each its own template), smallest first.
     pub const E2B: [Self; 4] = [Self::S2x4, Self::S4x8, Self::S8x16, Self::S16x32];
@@ -561,6 +569,8 @@ impl CloudMachineSize {
     /// The sizes a Vercel entry offers, smallest first: Vercel gives 2 GiB
     /// per vCPU, and its Pro plan at most 8 vCPUs.
     pub const VERCEL: [Self; 3] = [Self::S2x4, Self::S4x8, Self::S8x16];
+    /// The one size a NoMac entry offers: NoMac's `standard` Mac.
+    pub const NOMAC: [Self; 1] = [Self::S6x10];
     /// The size new sandboxes use unless the owner picks another.
     pub const DEFAULT: Self = Self::S4x8;
 
@@ -573,6 +583,7 @@ impl CloudMachineSize {
             Self::S16x32 => "16x32",
             Self::S4x16 => "4x16",
             Self::S4x32 => "4x32",
+            Self::S6x10 => "6x10",
         }
     }
 
@@ -587,6 +598,7 @@ impl CloudMachineSize {
             Self::S2x4 => 2,
             Self::S4x8 | Self::S4x16 | Self::S4x32 => 4,
             Self::S8x16 => 8,
+            Self::S6x10 => 6,
             Self::S16x32 => 16,
         }
     }
@@ -602,6 +614,7 @@ impl CloudMachineSize {
             Self::S2x4 => 4,
             Self::S4x8 => 8,
             Self::S8x16 | Self::S4x16 => 16,
+            Self::S6x10 => 10,
             Self::S16x32 | Self::S4x32 => 32,
         }
     }
@@ -627,7 +640,7 @@ impl CloudMachineSize {
             Self::S2x4 => Some("nf-compute-200"),
             Self::S4x8 => Some("nf-compute-400"),
             Self::S8x16 => Some("nf-compute-800-16"),
-            Self::S16x32 | Self::S4x16 | Self::S4x32 => None,
+            Self::S16x32 | Self::S4x16 | Self::S4x32 | Self::S6x10 => None,
         }
     }
 
@@ -650,8 +663,8 @@ impl CloudMachineSize {
         })
     }
 
-    /// `CloudMachineSizeInfo` of an Agent37 or Vercel entry: no plan of
-    /// either kind.
+    /// `CloudMachineSizeInfo` of an Agent37, Vercel or NoMac entry: no plan
+    /// of either kind.
     #[must_use]
     pub fn bare_info_json(self) -> serde_json::Value {
         serde_json::json!({
