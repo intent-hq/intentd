@@ -534,6 +534,7 @@ const STEPS: &[(&str, Step)] = &[
     ("server.start_with_port_assignment", Refused("settings do not start or stop the orchestrator's listeners")),
     ("settings_registry.snapshot", Plumbing),
     ("tunnel.start", Refused("the tailcat tunnel to the desktop daemon: an orchestrator is reached through its own ingress")),
+    ("tunnel.stop_leftovers", Refused("the tailcat tunnel to the desktop daemon: an orchestrator is reached through its own ingress")),
     ("intent_core::ServerControl::stop_tunnel", Refused("the tailcat tunnel to the desktop daemon: an orchestrator is reached through its own ingress")),
     ("exact_update::ExactUpdate::default", Refused("the sitter's staged updates: an orchestrator is not run by the sitter")),
     ("IdleUpdateState::with_probes", Refused("the sitter's staged updates: an orchestrator is not run by the sitter")),
