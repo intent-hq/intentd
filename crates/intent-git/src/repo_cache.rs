@@ -367,6 +367,27 @@ pub async fn ensure_cached_repo_with_progress(
     token: Option<&str>,
     progress: Option<CacheEnsureProgress>,
 ) -> Result<PathBuf> {
+    ensure_cached_repo_with_options(cache_root, github_url, owner, repo, token, progress, true)
+        .await
+}
+
+/// [`ensure_cached_repo_with_progress`] with `follow_redirects`: `false`
+/// runs every git command of this ensure with `http.followRedirects=false`,
+/// so a server-side clone for an untrusted URL cannot be redirected to
+/// another host (cloud tenants, monorepo cloud accounts design §6.8).
+///
+/// # Errors
+///
+/// As [`ensure_cached_repo_with_progress`].
+pub async fn ensure_cached_repo_with_options(
+    cache_root: &Path,
+    github_url: &str,
+    owner: &str,
+    repo: &str,
+    token: Option<&str>,
+    progress: Option<CacheEnsureProgress>,
+    follow_redirects: bool,
+) -> Result<PathBuf> {
     validate_segment("owner", owner)?;
     validate_segment("repo", repo)?;
     let cache_path = cache_path_for(cache_root, owner, repo);
@@ -378,6 +399,7 @@ pub async fn ensure_cached_repo_with_progress(
     let url = github_url.to_string();
     let token = token.map(str::to_owned);
     with_cache_lock_blocking(&cache_path, move || {
+        let _redirects = FollowRedirects::set(follow_redirects);
         adopt_case_variant_cache(&root, &owner, &repo, &path);
         ensure_blocking(&path, &url, token.as_deref(), progress.as_ref())
     })
@@ -1778,12 +1800,38 @@ fn run_git_os(
     run_git_os_streamed(dir, args, token, timeout, None)
 }
 
+thread_local! {
+    /// Whether this thread's cache git commands may follow HTTP redirects;
+    /// set for one ensure by [`FollowRedirects::set`]. An ensure runs every
+    /// git command on its own blocking-pool thread (only output drains use
+    /// other threads), so the flag covers exactly that ensure.
+    static FOLLOW_REDIRECTS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Scope guard for [`FOLLOW_REDIRECTS`]: restores the previous value on drop.
+struct FollowRedirects(bool);
+
+impl FollowRedirects {
+    fn set(follow: bool) -> Self {
+        Self(FOLLOW_REDIRECTS.with(|f| f.replace(follow)))
+    }
+}
+
+impl Drop for FollowRedirects {
+    fn drop(&mut self) {
+        FOLLOW_REDIRECTS.with(|f| f.set(self.0));
+    }
+}
+
 /// `git -C <dir>` with the optional token helper. Progress parsing and error
 /// attribution read git's English text, so messages are never localized.
 fn cache_git_command(dir: &Path, token: Option<&str>) -> Command {
     let mut cmd = Command::new("git");
     crate::apply_enhanced_git_path(&mut cmd);
     cmd.arg("-C").arg(dir).env("LC_ALL", "C");
+    if !FOLLOW_REDIRECTS.with(std::cell::Cell::get) {
+        cmd.arg("-c").arg("http.followRedirects=false");
+    }
     // Offer the resolved token as an extra github.com-scoped credential
     // helper, appended after any configured helpers (see `crate::auth`). The
     // helper reads the secret from the environment — argv carries no token.
@@ -2026,6 +2074,28 @@ mod tests {
         add_submodule, allow_file_submodules, commit_file, commit_gitlink_bump, commit_super_index,
         init_repo, TempDir,
     };
+
+    fn args_of(cmd: &Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// A cloud tenant's ensure runs git with redirects off; the guard
+    /// restores the default so later ensures on the same pool thread follow
+    /// redirects again.
+    #[test]
+    fn a_no_redirect_ensure_turns_off_http_redirects_for_its_git_commands() {
+        let off = "http.followRedirects=false".to_string();
+        assert!(!args_of(&cache_git_command(Path::new("d"), None)).contains(&off));
+        {
+            let _guard = FollowRedirects::set(false);
+            let args = args_of(&cache_git_command(Path::new("d"), None));
+            let at = args.iter().position(|a| *a == off).expect("redirects off");
+            assert_eq!(args[at - 1], "-c");
+        }
+        assert!(!args_of(&cache_git_command(Path::new("d"), None)).contains(&off));
+    }
 
     /// Progress and error attribution parse git's English output, so a
     /// localized git (`LANG=fr_FR` …) must not translate it.

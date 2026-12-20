@@ -94,6 +94,14 @@ pub trait WorkspaceApi: Send + Sync {
         false
     }
 
+    /// The kind of tenant this `WorkspaceApi` serves ([`crate::TenantKind`]):
+    /// a cloud tenant refuses every credential path and every path that runs
+    /// on the server host. Fixed for the tenant's lifetime;
+    /// [`crate::TenantKind::SelfHosted`] by default.
+    fn tenant_kind(&self) -> crate::TenantKind {
+        crate::TenantKind::SelfHosted
+    }
+
     /// Whether this `WorkspaceApi` serves its tenant as a replica (stage D,
     /// orchestrator replica mode): another instance holds the tenant lease,
     /// and this one runs none of the tenant's owner work. Fixed for the

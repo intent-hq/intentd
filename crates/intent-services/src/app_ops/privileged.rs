@@ -220,6 +220,25 @@ pub(crate) fn risk_not_acknowledged(flags: &[&str]) -> Error {
     .into_error()
 }
 
+/// The grant a fetch runs under: an Intent cloud tenant never reaches the
+/// shared server's loopback, link-local or private network, so its
+/// `allowPrivateNet` is ignored (A0 §6.8, like `/tunnel`).
+pub(super) fn cloud_network_grant(
+    kind: intent_core::TenantKind,
+    grant: &Arc<Scopes>,
+) -> Arc<Scopes> {
+    match grant.network.as_ref() {
+        Some(n) if kind.is_cloud() && n.allow_private_net => {
+            let mut narrowed = Scopes::clone(grant);
+            if let Some(n) = narrowed.network.as_mut() {
+                n.allow_private_net = false;
+            }
+            Arc::new(narrowed)
+        }
+        _ => Arc::clone(grant),
+    }
+}
+
 impl Services {
     // -----------------------------------------------------------------------
     // Shared helpers
@@ -716,6 +735,11 @@ impl Services {
         method: &str,
         params: &Map<String, Value>,
     ) -> Result<Value> {
+        // An Intent cloud tenant runs no app process and touches no file on
+        // the shared server (A0 §6.8), whatever the app's grant says.
+        if method == "app.exec.run" || method.starts_with("app.fs.") {
+            self.require_head_execution(method)?;
+        }
         match method {
             "app.network.fetch" => self.app_network_fetch(app, params).await,
             "app.exec.run" => self.app_exec_run(app, params).await,
@@ -750,7 +774,7 @@ impl Services {
         let secrets = self.app_secret_values(&app.app_id).await?;
         let timeout = Duration::from_millis(req.timeout_ms);
         let app_id = app.app_id.clone();
-        let grant = Arc::clone(&view.grant);
+        let grant = cloud_network_grant(self.tenant_kind(), &view.grant);
         let call = network::run(&app_id, req, &grant, &secrets);
         tokio::select! {
             r = tokio::time::timeout(timeout, call) => match r {

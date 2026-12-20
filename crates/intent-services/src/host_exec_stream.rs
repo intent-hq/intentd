@@ -407,6 +407,11 @@ pub async fn start_stream(
     bus: EventBus,
     args: HostExecStreamArgs,
 ) -> Result<String, HostExecError> {
+    // After any route to a machine home: a cloud tenant runs nothing on the
+    // server host.
+    if api.tenant_kind().is_cloud() {
+        return Err(HostExecError::cloud_managed("host.execStream"));
+    }
     if registry().inner.lock().expect("registry poisoned").closed {
         return Err(HostExecError {
             data: None,

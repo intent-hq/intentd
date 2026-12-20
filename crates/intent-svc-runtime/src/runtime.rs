@@ -700,6 +700,8 @@ impl RuntimePort for RuntimeFeature {
         Box::pin(async move {
             svc.require_saved_script_operator(&workspace_id, &script_id, "script.start")
                 .await?;
+            mgr.require_run_off_server(&workspace_id, "script.start")
+                .await?;
             mgr.start(&workspace_id, &script_id).await
         })
     }
@@ -769,6 +771,8 @@ impl RuntimePort for RuntimeFeature {
         let mgr = svc.script_manager();
         Box::pin(async move {
             svc.require_saved_script_operator(&workspace_id, &script_id, "script.restart")
+                .await?;
+            mgr.require_run_off_server(&workspace_id, "script.restart")
                 .await?;
             mgr.restart(&workspace_id, &script_id).await
         })
@@ -845,6 +849,8 @@ impl RuntimePort for RuntimeFeature {
         let mgr = svc.script_manager();
         Box::pin(async move {
             svc.require_saved_script_operator(&workspace_id, &script_id, "script.run")
+                .await?;
+            mgr.require_run_off_server(&workspace_id, "script.run")
                 .await?;
             let result = mgr
                 .run(&workspace_id, &script_id, max_lines, timeout_seconds)
@@ -997,6 +1003,9 @@ impl RuntimePort for RuntimeFeature {
             {
                 return Ok(terminal);
             }
+            // No machine home: the terminal would run on this host, which a
+            // cloud tenant never does.
+            svc.require_head_execution("terminal.create")?;
             terminal_ops::create_owned(
                 svc.feature_terminal_tasks(),
                 pty,
@@ -1586,7 +1595,18 @@ impl RuntimePort for RuntimeFeature {
         let bus_for_setup = svc.feature_event_bus().cloned();
         let setup_states = svc.feature_workspace_setup_states().clone();
         let terminal_tasks = svc.feature_terminal_tasks().clone();
+        // A repository's setup script is the repository's code: a cloud
+        // tenant never runs it on this host.
+        let head = svc.require_head_execution("the repository's setup script");
         Box::pin(async move {
+            if let Err(refused) = head {
+                tracing::info!(
+                    workspace = %workspace_id.as_str(),
+                    %refused,
+                    "setup script not run"
+                );
+                return (false, None);
+            }
             'setup: {
                 // Write script to a private file under worktree .intent/ directory
                 // (mode 0600 on Unix, safe from other users, isolated from /tmp races).
@@ -1767,9 +1787,19 @@ impl RuntimePort for RuntimeFeature {
 
     fn run_archive_script(
         &self,
-        _svc: &Services,
+        svc: &Services,
         run: ArchiveScriptRun,
     ) -> BoxFuture<'static, ArchiveScriptOutcome> {
+        // A repository's archive script is the repository's code: a cloud
+        // tenant never runs it on this host.
+        if let Err(refused) = svc.require_head_execution("the repository's archive script") {
+            tracing::info!(
+                workspace = %run.workspace_id.as_str(),
+                %refused,
+                "archive script not run"
+            );
+            return Box::pin(std::future::ready(ArchiveScriptOutcome::NotRun));
+        }
         Box::pin(crate::archive_runner::run(run))
     }
 
@@ -2063,6 +2093,10 @@ impl ScriptsClosing for script_ops::WorkspaceClosing {
 
 #[cfg(test)]
 mod archive_sweep_golden_tests;
+
+// Unix only: the fixture's terminals and scripts need a POSIX shell.
+#[cfg(all(test, unix))]
+mod cloud_tenant_tests;
 
 #[cfg(test)]
 mod guest_role_tests;

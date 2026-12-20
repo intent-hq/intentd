@@ -8,7 +8,7 @@ use std::time::Duration;
 use intent_app::tenant::{Admission, ClientConnections, TenantRuntime};
 use intent_app::{RuntimeServicesExt as _, StartupExt as _};
 use intent_core::tenant_fence::{SelfFenceReport, TenantFence, SELF_FENCE_STEP_BUDGET};
-use intent_core::{Error, Result};
+use intent_core::{Error, Result, TenantKind};
 use intent_services::host_exec_stream::HostExecStreamRegistry;
 use intent_services::replica::ReplicaState;
 use intent_services::retention::TenantSweepTiming;
@@ -176,6 +176,38 @@ pub async fn serve_tenant_with(
     keyring: Arc<SecretKeyring>,
     orchestrator: OrchestratorOnly,
 ) -> Result<ServedTenant> {
+    serve_tenant_with_kind(
+        pool,
+        tenant,
+        data_dir,
+        instance,
+        timing,
+        sweeps,
+        keyring,
+        orchestrator,
+        TenantKind::SelfHosted,
+    )
+    .await
+}
+
+/// [`serve_tenant_with`] for a tenant of `kind` ([`TenantKind`]): a cloud
+/// tenant's `Services` refuse every credential path and every path that
+/// runs on this host from before any of its work starts.
+///
+/// # Errors
+/// As [`serve_tenant`].
+#[expect(clippy::too_many_arguments)]
+pub async fn serve_tenant_with_kind(
+    pool: PgPool,
+    tenant: &str,
+    data_dir: &Path,
+    instance: &str,
+    timing: LeaseTiming,
+    sweeps: TenantSweepTiming,
+    keyring: Arc<SecretKeyring>,
+    orchestrator: OrchestratorOnly,
+    kind: TenantKind,
+) -> Result<ServedTenant> {
     let claimed = try_serve_tenant_with(
         pool,
         tenant,
@@ -186,6 +218,7 @@ pub async fn serve_tenant_with(
         keyring,
         orchestrator,
         ClaimMode::Start,
+        kind,
     )
     .await?;
     match claimed {
@@ -227,6 +260,37 @@ pub async fn try_serve_tenant(
     keyring: Arc<SecretKeyring>,
     orchestrator: OrchestratorOnly,
 ) -> Result<Serving> {
+    try_serve_tenant_with_kind(
+        pool,
+        tenant,
+        data_dir,
+        instance,
+        timing,
+        keyring,
+        orchestrator,
+        TenantKind::SelfHosted,
+    )
+    .await
+}
+
+/// [`try_serve_tenant`] for a tenant of `kind`: the kind is set on the
+/// tenant's services before any of its work starts (the mount reads it
+/// from them). Dynamic placement passes the `tenant_placement` row's kind.
+///
+/// # Errors
+///
+/// As [`try_serve_tenant`].
+#[expect(clippy::too_many_arguments)]
+pub async fn try_serve_tenant_with_kind(
+    pool: PgPool,
+    tenant: &str,
+    data_dir: &Path,
+    instance: &str,
+    timing: LeaseTiming,
+    keyring: Arc<SecretKeyring>,
+    orchestrator: OrchestratorOnly,
+    kind: TenantKind,
+) -> Result<Serving> {
     try_serve_tenant_with(
         pool,
         tenant,
@@ -237,6 +301,7 @@ pub async fn try_serve_tenant(
         keyring,
         orchestrator,
         ClaimMode::Start,
+        kind,
     )
     .await
     .and_then(|claimed| match claimed {
@@ -295,6 +360,7 @@ async fn try_serve_tenant_with(
     keyring: Arc<SecretKeyring>,
     orchestrator: OrchestratorOnly,
     mode: ClaimMode,
+    kind: TenantKind,
 ) -> Result<Claimed> {
     let id = TenantId::new(tenant)?;
     // The tenant's secret store blocks on the multi-thread runtime; refuse
@@ -377,6 +443,7 @@ async fn try_serve_tenant_with(
         secrets.clone(),
         settings,
         None,
+        kind,
     );
     let settings_follower = follow_settings(&services, &fence);
     let mut runner = or_give_back!(intent_services::self_fence::tenant_self_fence(
@@ -667,6 +734,7 @@ fn follow_settings(services: &Services, fence: &TenantFence) -> SettingsFollower
 /// credential pair, which `Services` keeps in a concrete
 /// `FileSecretStore` handle, goes to `secrets` too (`with_backend`): never
 /// a file, and never the process-wide default.
+#[expect(clippy::too_many_arguments)]
 fn tenant_services(
     store: Store,
     bus: EventBus,
@@ -675,6 +743,7 @@ fn tenant_services(
     secrets: Arc<dyn intent_services::SecretStore>,
     settings: Arc<SettingsRegistry>,
     replica: Option<ReplicaState>,
+    kind: TenantKind,
 ) -> Services {
     // Multi-tenant hosts never run in-process Whisper inference or share a
     // Whisper model directory across tenants.
@@ -711,7 +780,8 @@ fn tenant_services(
             .with_provider_profiles_dir(dir)
             .with_apps_dir(dir)
             .with_script_output_dir(dir)
-            .with_orchestrator_mode(true),
+            .with_orchestrator_mode(true)
+            .with_tenant_kind(kind),
     );
     // No process starts on this host for a tenant: its hub refuses stdio
     // MCP servers (`crate::mcp`).
@@ -816,6 +886,35 @@ pub async fn serve_replica_with(
     orchestrator: OrchestratorOnly,
     timing: ReplicaTiming,
 ) -> Result<ServedReplica> {
+    serve_replica_with_kind(
+        pool,
+        tenant,
+        data_dir,
+        instance,
+        keyring,
+        orchestrator,
+        timing,
+        TenantKind::SelfHosted,
+    )
+    .await
+}
+
+/// [`serve_replica_with`] for a tenant of `kind` ([`TenantKind`]), as
+/// [`serve_tenant_with_kind`] does for its owner.
+///
+/// # Errors
+/// As [`serve_replica_with`].
+#[expect(clippy::too_many_arguments)]
+pub async fn serve_replica_with_kind(
+    pool: PgPool,
+    tenant: &str,
+    data_dir: &Path,
+    instance: &str,
+    keyring: Arc<SecretKeyring>,
+    orchestrator: OrchestratorOnly,
+    timing: ReplicaTiming,
+    kind: TenantKind,
+) -> Result<ServedReplica> {
     let id = TenantId::new(tenant)?;
     if tokio::runtime::Handle::current().runtime_flavor()
         != tokio::runtime::RuntimeFlavor::MultiThread
@@ -848,6 +947,7 @@ pub async fn serve_replica_with(
         secrets.clone(),
         settings,
         Some(replica.clone()),
+        kind,
     );
     let settings_follower = SettingsFollowerSlot(Arc::new(tokio::sync::Mutex::new(Some(
         StoreSettingsFollower::start(services.clone(), settings_poll_interval()),
@@ -1136,6 +1236,7 @@ impl ServedReplica {
             keyring,
             orchestrator,
             ClaimMode::Reclaim,
+            self.services.tenant_kind(),
         )
         .await
         {
@@ -1670,7 +1771,16 @@ mod tests {
         ));
         let settings = Arc::new(SettingsRegistry::load(dir.join("config.toml")).unwrap());
         (
-            tenant_services(store, bus, &dir, reverse, secrets, settings, None),
+            tenant_services(
+                store,
+                bus,
+                &dir,
+                reverse,
+                secrets,
+                settings,
+                None,
+                TenantKind::SelfHosted,
+            ),
             dir,
         )
     }
@@ -1702,6 +1812,7 @@ mod tests {
             secrets,
             settings,
             None,
+            TenantKind::SelfHosted,
         );
         let earlier = services.clone();
         let dispatch = earlier
@@ -1877,6 +1988,7 @@ mod tests {
             secrets,
             settings,
             None,
+            TenantKind::SelfHosted,
         );
         let connections = intent_app::tenant::ClientConnections::default();
         let config = crate::listen::ListenConfig {
@@ -1983,6 +2095,7 @@ mod tests {
             secrets,
             settings,
             Some(ReplicaState::new(watching)),
+            TenantKind::SelfHosted,
         );
         let state = services.replica().expect("a replica").clone();
         let fence = TenantFence::new();

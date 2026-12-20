@@ -20,14 +20,15 @@ use std::time::Duration;
 
 use intent_store::postgres::{
     clear_holder_hint, live_placement_processes, record_holder_hints, set_server_process_placement,
-    tenant_placements, PgPool, PlacementLoad, PlacementStatus, SecretKeyring, ServerProcessKeeper,
-    ServerProcessRegistration, TenantId, PROCESS_HEARTBEAT_INTERVAL, PROCESS_HEARTBEAT_TTL,
+    tenant_placement, tenant_placements, PgPool, PlacementLoad, PlacementStatus, SecretKeyring,
+    ServerProcessKeeper, ServerProcessRegistration, TenantId, PROCESS_HEARTBEAT_INTERVAL,
+    PROCESS_HEARTBEAT_TTL,
 };
 use intent_transport::ROUTER_PROTOCOL_VERSION;
 use intentd_server::placement::{
     Planner, ProcessView, RowStatus, RowView, Snapshot, HINT_REFRESH, PLACEMENT_TICK,
 };
-use intentd_server::serve::{try_serve_tenant, LeaseTiming, ServedTenant, Serving};
+use intentd_server::serve::{try_serve_tenant_with_kind, LeaseTiming, ServedTenant, Serving};
 use intentd_server::{is_fatal, StopMode, FENCE_OVERRAN_EXIT};
 use tokio::time::Instant;
 
@@ -501,7 +502,27 @@ impl Placing {
         cluster_reverse: &mut ClusterReverseHandles,
         stopped: &tokio::sync::mpsc::UnboundedSender<(String, i64)>,
     ) -> bool {
-        let opened = try_serve_tenant(
+        // The row's kind decides cloud hardening. Read fresh at the claim
+        // and fail closed: a tenant whose kind can't be read is not
+        // claimed, never served as self-hosted by default.
+        let kind = match TenantId::new(tenant) {
+            Ok(id) => match tenant_placement(&self.pool, &id).await {
+                Ok(Some(row)) => row.kind.tenant_kind(),
+                Ok(None) => {
+                    tracing::debug!(tenant, "placement: {UNPLACED}; not claimed");
+                    return false;
+                }
+                Err(error) => {
+                    tracing::warn!(tenant, %error, "placement: could not read the tenant's kind; not claimed");
+                    return false;
+                }
+            },
+            Err(error) => {
+                tracing::warn!(tenant, %error, "placement: invalid tenant id; not claimed");
+                return false;
+            }
+        };
+        let opened = try_serve_tenant_with_kind(
             self.pool.clone(),
             tenant,
             &self.data_dir,
@@ -509,6 +530,7 @@ impl Placing {
             LeaseTiming::default(),
             self.keyring.clone(),
             orchestrator_token(),
+            kind,
         )
         .await;
         let mut served = match opened {
@@ -523,7 +545,7 @@ impl Placing {
             }
         };
         let epoch = served.lease().epoch();
-        tracing::info!(tenant = %tenant, epoch, "placement: serving tenant");
+        tracing::info!(tenant = %tenant, epoch, kind = kind.as_str(), "placement: serving tenant");
         let (done_tx, done) = tokio::sync::oneshot::channel();
         let name = tenant.to_owned();
         let tx = stopped.clone();

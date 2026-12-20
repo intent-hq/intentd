@@ -794,7 +794,10 @@ pub(crate) async fn handle_with_host_environment(
                 Some(Err(failure)) => crate::router::home_failure_frame(&id_echo, failure),
                 None => match exec_runtime.run(api, parsed).await {
                     Ok(v) => success_frame(&id_echo, &v),
-                    Err(e) => error_frame(&id_echo, e.code, &e.message),
+                    Err(e) => match &e.data {
+                        Some(data) => error_frame_with_data(&id_echo, e.code, &e.message, data),
+                        None => error_frame(&id_echo, e.code, &e.message),
+                    },
                 },
             }
         }
@@ -830,7 +833,10 @@ pub(crate) async fn handle_with_host_environment(
                         Ok(request_id) => {
                             success_frame(&id_echo, &json!({ "requestId": request_id }))
                         }
-                        Err(e) => error_frame(&id_echo, e.code, &e.message),
+                        Err(e) => match &e.data {
+                            Some(data) => error_frame_with_data(&id_echo, e.code, &e.message, data),
+                            None => error_frame(&id_echo, e.code, &e.message),
+                        },
                     }
                 }
             }

@@ -39,6 +39,17 @@ impl PlacementKind {
         }
     }
 
+    /// The kind the tenant is served as. Exhaustive, so a new placement
+    /// kind must decide whether cloud hardening applies (monorepo cloud
+    /// accounts design §6.8).
+    #[must_use]
+    pub fn tenant_kind(self) -> intent_core::TenantKind {
+        match self {
+            Self::Cloud => intent_core::TenantKind::Cloud,
+            Self::Static => intent_core::TenantKind::SelfHosted,
+        }
+    }
+
     fn parse(raw: &str) -> Result<Self> {
         match raw {
             "cloud" => Ok(Self::Cloud),
@@ -223,4 +234,17 @@ pub async fn clear_holder_hint(pool: &PgPool, instance: &str, tenant: &TenantId)
         .map_err(db)?
         .rows_affected();
     Ok(cleared > 0)
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::PlacementKind;
+    use intent_core::TenantKind;
+
+    /// Only a `cloud` row is served as a cloud tenant.
+    #[test]
+    fn a_placement_kind_maps_to_its_tenant_kind() {
+        assert_eq!(PlacementKind::Cloud.tenant_kind(), TenantKind::Cloud);
+        assert_eq!(PlacementKind::Static.tenant_kind(), TenantKind::SelfHosted);
+    }
 }

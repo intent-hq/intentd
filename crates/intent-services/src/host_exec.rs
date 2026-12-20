@@ -116,9 +116,29 @@ pub enum HostExecErrorKind {
     /// The daemon is shutting down: the call was refused or its command was
     /// reaped. It maps to [`intent_core::Error::ShuttingDown`].
     ShuttingDown,
+    /// A cloud tenant runs nothing on the server host
+    /// (`intent_core::TenantKind::Cloud`). It maps to
+    /// [`intent_core::Error::CloudManaged`]; `data` carries
+    /// `{ code: "cloud-managed", detail }`.
+    CloudManaged,
 }
 
 impl HostExecError {
+    /// `what` is refused for a cloud tenant: `-32003`, `data.code:
+    /// "cloud-managed"`.
+    pub(crate) fn cloud_managed(what: &str) -> Self {
+        let detail = format!("{what} runs only on a machine for an Intent cloud tenant");
+        Self {
+            code: -32003,
+            data: Some(serde_json::json!({
+                "code": intent_core::CLOUD_MANAGED_CODE,
+                "detail": detail,
+            })),
+            message: format!("Managed by Intent cloud: {detail}"),
+            kind: HostExecErrorKind::CloudManaged,
+        }
+    }
+
     fn invalid(msg: impl Into<String>) -> Self {
         Self {
             code: INVALID_PARAMS,
@@ -507,6 +527,12 @@ async fn prepare(
     args: &HostExecArgs,
     policy: &dyn ExecPolicy,
 ) -> Result<Option<PathBuf>, HostExecError> {
+    // Every local `host.exec` (wire, agent binding, hooks) prepares here,
+    // after any route to a machine home: a cloud tenant runs nothing on the
+    // server host.
+    if api.tenant_kind().is_cloud() {
+        return Err(HostExecError::cloud_managed("host.exec"));
+    }
     policy
         .evaluate(&args.command, &args.args)
         .map_err(HostExecError::internal)?;
@@ -857,8 +883,18 @@ fn workspace_args(workspace_id: &WorkspaceId, params: Value) -> intent_core::Res
 
 /// Fold a [`HostExecError`] onto the domain error enum for the trait seam.
 pub(crate) fn domain_err(e: HostExecError) -> intent_core::Error {
-    if e.kind == HostExecErrorKind::ShuttingDown {
-        return intent_core::Error::ShuttingDown;
+    match e.kind {
+        HostExecErrorKind::ShuttingDown => return intent_core::Error::ShuttingDown,
+        HostExecErrorKind::CloudManaged => {
+            let detail = e
+                .data
+                .as_ref()
+                .and_then(|data| data.get("detail"))
+                .and_then(Value::as_str)
+                .map_or_else(|| e.message.clone(), str::to_owned);
+            return intent_core::Error::CloudManaged(detail);
+        }
+        HostExecErrorKind::Failure => {}
     }
     match e.code {
         INVALID_PARAMS => intent_core::Error::InvalidParams(e.message),

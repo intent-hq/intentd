@@ -83,6 +83,8 @@ pub(super) struct MachineApi {
     revocations: broadcast::Sender<ExecutorCredentialId>,
     pub(super) lookups: Mutex<Vec<String>>,
     node_mode: AtomicBool,
+    /// Serve a cloud tenant (`TenantKind::Cloud`).
+    cloud: AtomicBool,
     /// `/node/claim`: never answer a claim (a machine that stalls after
     /// the frame was written).
     pub(super) claim_stalls: AtomicBool,
@@ -100,6 +102,7 @@ impl MachineApi {
             revocations: broadcast::channel(16).0,
             lookups: Mutex::new(Vec::new()),
             node_mode: AtomicBool::new(false),
+            cloud: AtomicBool::new(false),
             claim_stalls: AtomicBool::new(false),
             claims: Mutex::new(Vec::new()),
         }
@@ -144,6 +147,13 @@ impl WorkspaceApi for MachineApi {
     }
     fn node_mode(&self) -> bool {
         self.node_mode.load(Ordering::SeqCst)
+    }
+    fn tenant_kind(&self) -> intent_core::TenantKind {
+        if self.cloud.load(Ordering::SeqCst) {
+            intent_core::TenantKind::Cloud
+        } else {
+            intent_core::TenantKind::SelfHosted
+        }
     }
     fn primary_principal_id(&self) -> BoxFuture<'_, intent_core::Result<PrincipalId>> {
         Box::pin(async move { Ok(self.principal.clone()) })
@@ -779,6 +789,153 @@ async fn node_mode_keeps_the_executor_link_and_refuses_invite_and_tunnel() {
         lookups,
         "a refused path reads no credential"
     );
+}
+
+/// A self-hosted tenant keeps every credential path: the owner token by
+/// header and by `?token=`, a member's per-principal credential, the guest
+/// invite endpoint and the preview tunnel all open (the control for
+/// [`a_cloud_tenant_refuses_every_credential_path_invite_and_tunnel`]).
+#[tokio::test]
+async fn a_self_hosted_tenant_keeps_every_credential_path() {
+    let machine = Machine::start(Mode::Secure { ws_enabled: true }).await;
+    assert_eq!(
+        machine.api.tenant_kind(),
+        intent_core::TenantKind::SelfHosted
+    );
+    let owner = bearer(&owner_token());
+    let member = bearer(&member_token());
+    let (status, _) = machine
+        .upgrade("/ws", &[("authorization", owner.as_str())])
+        .await;
+    assert_eq!(status, 101, "the legacy owner token by header");
+    let (status, _) = machine
+        .upgrade(&format!("/ws?token={}", owner_token()), &[])
+        .await;
+    assert_eq!(status, 101, "the legacy owner token by query");
+    let (status, _) = machine
+        .upgrade("/ws", &[("authorization", member.as_str())])
+        .await;
+    assert_eq!(status, 101, "a per-principal credential");
+    let (status, _) = machine.upgrade("/invite", &[]).await;
+    assert_eq!(status, 101, "the guest invite endpoint");
+    let (status, _) = machine
+        .upgrade("/tunnel", &[("authorization", owner.as_str())])
+        .await;
+    assert_eq!(status, 101, "the preview tunnel");
+}
+
+/// A cloud tenant (monorepo cloud accounts design §6.8) refuses the legacy
+/// owner token, per-principal bearer credentials and `?token=` with `401`,
+/// answers `/invite` with `404` (invites live in the account API) and
+/// refuses `/tunnel` with `403` (it reaches the shared server's loopback),
+/// whatever credential is offered.
+#[tokio::test]
+async fn a_cloud_tenant_refuses_every_credential_path_invite_and_tunnel() {
+    let machine = Machine::start(Mode::Secure { ws_enabled: true }).await;
+    machine.api.cloud.store(true, Ordering::SeqCst);
+    let owner = bearer(&owner_token());
+    let member = bearer(&member_token());
+    let (status, _) = machine
+        .upgrade("/ws", &[("authorization", owner.as_str())])
+        .await;
+    assert_eq!(status, 401, "the legacy owner token by header");
+    let (status, _) = machine
+        .upgrade(&format!("/ws?token={}", owner_token()), &[])
+        .await;
+    assert_eq!(status, 401, "the legacy owner token by query");
+    let (status, _) = machine
+        .upgrade(&format!("/ws?token={}", member_token()), &[])
+        .await;
+    assert_eq!(status, 401, "a per-principal credential by query");
+    let (status, _) = machine
+        .upgrade("/ws", &[("authorization", member.as_str())])
+        .await;
+    assert_eq!(status, 401, "a per-principal credential by header");
+    let (status, _) = machine.upgrade("/ws", &[]).await;
+    assert_eq!(status, 401, "no credential");
+    for headers in [vec![], vec![("authorization", owner.as_str())]] {
+        let (status, _) = machine.upgrade("/invite", &headers).await;
+        assert_eq!(status, 404, "/invite is not served for a cloud tenant");
+    }
+    for headers in [
+        vec![("authorization", owner.as_str())],
+        vec![("authorization", member.as_str())],
+    ] {
+        let (status, _) = machine.upgrade("/tunnel", &headers).await;
+        assert_eq!(status, 403, "/tunnel is off for a cloud tenant");
+    }
+    let (status, _) = machine
+        .upgrade(&format!("/tunnel?token={}", owner_token()), &[])
+        .await;
+    assert_eq!(status, 403, "/tunnel by query");
+}
+
+/// Before dispatch is ready a cloud tenant's bootstrap seat admits nothing
+/// either: the owner token is refused, by header and by query.
+#[tokio::test]
+async fn a_cloud_tenant_bootstrap_seat_refuses_the_owner_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = EventBus::new(
+        intent_store::Store::open(&dir.path().join("bus.db"))
+            .await
+            .unwrap(),
+    );
+    let api = Arc::new(MachineApi::new());
+    api.cloud.store(true, Ordering::SeqCst);
+    let certificate = certificate();
+    let tokens = Arc::new(AsyncTokenStore::new(Arc::new(OwnerToken)));
+    let dispatch = crate::startup::StartupDispatch::new(intent_core::startup::StartupStatus::new());
+    let server = WsApiServer::new_startup(
+        dispatch.clone(),
+        Some(&certificate),
+        Some(&tokens),
+        WsOptions {
+            base_port: 0,
+            tenant_kind: intent_core::TenantKind::Cloud,
+            ..WsOptions::default()
+        },
+    )
+    .unwrap();
+    let port = server.start().await.unwrap();
+    let owner = bearer(&owner_token());
+    let (status, _) = upgrade_tls(
+        port,
+        &certificate,
+        "/ws",
+        &[("authorization", owner.as_str())],
+    )
+    .await;
+    assert_eq!(status, 401, "the bootstrap seat by header");
+    let query = format!("/ws?token={}", owner_token());
+    let (status, _) = upgrade_tls(port, &certificate, &query, &[]).await;
+    assert_eq!(status, 401, "the bootstrap seat by query");
+    for (path, want) in [("/invite", 404), ("/tunnel", 403)] {
+        let (status, _) = upgrade_tls(
+            port,
+            &certificate,
+            path,
+            &[("authorization", owner.as_str())],
+        )
+        .await;
+        assert_eq!(status, want, "{path} before ready");
+    }
+    assert!(dispatch.install(crate::startup::ReadyServices {
+        api: api.clone(),
+        bus,
+        rpc_limiter: crate::RpcLimiter::new(0),
+        reverse_registry: Arc::new(crate::PrimaryReverseRegistry::default()),
+        server_pairing_info: None,
+        control: None,
+    }));
+    let (status, _) = upgrade_tls(
+        port,
+        &certificate,
+        "/ws",
+        &[("authorization", owner.as_str())],
+    )
+    .await;
+    assert_eq!(status, 401, "once ready");
+    server.stop().await;
 }
 
 /// Startup hand-off: before dispatch is ready `/invite` and `/tunnel` reach

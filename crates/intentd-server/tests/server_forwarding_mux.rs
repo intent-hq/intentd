@@ -1777,3 +1777,84 @@ fn desktop_intentd_never_links_server_forwarding() {
         "desktop intentd must never depend on intentd-router"
     );
 }
+
+/// A3b: a cloud tenant's holder refuses a forwarded legacy owner or
+/// per-principal caller (`AuthRevoked`) before dispatch, even when the
+/// credential it names is still in the tenant's store: neither credential
+/// path exists for a cloud tenant (monorepo cloud accounts design §6.8).
+#[tokio::test]
+async fn a_cloud_holder_refuses_forwarded_legacy_and_principal_callers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mtls = generate_mtls_bundle();
+    let listener = MultiTenantListener::start(listen_config(dir.path(), &mtls, None, true))
+        .await
+        .unwrap();
+    let int_port = listener.internal_port().unwrap();
+
+    let (svc, bus, rev) = sqlite_tenant(dir.path(), "alpha").await;
+    let svc = svc.with_tenant_kind(intent_core::TenantKind::Cloud);
+    let legacy = "c".repeat(64);
+    SecretTokenStore::new(svc.secret_source())
+        .store_token(&legacy)
+        .unwrap();
+    let member = PrincipalId::new();
+    svc.store()
+        .upsert_principal(&intent_core::Principal {
+            id: member.clone(),
+            identity: None,
+            github_user_id: None,
+            login: None,
+            display_name: None,
+            avatar_url: None,
+            is_primary: false,
+            created_at: intent_core::now_iso(),
+            updated_at: intent_core::now_iso(),
+        })
+        .await
+        .unwrap();
+    let member_token = "d".repeat(64);
+    svc.store()
+        .insert_principal_credential(&member, &hash_token(&member_token))
+        .await
+        .unwrap();
+    let conn = ClientConnections::default();
+    listener
+        .mount_tenant(TenantMount {
+            tenant: "alpha",
+            services: &svc,
+            bus: &bus,
+            reverse: rev,
+            connections: &conn,
+            router_fingerprint: None,
+        })
+        .await
+        .unwrap();
+    let primary_id = svc.primary_principal_id().await.unwrap();
+    let mut ws = connect_forward_ws(int_port, &mtls, "peer-a").await;
+    for (stream, caller) in [
+        (
+            1,
+            ForwardedCaller::LegacyOwner {
+                principal_id: primary_id,
+                token_hash: hash_token(&legacy),
+            },
+        ),
+        (
+            2,
+            ForwardedCaller::Principal {
+                principal_id: member.clone(),
+                host_role: intent_core::HostRole::Guest,
+                token_hash: hash_token(&member_token),
+            },
+        ),
+    ] {
+        let env = unary_envelope("alpha", stream, 10, caller, "workspace.list", json!({}));
+        let reply = send_envelope(&mut ws, &env).await;
+        assert!(
+            matches!(reply.outcome, ForwardReply::AuthRevoked { .. }),
+            "stream {stream}: {:?}",
+            reply.outcome
+        );
+    }
+    listener.stop().await;
+}
