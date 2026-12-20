@@ -168,7 +168,9 @@ impl Harness {
             config,
             providers,
             Arc::new(clock.clone()),
+            intent_accounts::keys::Keyring::random("test-key"),
         ));
+        service.rotate_keys().await.expect("first signing key");
         Some(Self {
             service,
             pool,
@@ -176,6 +178,17 @@ impl Harness {
             github,
             google,
         })
+    }
+
+    /// The harness clock's reading.
+    pub fn clock_now(&self) -> chrono::DateTime<Utc> {
+        intent_accounts::Clock::now(&self.clock)
+    }
+
+    /// The published keys as a verifier would load them.
+    pub async fn key_set(&self) -> intent_cloud_auth::KeySet {
+        intent_cloud_auth::KeySet::from_jwks(&self.service.jwks().await.expect("jwks"))
+            .expect("usable keys")
     }
 
     pub fn provider(&self, provider: Provider) -> &FakeProvider {

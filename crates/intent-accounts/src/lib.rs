@@ -24,7 +24,9 @@
 //!   identity whose verified email matches an existing user is refused with
 //!   [`AccountError::LinkRequired`]: the user signs in with the existing
 //!   provider and links the new one explicitly
-//!   ([`AccountService::start_link`]).
+//!   ([`AccountService::start_link`]). When that user already has an
+//!   identity from the same provider, no link can work, and the answer is
+//!   [`AccountError::EmailInUse`] (contact support).
 //! - **Sessions**: a refresh token is 32 random bytes, stored only as its
 //!   SHA-256. Each refresh rotates it; presenting a rotated token again is
 //!   reuse and revokes the whole session ([`AccountError::RefreshReused`]).
@@ -32,8 +34,15 @@
 //! - **Disabled users** cannot sign in, refresh, or use a session; disabling
 //!   revokes every session ([`AccountService::disable_user`]).
 //!
-//! Account calls other than the token endpoints authenticate with the
-//! session's current refresh token as a bearer, without rotating it.
+//! - **Access**: each sign-in and refresh also returns a short-lived
+//!   account access token (a JWT with audience `accounts`, 15 min). Account
+//!   calls other than the token endpoints take it as their bearer; the
+//!   refresh token only ever goes to the refresh endpoint, and is refused
+//!   anywhere else.
+//! - **Signing keys** ([`keys`]): ES256, private halves sealed under the
+//!   account API's keyring, rotated every 30 days with the next key
+//!   published 24 h before it signs; `GET /.well-known/jwks.json` serves
+//!   them.
 //!
 //! [`http`] serves the service as the account API, and the
 //! `intentd-accounts` binary runs it ([`env`] reads its settings).
@@ -51,11 +60,13 @@ pub mod provider;
 #[cfg(feature = "postgres")]
 pub mod http;
 #[cfg(feature = "postgres")]
+pub mod keys;
+#[cfg(feature = "postgres")]
 pub mod service;
 #[cfg(feature = "postgres")]
 mod store;
 
-pub use config::{AccountsConfig, Clock, ManualClock, SystemClock};
+pub use config::{AccountsConfig, Clock, KeyPolicy, ManualClock, SystemClock};
 pub use error::{AccountError, Result};
 pub use provider::{
     AuthorizeRequest, BoxFuture, GithubClient, GithubEndpoints, GoogleClient, GoogleEndpoints,
