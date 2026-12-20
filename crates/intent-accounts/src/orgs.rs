@@ -247,6 +247,24 @@ async fn bump_org_tenants(conn: &mut PgConnection, org_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Bumps the generation of every tenant of every org `user_id` belongs to
+/// (a superset of the tenants they can open), locking the rows in id order.
+/// A mint locks the tenant row before it reads the user, so a caller that
+/// changes the user runs this first.
+pub(crate) async fn bump_user_tenants(conn: &mut PgConnection, user_id: &str) -> Result<()> {
+    sqlx::query(
+        "WITH locked AS (SELECT t.id FROM tenant t \
+         JOIN org_member m ON m.org_id = t.org_id AND m.user_id = $1 \
+         ORDER BY t.id FOR UPDATE OF t) \
+         UPDATE tenant SET member_generation = member_generation + 1 \
+         WHERE id IN (SELECT id FROM locked)",
+    )
+    .bind(user_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// A tenant row and the caller's effective role on it.
 struct TenantAccess {
     org_id: String,
@@ -941,8 +959,10 @@ pub struct InternalTenantMembers {
 
 impl AccountService {
     /// The tenant's members for a server's reconcile (the internal
-    /// listener), read in one snapshot with the generation; `None` for an
-    /// unknown tenant. No caller check: the internal listener authenticates
+    /// listener); `None` for an unknown tenant. The tenant row is
+    /// share-locked first, and every change to who can open it (disabling
+    /// an account included) locks that row to bump the generation, so the
+    /// list matches the generation it is returned with. No caller check: the internal listener authenticates
     /// the peer.
     ///
     /// # Errors

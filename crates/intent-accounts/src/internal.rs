@@ -18,12 +18,11 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use http_body_util::{BodyExt as _, Full};
-use hyper::body::{Bytes, Incoming};
+use http_body_util::Full;
+use hyper::body::{Body as _, Bytes, Incoming};
 use hyper::header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use hyper_util::server::graceful::GracefulShutdown;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -42,9 +41,15 @@ pub const PEER_ROLE_ROUTER: &str = "urn:intent:peer:router";
 pub const PEER_ROLE_SERVER: &str = "urn:intent:peer:server";
 
 /// Open internal connections at once.
-const MAX_CONNECTIONS: usize = 256;
-/// How long a TLS handshake or a request head may take.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const MAX_CONNECTIONS: usize = 256;
+/// TLS handshakes in progress at once. Separate from [`MAX_CONNECTIONS`],
+/// so sockets that never finish a handshake cannot hold connection slots.
+pub const MAX_HANDSHAKES: usize = 32;
+/// How long a TLS handshake may take (in-cluster: milliseconds).
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a request head may take, and how long a connection may idle
+/// between requests.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long shutdown waits for requests in flight.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
@@ -193,7 +198,13 @@ pub fn internal_tls_config(
 }
 
 /// Serves the internal endpoints on `listener` until `shutdown` resolves,
-/// then lets requests in flight finish (up to ten seconds).
+/// then lets requests in flight finish (up to ten seconds) and closes idle
+/// connections before returning.
+///
+/// The listener sheds rather than queues: a socket that arrives while
+/// [`MAX_HANDSHAKES`] handshakes are in progress, or that completes its
+/// handshake while [`MAX_CONNECTIONS`] connections are open, is closed at
+/// once, so stalled peers never stop it accepting.
 pub async fn serve_internal(
     listener: TcpListener,
     tls: Arc<rustls::ServerConfig>,
@@ -201,20 +212,15 @@ pub async fn serve_internal(
     shutdown: impl Future<Output = ()>,
 ) {
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);
-    let graceful = Arc::new(GracefulShutdown::new());
-    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
+    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let mut tasks = tokio::task::JoinSet::new();
     tokio::pin!(shutdown);
     loop {
-        let permit = tokio::select! {
-            permit = Arc::clone(&slots).acquire_owned() => match permit {
-                Ok(permit) => permit,
-                Err(_) => break,
-            },
-            () = &mut shutdown => break,
-        };
-        let (stream, _) = tokio::select! {
+        let stream = tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok(conn) => conn,
+                Ok((stream, _)) => stream,
                 Err(error) => {
                     tracing::warn!(%error, "internal accept failed");
                     // timing-guard: keeps a failing accept from spinning.
@@ -222,22 +228,36 @@ pub async fn serve_internal(
                     continue;
                 }
             },
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
             () = &mut shutdown => break,
         };
-        let (acceptor, service, graceful) = (
+        let Ok(handshake) = Arc::clone(&handshakes).try_acquire_owned() else {
+            tracing::debug!("internal handshakes full; closing a new connection");
+            continue;
+        };
+        let (acceptor, service, connections, mut stopping) = (
             acceptor.clone(),
             Arc::clone(&service),
-            Arc::clone(&graceful),
+            Arc::clone(&connections),
+            stopping.clone(),
         );
-        tokio::spawn(async move {
-            let _permit = permit;
-            let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+        tasks.spawn(async move {
+            let accepted = tokio::select! {
+                accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)) => accepted,
+                () = stopped(&mut stopping) => return,
+            };
+            drop(handshake);
+            let tls = match accepted {
                 Ok(Ok(tls)) => tls,
                 Ok(Err(error)) => {
                     tracing::debug!(%error, "internal TLS handshake refused");
                     return;
                 }
                 Err(_) => return,
+            };
+            let Ok(_slot) = connections.try_acquire_owned() else {
+                tracing::debug!("internal connections full; closing a new connection");
+                return;
             };
             let Some(role) = tls
                 .get_ref()
@@ -255,22 +275,39 @@ pub async fn serve_internal(
             let mut builder = hyper::server::conn::http1::Builder::new();
             builder
                 .timer(TokioTimer::new())
-                .header_read_timeout(HANDSHAKE_TIMEOUT);
-            let connection = graceful.watch(builder.serve_connection(TokioIo::new(tls), handler));
-            if let Err(error) = connection.await {
+                .header_read_timeout(HEADER_READ_TIMEOUT);
+            let connection = builder.serve_connection(TokioIo::new(tls), handler);
+            tokio::pin!(connection);
+            let ended = tokio::select! {
+                ended = connection.as_mut() => ended,
+                () = stopped(&mut stopping) => {
+                    // Finish the request in flight, then close; an idle
+                    // connection closes at once.
+                    connection.as_mut().graceful_shutdown();
+                    connection.await
+                }
+            };
+            if let Err(error) = ended {
                 tracing::debug!(%error, "internal connection ended");
             }
         });
     }
     drop(listener);
-    let graceful = Arc::try_unwrap(graceful).unwrap_or_else(|_| GracefulShutdown::new());
-    tokio::select! {
-        () = graceful.shutdown() => {}
-        // timing-guard: the shutdown grace period itself.
-        () = tokio::time::sleep(SHUTDOWN_GRACE) => {
-            tracing::warn!("internal shutdown grace over; dropping connections still open");
-        }
+    stop.send_replace(true);
+    let drained = tokio::time::timeout(SHUTDOWN_GRACE, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        tracing::warn!("internal shutdown grace over; dropping connections still open");
+        tasks.shutdown().await;
     }
+}
+
+/// Resolves once shutdown starts (or the listener is gone).
+async fn stopped(stopping: &mut tokio::sync::watch::Receiver<bool>) {
+    // The read guard is dropped here, before the caller's next await.
+    let _ = stopping.wait_for(|stop| *stop).await;
 }
 
 /// Answers one internal request from a peer with `role`.
@@ -280,7 +317,19 @@ pub async fn handle_internal(
     request: Request<Incoming>,
 ) -> Response<Body> {
     let (parts, body) = request.into_parts();
-    drop(body.collect().await);
+    // Every endpoint is a GET: refuse a body without reading it, so a peer
+    // cannot hold the connection (or memory) by streaming one.
+    if !body.is_end_stream() {
+        let mut response = problem(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "these endpoints take no body",
+        );
+        response
+            .headers_mut()
+            .insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
+        return response;
+    }
+    drop(body);
     let path = parts.uri.path();
     let query = parts.uri.query().unwrap_or_default();
     let segments: Vec<&str> = path.strip_prefix('/').unwrap_or("").split('/').collect();

@@ -743,6 +743,9 @@ impl AccountService {
     pub async fn disable_user(&self, user_id: &str) -> Result<()> {
         let now = self.now();
         let mut tx = self.pool.begin().await?;
+        // Tenant rows before the user row, as a mint takes them; the bump
+        // tells servers their member lists changed.
+        crate::orgs::bump_user_tenants(&mut tx, user_id).await?;
         if !store::disable_user(&mut tx, user_id, now).await? {
             return Err(AccountError::InvalidRequest(format!("no user {user_id}")));
         }

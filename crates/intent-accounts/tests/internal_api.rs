@@ -9,7 +9,7 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{profile, sign_in, Harness};
+use common::{profile, sign_in, wait_for_lock_waiters, Harness};
 use intent_accounts::internal::{internal_tls_config, serve_internal};
 use intent_accounts::{Provider, TokenGrant};
 use intent_cloud_auth::TenantRole;
@@ -80,17 +80,35 @@ async fn get(
     config: Arc<rustls::ClientConfig>,
     path: &str,
 ) -> std::io::Result<(u16, serde_json::Value)> {
+    send(
+        port,
+        config,
+        &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+    )
+    .await
+}
+
+/// A TLS connection to the internal listener.
+async fn connect(
+    port: u16,
+    config: Arc<rustls::ClientConfig>,
+) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
+    let name = ServerName::try_from("localhost").unwrap();
+    tokio_rustls::TlsConnector::from(config)
+        .connect(name, tcp)
+        .await
+}
+
+/// Sends `raw` on a new connection and reads the answer to the end.
+async fn send(
+    port: u16,
+    config: Arc<rustls::ClientConfig>,
+    raw: &str,
+) -> std::io::Result<(u16, serde_json::Value)> {
     let request = async {
-        let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
-        let name = ServerName::try_from("localhost").unwrap();
-        let mut tls = tokio_rustls::TlsConnector::from(config)
-            .connect(name, tcp)
-            .await?;
-        tls.write_all(
-            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                .as_bytes(),
-        )
-        .await?;
+        let mut tls = connect(port, config).await?;
+        tls.write_all(raw.as_bytes()).await?;
         let mut raw = Vec::new();
         tls.read_to_end(&mut raw).await?;
         let text = String::from_utf8_lossy(&raw).into_owned();
@@ -240,7 +258,10 @@ async fn only_servers_read_tenant_members() {
         (member.user.id.clone(), "member".to_owned()),
     ];
     expected.sort();
-    assert_eq!(members, expected, "by user id, without the disabled account");
+    assert_eq!(
+        members, expected,
+        "by user id, without the disabled account"
+    );
     let (status, _) = get(
         i.port,
         server,
@@ -275,4 +296,186 @@ async fn peers_without_a_role_or_from_another_ca_are_refused() {
     let router = client(&b.ca, Some((&b.client_cert, &b.client_key)));
     let (status, _) = get(i.port, router, "/v1/me").await.unwrap();
     assert_eq!(status, 404);
+}
+
+#[tokio::test]
+async fn disabling_a_member_moves_the_tenant_generation_on() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let owner = user(&h, "owner").await;
+    let member = user(&h, "member").await;
+    let org = h
+        .service
+        .create_org(&owner.access_token, "Acme")
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO org_member (org_id, user_id, role, added_at) VALUES ($1, $2, 'member', now())",
+    )
+    .bind(&org.id)
+    .bind(&member.user.id)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let tenant = h
+        .service
+        .create_tenant(&owner.access_token, &org.id, "Main")
+        .await
+        .unwrap();
+    assert!(h.service.mark_tenant_provisioned(&tenant.id).await.unwrap());
+    h.service
+        .set_tenant_member(
+            &owner.access_token,
+            &tenant.id,
+            &member.user.id,
+            TenantRole::Member,
+        )
+        .await
+        .unwrap();
+    let before = h
+        .service
+        .internal_tenant_members(&tenant.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.members.len(), 2);
+    h.service.disable_user(&member.user.id).await.unwrap();
+    let after = h
+        .service
+        .internal_tenant_members(&tenant.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.members.len(), 1);
+    // A server applies a list only when its generation is newer, so the
+    // shorter list must come with a newer generation.
+    assert!(
+        after.tenant.generation > before.tenant.generation,
+        "{} then {}",
+        before.tenant.generation,
+        after.tenant.generation
+    );
+}
+
+#[tokio::test]
+async fn request_bodies_are_refused() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let i = internal(&h).await;
+    let b = &i.bundle;
+    let router = client(&b.ca, Some((&b.client_cert, &b.client_key)));
+    let (status, _) = send(
+        i.port,
+        router,
+        "GET /internal/v1/jwks HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+         Content-Length: 5\r\n\r\nhello",
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 413, "these endpoints take no body");
+}
+
+#[tokio::test]
+async fn shutdown_closes_open_connections_before_serve_returns() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let bundle = generate_mtls_bundle();
+    let tls = internal_tls_config(&bundle.server_cert, &bundle.server_key, &bundle.ca).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(serve_internal(
+        listener,
+        tls,
+        Arc::clone(&h.service),
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    let router = client(&bundle.ca, Some((&bundle.client_cert, &bundle.client_key)));
+    // A keep-alive connection that has answered one request and is idle.
+    let mut open = connect(port, router).await.unwrap();
+    open.write_all(b"GET /internal/v1/jwks HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    let mut buf = [0_u8; 4096];
+    while !String::from_utf8_lossy(&seen).contains("\"keys\"") {
+        let n = open.read(&mut buf).await.unwrap();
+        assert_ne!(n, 0, "closed before answering");
+        seen.extend_from_slice(&buf[..n]);
+    }
+    stop.send(()).unwrap();
+    tokio::time::timeout(test_timeout(std::time::Duration::from_secs(5)), serving)
+        .await
+        .expect("serve_internal returned")
+        .unwrap();
+    // serve_internal waits for its connections, so this one is closed now.
+    let closed = tokio::time::timeout(
+        test_timeout(std::time::Duration::from_secs(1)),
+        open.read(&mut buf),
+    )
+    .await
+    .expect("the idle connection was closed by the time serve_internal returned");
+    assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
+}
+
+#[tokio::test]
+async fn shutdown_finishes_a_request_in_flight() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let owner = user(&h, "owner").await;
+    let org = h
+        .service
+        .create_org(&owner.access_token, "Acme")
+        .await
+        .unwrap();
+    let tenant = h
+        .service
+        .create_tenant(&owner.access_token, &org.id, "Main")
+        .await
+        .unwrap();
+    let bundle = generate_mtls_bundle();
+    let tls = internal_tls_config(&bundle.server_cert, &bundle.server_key, &bundle.ca).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let mut serving = tokio::spawn(serve_internal(
+        listener,
+        tls,
+        Arc::clone(&h.service),
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    // Hold the tenant row, so the members read blocks mid-request.
+    let mut hold = h.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM tenant WHERE id = $1 FOR UPDATE")
+        .bind(&tenant.id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let server = client(&bundle.ca, Some((&bundle.server_cert, &bundle.server_key)));
+    let path = format!("/internal/v1/tenants/{}/members", tenant.id);
+    let request = tokio::spawn(async move { get(port, server, &path).await });
+    wait_for_lock_waiters(&h.pool, 1).await;
+    stop.send(()).unwrap();
+    // serve_internal waits for the request; give a listener that does not
+    // a moment to return before letting the request finish.
+    tokio::select! {
+        _ = &mut serving => panic!("serve_internal returned with a request in flight"),
+        // timing-guard: an absence check; a correct listener never ends it early.
+        () = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
+    }
+    hold.commit().await.unwrap();
+    let (status, body) = request.await.unwrap().unwrap();
+    assert_eq!(status, 200, "{body}");
+    tokio::time::timeout(test_timeout(std::time::Duration::from_secs(5)), serving)
+        .await
+        .expect("serve_internal returned once the request finished")
+        .unwrap();
 }
