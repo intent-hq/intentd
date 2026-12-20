@@ -33,6 +33,13 @@ pub const KEY_ENV: &str = "INTENTD_ACCOUNTS_KEY";
 /// The id of the key in [`KEY_ENV`].
 pub const KEY_ID_ENV: &str = "INTENTD_ACCOUNTS_KEY_ID";
 
+/// Comma-separated NATS servers the revocation outbox publishes to
+/// (`tls://host:port`; plain `nats://` only on loopback). Unset: revocations
+/// are recorded and served for catch-up, but not published.
+pub const NATS_URL_ENV: &str = "INTENTD_ACCOUNTS_NATS_URL";
+/// Optional path to the `.creds` file (JWT and `NKey`) for [`NATS_URL_ENV`].
+pub const NATS_CREDS_ENV: &str = "INTENTD_ACCOUNTS_NATS_CREDS";
+
 /// Loopback by default; a deployment sets `0.0.0.0:<port>` behind its
 /// load balancer.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
@@ -77,6 +84,86 @@ pub struct ServeSettings {
     pub providers: Vec<(Provider, OAuthApp)>,
     /// Where the keyring comes from.
     pub keys: KeySource,
+    /// Where revocations are published, if anywhere.
+    pub nats: Option<NatsSettings>,
+}
+
+/// The NATS servers the revocation outbox publishes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NatsSettings {
+    /// Server URLs, each `nats://` (loopback only) or `tls://`.
+    pub servers: Vec<String>,
+    /// The `.creds` file, when the servers need one.
+    pub creds: Option<PathBuf>,
+    /// Whether any server is `tls://` (then every connection must be TLS).
+    pub require_tls: bool,
+}
+
+impl NatsSettings {
+    /// Parses [`NATS_URL_ENV`] and [`NATS_CREDS_ENV`]'s values; `None` for
+    /// no URL.
+    ///
+    /// # Errors
+    /// A malformed server, plain `nats://` off loopback, or credentials
+    /// without a URL.
+    pub fn parse(url: Option<&str>, creds: Option<&str>) -> Result<Option<Self>, String> {
+        let Some(url) = url.map(str::trim).filter(|u| !u.is_empty()) else {
+            return match creds {
+                Some(_) => Err(format!(
+                    "{NATS_CREDS_ENV} is set, but {NATS_URL_ENV} is not"
+                )),
+                None => Ok(None),
+            };
+        };
+        let mut servers = Vec::new();
+        let mut require_tls = false;
+        for raw in url.split(',').map(str::trim) {
+            let full = if raw.contains("://") {
+                raw.to_owned()
+            } else {
+                format!("nats://{raw}")
+            };
+            let parsed = Url::parse(&full)
+                .map_err(|e| format!("{NATS_URL_ENV}: {raw:?} is not a server URL: {e}"))?;
+            // `nats` and `tls` are not special schemes, so the URL parser
+            // keeps an IP host as text.
+            let host = parsed
+                .host_str()
+                .filter(|h| !h.is_empty())
+                .ok_or_else(|| format!("{NATS_URL_ENV}: {raw:?} has no host"))?;
+            let loopback = host == "localhost"
+                || host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            match parsed.scheme() {
+                "tls" => require_tls = true,
+                "nats" if loopback => {}
+                "nats" => {
+                    return Err(format!(
+                        "{NATS_URL_ENV}: {raw:?} is not on loopback, so it needs tls://"
+                    ))
+                }
+                other => {
+                    return Err(format!(
+                        "{NATS_URL_ENV}: {raw:?}: scheme {other:?} is not nats or tls"
+                    ))
+                }
+            }
+            servers.push(full);
+        }
+        let creds = match creds.map(str::trim) {
+            None => None,
+            Some("") => return Err(format!("{NATS_CREDS_ENV} is blank")),
+            Some(path) => Some(PathBuf::from(path)),
+        };
+        Ok(Some(Self {
+            servers,
+            creds,
+            require_tls,
+        }))
+    }
 }
 
 /// Where the keyring sealing the signing keys comes from: exactly one of
@@ -263,11 +350,16 @@ impl ServeSettings {
             return Err("no sign-in provider is configured".into());
         }
         let keys = KeySource::from_env(nonempty)?;
+        let nats = NatsSettings::parse(
+            nonempty(NATS_URL_ENV).as_deref(),
+            get(NATS_CREDS_ENV).as_deref(),
+        )?;
         Ok(Self {
             listen,
             config,
             providers,
             keys,
+            nats,
         })
     }
 }
@@ -466,6 +558,50 @@ mod tests {
             let error = with(bad).unwrap_err();
             assert!(error.contains(EXTRA_REDIRECTS_ENV), "{bad}: {error}");
         }
+    }
+
+    #[test]
+    fn nats_needs_tls_off_loopback_and_a_url_for_its_credentials() {
+        assert_eq!(NatsSettings::parse(None, None), Ok(None));
+        assert_eq!(NatsSettings::parse(Some("  "), None), Ok(None));
+        let local = NatsSettings::parse(
+            Some("127.0.0.1:4222, nats://localhost:4223, nats://[::1]:4224"),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            local.servers,
+            [
+                "nats://127.0.0.1:4222",
+                "nats://localhost:4223",
+                "nats://[::1]:4224"
+            ]
+        );
+        assert!(!local.require_tls);
+        let remote =
+            NatsSettings::parse(Some("tls://nats.internal:4222"), Some("/etc/nats/a.creds"))
+                .unwrap()
+                .unwrap();
+        assert!(remote.require_tls);
+        assert_eq!(remote.creds, Some(PathBuf::from("/etc/nats/a.creds")));
+        for bad in [
+            "nats://nats.internal:4222",
+            "http://127.0.0.1:4222",
+            "tls://",
+            "127.0.0.1:4222,",
+        ] {
+            assert!(NatsSettings::parse(Some(bad), None).is_err(), "{bad}");
+        }
+        let creds_only = NatsSettings::parse(None, Some("/x.creds")).unwrap_err();
+        assert!(creds_only.contains(NATS_URL_ENV), "{creds_only}");
+        let with = read(&[
+            ("INTENTD_ACCOUNTS_GITHUB_CLIENT_ID", "id"),
+            ("INTENTD_ACCOUNTS_GITHUB_CLIENT_SECRET", "s"),
+            (NATS_URL_ENV, "nats://127.0.0.1:4222"),
+        ])
+        .unwrap();
+        assert_eq!(with.nats.unwrap().servers, ["nats://127.0.0.1:4222"]);
     }
 
     #[test]

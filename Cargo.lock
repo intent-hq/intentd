@@ -2174,9 +2174,11 @@ dependencies = [
 name = "intent-accounts"
 version = "0.0.0"
 dependencies = [
+ "async-nats",
  "base64 0.23.1",
  "chacha20poly1305",
  "chrono",
+ "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",
