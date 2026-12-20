@@ -1770,6 +1770,245 @@ async fn node_runner_launch_into_a_home_held_past_the_wait_exits_with_a_checkout
     assert_eq!(reply.outcome, HomeOpenOutcome::Ready, "{reply:?}");
 }
 
+/// A launch whose agent's checkout stays under removal past the wait exits
+/// with a journaled checkout failure instead of waiting without end.
+#[tokio::test]
+async fn node_runner_a_launch_held_past_the_checkout_removal_wait_exits_with_a_checkout_failure() {
+    let Some(h) = harness(2, &[]) else { return };
+    let id = AgentId::from("a1");
+    h.storage.agent_dir(&id).unwrap();
+    h.runner
+        .set_checkout_removal_wait(Duration::from_millis(200));
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    *h.checkouts.hold_sweep.lock().unwrap() = Some((entered_tx, release_rx));
+    let sweeping = {
+        let runner = h.runner.clone();
+        tokio::spawn(async move { runner.sweep(&[]).await })
+    };
+    tokio::time::timeout(wait(), entered)
+        .await
+        .unwrap()
+        .unwrap();
+
+    tokio::time::timeout(wait(), h.runner.launch(launch("a1")))
+        .await
+        .expect("the launch gave up waiting for the removal");
+    let all = wait_for(&h.runner, "a1 exited", exited("a1")).await;
+    let error = exit_error(find(&all, exited("a1"))).expect("an exit error");
+    assert!(
+        error.starts_with(codes::CHECKOUT) && error.contains("still being removed"),
+        "{error}"
+    );
+    assert!(!all.iter().any(started("a1")), "a1 never started");
+
+    release.send(()).unwrap();
+    tokio::time::timeout(wait(), sweeping)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+fn home_stop_frame(workspace: &str, home: &str) -> intent_core::node_link::HomeStop {
+    intent_core::node_link::HomeStop {
+        stop_id: format!("stop-{home}"),
+        workspace_id: WorkspaceId::from(workspace),
+        home_id: intent_core::HomeId::from(home),
+        reason: intent_core::node_link::HomeStopReason::Retired,
+        orphaned_at: None,
+    }
+}
+
+/// An open home of ws-1 whose setup is done.
+async fn open_home(h: &Harness, home: &str) -> intent_core::HomeId {
+    let reply = h.runner.home_open(home_open_frame("ws-1", home)).await;
+    assert_eq!(
+        reply.outcome,
+        intent_core::node_link::HomeOpenOutcome::Ready,
+        "{reply:?}"
+    );
+    let home_id = intent_core::HomeId::from(home);
+    wait_for_home_setup_done(&h.runner, &WorkspaceId::from("ws-1"), &home_id).await;
+    home_id
+}
+
+/// A fresh open of ws-2's `home-b` paused in its checkout, and a stop of
+/// that home waiting for it.
+struct StalledHomeStop {
+    pause: Arc<intentd_test_support::PausePoint>,
+    open: tokio::task::JoinHandle<intent_core::node_link::HomeOpenReply>,
+    stop: tokio::task::JoinHandle<Option<intent_core::node_link::HomeStopAck>>,
+}
+
+/// A fresh open of ws-2's `home-b` paused in its checkout.
+async fn stalled_home_open(
+    h: &Harness,
+) -> (
+    Arc<intentd_test_support::PausePoint>,
+    tokio::task::JoinHandle<intent_core::node_link::HomeOpenReply>,
+) {
+    let pause = intentd_test_support::PausePoint::new("home-b checkout");
+    *h.checkouts.hold_prepare_home.lock().unwrap() =
+        Some((intent_core::HomeId::from("home-b"), pause.clone()));
+    let runner = h.runner.clone();
+    let mut open =
+        tokio::spawn(async move { runner.home_open(home_open_frame("ws-2", "home-b")).await });
+    pause.reached(&mut open).await;
+    (pause, open)
+}
+
+async fn stalled_home_stop(h: &Harness) -> StalledHomeStop {
+    let (pause, open) = stalled_home_open(h).await;
+    let before = h.runner.work().homes;
+    let runner = h.runner.clone();
+    let stop =
+        tokio::spawn(async move { runner.home_stop(home_stop_frame("ws-2", "home-b")).await });
+    wait_for_work(&h.runner, "home-b's stop under way", |work| {
+        work.homes > before
+    })
+    .await;
+    StalledHomeStop { pause, open, stop }
+}
+
+impl StalledHomeStop {
+    /// Release the open; the stop then removes the home.
+    async fn finish(self) {
+        self.pause.release();
+        let reply = tokio::time::timeout(wait(), self.open)
+            .await
+            .expect("home-b's open ended once released")
+            .unwrap();
+        assert_eq!(
+            reply.outcome,
+            intent_core::node_link::HomeOpenOutcome::Ready,
+            "{reply:?}"
+        );
+        let ack = tokio::time::timeout(wait(), self.stop)
+            .await
+            .expect("home-b's stop ended once its open did")
+            .unwrap()
+            .expect("home-b's stop is acknowledged");
+        assert_eq!(
+            ack.outcome,
+            intent_core::node_link::HomeStopOutcome::Removed,
+            "{ack:?}"
+        );
+    }
+}
+
+/// Regression (intent-hq/intent#11807): one runner-wide lock was held for
+/// the whole of every home stop, so a stop waiting on a stalled open of its
+/// home held up the stops of every other home.
+#[tokio::test]
+async fn node_runner_a_stalled_home_stop_holds_up_no_stop_of_another_home() {
+    let Some(h) = harness(2, &[]) else { return };
+    let home_a = open_home(&h, "home-a").await;
+    let stalled = stalled_home_stop(&h).await;
+
+    let ack = tokio::time::timeout(
+        wait(),
+        h.runner.home_stop(home_stop_frame("ws-1", "home-a")),
+    )
+    .await
+    .expect("home-a's stop waited for home-b's")
+    .expect("home-a's stop is acknowledged");
+    assert_eq!(
+        ack.outcome,
+        intent_core::node_link::HomeStopOutcome::Removed,
+        "{ack:?}"
+    );
+    assert!(h.checkouts.existing_home(&home_a).is_none());
+
+    stalled.finish().await;
+}
+
+/// Regression (intent-hq/intent#11807): an idle purge waited for the same
+/// runner-wide lock, and for each home's open lock, so a stalled open or
+/// stop of one home held up the purge of every other home.
+#[tokio::test]
+async fn node_runner_a_stalled_home_stop_holds_up_no_idle_purge_of_another_home() {
+    let Some(h) = harness(2, &[]) else { return };
+    let home_a = open_home(&h, "home-a").await;
+    let stalled = stalled_home_stop(&h).await;
+
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    h.checkouts.touch_home(&home_a, old);
+    let report = tokio::time::timeout(
+        wait(),
+        h.runner
+            .purge_idle_homes(old + Duration::from_secs(86_400), "2026-12-20T00:00:00Z"),
+    )
+    .await
+    .expect("the idle purge waited for home-b's stop");
+    assert_eq!(report.purged_homes, 1, "{report:?}");
+    assert!(h.checkouts.existing_home(&home_a).is_none());
+
+    stalled.finish().await;
+}
+
+/// A home stop whose sharing agent does not stop within the sharers' wait
+/// answers no ack; the resend then removes the home.
+#[tokio::test]
+async fn node_runner_a_home_stop_whose_sharer_outlasts_the_wait_is_not_acknowledged() {
+    use intent_core::node_link::{CheckoutOf, HomeRef, HomeStopOutcome};
+    let Some(h) = harness(2, &[]) else { return };
+    let home_id = open_home(&h, "home-a").await;
+    let mut cmd = launch("a1");
+    cmd.checkout_of = Some(CheckoutOf::Home(HomeRef {
+        workspace_id: WorkspaceId::from("ws-1"),
+        home_id: home_id.clone(),
+    }));
+    h.runner.launch(cmd).await;
+    wait_for(&h.runner, "started", started("a1")).await;
+
+    lock(&h.runner.inner.stop_bounds).home_sharers = Duration::ZERO;
+    let ack = tokio::time::timeout(
+        wait(),
+        h.runner.home_stop(home_stop_frame("ws-1", "home-a")),
+    )
+    .await
+    .expect("the home stop gave up waiting for its sharer");
+    assert!(ack.is_none(), "{ack:?}");
+
+    lock(&h.runner.inner.stop_bounds).home_sharers = wait();
+    let ack = tokio::time::timeout(
+        wait(),
+        h.runner.home_stop(home_stop_frame("ws-1", "home-a")),
+    )
+    .await
+    .expect("the resent home stop ended")
+    .expect("the resent home stop is acknowledged");
+    assert_eq!(ack.outcome, HomeStopOutcome::Removed, "{ack:?}");
+    assert!(h.checkouts.existing_home(&home_id).is_none());
+}
+
+/// A home stop whose home stays busy past the home wait answers no ack, so
+/// the backend resends it, instead of waiting without end.
+#[tokio::test]
+async fn node_runner_a_home_stop_held_past_the_home_wait_is_not_acknowledged() {
+    let Some(h) = harness(2, &[]) else { return };
+    h.runner.set_home_wait(Duration::from_millis(200));
+    let (pause, open) = stalled_home_open(&h).await;
+    let ack = tokio::time::timeout(
+        wait(),
+        h.runner.home_stop(home_stop_frame("ws-2", "home-b")),
+    )
+    .await
+    .expect("home-b's stop gave up waiting for its open");
+    assert!(ack.is_none(), "{ack:?}");
+
+    pause.release();
+    let reply = tokio::time::timeout(wait(), open)
+        .await
+        .expect("home-b's open ended once released")
+        .unwrap();
+    assert_eq!(
+        reply.outcome,
+        intent_core::node_link::HomeOpenOutcome::Ready,
+        "{reply:?}"
+    );
+}
+
 /// Regression: plain-stopping a home-sharing agent followed immediately by
 /// daemon shutdown (before the home watcher's debounce tick fires) still
 /// drains the scheduled home backup before `shutdown()` returns.
@@ -6688,7 +6927,7 @@ async fn work_counts_home_open_setup_calls_pushes_and_stops() {
     .await;
 
     // 5. In-flight `home_stop` counts in `work().homes`.
-    let hold_stop = h.runner.inner.home_stops.lock().await;
+    let hold_stop = h.runner.inner.home_stops.of(&home_id).lock_owned().await;
     let runner_for_stop = h.runner.clone();
     let stop_frame = HomeStop {
         stop_id: "stop-1".into(),
