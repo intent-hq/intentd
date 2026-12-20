@@ -569,3 +569,44 @@ async fn a_suspended_tenant_is_closed_and_unmounted() {
     sigterm(&a);
     assert_eq!(exit_code(&mut a).await, Some(0));
 }
+
+/// The placement row's kind decides how the tenant is served: a `cloud`
+/// row opens a cloud-hardened tenant, a `static` row a self-hosted one
+/// (monorepo cloud accounts design §6.8). Read from the log line each
+/// mount writes, beside the tenant and epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_placed_tenant_is_served_with_its_rows_kind() {
+    let Some((url, pool)) = fresh_db().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let a = start(&url, &format!("a-{}", run_id()), dir.path(), 10, &[]);
+    until("a registers", &[&a], wait(), || {
+        registered(&pool, &a.instance)
+    })
+    .await;
+
+    let cloud = format!("c-{}", run_id());
+    let self_hosted = format!("s-{}", run_id());
+    add(&pool, std::slice::from_ref(&cloud)).await;
+    assert!(
+        add_tenant_placement(&pool, &tid(&self_hosted), PlacementKind::Static)
+            .await
+            .unwrap()
+    );
+    let kind_of = |tenant: &str| {
+        log_of(&a)
+            .lines()
+            .filter(|line| line.contains("placement: serving tenant"))
+            .find(|line| field(line, "tenant") == Some(tenant))
+            .and_then(|line| field(line, "kind").map(str::to_owned))
+    };
+    until("a mounts both", &[&a], wait(), || {
+        let both = kind_of(&cloud).is_some() && kind_of(&self_hosted).is_some();
+        async move { both }
+    })
+    .await;
+    assert_eq!(kind_of(&cloud).as_deref(), Some("cloud"));
+    assert_eq!(kind_of(&self_hosted).as_deref(), Some("self-hosted"));
+    audit(&[&a]);
+}

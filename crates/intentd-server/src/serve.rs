@@ -260,6 +260,37 @@ pub async fn try_serve_tenant(
     keyring: Arc<SecretKeyring>,
     orchestrator: OrchestratorOnly,
 ) -> Result<Serving> {
+    try_serve_tenant_with_kind(
+        pool,
+        tenant,
+        data_dir,
+        instance,
+        timing,
+        keyring,
+        orchestrator,
+        TenantKind::SelfHosted,
+    )
+    .await
+}
+
+/// [`try_serve_tenant`] for a tenant of `kind`: the kind is set on the
+/// tenant's services before any of its work starts (the mount reads it
+/// from them). Dynamic placement passes the `tenant_placement` row's kind.
+///
+/// # Errors
+///
+/// As [`try_serve_tenant`].
+#[expect(clippy::too_many_arguments)]
+pub async fn try_serve_tenant_with_kind(
+    pool: PgPool,
+    tenant: &str,
+    data_dir: &Path,
+    instance: &str,
+    timing: LeaseTiming,
+    keyring: Arc<SecretKeyring>,
+    orchestrator: OrchestratorOnly,
+    kind: TenantKind,
+) -> Result<Serving> {
     try_serve_tenant_with(
         pool,
         tenant,
@@ -270,7 +301,7 @@ pub async fn try_serve_tenant(
         keyring,
         orchestrator,
         ClaimMode::Start,
-        TenantKind::SelfHosted,
+        kind,
     )
     .await
     .and_then(|claimed| match claimed {
