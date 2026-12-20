@@ -341,9 +341,13 @@ async fn rig(select: Option<&'static str>, keys_down: Arc<AtomicBool>) -> Option
     }
     // As the account API's provisioner places them.
     for tenant in ["tc1", "tc2"] {
-        add_tenant_placement(&db.pool, &TenantId::new(tenant).unwrap(), PlacementKind::Cloud)
-            .await
-            .unwrap();
+        add_tenant_placement(
+            &db.pool,
+            &TenantId::new(tenant).unwrap(),
+            PlacementKind::Cloud,
+        )
+        .await
+        .unwrap();
     }
     register_server_process(
         &db.pool,
@@ -587,7 +591,10 @@ async fn upstream_gets_only_the_bearer_and_no_client_intent_headers() {
     let hops = rig.holder.hops();
     assert_eq!(hops.len(), 1);
     assert_eq!(hops[0].authorization.as_deref(), Some(auth.as_str()));
-    assert_eq!(hops[0].cookie, None, "no second credential beside the bearer");
+    assert_eq!(
+        hops[0].cookie, None,
+        "no second credential beside the bearer"
+    );
     let mut names: Vec<&str> = hops[0]
         .intent_headers
         .iter()
@@ -908,7 +915,11 @@ async fn a_cloud_tenant_is_never_reached_through_another_host() {
     let (resp, _) = raw(
         rig.router.port(),
         &alpha,
-        &upgrade_head(&alpha, "/ws", &format!("Authorization: Bearer {alpha_token}\r\n")),
+        &upgrade_head(
+            &alpha,
+            "/ws",
+            &format!("Authorization: Bearer {alpha_token}\r\n"),
+        ),
     )
     .await;
     assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
