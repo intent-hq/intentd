@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.518] - 2026-12-20
+
+### 🐛 Bug Fixes
+
+- *(storage)* Add category/limit filtering and fair selection to storage.status ([#4622](https://github.com/intent-hq/intentd/pull/4622))
+
+
 ## [0.11.517] - 2026-12-20
 
 ### 🚀 Features
