@@ -1688,7 +1688,57 @@ impl CloudRefusal {
 /// host (`Services::require_head_execution`). The golden
 /// `tests/goldens/cloud_tenant_methods.txt` classifies every client-callable
 /// method, so a new one is reviewed for cloud tenants.
-pub const CLOUD_TENANT_REFUSED_METHODS: &[(&str, CloudRefusal)] = &[];
+pub const CLOUD_TENANT_REFUSED_METHODS: &[(&str, CloudRefusal)] = &[
+    ("app.exec.run", CloudRefusal::HeadExecution),
+    ("app.fs.delete", CloudRefusal::HeadExecution),
+    ("app.fs.list", CloudRefusal::HeadExecution),
+    ("app.fs.mkdir", CloudRefusal::HeadExecution),
+    ("app.fs.read", CloudRefusal::HeadExecution),
+    ("app.fs.stat", CloudRefusal::HeadExecution),
+    ("app.fs.write", CloudRefusal::HeadExecution),
+    ("app.session.grantPath", CloudRefusal::HeadExecution),
+    ("executor.invite.create", CloudRefusal::Credential),
+    ("executor.mint", CloudRefusal::Credential),
+    ("git.clone", CloudRefusal::HeadExecution),
+    ("host.checkAuggie", CloudRefusal::HeadExecution),
+    ("host.checkGh", CloudRefusal::HeadExecution),
+    ("host.checkGit", CloudRefusal::HeadExecution),
+    ("host.checkNode", CloudRefusal::HeadExecution),
+    ("host.createDirectory", CloudRefusal::HeadExecution),
+    ("host.directoryStatus", CloudRefusal::HeadExecution),
+    ("host.env", CloudRefusal::HeadExecution),
+    ("host.findApp", CloudRefusal::HeadExecution),
+    ("host.findBinary", CloudRefusal::HeadExecution),
+    ("host.invite.create", CloudRefusal::Membership),
+    ("host.invite.list", CloudRefusal::Membership),
+    ("host.invite.revoke", CloudRefusal::Membership),
+    ("host.invite.searchAccounts", CloudRefusal::Membership),
+    ("host.listDirectory", CloudRefusal::HeadExecution),
+    ("host.listInstalledEditors", CloudRefusal::HeadExecution),
+    ("host.members.remove", CloudRefusal::Membership),
+    ("host.openInEditor", CloudRefusal::HeadExecution),
+    ("host.prepareProviderAdapters", CloudRefusal::HeadExecution),
+    ("host.toolAvailability", CloudRefusal::HeadExecution),
+    ("invite.accept", CloudRefusal::Membership),
+    ("invite.challenge", CloudRefusal::Membership),
+    ("invite.inspect", CloudRefusal::Membership),
+    ("invite.prove", CloudRefusal::Membership),
+    ("pairing.getInfo", CloudRefusal::Credential),
+    ("pairing.getSelfInfo", CloudRefusal::Credential),
+    ("principal.revokeSelf", CloudRefusal::Membership),
+    ("repo.list", CloudRefusal::HeadExecution),
+    ("repo.remove", CloudRefusal::HeadExecution),
+    ("server.pairingInfo", CloudRefusal::Credential),
+    ("server.rotateToken", CloudRefusal::Credential),
+    ("workspace.findRepositories", CloudRefusal::HeadExecution),
+    (
+        "workspace.initializeRepository",
+        CloudRefusal::HeadExecution,
+    ),
+    ("workspace.invite.create", CloudRefusal::Membership),
+    ("workspace.invite.list", CloudRefusal::Membership),
+    ("workspace.invite.revoke", CloudRefusal::Membership),
+];
 
 /// Why a cloud tenant refuses `method`, or `None` when it serves it
 /// (aliases canonicalised).
@@ -1705,7 +1755,17 @@ pub fn cloud_tenant_refusal(method: &str) -> Option<CloudRefusal> {
 /// the unauthenticated guest invite endpoint (`404`: invites live in the
 /// account API) and the loopback preview tunnel (`403`: it reaches the
 /// shared server's loopback).
-pub const CLOUD_TENANT_REFUSED_PATHS: &[(&str, u16)] = &[];
+pub const CLOUD_TENANT_REFUSED_PATHS: &[(&str, u16)] =
+    &[(crate::ws::INVITE_PATH, 404), ("/tunnel", 403)];
+
+/// The status a cloud tenant answers `path` with when it does not serve it.
+#[must_use]
+pub fn cloud_tenant_refused_path(path: &str) -> Option<u16> {
+    CLOUD_TENANT_REFUSED_PATHS
+        .iter()
+        .find(|(refused, _)| *refused == path)
+        .map(|(_, status)| *status)
+}
 
 /// Response-size budget for a [`PayloadClass::BoundedRead`] method: the
 /// serialized result must stay under this many bytes on the large

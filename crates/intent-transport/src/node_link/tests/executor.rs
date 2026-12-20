@@ -798,7 +798,10 @@ async fn node_mode_keeps_the_executor_link_and_refuses_invite_and_tunnel() {
 #[tokio::test]
 async fn a_self_hosted_tenant_keeps_every_credential_path() {
     let machine = Machine::start(Mode::Secure { ws_enabled: true }).await;
-    assert_eq!(machine.api.tenant_kind(), intent_core::TenantKind::SelfHosted);
+    assert_eq!(
+        machine.api.tenant_kind(),
+        intent_core::TenantKind::SelfHosted
+    );
     let owner = bearer(&owner_token());
     let member = bearer(&member_token());
     let (status, _) = machine
@@ -895,15 +898,25 @@ async fn a_cloud_tenant_bootstrap_seat_refuses_the_owner_token() {
     .unwrap();
     let port = server.start().await.unwrap();
     let owner = bearer(&owner_token());
-    let (status, _) =
-        upgrade_tls(port, &certificate, "/ws", &[("authorization", owner.as_str())]).await;
+    let (status, _) = upgrade_tls(
+        port,
+        &certificate,
+        "/ws",
+        &[("authorization", owner.as_str())],
+    )
+    .await;
     assert_eq!(status, 401, "the bootstrap seat by header");
     let query = format!("/ws?token={}", owner_token());
     let (status, _) = upgrade_tls(port, &certificate, &query, &[]).await;
     assert_eq!(status, 401, "the bootstrap seat by query");
     for (path, want) in [("/invite", 404), ("/tunnel", 403)] {
-        let (status, _) =
-            upgrade_tls(port, &certificate, path, &[("authorization", owner.as_str())]).await;
+        let (status, _) = upgrade_tls(
+            port,
+            &certificate,
+            path,
+            &[("authorization", owner.as_str())],
+        )
+        .await;
         assert_eq!(status, want, "{path} before ready");
     }
     assert!(dispatch.install(crate::startup::ReadyServices {
@@ -914,8 +927,13 @@ async fn a_cloud_tenant_bootstrap_seat_refuses_the_owner_token() {
         server_pairing_info: None,
         control: None,
     }));
-    let (status, _) =
-        upgrade_tls(port, &certificate, "/ws", &[("authorization", owner.as_str())]).await;
+    let (status, _) = upgrade_tls(
+        port,
+        &certificate,
+        "/ws",
+        &[("authorization", owner.as_str())],
+    )
+    .await;
     assert_eq!(status, 401, "once ready");
     server.stop().await;
 }

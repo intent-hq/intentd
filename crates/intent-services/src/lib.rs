@@ -23449,6 +23449,8 @@ impl WorkspaceApi for Services {
                     // upload.
                     self.require_host_execution("file.placeAttachment sourcePath")
                         .await?;
+                    // A host path on the server: never read for a cloud tenant.
+                    self.require_head_execution("file.placeAttachment sourcePath")?;
                     // Same-host FE fast path: copy a host-local file without
                     // routing its bytes through the wire (streamed by
                     // `fs::copy`, never buffered — the file may exceed the

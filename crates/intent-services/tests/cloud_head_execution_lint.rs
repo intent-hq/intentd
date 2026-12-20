@@ -65,7 +65,10 @@ const APP_EXEC: Gate = Gate::Text(
 
 /// The golden list of workload spawn files, by workspace-relative path.
 const SITES: &[(&str, Cloud)] = &[
-    ("crates/intent-acp/src/spawn.rs", Cloud::NeverOnServer(&[ORCHESTRATOR])),
+    (
+        "crates/intent-acp/src/spawn.rs",
+        Cloud::NeverOnServer(&[ORCHESTRATOR]),
+    ),
     (
         "crates/intent-core/src/workload.rs",
         Cloud::Helper("the containment helper itself"),
@@ -78,12 +81,18 @@ const SITES: &[(&str, Cloud)] = &[
         "crates/intent-services/src/acp_adapter.rs",
         Cloud::NeverOnServer(&[ORCHESTRATOR]),
     ),
-    ("crates/intent-services/src/app_ops/exec.rs", Cloud::Gated(&[APP_EXEC])),
+    (
+        "crates/intent-services/src/app_ops/exec.rs",
+        Cloud::Gated(&[APP_EXEC]),
+    ),
     (
         "crates/intent-services/src/enhance_ops.rs",
         Cloud::NeverOnServer(&[ORCHESTRATOR]),
     ),
-    ("crates/intent-services/src/host_exec.rs", Cloud::Gated(&[EXEC])),
+    (
+        "crates/intent-services/src/host_exec.rs",
+        Cloud::Gated(&[EXEC]),
+    ),
     (
         "crates/intent-services/src/host_exec_stream.rs",
         Cloud::Gated(&[EXEC_STREAM]),
@@ -96,7 +105,10 @@ const SITES: &[(&str, Cloud)] = &[
         "crates/intent-services/src/unsloth_server.rs",
         Cloud::NeverOnServer(&[ORCHESTRATOR]),
     ),
-    ("crates/intent-svc-runtime/src/archive_runner.rs", Cloud::Gated(&[ARCHIVE])),
+    (
+        "crates/intent-svc-runtime/src/archive_runner.rs",
+        Cloud::Gated(&[ARCHIVE]),
+    ),
     (
         "crates/intent-svc-runtime/src/repo_cache_upkeep.rs",
         Cloud::NeverOnServer(&[Gate::Fn(
@@ -104,8 +116,14 @@ const SITES: &[(&str, Cloud)] = &[
             "repo_cache_upkeep_allowed",
         )]),
     ),
-    ("crates/intent-svc-runtime/src/runtime.rs", Cloud::Gated(&[SETUP])),
-    ("crates/intent-svc-runtime/src/script_ops.rs", Cloud::Gated(&[SCRIPT])),
+    (
+        "crates/intent-svc-runtime/src/runtime.rs",
+        Cloud::Gated(&[SETUP]),
+    ),
+    (
+        "crates/intent-svc-runtime/src/script_ops.rs",
+        Cloud::Gated(&[SCRIPT]),
+    ),
     (
         "crates/intent-svc-runtime/src/terminal_ops.rs",
         Cloud::Gated(&[TERMINAL, ORCHESTRATOR]),
@@ -235,7 +253,9 @@ fn every_workload_spawn_file_is_kept_off_the_server_for_cloud_tenants() {
     }
     for (listed, cloud) in SITES {
         if !found.iter().any(|rel| rel == listed) {
-            problems.push(format!("{listed} is in SITES but starts no workload: remove it"));
+            problems.push(format!(
+                "{listed} is in SITES but starts no workload: remove it"
+            ));
         }
         let gates: &[Gate] = match cloud {
             Cloud::Gated(gates) | Cloud::NeverOnServer(gates) => gates,
@@ -300,7 +320,10 @@ fn every_job_kind_is_classified_for_cloud_tenants() {
 #[test]
 fn fn_body_ends_at_the_matching_brace() {
     let src = "fn a(x: u8) {\n    if x { b() }\n}\nfn c() {}\n";
-    assert_eq!(fn_body(src, "a"), Some("fn a(x: u8) {\n    if x { b() }\n}"));
+    assert_eq!(
+        fn_body(src, "a"),
+        Some("fn a(x: u8) {\n    if x { b() }\n}")
+    );
     assert_eq!(fn_body(src, "z"), None);
 }
 

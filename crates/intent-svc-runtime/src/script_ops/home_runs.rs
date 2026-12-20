@@ -60,6 +60,24 @@ impl ScriptManager {
             .is_some_and(|home| home.node_id.is_some() || home.cloud_machine_id.is_some()))
     }
 
+    /// Refuse, before a run is admitted, a run of `ws`'s script `what` that
+    /// would be on this host for a cloud tenant (no machine home), so the
+    /// caller sees the refusal rather than a failed run.
+    ///
+    /// # Errors
+    ///
+    /// [`intent_core::Error::CloudManaged`] for a cloud tenant without a
+    /// machine home; the store's error.
+    pub(crate) async fn require_run_off_server(&self, ws: &WorkspaceId, what: &str) -> Result<()> {
+        let Some(svc) = &self.owner_services else {
+            return Ok(());
+        };
+        if svc.tenant_kind().is_cloud() && !self.runs_on_home(ws).await? {
+            svc.require_head_execution(what)?;
+        }
+        Ok(())
+    }
+
     /// Where `def`'s run in `ws` runs.
     ///
     /// # Errors
@@ -67,6 +85,11 @@ impl ScriptManager {
     /// A `cwd` that leaves the checkout; the store's error.
     pub(super) async fn resolve_target(&self, ws: &WorkspaceId, def: &Script) -> Result<RunTarget> {
         if !self.runs_on_home(ws).await? {
+            // No machine home: the run would be on this host, which a cloud
+            // tenant never does.
+            if let Some(svc) = &self.owner_services {
+                svc.require_head_execution(&format!("script \"{}\"", def.name))?;
+            }
             return Ok(RunTarget::Local(self.resolve_cwd(ws, def).await?));
         }
         let cwd = def.cwd.clone().filter(|cwd| !cwd.is_empty());

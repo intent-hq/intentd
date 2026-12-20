@@ -1603,6 +1603,14 @@ pub(crate) async fn process_captured_frame(
         if !method.is_empty() && api.node_mode() && !catalog::node_mode_may_call(&method) {
             return refuse_node_mode(&method, rpc_id, out_tx).await;
         }
+        // A cloud tenant (monorepo cloud accounts design §6.8) refuses
+        // membership, credential and server-host methods on every transport
+        // and to every caller, before any fast path or the router runs.
+        if !method.is_empty() && api.tenant_kind().is_cloud() {
+            if let Some(refusal) = catalog::cloud_tenant_refusal(&method) {
+                return refuse_cloud_tenant(&method, refusal, rpc_id, out_tx).await;
+            }
+        }
         // A machine's hidden home record (nodeProtocol 19) answers only the
         // backend's home calls, which never come through a connection: a
         // client naming it gets the unknown-workspace answer.
@@ -2867,6 +2875,44 @@ async fn refuse_owner_required(
                 .await
                 .is_ok()
         }
+        None => !out_tx.is_closed(),
+    }
+}
+
+async fn refuse_cloud_tenant(
+    method: &str,
+    refusal: catalog::CloudRefusal,
+    rpc_id: Option<Value>,
+    out_tx: &OutboundSender,
+) -> bool {
+    tracing::debug!(
+        method,
+        class = refusal.as_str(),
+        "refusing RPC: cloud tenant"
+    );
+    let detail = match refusal {
+        catalog::CloudRefusal::Membership => {
+            format!("{method}: membership and invites are managed in your Intent cloud account")
+        }
+        catalog::CloudRefusal::Credential => {
+            format!(
+                "{method}: Intent cloud tenants use cloud sign-in, not pairing or server tokens"
+            )
+        }
+        catalog::CloudRefusal::HeadExecution => {
+            format!("{method} runs only on a machine for an Intent cloud tenant")
+        }
+    };
+    match rpc_id {
+        Some(id) => out_tx
+            .send_priority(events::error_frame_with_data(
+                &id,
+                catalog::FORBIDDEN_ERROR_CODE,
+                catalog::CLOUD_MANAGED_ERROR_MESSAGE,
+                &catalog::cloud_managed_error_data(&detail),
+            ))
+            .await
+            .is_ok(),
         None => !out_tx.is_closed(),
     }
 }
@@ -5551,6 +5597,101 @@ mod tests {
         assert!(names_home_record(
             &json!({ "params": { "targetWorkspaceId": hidden.as_str() } })
         ));
+        bus.shutdown().await.unwrap();
+        store.close().await;
+    }
+
+    /// A cloud tenant refuses every method on `CLOUD_TENANT_REFUSED_METHODS`
+    /// with `-32003` `data.code: "cloud-managed"` before any handler runs,
+    /// to the administrator too; a self-hosted tenant does not.
+    #[tokio::test]
+    async fn a_cloud_tenant_refuses_its_refused_methods_before_any_handler() {
+        struct Tenant(intent_core::TenantKind);
+        impl WorkspaceApi for Tenant {
+            fn tenant_kind(&self) -> intent_core::TenantKind {
+                self.0
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = intent_store::Store::open(&dir.path().join("store.db"))
+            .await
+            .unwrap();
+        let bus = EventBus::new(store.clone());
+        for kind in [
+            intent_core::TenantKind::Cloud,
+            intent_core::TenantKind::SelfHosted,
+        ] {
+            let api: Arc<dyn WorkspaceApi> = Arc::new(Tenant(kind));
+            let (tx, mut rx) = outbound_channel();
+            let reverse = ReverseChannel::new(tx.priority_sender());
+            let primary = crate::reverse::PrimaryReverseRegistry::new();
+            let guard = primary.register(reverse.clone(), crate::reverse::ReverseTransport::Wss);
+            let limiter = RpcLimiter::unlimited();
+            let mut subs = ConnSubs::default();
+            let mut client = None;
+            for (i, method) in [
+                "host.invite.create",
+                "pairing.getInfo",
+                "server.rotateToken",
+                "host.listDirectory",
+                "workspace.invite.create",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let frame = json!({ "jsonrpc": "2.0", "id": i, "method": method, "params": {} })
+                    .to_string();
+                let open = crate::context::with_request_context(
+                    true,
+                    Some(intent_core::Caller::Daemon),
+                    process_frame(
+                        &frame,
+                        &api,
+                        &bus,
+                        &tx,
+                        &mut subs,
+                        &reverse,
+                        &guard,
+                        None,
+                        None,
+                        &mut client,
+                        false,
+                        &limiter,
+                    ),
+                )
+                .await;
+                assert!(open, "{method}: the connection stays open");
+                let reply = loop {
+                    let raw = tokio::time::timeout(
+                        intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
+                        async {
+                            loop {
+                                if let Ok(raw) = rx.priority.try_recv() {
+                                    return raw;
+                                }
+                                if let Ok(raw) = rx.bulk.try_recv() {
+                                    return raw;
+                                }
+                                tokio::task::yield_now().await;
+                            }
+                        },
+                    )
+                    .await
+                    .expect("answered");
+                    let value: Value = serde_json::from_str(&raw).unwrap();
+                    if value["id"] == json!(i) {
+                        break value;
+                    }
+                };
+                let code = &reply["error"]["data"]["code"];
+                if kind.is_cloud() {
+                    assert_eq!(reply["error"]["code"], -32003, "{method}: {reply}");
+                    assert_eq!(code, "cloud-managed", "{method}: {reply}");
+                } else {
+                    assert_ne!(code, "cloud-managed", "{method}: {reply}");
+                }
+            }
+        }
         bus.shutdown().await.unwrap();
         store.close().await;
     }

@@ -110,7 +110,10 @@ fn cloud_tenant_refused_methods_are_sorted_unique_and_cataloged() {
     let mut sorted = listed.clone();
     sorted.sort_unstable();
     sorted.dedup();
-    assert_eq!(listed, sorted, "CLOUD_TENANT_REFUSED_METHODS must be sorted and unique");
+    assert_eq!(
+        listed, sorted,
+        "CLOUD_TENANT_REFUSED_METHODS must be sorted and unique"
+    );
     let universe = client_callable_universe();
     let aliases: HashSet<&str> = METHOD_ALIASES.iter().map(|(a, _)| *a).collect();
     for method in listed {
@@ -215,5 +218,8 @@ fn cloud_tenant_refusal_canonicalises_aliases() {
 
 #[test]
 fn cloud_tenant_refused_paths_are_invite_and_tunnel() {
-    assert_eq!(CLOUD_TENANT_REFUSED_PATHS, &[("/invite", 404), ("/tunnel", 403)]);
+    assert_eq!(
+        CLOUD_TENANT_REFUSED_PATHS,
+        &[("/invite", 404), ("/tunnel", 403)]
+    );
 }

@@ -739,6 +739,14 @@ pub(crate) async fn verify_forwarded_caller(
     if target.holder_stopping() {
         return Err(ForwardReply::NotHolder);
     }
+    // A cloud tenant admits neither the legacy owner token nor per-principal
+    // bearer credentials (monorepo cloud accounts design §6.8), so no
+    // forwarded call may carry one, whatever the holder's store still holds.
+    if api.tenant_kind().is_cloud() {
+        return Err(ForwardReply::AuthRevoked {
+            reason: "a cloud tenant admits no legacy or per-principal credential".to_owned(),
+        });
+    }
 
     // 2. Re-verify caller credential & membership against the holder's store on
     //    every call (P0 §2.3). If the holder began stopping during the store

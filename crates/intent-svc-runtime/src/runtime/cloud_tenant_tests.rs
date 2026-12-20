@@ -138,9 +138,12 @@ async fn a_self_hosted_tenant_still_runs_terminals_scripts_and_exec() {
     .await
     .unwrap();
     let id = created["id"].as_str().unwrap().to_owned();
-    let ran = with_caller(Caller::Daemon, svc.script_run(ws.clone(), id, None, Some(30)))
-        .await
-        .expect("a self-hosted script runs");
+    let ran = with_caller(
+        Caller::Daemon,
+        svc.script_run(ws.clone(), id, None, Some(30)),
+    )
+    .await
+    .expect("a self-hosted script runs");
     assert_eq!(ran["exitCode"], 0, "{ran}");
     let exec = with_caller(
         Caller::Daemon,
@@ -163,7 +166,12 @@ async fn a_cloud_tenant_runs_no_repository_setup_or_archive_script_here() {
     };
     let tmp = TempDb::new();
     let (svc, ws) = services(&tmp, TenantKind::Cloud).await;
-    let worktree = tmp.path.parent().unwrap().join("workspaces").join("cloud-head");
+    let worktree = tmp
+        .path
+        .parent()
+        .unwrap()
+        .join("workspaces")
+        .join("cloud-head");
     std::fs::create_dir_all(&worktree).unwrap();
     let setup_marker = worktree.join("setup-ran");
     let archive_marker = worktree.join("archive-ran");
@@ -207,5 +215,8 @@ async fn a_cloud_tenant_runs_no_repository_setup_or_archive_script_here() {
     }
     assert!(spawned.is_empty(), "no setup terminal: {spawned:?}");
     assert!(!setup_marker.exists(), "the setup script must not have run");
-    assert!(!archive_marker.exists(), "the archive script must not have run");
+    assert!(
+        !archive_marker.exists(),
+        "the archive script must not have run"
+    );
 }

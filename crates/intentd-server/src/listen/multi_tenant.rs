@@ -778,6 +778,14 @@ impl MultiTenantListener {
         forwarder: Option<Arc<dyn ReplicaForwarder>>,
     ) -> Result<(), String> {
         let tenant = mount.tenant.to_owned();
+        let cloud = mount.services.tenant_kind().is_cloud();
+        // The default tenant is also served on the local socket, which admits
+        // without a credential: a cloud tenant is never the default tenant.
+        if cloud && tenant == DEFAULT_TENANT {
+            return Err(format!(
+                "tenant {tenant}: a cloud tenant cannot be the default tenant"
+            ));
+        }
         let hook = ConnectionHook::new(Arc::new(TenantConnections(mount.connections.clone())));
         let limiter = RpcLimiter::new(mount.services.settings_registry().map_or(
             intent_core::config::DEFAULT_SERVER_MAX_OUTSTANDING_RPCS,
@@ -800,6 +808,7 @@ impl MultiTenantListener {
             rpc_limiter: limiter.clone(),
             guest_limits,
             origin_policy: self.config.router.origin_policy_for_tenant(&tenant),
+            cloud_tenant: cloud,
             ..WsOptions::default()
         };
 
@@ -822,7 +831,9 @@ impl MultiTenantListener {
             } else {
                 AsyncTokenStore::new(token_source)
             });
-            if !mount.services.is_replica() {
+            // A cloud tenant has no owner token: it is never created, and the
+            // listener never admits one (monorepo cloud accounts design §6.8).
+            if !mount.services.is_replica() && !cloud {
                 intent_transport::get_or_create_token(&tokens)
                     .await
                     .map_err(|e| format!("tenant {tenant}: owner token: {e}"))?;

@@ -1846,10 +1846,18 @@ impl WsInner {
         // bootstrap/ordinary split below must see the same dispatch, or
         // startup finishing between two reads would let a refused path take
         // an ordinary connection.
-        let (ready, node_mode) = match self.dispatch.ready() {
-            Some(ready) => (true, ready.api.node_mode()),
-            None => (false, false),
+        let (ready, node_mode, cloud_api) = match self.dispatch.ready() {
+            Some(ready) => (
+                true,
+                ready.api.node_mode(),
+                ready.api.tenant_kind().is_cloud(),
+            ),
+            None => (false, false, false),
         };
+        // A cloud tenant (monorepo cloud accounts design §6.8) is known from
+        // the listener's options before startup finishes, and from the ready
+        // services after.
+        let cloud = self.cloud_tenant || cloud_api;
         // Node mode serves only `NODE_MODE_HTTP_PATHS` (health, the JSON-RPC
         // socket and the executor link); the guest invite endpoint and the
         // preview tunnel belong to the orchestration node mode turns off. One
@@ -1879,6 +1887,16 @@ impl WsInner {
         if path != "/ws" && path != "/tunnel" && path != INVITE_PATH {
             return reject(&mut stream, 404, "Not Found").await;
         }
+        // A cloud tenant serves no guest invite endpoint (`404`: invites
+        // live in the account API) and no preview tunnel (`403`: it reaches
+        // the shared server's loopback), whatever credential is offered.
+        if cloud {
+            match crate::catalog::cloud_tenant_refused_path(path) {
+                Some(404) => return reject(&mut stream, 404, "Not Found").await,
+                Some(_) => return reject(&mut stream, 403, "Forbidden").await,
+                None => {}
+            }
+        }
         // §5.3 upgrade gate (shared by `/ws`, `/tunnel` and `/invite`):
         // enable flag, origin allow-list, then bearer token.
         if !self.enabled {
@@ -1892,6 +1910,14 @@ impl WsInner {
                 "ws upgrade rejected: disallowed origin"
             );
             return reject(&mut stream, 403, "Forbidden").await;
+        }
+        // A cloud tenant admits only Intent cloud sign-ins: the legacy owner
+        // token, per-principal bearer credentials, `?token=` and the
+        // credential-less dev seat never admit a client, before startup
+        // finishes or after.
+        if cloud {
+            tracing::debug!(client_ip = ?client_ip, path, "ws upgrade refused: cloud tenant");
+            return reject(&mut stream, 401, "Unauthorized").await;
         }
         if !ready {
             return self

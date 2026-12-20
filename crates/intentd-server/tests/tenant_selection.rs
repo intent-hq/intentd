@@ -1794,7 +1794,10 @@ async fn a_cloud_tenant_refuses_every_credential_path_beside_a_self_hosted_one()
 
     // Public hop: every credential path is refused.
     for (case, token) in [
-        ("the legacy owner token by query", Some(owner_planted.as_str())),
+        (
+            "the legacy owner token by query",
+            Some(owner_planted.as_str()),
+        ),
         ("a member credential by query", Some(member_token.as_str())),
         ("no credential", None),
     ] {
