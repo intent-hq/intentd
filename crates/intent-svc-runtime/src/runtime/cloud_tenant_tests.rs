@@ -215,3 +215,32 @@ async fn a_cloud_tenant_runs_no_repository_setup_or_archive_script_here() {
         "the archive script must not have run"
     );
 }
+
+#[tokio::test]
+async fn a_cloud_tenant_refuses_a_server_clone_from_a_non_https_or_private_url() {
+    let tmp = TempDb::new();
+    let (svc, _) = services(&tmp, TenantKind::Cloud).await;
+    for url in [
+        "http://github.com/o/r.git",
+        "git@github.com:o/r.git",
+        "https://127.0.0.1/o/r.git",
+        "https://169.254.169.254/o/r.git",
+    ] {
+        let result = with_caller(
+            Caller::Daemon,
+            svc.create_workspace(
+                intent_core::WorkspaceCreate {
+                    github_url: Some(url.to_string()),
+                    ..Default::default()
+                },
+                None,
+            ),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(Error::CloudManaged(_))),
+            "{url}: {:?}",
+            result.map(|r| r.workspace.id)
+        );
+    }
+}

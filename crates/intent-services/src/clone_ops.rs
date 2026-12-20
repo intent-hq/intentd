@@ -230,6 +230,10 @@ pub(crate) struct CloneJob {
     /// submodule work trees. Set by the `workspace.create` explicit-`clonePath`
     /// arm; the standalone `git.clone` RPC keeps its historical plain clone.
     pub recurse_submodules: bool,
+    /// Clone with `http.followRedirects=false`: set for a cloud tenant's
+    /// server-side clone so an untrusted URL cannot redirect to another host
+    /// (monorepo cloud accounts design §6.8).
+    pub no_redirects: bool,
 }
 
 /// Streaming clone on the current task, returning the classified outcome.
@@ -280,12 +284,16 @@ fn build_clone_command(
     token: Option<&str>,
     inherited_config_parameters: Option<&str>,
     recurse_submodules: bool,
+    no_redirects: bool,
 ) -> Command {
     let mut cmd = Command::new("git");
     intent_git::apply_enhanced_git_path_tokio(&mut cmd);
     for (key, value) in intent_git::auth::scoped_credential_env(token, inherited_config_parameters)
     {
         cmd.env(key, value);
+    }
+    if no_redirects {
+        cmd.arg("-c").arg("http.followRedirects=false");
     }
     cmd.arg("clone").arg("--progress");
     if recurse_submodules {
@@ -376,6 +384,7 @@ async fn run_clone(job: CloneJob) -> std::result::Result<(), CloneFailure> {
         bus,
         progress,
         recurse_submodules,
+        no_redirects,
     } = job;
     let ws = workspace_id.unwrap_or_else(|| WorkspaceId::from_string(String::new()));
     let sink = match progress {
@@ -407,6 +416,7 @@ async fn run_clone(job: CloneJob) -> std::result::Result<(), CloneFailure> {
         token.as_deref(),
         inherited_config_parameters.as_deref(),
         recurse_submodules,
+        no_redirects,
     );
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1638,6 +1648,7 @@ mod tests {
             None,
             None,
             true,
+            false,
         );
         let lc_all = cmd
             .as_std()
@@ -1645,6 +1656,33 @@ mod tests {
             .find(|(k, _)| k.to_str() == Some("LC_ALL"))
             .and_then(|(_, v)| v);
         assert_eq!(lc_all, Some(std::ffi::OsStr::new("C")));
+    }
+
+    /// A cloud tenant's server-side clone never follows an HTTP redirect,
+    /// so an https URL cannot bounce the clone to a private host; other
+    /// clones keep git's default.
+    #[test]
+    fn build_clone_command_turns_off_redirects_only_when_asked() {
+        let args = |no_redirects| {
+            build_clone_command(
+                "https://example.com/o/r.git",
+                Path::new("/tmp/x"),
+                None,
+                None,
+                false,
+                no_redirects,
+            )
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            args(true)[..3],
+            ["-c", "http.followRedirects=false", "clone"],
+            "the config precedes the subcommand"
+        );
+        assert!(!args(false).iter().any(|a| a.contains("followRedirects")));
     }
 
     #[test]
@@ -1655,6 +1693,7 @@ mod tests {
             None,
             None,
             true,
+            false,
         );
         let path = cmd
             .as_std()
@@ -1677,6 +1716,7 @@ mod tests {
             Path::new("/tmp/x"),
             Some(token),
             None,
+            false,
             false,
         );
         let std_cmd = cmd.as_std();
@@ -1737,6 +1777,7 @@ mod tests {
             Some("tok"),
             Some("'foo.bar=baz'"),
             false,
+            false,
         );
         let params = cmd
             .as_std()
@@ -1762,6 +1803,7 @@ mod tests {
                 Path::new("/tmp/x"),
                 token,
                 None,
+                false,
                 false,
             );
             let std_cmd = cmd.as_std();

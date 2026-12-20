@@ -140,6 +140,7 @@ mod claude_account_models;
 mod claude_adapter_contract;
 mod claude_auth_flow;
 mod clone_ops;
+mod cloud_clone_url;
 pub mod codex_diagnostics;
 mod codex_session_title;
 mod complete_ops;
@@ -24917,6 +24918,20 @@ impl WorkspaceApi for Services {
                         )
                     })
                     .await?;
+                    // A cloud tenant's clone with no machine home runs on
+                    // the server: its URL must not reach the server's own
+                    // network (A0 §6.8).
+                    if home.is_none() {
+                        if let Some(url) = input
+                            .github_url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            boxed_await(|| cloud_clone_url::check(services.tenant_kind(), url))
+                                .await?;
+                        }
+                    }
                     if let (Some(home), Some((plan, _, _))) =
                         (home.as_deref(), planned_initial_agent.as_mut())
                     {
@@ -25176,13 +25191,14 @@ impl WorkspaceApi for Services {
                                 };
                                 let ensure_result =
                                     boxed_await(|| {
-                                        intent_git::repo_cache::ensure_cached_repo_with_progress(
+                                        intent_git::repo_cache::ensure_cached_repo_with_options(
                                             &cache_root,
                                             url,
                                             &owner,
                                             &name,
                                             token.as_deref(),
                                             ensure_progress,
+                                            !services.tenant_kind().is_cloud(),
                                         )
                                     })
                                     .await;
@@ -25380,6 +25396,7 @@ impl WorkspaceApi for Services {
                                     // populated submodules, like the cache
                                     // hydration path (decision 2026-08-10).
                                     recurse_submodules: true,
+                                    no_redirects: services.tenant_kind().is_cloud(),
                                 })
                             })
                             .await
@@ -33166,6 +33183,7 @@ impl WorkspaceApi for Services {
             // `gh` lookups can take a few seconds.
             let spawn_request_id = request_id.clone();
             let spawn_target = target.clone();
+            let no_redirects = self.tenant_kind().is_cloud();
             let _ = self
                 .store_tasks
                 .spawn_draining(execution_call::background_execution(
@@ -33186,6 +33204,7 @@ impl WorkspaceApi for Services {
                             // Standalone `git.clone` keeps its historical plain
                             // (non-recursive) clone.
                             recurse_submodules: false,
+                            no_redirects,
                         })
                         .await;
                         if let Err(failure) = result {
