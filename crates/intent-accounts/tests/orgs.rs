@@ -5,10 +5,14 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use chrono::TimeDelta;
-use common::{profile, sign_in, Harness};
+use common::{profile, sign_in, wait_for_lock_waiters, Harness};
 use intent_accounts::{AccountError, OrgRole, Provider, TenantStatus, TokenGrant};
 use intent_cloud_auth::{audience_for, TenantRole};
+use intentd_test_support::test_timeout;
 
 struct People {
     owner: TokenGrant,
@@ -28,6 +32,15 @@ async fn people(h: &Harness) -> People {
         member: sign_in(h, Provider::Github, "m").await,
         outsider: sign_in(h, Provider::Github, "x").await,
     }
+}
+
+/// The tenant's current `member_generation`.
+async fn tenant_generation(h: &Harness, tenant: &str) -> i64 {
+    sqlx::query_scalar("SELECT member_generation FROM tenant WHERE id = $1")
+        .bind(tenant)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap()
 }
 
 /// Adds `user` to the org directly (invites come later, in A1c).
@@ -270,11 +283,14 @@ async fn tenant_members_get_their_role_and_lose_it_with_the_org() {
     assert!(members
         .iter()
         .any(|m| m.user_id == p.member.user.id && !m.via_org));
-    // Leaving the org ends the tenant membership too.
+    // Leaving the org ends the tenant membership too, and bumps the
+    // tenant's generation past every token minted before it.
+    let before = tenant_generation(&h, &tenant).await;
     h.service
         .remove_org_member(&p.member.access_token, &org, &p.member.user.id)
         .await
         .unwrap();
+    assert!(tenant_generation(&h, &tenant).await > before);
     assert_eq!(
         h.service
             .mint_tenant_token(&p.member.access_token, &tenant)
@@ -495,11 +511,25 @@ async fn concurrent_removal_and_mint_never_mint_after_the_removal() {
             )
             .await
             .unwrap();
-        let (mint, remove) = tokio::join!(
-            h.service.mint_tenant_token(&p.member.access_token, &tenant),
-            h.service
-                .remove_tenant_member(&p.owner.access_token, &tenant, &p.member.user.id),
-        );
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mint = tokio::spawn({
+            let (service, barrier) = (Arc::clone(&h.service), Arc::clone(&barrier));
+            let (token, tenant) = (p.member.access_token.clone(), tenant.clone());
+            async move {
+                barrier.wait().await;
+                service.mint_tenant_token(&token, &tenant).await
+            }
+        });
+        let remove = tokio::spawn({
+            let (service, barrier) = (Arc::clone(&h.service), Arc::clone(&barrier));
+            let (token, tenant) = (p.owner.access_token.clone(), tenant.clone());
+            let user = p.member.user.id.clone();
+            async move {
+                barrier.wait().await;
+                service.remove_tenant_member(&token, &tenant, &user).await
+            }
+        });
+        let (mint, remove) = (mint.await.unwrap(), remove.await.unwrap());
         remove.unwrap();
         let after: i64 = sqlx::query_scalar("SELECT member_generation FROM tenant WHERE id = $1")
             .bind(&tenant)
@@ -519,5 +549,149 @@ async fn concurrent_removal_and_mint_never_mint_after_the_removal() {
             }
             Err(error) => assert_eq!(error, AccountError::Forbidden),
         }
+    }
+}
+
+/// An org role change waits on the org's tenants before it touches any
+/// membership, in the same order as the tenant paths (tenant row, then
+/// membership): a mint of a tenant the change must bump never waits on the
+/// change. In the opposite order the two deadlock (a 500).
+#[tokio::test]
+async fn an_org_role_change_and_a_mint_take_locks_in_one_order() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let p = people(&h).await;
+    let (org, tenant) = org_with_tenant(&h, &p).await;
+    // Something else reads the tenant row, so the change must wait for it.
+    let mut reader = h.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM tenant WHERE id = $1 FOR SHARE")
+        .bind(&tenant)
+        .execute(&mut *reader)
+        .await
+        .unwrap();
+    let change = tokio::spawn({
+        let service = Arc::clone(&h.service);
+        let (token, org, user) = (
+            p.owner.access_token.clone(),
+            org.clone(),
+            p.admin.user.id.clone(),
+        );
+        async move {
+            service
+                .set_org_role(&token, &org, &user, OrgRole::Member)
+                .await
+        }
+    });
+    wait_for_lock_waiters(&h.pool, 1).await;
+    // The admin mints meanwhile: it must not queue behind the change.
+    let minted = tokio::time::timeout(
+        test_timeout(Duration::from_secs(10)),
+        h.service.mint_tenant_token(&p.admin.access_token, &tenant),
+    )
+    .await
+    .expect("the mint waited on the org role change")
+    .unwrap();
+    assert_eq!(minted.tenant.role, TenantRole::Admin);
+    reader.rollback().await.unwrap();
+    change.await.unwrap().unwrap();
+    // The change bumped the generation past the earlier token and ended
+    // the admin's access (no tenant membership of their own).
+    let claims = intent_cloud_auth::verify(
+        &minted.access_token,
+        &h.key_set().await,
+        &audience_for(&tenant),
+        h.clock_now().timestamp(),
+    )
+    .unwrap();
+    let after: i64 = sqlx::query_scalar("SELECT member_generation FROM tenant WHERE id = $1")
+        .bind(&tenant)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert!(claims.generation < after);
+    assert_eq!(
+        h.service
+            .mint_tenant_token(&p.admin.access_token, &tenant)
+            .await,
+        Err(AccountError::Forbidden)
+    );
+}
+
+/// Org membership changes racing tenant creation and tenant-member
+/// changes: each ends in an answer (success or a refusal), never a
+/// deadlock's server error.
+#[tokio::test]
+async fn org_changes_racing_tenant_changes_never_deadlock() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let p = people(&h).await;
+    let (org, tenant) = org_with_tenant(&h, &p).await;
+    for round in 0..20 {
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let demote = tokio::spawn({
+            let (service, barrier) = (Arc::clone(&h.service), Arc::clone(&barrier));
+            let (token, org, admin) = (
+                p.owner.access_token.clone(),
+                org.clone(),
+                p.admin.user.id.clone(),
+            );
+            async move {
+                barrier.wait().await;
+                service
+                    .set_org_role(&token, &org, &admin, OrgRole::Member)
+                    .await
+            }
+        });
+        let create = tokio::spawn({
+            let (service, barrier) = (Arc::clone(&h.service), Arc::clone(&barrier));
+            let (token, org) = (p.admin.access_token.clone(), org.clone());
+            async move {
+                barrier.wait().await;
+                service
+                    .create_tenant(&token, &org, &format!("T{round}"))
+                    .await
+            }
+        });
+        let add = tokio::spawn({
+            let (service, barrier) = (Arc::clone(&h.service), Arc::clone(&barrier));
+            let (token, tenant, member) = (
+                p.admin.access_token.clone(),
+                tenant.clone(),
+                p.member.user.id.clone(),
+            );
+            async move {
+                barrier.wait().await;
+                service
+                    .set_tenant_member(&token, &tenant, &member, TenantRole::Member)
+                    .await
+            }
+        });
+        demote.await.unwrap().unwrap();
+        let create = create.await.unwrap();
+        assert!(
+            matches!(create, Ok(_) | Err(AccountError::Forbidden)),
+            "round {round}: {create:?}"
+        );
+        let add = add.await.unwrap();
+        assert!(
+            matches!(add, Ok(()) | Err(AccountError::Forbidden)),
+            "round {round}: {add:?}"
+        );
+        // Reset for the next round.
+        h.service
+            .set_org_role(
+                &p.owner.access_token,
+                &org,
+                &p.admin.user.id,
+                OrgRole::Admin,
+            )
+            .await
+            .unwrap();
+        let _ = h
+            .service
+            .remove_tenant_member(&p.owner.access_token, &tenant, &p.member.user.id)
+            .await;
     }
 }

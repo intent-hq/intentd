@@ -310,3 +310,29 @@ pub async fn sign_in(
         Exchange::Linked(_) => panic!("a sign-in code linked instead"),
     }
 }
+
+/// Waits until at least `n` queries on this test's database are blocked on
+/// a lock.
+pub async fn wait_for_lock_waiters(pool: &PgPool, n: i64) {
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
+        async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                )
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                if waiting >= n {
+                    return;
+                }
+                // timing-guard: polls Postgres until the queries are blocked.
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .unwrap_or_else(|_| panic!("fewer than {n} queries ever blocked on a lock"));
+}

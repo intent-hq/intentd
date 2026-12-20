@@ -203,15 +203,38 @@ async fn org_role(conn: &mut PgConnection, org_id: &str, user_id: &str) -> Resul
     role.as_deref().map(OrgRole::parse).transpose()
 }
 
-/// Locks the org row for a membership change; `Forbidden` for an unknown
-/// or deleted org (callers cannot tell them from orgs they are not in).
-async fn lock_org(conn: &mut PgConnection, org_id: &str) -> Result<()> {
-    let found: Option<String> =
-        sqlx::query_scalar("SELECT id FROM org WHERE id = $1 AND status = 'active' FOR UPDATE")
-            .bind(org_id)
-            .fetch_optional(conn)
-            .await?;
+// Lock order, in every transaction that takes more than one of these:
+// the org row, then tenant rows (by id), then `org_member` rows, then
+// `tenant_member` rows. A path may skip a level but never go back up one;
+// in any other order a membership change and a mint or tenant change can
+// deadlock.
+
+/// Locks the org row (`FOR UPDATE` for a membership change, `FOR SHARE`
+/// to add a tenant); `Forbidden` for an unknown or deleted org (callers
+/// cannot tell them from orgs they are not in).
+async fn lock_org(conn: &mut PgConnection, org_id: &str, for_update: bool) -> Result<()> {
+    let lock = if for_update {
+        "FOR UPDATE"
+    } else {
+        "FOR SHARE"
+    };
+    let found: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT id FROM org WHERE id = $1 AND status = 'active' {lock}"
+    )))
+    .bind(org_id)
+    .fetch_optional(conn)
+    .await?;
     found.map(|_| ()).ok_or(AccountError::Forbidden)
+}
+
+/// Locks every tenant row of `org_id`, before an org membership change
+/// reads or writes any membership row.
+async fn lock_org_tenants(conn: &mut PgConnection, org_id: &str) -> Result<()> {
+    sqlx::query("SELECT id FROM tenant WHERE org_id = $1 ORDER BY id FOR UPDATE")
+        .bind(org_id)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// Bumps the generation of every tenant of `org_id`.
@@ -410,7 +433,8 @@ impl AccountService {
     ) -> Result<()> {
         let session = self.authenticate(access_token).await?;
         let mut tx = self.pool().begin().await?;
-        lock_org(&mut tx, org_id).await?;
+        lock_org(&mut tx, org_id, true).await?;
+        lock_org_tenants(&mut tx, org_id).await?;
         let caller = org_role(&mut tx, org_id, &session.user_id)
             .await?
             .filter(|r| r.manages())
@@ -451,7 +475,8 @@ impl AccountService {
     ) -> Result<()> {
         let session = self.authenticate(access_token).await?;
         let mut tx = self.pool().begin().await?;
-        lock_org(&mut tx, org_id).await?;
+        lock_org(&mut tx, org_id, true).await?;
+        lock_org_tenants(&mut tx, org_id).await?;
         let caller = org_role(&mut tx, org_id, &session.user_id)
             .await?
             .ok_or(AccountError::Forbidden)?;
@@ -501,6 +526,9 @@ impl AccountService {
         let name = clean_name(name)?;
         let now = self.now();
         let mut tx = self.pool().begin().await?;
+        // The new row's org reference share-locks the org row: take it
+        // first, before the caller's membership row (see the lock order).
+        lock_org(&mut tx, org_id, false).await?;
         org_role(&mut tx, org_id, &session.user_id)
             .await?
             .filter(|r| r.manages())

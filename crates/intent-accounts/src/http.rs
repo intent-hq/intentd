@@ -8,16 +8,16 @@
 //! | `POST /v1/auth/token` | `{code, code_verifier}` | sign-in: `{refresh_token, access_token, access_token_expires_at, token_type, session_id, refresh_expires_at, user}`; link: `{linked: true, user}` |
 //! | `POST /v1/session/refresh` | `{refresh_token}` | as the token sign-in answer, with a new refresh token |
 //! | `POST /v1/session/logout` | bearer | `204` |
-//! | `GET /v1/orgs` | bearer | `[org]`: the caller's orgs with their `role` |
+//! | `GET /v1/orgs` | bearer | `{orgs: [org]}`: the caller's orgs with their `role` |
 //! | `POST /v1/orgs` | bearer; `{name}` | the new org (caller is `owner`) |
-//! | `GET /v1/orgs/{org}/members` | bearer (member) | `[{user_id, display_name, avatar_url, role}]` |
+//! | `GET /v1/orgs/{org}/members` | bearer (member) | `{members: [{user_id, display_name, avatar_url, role}]}` |
 //! | `PUT /v1/orgs/{org}/members/{user}` | bearer (owner/admin); `{role}` | `204`; changes an existing member's role |
 //! | `DELETE /v1/orgs/{org}/members/{user}` | bearer (owner/admin, or self) | `204` |
-//! | `GET /v1/tenants` | bearer | `[tenant]`: `{id, org_id, name, status, host, role}` |
+//! | `GET /v1/tenants` | bearer | `{tenants: [tenant]}`, each `{id, org_id, name, status, host, role}` |
 //! | `POST /v1/tenants` | bearer (org owner/admin); `{org_id, name}` | the new tenant (`provisioning`) |
 //! | `PATCH /v1/tenants/{tenant}` | bearer (tenant admin); `{name}` | the tenant |
 //! | `DELETE /v1/tenants/{tenant}` | bearer (org owner/admin) | `204`; suspends it |
-//! | `GET /v1/tenants/{tenant}/members` | bearer (member) | `[{user_id, display_name, avatar_url, role, via_org}]` |
+//! | `GET /v1/tenants/{tenant}/members` | bearer (member) | `{members: [{user_id, display_name, avatar_url, role, via_org}]}` |
 //! | `PUT /v1/tenants/{tenant}/members/{user}` | bearer (tenant admin); `{role}` | `204`; the user must be in the org |
 //! | `DELETE /v1/tenants/{tenant}/members/{user}` | bearer (tenant admin, or self) | `204` |
 //! | `POST /v1/tenants/{tenant}/token` | bearer (member) | `{access_token, expires_at, tenant}` |
@@ -416,7 +416,10 @@ async fn orgs_route(
 ) -> Result<Response<Body>, AccountError> {
     let done = || empty(StatusCode::NO_CONTENT);
     match (method, segments) {
-        (&Method::GET, ["v1", "orgs"]) => service.list_orgs(token).await.map(|v| ok_json(&v)),
+        (&Method::GET, ["v1", "orgs"]) => service
+            .list_orgs(token)
+            .await
+            .map(|v| ok_json(&json!({ "orgs": v }))),
         (&Method::POST, ["v1", "orgs"]) => {
             let body: NameBody = read_json(headers, body).await?;
             service
@@ -424,9 +427,10 @@ async fn orgs_route(
                 .await
                 .map(|v| ok_json(&v))
         }
-        (&Method::GET, ["v1", "orgs", org, "members"]) => {
-            service.org_members(token, org).await.map(|v| ok_json(&v))
-        }
+        (&Method::GET, ["v1", "orgs", org, "members"]) => service
+            .org_members(token, org)
+            .await
+            .map(|v| ok_json(&json!({ "members": v }))),
         (&Method::PUT, ["v1", "orgs", org, "members", user]) => {
             let body: RoleBody<OrgRole> = read_json(headers, body).await?;
             service
@@ -438,7 +442,10 @@ async fn orgs_route(
             .remove_org_member(token, org, user)
             .await
             .map(|()| done()),
-        (&Method::GET, ["v1", "tenants"]) => service.list_tenants(token).await.map(|v| ok_json(&v)),
+        (&Method::GET, ["v1", "tenants"]) => service
+            .list_tenants(token)
+            .await
+            .map(|v| ok_json(&json!({ "tenants": v }))),
         (&Method::POST, ["v1", "tenants"]) => {
             let body: NewTenantBody = read_json(headers, body).await?;
             service
@@ -459,7 +466,7 @@ async fn orgs_route(
         (&Method::GET, ["v1", "tenants", tenant, "members"]) => service
             .tenant_members(token, tenant)
             .await
-            .map(|v| ok_json(&v)),
+            .map(|v| ok_json(&json!({ "members": v }))),
         (&Method::PUT, ["v1", "tenants", tenant, "members", user]) => {
             let body: RoleBody<TenantRole> = read_json(headers, body).await?;
             service
