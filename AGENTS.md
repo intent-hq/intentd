@@ -58,6 +58,7 @@ crates/
 ├── intentd/               # binary: composition root + tests/
 ├── intentd-router/        # holder-sticky TLS/WebSocket router (`--features postgres`); never shipped
 ├── intentd-server/  # multi-tenant Postgres orchestrator (`--features postgres`); never shipped
+├── intent-cloud-auth/   # cloud access tokens (ES256 JWT, JWKS cache); account API, router and server only
 ├── intentd-sitter/        # self-updating supervisor shim, shipped as `intentd`
 └── intentd-test-support/  # shared e2e test support (GuardedChild, source_lint); never published
 ```
