@@ -8,6 +8,19 @@
 //! | `POST /v1/auth/token` | `{code, code_verifier}` | sign-in: `{refresh_token, access_token, access_token_expires_at, token_type, session_id, refresh_expires_at, user}`; link: `{linked: true, user}` |
 //! | `POST /v1/session/refresh` | `{refresh_token}` | as the token sign-in answer, with a new refresh token |
 //! | `POST /v1/session/logout` | bearer | `204` |
+//! | `GET /v1/orgs` | bearer | `{orgs: [org]}`: the caller's orgs with their `role` |
+//! | `POST /v1/orgs` | bearer; `{name}` | the new org (caller is `owner`) |
+//! | `GET /v1/orgs/{org}/members` | bearer (member) | `{members: [{user_id, display_name, avatar_url, role}]}` |
+//! | `PUT /v1/orgs/{org}/members/{user}` | bearer (owner/admin); `{role}` | `204`; changes an existing member's role |
+//! | `DELETE /v1/orgs/{org}/members/{user}` | bearer (owner/admin, or self) | `204` |
+//! | `GET /v1/tenants` | bearer | `{tenants: [tenant]}`, each `{id, org_id, name, status, host, role}` |
+//! | `POST /v1/tenants` | bearer (org owner/admin); `{org_id, name}` | the new tenant (`provisioning`) |
+//! | `PATCH /v1/tenants/{tenant}` | bearer (tenant admin); `{name}` | the tenant |
+//! | `DELETE /v1/tenants/{tenant}` | bearer (org owner/admin) | `204`; suspends it |
+//! | `GET /v1/tenants/{tenant}/members` | bearer (member) | `{members: [{user_id, display_name, avatar_url, role, via_org}]}` |
+//! | `PUT /v1/tenants/{tenant}/members/{user}` | bearer (tenant admin); `{role}` | `204`; the user must be in the org |
+//! | `DELETE /v1/tenants/{tenant}/members/{user}` | bearer (tenant admin, or self) | `204` |
+//! | `POST /v1/tenants/{tenant}/token` | bearer (member) | `{access_token, expires_at, tenant}` |
 //! | `GET /.well-known/jwks.json` | | the published signing keys (`{keys}`) |
 //! | `GET /v1/me` | bearer | the user |
 //! | `POST /v1/me/identities/{provider}/link` | bearer; the start parameters as JSON | `{authorize_url}` |
@@ -49,8 +62,10 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
 use crate::error::AccountError;
+use crate::orgs::OrgRole;
 use crate::service::{AccountService, CallbackParams, Exchange, StartRequest, TokenGrant};
 use crate::Provider;
+use intent_cloud_auth::TenantRole;
 
 /// Largest request body accepted.
 const MAX_BODY: usize = 64 * 1024;
@@ -186,6 +201,12 @@ pub async fn handle(service: &AccountService, request: Request<Incoming>) -> Res
                     .map(|user| ok_json(&user)),
             }
         }
+        (_, ["v1", "orgs" | "tenants", ..]) if allowed_methods(&segments).is_some() => {
+            match &bearer {
+                Some(token) => orgs_route(service, token, &method, &segments, &headers, body).await,
+                None => Err(AccountError::InvalidToken),
+            }
+        }
         _ => Ok(match allowed_methods(&segments) {
             Some(allowed) => method_not_allowed(allowed),
             None => not_found(&method, &segments),
@@ -215,11 +236,17 @@ pub async fn handle(service: &AccountService, request: Request<Incoming>) -> Res
 fn allowed_methods(segments: &[&str]) -> Option<&'static str> {
     match segments {
         ["healthz" | "readyz"] | [".well-known", "jwks.json"] => Some("GET, HEAD"),
-        ["v1", "auth", _, "start" | "callback"] | ["v1", "me"] => Some("GET"),
+        ["v1", "auth", _, "start" | "callback"]
+        | ["v1", "me"]
+        | ["v1", "orgs" | "tenants", _, "members"] => Some("GET"),
         ["v1", "auth", "token"]
         | ["v1", "session", "refresh" | "logout"]
-        | ["v1", "me", "identities", _, "link"] => Some("POST"),
+        | ["v1", "me", "identities", _, "link"]
+        | ["v1", "tenants", _, "token"] => Some("POST"),
         ["v1", "me", "identities", _] => Some("DELETE"),
+        ["v1", "orgs" | "tenants"] => Some("GET, POST"),
+        ["v1", "orgs" | "tenants", _, "members", _] => Some("PUT, DELETE"),
+        ["v1", "tenants", _] => Some("PATCH, DELETE"),
         _ => None,
     }
 }
@@ -360,6 +387,105 @@ async fn link(
     let request: StartRequest = read_json(headers, body).await?;
     let url = service.start_link(token, provider, request).await?;
     Ok(ok_json(&json!({ "authorize_url": url })))
+}
+
+#[derive(Deserialize)]
+struct NameBody {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct NewTenantBody {
+    org_id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct RoleBody<R> {
+    role: R,
+}
+
+/// The org and tenant endpoints; `segments` matched [`allowed_methods`].
+async fn orgs_route(
+    service: &AccountService,
+    token: &str,
+    method: &Method,
+    segments: &[&str],
+    headers: &HeaderMap,
+    body: Incoming,
+) -> Result<Response<Body>, AccountError> {
+    let done = || empty(StatusCode::NO_CONTENT);
+    match (method, segments) {
+        (&Method::GET, ["v1", "orgs"]) => service
+            .list_orgs(token)
+            .await
+            .map(|v| ok_json(&json!({ "orgs": v }))),
+        (&Method::POST, ["v1", "orgs"]) => {
+            let body: NameBody = read_json(headers, body).await?;
+            service
+                .create_org(token, &body.name)
+                .await
+                .map(|v| ok_json(&v))
+        }
+        (&Method::GET, ["v1", "orgs", org, "members"]) => service
+            .org_members(token, org)
+            .await
+            .map(|v| ok_json(&json!({ "members": v }))),
+        (&Method::PUT, ["v1", "orgs", org, "members", user]) => {
+            let body: RoleBody<OrgRole> = read_json(headers, body).await?;
+            service
+                .set_org_role(token, org, user, body.role)
+                .await
+                .map(|()| done())
+        }
+        (&Method::DELETE, ["v1", "orgs", org, "members", user]) => service
+            .remove_org_member(token, org, user)
+            .await
+            .map(|()| done()),
+        (&Method::GET, ["v1", "tenants"]) => service
+            .list_tenants(token)
+            .await
+            .map(|v| ok_json(&json!({ "tenants": v }))),
+        (&Method::POST, ["v1", "tenants"]) => {
+            let body: NewTenantBody = read_json(headers, body).await?;
+            service
+                .create_tenant(token, &body.org_id, &body.name)
+                .await
+                .map(|v| ok_json(&v))
+        }
+        (&Method::PATCH, ["v1", "tenants", tenant]) => {
+            let body: NameBody = read_json(headers, body).await?;
+            service
+                .rename_tenant(token, tenant, &body.name)
+                .await
+                .map(|v| ok_json(&v))
+        }
+        (&Method::DELETE, ["v1", "tenants", tenant]) => {
+            service.suspend_tenant(token, tenant).await.map(|()| done())
+        }
+        (&Method::GET, ["v1", "tenants", tenant, "members"]) => service
+            .tenant_members(token, tenant)
+            .await
+            .map(|v| ok_json(&json!({ "members": v }))),
+        (&Method::PUT, ["v1", "tenants", tenant, "members", user]) => {
+            let body: RoleBody<TenantRole> = read_json(headers, body).await?;
+            service
+                .set_tenant_member(token, tenant, user, body.role)
+                .await
+                .map(|()| done())
+        }
+        (&Method::DELETE, ["v1", "tenants", tenant, "members", user]) => service
+            .remove_tenant_member(token, tenant, user)
+            .await
+            .map(|()| done()),
+        (&Method::POST, ["v1", "tenants", tenant, "token"]) => service
+            .mint_tenant_token(token, tenant)
+            .await
+            .map(|v| ok_json(&v)),
+        _ => Ok(method_not_allowed(
+            allowed_methods(segments).unwrap_or("GET"),
+        )),
+    }
 }
 
 fn ok_json(value: &impl serde::Serialize) -> Response<Body> {

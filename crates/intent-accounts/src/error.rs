@@ -41,6 +41,19 @@ pub enum AccountError {
     /// one identity per provider. The user contacts support.
     #[error("an account with this email already signs in with {0}; contact support")]
     EmailInUse(Provider),
+    /// The caller may not do this, or the org or tenant is not one they
+    /// belong to (deliberately one answer, so ids cannot be probed).
+    #[error("not allowed")]
+    Forbidden,
+    /// The named member does not exist.
+    #[error("no such member")]
+    NotFound,
+    /// The change would leave the org without an owner.
+    #[error("an org needs at least one owner")]
+    LastOwner,
+    /// The tenant is not open (still provisioning, or suspended).
+    #[error("the tenant is not available")]
+    TenantUnavailable,
     /// The provider identity already belongs to another user.
     #[error("this {0} account is linked to another user")]
     IdentityInUse(Provider),
@@ -79,6 +92,10 @@ impl AccountError {
             Self::ProviderAlreadyLinked(_) => "provider_already_linked",
             Self::LastIdentity => "last_identity",
             Self::NotLinked(_) => "not_linked",
+            Self::Forbidden => "forbidden",
+            Self::NotFound => "not_found",
+            Self::LastOwner => "last_owner",
+            Self::TenantUnavailable => "tenant_unavailable",
             Self::Provider(_) => "provider_error",
             Self::Internal(_) => "server_error",
         }
@@ -95,11 +112,14 @@ impl AccountError {
             | Self::LastIdentity
             | Self::NotLinked(_) => 400,
             Self::InvalidToken => 401,
-            Self::AccountDisabled => 403,
+            Self::AccountDisabled | Self::Forbidden => 403,
+            Self::NotFound => 404,
             Self::LinkRequired { .. }
             | Self::EmailInUse(_)
             | Self::IdentityInUse(_)
-            | Self::ProviderAlreadyLinked(_) => 409,
+            | Self::ProviderAlreadyLinked(_)
+            | Self::LastOwner
+            | Self::TenantUnavailable => 409,
             Self::Provider(_) => 502,
             Self::Internal(_) => 500,
         }

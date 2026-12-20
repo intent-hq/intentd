@@ -3,6 +3,8 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use zeroize::Zeroizing;
+
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use url::{Host, Url};
@@ -23,6 +25,13 @@ pub const EXTRA_REDIRECTS_ENV: &str = "INTENTD_ACCOUNTS_EXTRA_REDIRECT_URIS";
 pub const KEYS_FILE_ENV: &str = "INTENTD_ACCOUNTS_KEYS_FILE";
 /// The id, in [`KEYS_FILE_ENV`], of the key that seals new signing keys.
 pub const ACTIVE_KEY_ENV: &str = "INTENTD_ACCOUNTS_ACTIVE_KEY";
+/// One base64 key of 32 bytes, instead of a key file (secret; cleared
+/// after reading). For local runs and the image smoke test only: one key
+/// cannot rotate, so production uses [`KEYS_FILE_ENV`] with
+/// [`ACTIVE_KEY_ENV`] (a key file mounted from the secret store).
+pub const KEY_ENV: &str = "INTENTD_ACCOUNTS_KEY";
+/// The id of the key in [`KEY_ENV`].
+pub const KEY_ID_ENV: &str = "INTENTD_ACCOUNTS_KEY_ID";
 
 /// Loopback by default; a deployment sets `0.0.0.0:<port>` behind its
 /// load balancer.
@@ -52,7 +61,7 @@ pub fn client_secret_env(provider: Provider) -> String {
 /// Every variable holding a secret, for the caller to clear.
 #[must_use]
 pub fn secret_vars() -> Vec<String> {
-    let mut vars = vec![DATABASE_URL_ENV.to_owned()];
+    let mut vars = vec![DATABASE_URL_ENV.to_owned(), KEY_ENV.to_owned()];
     vars.extend(Provider::ALL.into_iter().map(client_secret_env));
     vars
 }
@@ -66,10 +75,123 @@ pub struct ServeSettings {
     pub config: AccountsConfig,
     /// Configured providers; a provider with no client id is off.
     pub providers: Vec<(Provider, OAuthApp)>,
-    /// The keyring file ([`KEYS_FILE_ENV`]).
-    pub keys_file: PathBuf,
-    /// Its active key id ([`ACTIVE_KEY_ENV`]).
-    pub active_key: String,
+    /// Where the keyring comes from.
+    pub keys: KeySource,
+}
+
+/// Where the keyring sealing the signing keys comes from: exactly one of
+/// [`KEYS_FILE_ENV`] with [`ACTIVE_KEY_ENV`], or [`KEY_ENV`] with
+/// [`KEY_ID_ENV`]. `Debug` never prints a key.
+#[derive(Clone)]
+pub enum KeySource {
+    /// A key file and the id of its active key.
+    File {
+        /// The key file.
+        path: PathBuf,
+        /// The id of the key that seals new signing keys.
+        active: String,
+    },
+    /// One key from the environment.
+    Inline {
+        /// Its id.
+        id: String,
+        /// The base64 key.
+        key: Zeroizing<String>,
+    },
+}
+
+impl std::fmt::Debug for KeySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File { path, active } => f
+                .debug_struct("File")
+                .field("path", path)
+                .field("active", active)
+                .finish(),
+            Self::Inline { id, .. } => f
+                .debug_struct("Inline")
+                .field("id", id)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl KeySource {
+    /// Loads the keyring. A key file must not be readable by group or
+    /// others. Errors name the variable or path, never a key.
+    ///
+    /// # Errors
+    /// An unreadable or too-open key file, or a malformed key.
+    #[cfg(feature = "postgres")]
+    pub fn load(&self) -> Result<crate::keys::Keyring, String> {
+        use crate::keys::Keyring;
+        use base64::Engine as _;
+        match self {
+            Self::File { path, active } => {
+                let shown = path.display();
+                let metadata =
+                    std::fs::metadata(path).map_err(|e| format!("{KEYS_FILE_ENV} {shown}: {e}"))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let mode = metadata.permissions().mode();
+                    if mode & 0o077 != 0 {
+                        return Err(format!(
+                            "{KEYS_FILE_ENV} {shown} is readable by group or others \
+                             (mode {:o}); chmod 600 it",
+                            mode & 0o777
+                        ));
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = metadata;
+                let text = Zeroizing::new(
+                    std::fs::read_to_string(path)
+                        .map_err(|e| format!("{KEYS_FILE_ENV} {shown}: {e}"))?,
+                );
+                Keyring::parse(&text, active).map_err(|e| format!("{KEYS_FILE_ENV} {shown}: {e}"))
+            }
+            Self::Inline { id, key } => {
+                let bytes = Zeroizing::new(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(key.as_bytes())
+                        .map_err(|_| format!("{KEY_ENV} is not valid base64"))?,
+                );
+                Keyring::new(id, &bytes).map_err(|e| format!("{KEY_ENV}: {e}"))
+            }
+        }
+    }
+
+    fn from_env(nonempty: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let file = nonempty(KEYS_FILE_ENV);
+        let active = nonempty(ACTIVE_KEY_ENV);
+        let key = nonempty(KEY_ENV).map(Zeroizing::new);
+        let id = nonempty(KEY_ID_ENV);
+        if (file.is_some() || active.is_some()) && (key.is_some() || id.is_some()) {
+            return Err(format!(
+                "set either {KEYS_FILE_ENV} and {ACTIVE_KEY_ENV}, or {KEY_ENV} and {KEY_ID_ENV}, \
+                 not both"
+            ));
+        }
+        match (file, active, key, id) {
+            (Some(path), Some(active), None, None) => Ok(Self::File {
+                path: PathBuf::from(path),
+                active: active.trim().to_owned(),
+            }),
+            (None, None, Some(key), Some(id)) => Ok(Self::Inline {
+                id: id.trim().to_owned(),
+                key: Zeroizing::new(key.trim().to_owned()),
+            }),
+            (Some(_), None, ..) => Err(format!("{ACTIVE_KEY_ENV} is unset")),
+            (None, Some(_), ..) => Err(format!("{KEYS_FILE_ENV} is unset")),
+            (.., Some(_), None) => Err(format!("{KEY_ID_ENV} is unset")),
+            (.., None, Some(_)) => Err(format!("{KEY_ENV} is unset")),
+            _ => Err(format!(
+                "signing keys need a keyring: set {KEYS_FILE_ENV} and {ACTIVE_KEY_ENV}, \
+                 or {KEY_ENV} and {KEY_ID_ENV}"
+            )),
+        }
+    }
 }
 
 impl ServeSettings {
@@ -140,16 +262,12 @@ impl ServeSettings {
         if providers.is_empty() {
             return Err("no sign-in provider is configured".into());
         }
-        let keys_file = nonempty(KEYS_FILE_ENV)
-            .ok_or_else(|| format!("{KEYS_FILE_ENV} is unset: signing keys need a keyring"))?;
-        let active_key =
-            nonempty(ACTIVE_KEY_ENV).ok_or_else(|| format!("{ACTIVE_KEY_ENV} is unset"))?;
+        let keys = KeySource::from_env(nonempty)?;
         Ok(Self {
             listen,
             config,
             providers,
-            keys_file: PathBuf::from(keys_file),
-            active_key: active_key.trim().to_owned(),
+            keys,
         })
     }
 }
@@ -181,10 +299,12 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
-        map.entry(KEYS_FILE_ENV.into())
-            .or_insert_with(|| "/etc/intent/accounts.keys".into());
-        map.entry(ACTIVE_KEY_ENV.into())
-            .or_insert_with(|| "k1".into());
+        if !vars.iter().any(|(k, _)| [KEY_ENV, KEY_ID_ENV].contains(k)) {
+            map.entry(KEYS_FILE_ENV.into())
+                .or_insert_with(|| "/etc/intent/accounts.keys".into());
+            map.entry(ACTIVE_KEY_ENV.into())
+                .or_insert_with(|| "k1".into());
+        }
         ServeSettings::from_env(|name| map.get(name).cloned())
     }
 
@@ -199,7 +319,66 @@ mod tests {
         assert_eq!(settings.config.public_url.as_str(), DEFAULT_PUBLIC_URL);
         assert_eq!(settings.providers.len(), 1);
         assert!(!format!("{settings:?}").contains("s3cret"));
-        assert_eq!(settings.active_key, "k1");
+        assert!(
+            matches!(&settings.keys, KeySource::File { path, active }
+                if path.as_os_str() == "/etc/intent/accounts.keys" && active == "k1"),
+            "{:?}",
+            settings.keys
+        );
+    }
+
+    const GITHUB: [(&str, &str); 2] = [
+        ("INTENTD_ACCOUNTS_GITHUB_CLIENT_ID", "id"),
+        ("INTENTD_ACCOUNTS_GITHUB_CLIENT_SECRET", "s"),
+    ];
+
+    #[test]
+    fn the_keyring_can_come_from_the_environment() {
+        let mut vars = GITHUB.to_vec();
+        vars.extend([
+            (KEY_ENV, " c2VjcmV0LWtleS1ieXRlcw== "),
+            (KEY_ID_ENV, " k9 "),
+        ]);
+        let settings = read(&vars).unwrap();
+        match &settings.keys {
+            KeySource::Inline { id, key } => {
+                assert_eq!(id, "k9");
+                assert_eq!(key.as_str(), "c2VjcmV0LWtleS1ieXRlcw==");
+            }
+            other @ KeySource::File { .. } => panic!("{other:?}"),
+        }
+        assert!(!format!("{settings:?}").contains("c2VjcmV0"));
+    }
+
+    #[test]
+    fn a_keyring_from_both_places_or_half_of_one_is_refused() {
+        let both = [
+            (KEYS_FILE_ENV, "/etc/intent/accounts.keys"),
+            (ACTIVE_KEY_ENV, "k1"),
+            (KEY_ENV, "a2V5"),
+            (KEY_ID_ENV, "k9"),
+        ];
+        let mut vars = GITHUB.to_vec();
+        vars.extend(both);
+        let error = read(&vars).unwrap_err();
+        assert!(error.contains("not both"), "{error}");
+        for (missing, present) in [(KEY_ID_ENV, KEY_ENV), (KEY_ENV, KEY_ID_ENV)] {
+            let mut vars = GITHUB.to_vec();
+            vars.push((present, "x"));
+            let error = read(&vars).unwrap_err();
+            assert!(error.contains(missing), "{error}");
+        }
+        let none = ServeSettings::from_env(|name| {
+            GITHUB
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (*v).to_owned())
+        })
+        .unwrap_err();
+        assert!(
+            none.contains(KEYS_FILE_ENV) && none.contains(KEY_ENV),
+            "{none}"
+        );
     }
 
     #[test]
@@ -293,6 +472,7 @@ mod tests {
     fn secret_vars_cover_database_and_client_secrets() {
         let vars = secret_vars();
         assert!(vars.contains(&DATABASE_URL_ENV.to_owned()));
+        assert!(vars.contains(&KEY_ENV.to_owned()));
         assert!(vars.contains(&"INTENTD_ACCOUNTS_GOOGLE_CLIENT_SECRET".to_owned()));
         assert!(vars.contains(&"INTENTD_ACCOUNTS_GITHUB_CLIENT_SECRET".to_owned()));
     }

@@ -11,7 +11,6 @@ use std::time::Duration;
 use chrono::TimeDelta;
 use common::{browser, new_verifier, profile, sign_in, sign_in_flow, start_request, Harness};
 use intent_accounts::{AccountError, Clock as _, Exchange, Provider};
-use intentd_test_support::test_timeout;
 
 // ---- A0 §12 red-first tests ----
 
@@ -931,28 +930,6 @@ async fn a_key_planted_in_the_database_is_never_published_or_trusted() {
     h.service.me(&grant.access_token).await.unwrap();
 }
 
-/// Waits until a query on this test's database is blocked on a lock.
-async fn wait_for_lock_waiter(pool: &sqlx::PgPool) {
-    tokio::time::timeout(test_timeout(Duration::from_secs(10)), async {
-        loop {
-            let waiting: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity \
-                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
-            )
-            .fetch_one(pool)
-            .await
-            .unwrap();
-            if waiting > 0 {
-                return;
-            }
-            // timing-guard: polls Postgres until the key load is blocked.
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the key load never blocked on the held table");
-}
-
 #[tokio::test]
 async fn a_new_process_answers_no_request_before_its_first_key_load() {
     let Some(h) = Harness::new().await else {
@@ -971,7 +948,7 @@ async fn a_new_process_answers_no_request_before_its_first_key_load() {
         tokio::spawn(async move { service.me(&token).await.map(|_| ()) })
     };
     let first = me(Arc::clone(&fresh), grant.access_token.clone());
-    wait_for_lock_waiter(&h.pool).await;
+    common::wait_for_lock_waiters(&h.pool, 1).await;
     let mut second = me(Arc::clone(&fresh), grant.access_token.clone());
     // The second request must wait for the load in flight; answering now
     // can only refuse a valid token.
