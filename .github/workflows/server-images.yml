@@ -5,12 +5,19 @@
 #   ghcr.io/intent-hq/intentd-router:<sha>
 #   ghcr.io/intent-hq/intentd-accounts:<sha>
 #
-# - Pull requests that touch the server, router, account API or store
-#   crates (or this packaging): build and smoke-test, push nothing.
-# - Pushes to main that can change the binaries: the same, then push all
-#   three tags, only after all three pass the smoke test.
-# - By hand (workflow_dispatch) on any ref: the same as a push, for a commit
-#   the path filter skipped.
+# - Pull requests and pushes to main that can change the binaries (any
+#   crate, the manifests, the toolchain, vendored code, this packaging): build
+#   and smoke-test. Pull requests push nothing.
+# - Pushes to main then publish the three tags (see "Publish" below).
+# - By hand (workflow_dispatch): on main, the same as a push, for a commit
+#   the path filter skipped; on any other ref, build and smoke-test only, so
+#   no unreviewed code reaches the published packages.
+#
+# Publish: all three images are first pushed as `<sha>-candidate`; only once
+# every candidate is in the registry does each get its `<sha>` tag (a
+# manifest-only copy). So a refused or failed push never leaves a partial
+# `<sha>` set: deployments use `<sha>`, and a re-run completes a set whose
+# final tagging was interrupted.
 #
 # None of these binaries is in the desktop build or a release: release-plz
 # and cargo-dist ignore them (`publish = false`, `dist = false`).
@@ -29,12 +36,16 @@
 name: Server images
 
 on:
+  # The same paths for both: anything a PR can change in the binaries must
+  # fail here before it reaches main.
   pull_request:
     paths:
-      - crates/intentd-server/**
-      - crates/intentd-router/**
-      - crates/intent-accounts/**
-      - crates/intent-store/**
+      - crates/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .cargo/**
+      - vendor/**
       - packaging/server/**
       - .github/workflows/server-images.yml
   push:
@@ -221,8 +232,10 @@ jobs:
           PG_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
           EXPECT_COMMIT: ${{ github.sha }}
         run: packaging/server/smoke.sh "$IMAGE_PREFIX" "$TAG"
-      - name: Push the images
-        if: github.event_name != 'pull_request'
+      # Pushes and manual runs on main only: a manual run on another ref
+      # builds and smoke-tests, never publishes.
+      - name: Push the candidates
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -230,11 +243,30 @@ jobs:
         run: |
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
           for target in intentd-server intentd-router intentd-accounts; do
-            docker push "$IMAGE_PREFIX/$target:$TAG"
+            docker tag "$IMAGE_PREFIX/$target:$TAG" "$IMAGE_PREFIX/$target:$TAG-candidate"
+            docker push "$IMAGE_PREFIX/$target:$TAG-candidate"
+          done
+      # Every candidate is in the registry: give each its final tag, a
+      # manifest-only copy, retried on transient registry errors.
+      - name: Tag the set
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+        shell: bash
+        run: |
+          for target in intentd-server intentd-router intentd-accounts; do
+            for attempt in 1 2 3; do
+              if docker buildx imagetools create --tag "$IMAGE_PREFIX/$target:$TAG" "$IMAGE_PREFIX/$target:$TAG-candidate"; then
+                break
+              fi
+              if [ "$attempt" = 3 ]; then
+                echo "::error::could not tag $IMAGE_PREFIX/$target:$TAG; re-run this job to complete the set"
+                exit 1
+              fi
+              sleep $((attempt * 10))
+            done
           done
           {
             echo
-            echo 'Pushed:'
+            echo 'Published:'
             for target in intentd-server intentd-router intentd-accounts; do
               echo "- \`$IMAGE_PREFIX/$target:$TAG\`"
             done
