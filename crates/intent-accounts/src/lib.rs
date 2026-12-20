@@ -35,15 +35,21 @@
 //! Account calls other than the token endpoints authenticate with the
 //! session's current refresh token as a bearer, without rotating it.
 //!
+//! [`http`] serves the service as the account API, and the
+//! `intentd-accounts` binary runs it ([`env`] reads its settings).
+//!
 //! Server-only: the desktop `intentd` never links this crate (the
 //! `desktop_isolation` test guards that).
 
 pub mod config;
+pub mod env;
 pub mod error;
 pub mod ids;
 pub mod pkce;
 pub mod provider;
 
+#[cfg(feature = "postgres")]
+pub mod http;
 #[cfg(feature = "postgres")]
 pub mod service;
 #[cfg(feature = "postgres")]

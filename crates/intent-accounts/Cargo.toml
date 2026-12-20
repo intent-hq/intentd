@@ -5,22 +5,31 @@ edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 license.workspace = true
-description = "The cloud account API (users, sign-in, sessions); server-only, never linked by the desktop intentd"
+description = "The cloud account API (users, sign-in, sessions) and its intentd-accounts binary; server-only, never linked by the desktop intentd"
 # Not released or packaged: no release-plz entry, no cargo-dist artifact.
 publish = false
 
 [package.metadata.dist]
 dist = false
 
-# The account store and service need `--features postgres`. Off by default,
-# so workspace builds (`make check`, `make test`) never unify sqlx's Postgres
-# driver into the other crates or desktop `intentd`.
+# The account store, the service, the HTTP API and the binary need
+# `--features postgres`. Off by default, so workspace builds (`make check`,
+# `make test`) never unify sqlx's Postgres driver into the other crates or
+# desktop `intentd`.
+[[bin]]
+name = "intentd-accounts"
+path = "src/main.rs"
+required-features = ["postgres"]
+
 [features]
 postgres = ["sqlx/postgres"]
 
 [dependencies]
 base64 = { workspace = true }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 reqwest = { workspace = true }
 ring = "0.17"
 serde = { workspace = true }
@@ -29,17 +38,19 @@ sha2 = "0.11"
 sqlx = { workspace = true }
 subtle = "2"
 thiserror = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 url = "2.5"
 uuid = { workspace = true }
 
+# `prctl(PR_SET_DUMPABLE, 0)`: keep same-uid processes out of /proc/<pid>/environ and mem.
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { workspace = true }
+
 [dev-dependencies]
-http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
 # The desktop-isolation test finds the workspace root with it.
 intentd-test-support = { path = "../intentd-test-support" }
-tokio = { workspace = true }
 
 [lints]
 workspace = true
