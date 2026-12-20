@@ -51,7 +51,7 @@ pub const DEFAULT_MAX_DELEGATION_DEPTH: u32 = 2;
 pub const MAX_DELEGATION_DEPTH_LIMIT: u32 = 10;
 
 /// Default V8 `--max-old-space-size` cap in MB (`agents.acpNodeMaxOldSpaceMb`)
-/// injected via `NODE_OPTIONS` into Node/Electron ACP provider processes.
+/// injected via `NODE_OPTIONS` into Node ACP provider processes.
 /// V8's own default (~1.7 GB) is too small for long-lived coordinator
 /// sessions, which V8-OOM mid-turn with no error surfaced (STAB-50); 8 GB
 /// gives ample headroom. The `INTENTD_ACP_NODE_MAX_OLD_SPACE_MB` env var

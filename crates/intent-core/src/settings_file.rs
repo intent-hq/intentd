@@ -1050,7 +1050,7 @@ pub struct AgentsSettings {
     /// daemon restart; max 1,024,000).
     pub workload_memory_max_mb: Option<u32>,
     /// `agents.acpNodeMaxOldSpaceMb` — V8 `--max-old-space-size` cap in MB
-    /// injected via `NODE_OPTIONS` into Node/Electron ACP provider processes.
+    /// injected via `NODE_OPTIONS` into Node ACP provider processes.
     /// Absent (`None`, the default) = [`DEFAULT_ACP_NODE_MAX_OLD_SPACE_MB`]
     /// (8192); an explicit value must lie within
     /// [`ACP_NODE_MAX_OLD_SPACE_MB_MIN`]–[`ACP_NODE_MAX_OLD_SPACE_MB_MAX`].
@@ -2796,7 +2796,7 @@ maxConcurrent = 0
 # on daemon restart.
 # workloadMemoryMaxMb = 3072
 # ACP Node heap limit (MB) -- V8 --max-old-space-size cap injected via
-# NODE_OPTIONS into Node/Electron ACP provider processes (1024-65536; applies
+# NODE_OPTIONS into Node ACP provider processes (1024-65536; applies
 # to newly started agent processes). Absent (the default, as in this file) =
 # 8192. The INTENTD_ACP_NODE_MAX_OLD_SPACE_MB env var overrides it.
 # acpNodeMaxOldSpaceMb = 8192

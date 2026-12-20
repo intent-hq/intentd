@@ -3020,7 +3020,7 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
         number(
             "agents.acpNodeMaxOldSpaceMb",
             "ACP Node heap limit (MB)",
-            "V8 --max-old-space-size cap in MB injected via NODE_OPTIONS into Node/Electron ACP provider processes (applies to newly started agent processes; the INTENTD_ACP_NODE_MAX_OLD_SPACE_MB env var overrides this setting)",
+            "V8 --max-old-space-size cap in MB injected via NODE_OPTIONS into Node ACP provider processes (applies to newly started agent processes; the INTENTD_ACP_NODE_MAX_OLD_SPACE_MB env var overrides this setting)",
             "agents",
             Some(f64::from(intent_core::config::ACP_NODE_MAX_OLD_SPACE_MB_MIN)),
             Some(f64::from(intent_core::config::ACP_NODE_MAX_OLD_SPACE_MB_MAX)),
