@@ -1,0 +1,674 @@
+//! The account service: sign-in, linking and sessions.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+
+use url::Url;
+
+use crate::error::{AccountError, Result};
+use crate::{
+    ids, pkce, store, AccountsConfig, AuthorizeRequest, Clock, Provider, ProviderClient,
+    ProviderProfile,
+};
+
+/// The client's parameters to start a sign-in or link.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StartRequest {
+    /// S256 PKCE challenge of the client's verifier.
+    pub code_challenge: String,
+    /// Must be `S256` when present.
+    #[serde(default)]
+    pub code_challenge_method: Option<String>,
+    /// Echoed back to the client's redirect.
+    pub state: String,
+    /// The client's loopback callback.
+    pub redirect_uri: String,
+    /// Shown in the session list.
+    #[serde(default)]
+    pub device_name: Option<String>,
+}
+
+/// The provider's redirect back to the account API.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CallbackParams {
+    /// The account API's pending id.
+    pub state: Option<String>,
+    /// The provider's code.
+    pub code: Option<String>,
+    /// The provider's error (for example `access_denied`).
+    pub error: Option<String>,
+}
+
+/// One linked sign-in identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IdentityView {
+    /// The provider.
+    pub provider: Provider,
+    /// GitHub login.
+    pub login: Option<String>,
+    /// The identity's email.
+    pub email: Option<String>,
+    /// Whether the provider verified it.
+    pub email_verified: bool,
+    /// When it was linked.
+    pub linked_at: DateTime<Utc>,
+}
+
+/// A user as the API shows them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UserProfile {
+    /// The user id (ULID).
+    pub id: String,
+    /// Display name.
+    pub display_name: String,
+    /// Avatar URL.
+    pub avatar_url: Option<String>,
+    /// Primary email.
+    pub primary_email: Option<String>,
+    /// Linked identities.
+    pub identities: Vec<IdentityView>,
+}
+
+/// A new refresh token for a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TokenGrant {
+    /// The refresh token; shown once, stored only as a hash.
+    pub refresh_token: String,
+    /// The session id (`sid` in access tokens).
+    pub session_id: String,
+    /// When this refresh token stops working if unused.
+    pub refresh_expires_at: DateTime<Utc>,
+    /// The signed-in user.
+    pub user: UserProfile,
+}
+
+/// What a one-time code turned into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Exchange {
+    /// A sign-in: a new session.
+    SignedIn(TokenGrant),
+    /// A link: the user now has the new identity.
+    Linked(UserProfile),
+}
+
+/// The account service.
+pub struct AccountService {
+    pool: PgPool,
+    config: AccountsConfig,
+    providers: BTreeMap<Provider, Arc<dyn ProviderClient>>,
+    clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for AccountService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountService")
+            .field("config", &self.config)
+            .field("providers", &self.providers.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Longest client `state` accepted.
+const MAX_STATE_LEN: usize = 512;
+/// Longest device name kept.
+const MAX_DEVICE_NAME_CHARS: usize = 100;
+
+/// Why a callback cannot hand the client a code. Reported on the client
+/// redirect as `error=<code>`.
+struct Refusal {
+    code: &'static str,
+    existing_provider: Option<Provider>,
+}
+
+impl From<&AccountError> for Refusal {
+    fn from(error: &AccountError) -> Self {
+        Self {
+            code: error.code(),
+            existing_provider: match error {
+                AccountError::LinkRequired { existing, .. } => Some(*existing),
+                _ => None,
+            },
+        }
+    }
+}
+
+impl AccountService {
+    /// A service over a migrated account database.
+    #[must_use]
+    pub fn new(
+        pool: PgPool,
+        config: AccountsConfig,
+        providers: BTreeMap<Provider, Arc<dyn ProviderClient>>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            pool,
+            config,
+            providers,
+            clock,
+        }
+    }
+
+    /// The settings.
+    #[must_use]
+    pub fn config(&self) -> &AccountsConfig {
+        &self.config
+    }
+
+    fn now(&self) -> DateTime<Utc> {
+        self.clock.now()
+    }
+
+    fn provider(&self, provider: Provider) -> Result<&Arc<dyn ProviderClient>> {
+        self.providers.get(&provider).ok_or_else(|| {
+            AccountError::InvalidRequest(format!("sign-in with {provider} is not available"))
+        })
+    }
+
+    /// Starts a sign-in; returns the provider URL to send the browser to.
+    ///
+    /// # Errors
+    /// [`AccountError::InvalidRequest`] for bad parameters or an
+    /// unconfigured provider.
+    pub async fn start_sign_in(&self, provider: Provider, request: StartRequest) -> Result<String> {
+        self.start(provider, request, None).await
+    }
+
+    /// Starts linking `provider` to the session's user.
+    ///
+    /// # Errors
+    /// As [`Self::start_sign_in`], and [`AccountError::InvalidToken`].
+    pub async fn start_link(
+        &self,
+        refresh_token: &str,
+        provider: Provider,
+        request: StartRequest,
+    ) -> Result<String> {
+        let session = self.authenticate(refresh_token).await?;
+        self.start(provider, request, Some(&session.user_id)).await
+    }
+
+    async fn start(
+        &self,
+        provider: Provider,
+        request: StartRequest,
+        link_user_id: Option<&str>,
+    ) -> Result<String> {
+        let client = self.provider(provider)?;
+        if request
+            .code_challenge_method
+            .as_deref()
+            .is_some_and(|m| m != "S256")
+        {
+            return Err(AccountError::InvalidRequest(
+                "code_challenge_method must be S256".into(),
+            ));
+        }
+        if !pkce::is_valid(&request.code_challenge) {
+            return Err(AccountError::InvalidRequest(
+                "code_challenge must be an S256 PKCE challenge".into(),
+            ));
+        }
+        if request.state.is_empty() || request.state.len() > MAX_STATE_LEN {
+            return Err(AccountError::InvalidRequest(format!(
+                "state must be 1-{MAX_STATE_LEN} characters"
+            )));
+        }
+        self.config.validate_redirect_uri(&request.redirect_uri)?;
+        let device_name = request
+            .device_name
+            .as_deref()
+            .map(|n| {
+                n.trim()
+                    .chars()
+                    .take(MAX_DEVICE_NAME_CHARS)
+                    .collect::<String>()
+            })
+            .filter(|n| !n.is_empty());
+
+        let id = ids::random_token(32);
+        let provider_verifier = ids::random_token(32);
+        let now = self.now();
+        let mut conn = self.pool.acquire().await?;
+        store::purge_pending(&mut conn, now).await?;
+        store::insert_pending(
+            &mut conn,
+            &store::NewPending {
+                id: &id,
+                provider,
+                client_state: &request.state,
+                code_challenge: &request.code_challenge,
+                redirect_uri: &request.redirect_uri,
+                provider_verifier: &provider_verifier,
+                link_user_id,
+                device_name: device_name.as_deref(),
+                now,
+                expires_at: now + self.config.pending_ttl,
+            },
+        )
+        .await?;
+        let callback = self.config.callback_url(provider);
+        Ok(client.authorize_url(&AuthorizeRequest {
+            state: &id,
+            redirect_uri: &callback,
+            code_challenge: &pkce::challenge(&provider_verifier),
+        }))
+    }
+
+    /// Handles the provider's redirect; returns the client redirect URL.
+    ///
+    /// # Errors
+    /// Only when there is no client to redirect to (unknown, expired or
+    /// already used `state`, or another provider's); every other failure is
+    /// reported on the client redirect as `error=<code>`.
+    pub async fn callback(&self, provider: Provider, params: CallbackParams) -> Result<String> {
+        let state = params
+            .state
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AccountError::InvalidRequest("missing state".into()))?;
+        let now = self.now();
+        let pending = {
+            let mut conn = self.pool.acquire().await?;
+            store::claim_callback(&mut conn, &state, provider, now).await?
+        }
+        .ok_or_else(|| {
+            AccountError::InvalidRequest("unknown or expired sign-in; start again".into())
+        })?;
+        match self
+            .finish_callback(provider, &pending, params.code, params.error)
+            .await
+        {
+            Ok(code) => Ok(client_redirect(&pending, Ok(&code))),
+            Err(error) => {
+                if matches!(error, AccountError::Internal(_) | AccountError::Provider(_)) {
+                    tracing::warn!(%error, provider = provider.as_str(), "sign-in callback failed");
+                }
+                Ok(client_redirect(&pending, Err(Refusal::from(&error))))
+            }
+        }
+    }
+
+    /// The provider leg of a callback; returns the one-time code.
+    async fn finish_callback(
+        &self,
+        provider: Provider,
+        pending: &store::Pending,
+        code: Option<String>,
+        error: Option<String>,
+    ) -> Result<String> {
+        if let Some(error) = error {
+            // Pass on only the standard denial; anything else is opaque.
+            return Err(if error == "access_denied" {
+                AccountError::AccessDenied
+            } else {
+                AccountError::Provider(error)
+            });
+        }
+        let code = code
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| AccountError::Provider("no code".into()))?;
+        let profile = self
+            .provider(provider)?
+            .exchange(
+                &code,
+                &self.config.callback_url(provider),
+                &pending.provider_verifier,
+            )
+            .await?;
+        if profile.subject.is_empty() {
+            return Err(AccountError::Provider("empty subject".into()));
+        }
+        // Refuse early, so the user sees why in the browser. The checks run
+        // again in the exchange transaction.
+        let mut conn = self.pool.acquire().await?;
+        match pending.link_user_id.as_deref() {
+            Some(user_id) => check_link(&mut conn, user_id, provider, &profile).await?,
+            None => {
+                resolve_sign_in(&mut conn, provider, &profile).await?;
+            }
+        }
+        let one_time = ids::random_token(32);
+        store::set_code(
+            &mut conn,
+            &pending.id,
+            &profile,
+            &ids::hash_secret(&one_time),
+            self.now() + self.config.code_ttl,
+        )
+        .await?;
+        Ok(one_time)
+    }
+
+    /// Trades a one-time code and its PKCE verifier.
+    ///
+    /// # Errors
+    /// [`AccountError::InvalidGrant`] for an unknown, used or expired code
+    /// or a verifier mismatch (the code is burnt either way), and the
+    /// sign-in refusals.
+    pub async fn exchange_code(&self, code: &str, code_verifier: &str) -> Result<Exchange> {
+        let now = self.now();
+        // Consume first, in its own statement: a wrong verifier burns it.
+        let pending = {
+            let mut conn = self.pool.acquire().await?;
+            store::consume_code(&mut conn, &ids::hash_secret(code), now).await?
+        }
+        .ok_or(AccountError::InvalidGrant)?;
+        if pending.code_expires_at.is_none_or(|at| at <= now)
+            || !pkce::verify(code_verifier, &pending.code_challenge)
+        {
+            return Err(AccountError::InvalidGrant);
+        }
+        let profile: ProviderProfile = pending
+            .profile
+            .clone()
+            .and_then(|p| serde_json::from_value(p).ok())
+            .ok_or_else(|| AccountError::Internal("pending sign-in has no profile".into()))?;
+        let provider = provider_of(&pending)?;
+
+        let mut tx = self.pool.begin().await?;
+        if let Some(email) = profile.email.as_deref().filter(|_| profile.email_verified) {
+            store::lock_email(&mut tx, email).await?;
+        }
+        if let Some(user_id) = pending.link_user_id.as_deref() {
+            check_link(&mut tx, user_id, provider, &profile).await?;
+            if store::identity_owner(&mut tx, provider, &profile.subject)
+                .await?
+                .is_none()
+            {
+                store::insert_identity(&mut tx, user_id, provider, &profile, now).await?;
+            }
+            let user = store::load_user(&mut tx, user_id).await?;
+            tx.commit().await?;
+            return Ok(Exchange::Linked(user));
+        }
+        let user_id = if let Some(user_id) = resolve_sign_in(&mut tx, provider, &profile).await? {
+            store::update_identity(&mut tx, provider, &profile).await?;
+            store::update_user_from_profile(&mut tx, &user_id, &profile).await?;
+            user_id
+        } else {
+            let user_id = ids::new_ulid();
+            store::insert_user(&mut tx, &user_id, &profile, now).await?;
+            store::insert_identity(&mut tx, &user_id, provider, &profile, now).await?;
+            user_id
+        };
+        let family_id = ids::new_ulid();
+        let grant = self
+            .issue(
+                &mut tx,
+                &user_id,
+                &family_id,
+                now + self.config.session_ttl,
+                pending.device_name.as_deref(),
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(Exchange::SignedIn(grant))
+    }
+
+    /// Inserts a new refresh-token row for `family_id`.
+    async fn issue(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        user_id: &str,
+        family_id: &str,
+        expires_at: DateTime<Utc>,
+        device_name: Option<&str>,
+    ) -> Result<TokenGrant> {
+        let now = self.now();
+        let refresh_token = ids::new_refresh_token();
+        let idle_expires_at = (now + self.config.refresh_idle_ttl).min(expires_at);
+        store::insert_session(
+            conn,
+            &store::NewSession {
+                id: &ids::new_ulid(),
+                family_id,
+                user_id,
+                refresh_hash: &ids::hash_secret(&refresh_token),
+                now,
+                expires_at,
+                idle_expires_at,
+                device_name,
+            },
+        )
+        .await?;
+        Ok(TokenGrant {
+            refresh_token,
+            session_id: family_id.to_owned(),
+            refresh_expires_at: idle_expires_at,
+            user: store::load_user(conn, user_id).await?,
+        })
+    }
+
+    /// Rotates a refresh token.
+    ///
+    /// # Errors
+    /// [`AccountError::RefreshReused`] for a rotated token (the session is
+    /// revoked), [`AccountError::InvalidGrant`], [`AccountError::AccountDisabled`].
+    pub async fn refresh(&self, refresh_token: &str) -> Result<TokenGrant> {
+        let now = self.now();
+        let mut tx = self.pool.begin().await?;
+        let session = match self.live_session(&mut tx, refresh_token, now).await {
+            Ok(session) => session,
+            Err(SessionProblem::Reused) => {
+                tx.commit().await?;
+                return Err(AccountError::RefreshReused);
+            }
+            Err(SessionProblem::Disabled) => return Err(AccountError::AccountDisabled),
+            Err(SessionProblem::Invalid) => return Err(AccountError::InvalidGrant),
+            Err(SessionProblem::Error(error)) => return Err(error),
+        };
+        store::mark_rotated(&mut tx, &session.id, now).await?;
+        let grant = self
+            .issue(
+                &mut tx,
+                &session.user_id,
+                &session.family_id,
+                session.expires_at,
+                session.device_name.as_deref(),
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(grant)
+    }
+
+    /// The live session row of `refresh_token`, locked. A rotated token
+    /// revokes its whole session (the caller commits).
+    async fn live_session(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        refresh_token: &str,
+        now: DateTime<Utc>,
+    ) -> Result<store::SessionRow, SessionProblem> {
+        let row = store::session_for_update(conn, &ids::hash_secret(refresh_token))
+            .await?
+            .ok_or(SessionProblem::Invalid)?;
+        if store::user_disabled(conn, &row.user_id).await? != Some(false) {
+            return Err(SessionProblem::Disabled);
+        }
+        if row.revoked {
+            return Err(SessionProblem::Invalid);
+        }
+        if row.rotated {
+            tracing::warn!(session = %row.family_id, "refresh token reused; revoking the session");
+            store::revoke_family(conn, &row.family_id, "refresh-reused", now).await?;
+            return Err(SessionProblem::Reused);
+        }
+        if now >= row.expires_at || now >= row.idle_expires_at {
+            return Err(SessionProblem::Invalid);
+        }
+        Ok(row)
+    }
+
+    /// The session a bearer refresh token names, without rotating it.
+    async fn authenticate(&self, refresh_token: &str) -> Result<store::SessionRow> {
+        let mut tx = self.pool.begin().await?;
+        match self.live_session(&mut tx, refresh_token, self.now()).await {
+            Ok(session) => {
+                tx.commit().await?;
+                Ok(session)
+            }
+            Err(SessionProblem::Reused) => {
+                tx.commit().await?;
+                Err(AccountError::InvalidToken)
+            }
+            Err(SessionProblem::Disabled) => Err(AccountError::AccountDisabled),
+            Err(SessionProblem::Invalid) => Err(AccountError::InvalidToken),
+            Err(SessionProblem::Error(error)) => Err(error),
+        }
+    }
+
+    /// Ends the session.
+    ///
+    /// # Errors
+    /// [`AccountError::InvalidToken`].
+    pub async fn logout(&self, refresh_token: &str) -> Result<()> {
+        let session = self.authenticate(refresh_token).await?;
+        let mut conn = self.pool.acquire().await?;
+        store::revoke_family(&mut conn, &session.family_id, "logout", self.now()).await
+    }
+
+    /// The session's user.
+    ///
+    /// # Errors
+    /// [`AccountError::InvalidToken`], [`AccountError::AccountDisabled`].
+    pub async fn me(&self, refresh_token: &str) -> Result<UserProfile> {
+        let session = self.authenticate(refresh_token).await?;
+        let mut conn = self.pool.acquire().await?;
+        store::load_user(&mut conn, &session.user_id).await
+    }
+
+    /// Unlinks `provider` from the session's user.
+    ///
+    /// # Errors
+    /// [`AccountError::LastIdentity`], [`AccountError::NotLinked`], and as
+    /// [`Self::me`].
+    pub async fn unlink(&self, refresh_token: &str, provider: Provider) -> Result<UserProfile> {
+        let session = self.authenticate(refresh_token).await?;
+        let mut tx = self.pool.begin().await?;
+        let providers = store::lock_user_providers(&mut tx, &session.user_id).await?;
+        if !providers.contains(&provider) {
+            return Err(AccountError::NotLinked(provider));
+        }
+        if providers.len() <= 1 {
+            return Err(AccountError::LastIdentity);
+        }
+        store::delete_identity(&mut tx, &session.user_id, provider).await?;
+        let user = store::load_user(&mut tx, &session.user_id).await?;
+        tx.commit().await?;
+        Ok(user)
+    }
+
+    /// Disables a user and revokes every session.
+    ///
+    /// # Errors
+    /// [`AccountError::InvalidRequest`] for an unknown user.
+    pub async fn disable_user(&self, user_id: &str) -> Result<()> {
+        let now = self.now();
+        let mut tx = self.pool.begin().await?;
+        if !store::disable_user(&mut tx, user_id, now).await? {
+            return Err(AccountError::InvalidRequest(format!("no user {user_id}")));
+        }
+        store::revoke_user_sessions(&mut tx, user_id, "account-disabled", now).await?;
+        tx.commit().await?;
+        tracing::info!(user = user_id, "account disabled");
+        Ok(())
+    }
+}
+
+enum SessionProblem {
+    Invalid,
+    Reused,
+    Disabled,
+    Error(AccountError),
+}
+
+impl From<AccountError> for SessionProblem {
+    fn from(error: AccountError) -> Self {
+        Self::Error(error)
+    }
+}
+
+fn provider_of(pending: &store::Pending) -> Result<Provider> {
+    Provider::parse(&pending.provider)
+        .ok_or_else(|| AccountError::Internal("pending sign-in has an unknown provider".into()))
+}
+
+/// For a sign-in: the existing user of the identity, or `None` for a new
+/// user.
+///
+/// # Errors
+/// [`AccountError::AccountDisabled`]; [`AccountError::LinkRequired`] when
+/// the identity is new and its verified email belongs to a user.
+async fn resolve_sign_in(
+    conn: &mut sqlx::PgConnection,
+    provider: Provider,
+    profile: &ProviderProfile,
+) -> Result<Option<String>> {
+    if let Some(user_id) = store::identity_owner(conn, provider, &profile.subject).await? {
+        if store::user_disabled(conn, &user_id).await? != Some(false) {
+            return Err(AccountError::AccountDisabled);
+        }
+        return Ok(Some(user_id));
+    }
+    if let Some(email) = profile.email.as_deref().filter(|_| profile.email_verified) {
+        if let Some(existing) = store::verified_email_provider(conn, email).await? {
+            return Err(AccountError::LinkRequired {
+                existing,
+                attempted: provider,
+            });
+        }
+    }
+    Ok(None)
+}
+
+/// For a link: whether the identity may join `user_id`.
+async fn check_link(
+    conn: &mut sqlx::PgConnection,
+    user_id: &str,
+    provider: Provider,
+    profile: &ProviderProfile,
+) -> Result<()> {
+    if store::user_disabled(conn, user_id).await? != Some(false) {
+        return Err(AccountError::AccountDisabled);
+    }
+    let owner = store::identity_owner(conn, provider, &profile.subject).await?;
+    if owner.as_deref() == Some(user_id) {
+        return Ok(());
+    }
+    if store::has_provider(conn, user_id, provider).await? {
+        return Err(AccountError::ProviderAlreadyLinked(provider));
+    }
+    if owner.is_some() {
+        return Err(AccountError::IdentityInUse(provider));
+    }
+    Ok(())
+}
+
+/// The client redirect: `code` and `state`, or `error` and `state`.
+fn client_redirect(
+    pending: &store::Pending,
+    outcome: std::result::Result<&str, Refusal>,
+) -> String {
+    // The URI was validated when the sign-in started.
+    let mut url = Url::parse(&pending.redirect_uri).expect("validated redirect_uri");
+    {
+        let mut query = url.query_pairs_mut();
+        match outcome {
+            Ok(code) => {
+                query.append_pair("code", code);
+            }
+            Err(refusal) => {
+                query.append_pair("error", refusal.code);
+                if let Some(existing) = refusal.existing_provider {
+                    query.append_pair("existing_provider", existing.as_str());
+                }
+            }
+        }
+        query.append_pair("state", &pending.client_state);
+    }
+    url.into()
+}

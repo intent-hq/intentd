@@ -108,5 +108,12 @@ impl AccountError {
     }
 }
 
+#[cfg(feature = "postgres")]
+impl From<sqlx::Error> for AccountError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Internal(format!("database: {error}"))
+    }
+}
+
 /// Result alias.
 pub type Result<T, E = AccountError> = std::result::Result<T, E>;
