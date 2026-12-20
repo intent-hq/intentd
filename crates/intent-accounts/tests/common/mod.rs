@@ -26,6 +26,31 @@ pub const CLIENT_STATE: &str = "client-state-123";
 
 /// A fresh, migrated account database, or `None` (skip) without Postgres.
 pub async fn test_db() -> Option<PgPool> {
+    let url = fresh_db().await?;
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&url)
+        .await
+        .expect("connect to the test database");
+    intent_accounts::migrate(&pool).await.expect("migrate");
+    Some(pool)
+}
+
+/// A fresh tenant database (the intentd store's Postgres schema), for the
+/// provisioner, or `None` (skip) without Postgres.
+pub async fn tenant_db() -> Option<PgPool> {
+    let url = fresh_db().await?;
+    let pool = intent_store::postgres::connect(&url, 4)
+        .await
+        .expect("connect to the tenant test database");
+    intent_store::postgres::migrate(&pool)
+        .await
+        .expect("migrate the tenant database");
+    Some(pool)
+}
+
+/// A new, empty database: its URL.
+async fn fresh_db() -> Option<String> {
     let Ok(base) = std::env::var("INTENT_STORE_TEST_PG_URL") else {
         assert!(
             std::env::var("INTENT_STORE_REQUIRE_PG").as_deref() != Ok("1"),
@@ -52,13 +77,7 @@ pub async fn test_db() -> Option<PgPool> {
     server.close().await;
     let mut url = Url::parse(&base).expect("test url");
     url.set_path(&format!("/{name}"));
-    let pool = PgPoolOptions::new()
-        .max_connections(8)
-        .connect(url.as_str())
-        .await
-        .expect("connect to the test database");
-    intent_accounts::migrate(&pool).await.expect("migrate");
-    Some(pool)
+    Some(url.into())
 }
 
 async fn drop_stale(server: &PgPool, now: u64) {

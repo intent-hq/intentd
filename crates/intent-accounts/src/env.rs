@@ -58,6 +58,11 @@ pub const INTERNAL_CERT_ENV: &str = "INTENTD_ACCOUNTS_INTERNAL_CERT";
 pub const INTERNAL_KEY_ENV: &str = "INTENTD_ACCOUNTS_INTERNAL_KEY";
 /// PEM cluster CA that issues router and server client certificates.
 pub const INTERNAL_CA_ENV: &str = "INTENTD_ACCOUNTS_INTERNAL_CA";
+/// The tenant database (the intentd store's Postgres) the provisioner
+/// seeds new tenants in, as a role with only
+/// `intent_store::postgres::PROVISIONER_GRANTS` (secret; cleared after
+/// reading). Unset: new tenants stay `provisioning`.
+pub const TENANT_DATABASE_URL_ENV: &str = "INTENTD_ACCOUNTS_TENANT_DATABASE_URL";
 
 /// Loopback by default; a deployment sets `0.0.0.0:<port>` behind its
 /// load balancer.
@@ -87,7 +92,11 @@ pub fn client_secret_env(provider: Provider) -> String {
 /// Every variable holding a secret, for the caller to clear.
 #[must_use]
 pub fn secret_vars() -> Vec<String> {
-    let mut vars = vec![DATABASE_URL_ENV.to_owned(), KEY_ENV.to_owned()];
+    let mut vars = vec![
+        DATABASE_URL_ENV.to_owned(),
+        KEY_ENV.to_owned(),
+        TENANT_DATABASE_URL_ENV.to_owned(),
+    ];
     vars.extend(Provider::ALL.into_iter().map(client_secret_env));
     vars
 }
@@ -107,6 +116,8 @@ pub struct ServeSettings {
     pub keys: KeySource,
     /// Where revocations are published, if anywhere.
     pub nats: Option<NatsSettings>,
+    /// The tenant database new tenants are provisioned in, if set.
+    pub tenant_database: Option<SecretUrl>,
     /// The internal listener, if any.
     pub internal: Option<InternalSettings>,
 }
@@ -165,6 +176,24 @@ impl InternalSettings {
             key: key.into(),
             ca: ca.into(),
         }))
+    }
+}
+
+/// A database URL holding a password: zeroized on drop, never printed.
+#[derive(Clone)]
+pub struct SecretUrl(Zeroizing<String>);
+
+impl SecretUrl {
+    /// The URL.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretUrl(..)")
     }
 }
 
@@ -446,6 +475,8 @@ impl ServeSettings {
         }
         let internal = InternalSettings::from_env(nonempty, listen)?;
         let keys = KeySource::from_env(nonempty)?;
+        let tenant_database =
+            nonempty(TENANT_DATABASE_URL_ENV).map(|v| SecretUrl(Zeroizing::new(v)));
         let nats = NatsSettings::parse(
             nonempty(NATS_URL_ENV).as_deref(),
             get(NATS_CREDS_ENV).as_deref(),
@@ -458,6 +489,7 @@ impl ServeSettings {
             keys,
             nats,
             internal,
+            tenant_database,
         })
     }
 }
@@ -772,10 +804,29 @@ mod tests {
     }
 
     #[test]
+    fn the_tenant_database_url_is_read_but_never_printed() {
+        let base = [
+            ("INTENTD_ACCOUNTS_GITHUB_CLIENT_ID", "id"),
+            ("INTENTD_ACCOUNTS_GITHUB_CLIENT_SECRET", "s"),
+        ];
+        assert!(read(&base).unwrap().tenant_database.is_none());
+        let url = "postgres://provisioner:hunter2@db.internal/tenants";
+        let with: Vec<_> = base
+            .iter()
+            .copied()
+            .chain([(TENANT_DATABASE_URL_ENV, url)])
+            .collect();
+        let settings = read(&with).unwrap();
+        assert_eq!(settings.tenant_database.as_ref().unwrap().expose(), url);
+        assert!(!format!("{settings:?}").contains("hunter2"));
+    }
+
+    #[test]
     fn secret_vars_cover_database_and_client_secrets() {
         let vars = secret_vars();
         assert!(vars.contains(&DATABASE_URL_ENV.to_owned()));
         assert!(vars.contains(&KEY_ENV.to_owned()));
+        assert!(vars.contains(&TENANT_DATABASE_URL_ENV.to_owned()));
         assert!(vars.contains(&"INTENTD_ACCOUNTS_GOOGLE_CLIENT_SECRET".to_owned()));
         assert!(vars.contains(&"INTENTD_ACCOUNTS_GITHUB_CLIENT_SECRET".to_owned()));
     }

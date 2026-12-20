@@ -2183,6 +2183,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "intent-cloud-auth",
+ "intent-store",
  "intentd-test-support",
  "nix 0.32.0",
  "rcgen",

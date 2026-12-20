@@ -73,6 +73,8 @@ pub mod keys;
 #[cfg(feature = "postgres")]
 pub mod orgs;
 #[cfg(feature = "postgres")]
+pub mod provisioning;
+#[cfg(feature = "postgres")]
 pub mod revocations;
 #[cfg(feature = "postgres")]
 pub mod service;
