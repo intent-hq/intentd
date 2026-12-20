@@ -1277,7 +1277,7 @@ impl Supervisor {
                                         "intentd-sitter: intentd did not exit within {:?} of forwarded signal; killing",
                                         self.config.kill_timeout
                                     );
-                                    return if child.kill().await.is_ok() {
+                                    return if force_kill(&mut child).await {
                                         signals.finish_stop(128 + signal)
                                     } else {
                                         128 + signal
@@ -1762,7 +1762,7 @@ impl Supervisor {
                 "intentd-sitter: intentd did not stop within {:?}; killing",
                 self.config.kill_timeout
             );
-            child.kill().await.is_ok()
+            force_kill(child).await
         }
     }
 }
@@ -2036,6 +2036,92 @@ fn forward_signal(child: &tokio::process::Child, signal: i32) {
         return;
     };
     let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(id.cast_signed()), signal);
+}
+
+/// Force-kill the daemon together with its descendants that share its process
+/// group, such as the tailcat tunnel sidecar (intent-hq/intent#11804).
+///
+/// The daemon stays in the sitter's process group, so a terminal's ctrl-c and
+/// launchd's job cleanup still reach it; a `killpg` would therefore hit the
+/// sitter too. The descendants are listed before the kill, because they are
+/// re-parented once the daemon dies. Descendants that left the group on
+/// purpose (agent CLIs, detached scripts) are left alone.
+async fn force_kill(child: &mut tokio::process::Child) -> bool {
+    #[cfg(unix)]
+    let group = child.id().map(group_descendants).unwrap_or_default();
+    let killed = child.kill().await.is_ok();
+    #[cfg(unix)]
+    for pid in group {
+        let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+    }
+    killed
+}
+
+/// The descendants of `root` in `root`'s process group.
+#[cfg(unix)]
+fn group_descendants(root: u32) -> Vec<nix::unistd::Pid> {
+    let Ok(root) = i32::try_from(root) else {
+        return Vec::new();
+    };
+    let table = process_table();
+    let Some(&(_, group)) = table.get(&root) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    let mut parents = vec![root];
+    while let Some(parent) = parents.pop() {
+        for (&pid, &(ppid, pgid)) in &table {
+            if ppid == parent && pid != root && !found.contains(&pid) {
+                parents.push(pid);
+                if pgid == group {
+                    found.push(pid);
+                }
+            }
+        }
+    }
+    found.into_iter().map(nix::unistd::Pid::from_raw).collect()
+}
+
+/// `pid -> (ppid, pgid)` for every visible process.
+#[cfg(target_os = "linux")]
+fn process_table() -> std::collections::HashMap<i32, (i32, i32)> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return std::collections::HashMap::new();
+    };
+    entries
+        .filter_map(|entry| {
+            let pid: i32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            // The command name may hold spaces and parentheses.
+            let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(1);
+            let ppid = fields.next()?.parse().ok()?;
+            let pgid = fields.next()?.parse().ok()?;
+            Some((pid, (ppid, pgid)))
+        })
+        .collect()
+}
+
+/// `pid -> (ppid, pgid)` for every visible process.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_table() -> std::collections::HashMap<i32, (i32, i32)> {
+    let Ok(output) = std::process::Command::new("ps")
+        .args(["-axo", "pid=,ppid=,pgid="])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return std::collections::HashMap::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace().map(str::parse::<i32>);
+            let pid = fields.next()?.ok()?;
+            let ppid = fields.next()?.ok()?;
+            let pgid = fields.next()?.ok()?;
+            Some((pid, (ppid, pgid)))
+        })
+        .collect()
 }
 
 /// The sitter's exit code for a child exit status: the code when there is

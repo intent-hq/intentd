@@ -802,6 +802,70 @@ fn wait_exit_giving_up_kills_the_fake_daemon_too() {
     );
 }
 
+/// intent-hq/intent#11804: when the daemon does not stop within the kill
+/// timeout, the force-kill must also take down the daemon's children that
+/// share its process group (the tailcat tunnel sidecar), not only the daemon.
+#[test]
+fn force_kill_stops_the_daemons_process_group_children() {
+    let _serial = SERVE_LOOP_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let paths = SitterPaths::from_data_dir(dir.path());
+    preinstall(
+        &paths,
+        "0.1.0",
+        &format!(
+            "#!/bin/sh\n\
+             trap 'echo term >> \"${FAKE_DAEMON_LOG}\"' TERM\n\
+             # // timing-guard: the sidecar outlives SIGTERM until killed or its data dir is gone\n\
+             (trap '' TERM; while [ -d \"${DATA_DIR_ENV}\" ]; do sleep 0.05; done) &\n\
+             echo \"sidecar $!\" >> \"${FAKE_DAEMON_LOG}\"\n\
+             # // timing-guard: the fake outlives SIGTERM until killed or its data dir is gone\n\
+             while [ -d \"${DATA_DIR_ENV}\" ]; do sleep 0.05; done\n"
+        ),
+    );
+    let mut sitter = spawn_guarded(
+        sitter_command(dir.path(), &dead_url())
+            .env(CHECK_MIN_ENV, "3600000")
+            .env(CHECK_MAX_ENV, "3600001")
+            .env(KILL_TIMEOUT_ENV, "300")
+            .arg("serve"),
+    );
+    let log_path = daemon_log_path(dir.path());
+    wait_until("the daemon to start its sidecar", Duration::from_secs(15), || {
+        read_or_empty(&log_path).contains("sidecar ")
+    });
+    let sidecar: u32 = read_or_empty(&log_path)
+        .lines()
+        .find_map(|line| line.strip_prefix("sidecar "))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    send_signal(&sitter, "TERM");
+    wait_exit(&mut sitter, Duration::from_secs(15));
+    let survived = panic::catch_unwind(|| {
+        wait_until("the sidecar to be gone", Duration::from_secs(5), || {
+            gone(sidecar)
+        });
+    });
+    if survived.is_err() {
+        let _ = kill(
+            Pid::from_raw(sidecar.cast_signed()),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    assert!(
+        read_or_empty(&stderr_path(dir.path())).contains("; killing"),
+        "the sitter force-killed the daemon"
+    );
+    assert!(
+        survived.is_ok(),
+        "the force-kill left the daemon's sidecar {sidecar} running"
+    );
+}
+
 /// Runs only as a child of `wait_helpers_stretch_with_the_timeout_multiplier`,
 /// which sets `INTENTD_TEST_TIMEOUT_MULTIPLIER` to its cap: every helper gets
 /// a budget half as long as the event it waits for, so the stretching
