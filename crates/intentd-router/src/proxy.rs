@@ -12,10 +12,10 @@ use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use intent_core::{Error, Result};
-use intent_store::postgres::{ping_pool, tenant_exists, PgPool, SecretKeyring, TenantId};
+use intent_store::postgres::{ping_pool, PgPool, SecretKeyring, TenantId};
 use intent_transport::accept_backoff::{sleep_unless_shutdown, AcceptBackoff, AcceptFailure};
 use intent_transport::http_head::{
-    parse_upgrade_head, read_request_head, reject, reject_retry_after,
+    parse_upgrade_head, read_request_head, reject, reject_retry_after, reject_with_headers,
     select_public_tenant_with_bare, strip_host_port, ParsedUpgradeHead, HEADER_FORWARDED_FOR,
     HEADER_INTENT_TENANT, HEADER_ROUTER_PROTOCOL,
 };
@@ -35,7 +35,12 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::certs::{parse_server_name, TenantCertManager};
+use crate::certs::{parse_server_name, tenant_class, TenantCertManager, TenantClass};
+use crate::cloud::{
+    client_protocol, extract_cloud_credential, CloudAuth, CloudCredential, CloudHost,
+    CloudIdentity, CredentialRefusal, TokenRefusal, CERT_RELOAD_INTERVAL,
+    CLOSE_REASON_ACCESS_REVOKED, JWKS_REFRESH_INTERVAL, JWKS_RETRY_INTERVAL,
+};
 use crate::config::{is_loopback_target, InternalHopTls, RouterConfig, RouterMode};
 use crate::holder::{check_startup_compatibility, HolderLookup, HolderResolver, HolderTarget};
 use crate::spread::{
@@ -118,6 +123,8 @@ enum CloseReason {
     RouterShutdown,
     ReplicaDegraded,
     ProcessGone,
+    /// A revocation covers the connection's cloud token (`1008`).
+    AccessRevoked,
 }
 
 impl CloseReason {
@@ -127,6 +134,14 @@ impl CloseReason {
             Self::RouterShutdown => CLOSE_REASON_ROUTER_SHUTDOWN,
             Self::ReplicaDegraded => CLOSE_REASON_REPLICA_DEGRADED,
             Self::ProcessGone => CLOSE_REASON_PROCESS_GONE,
+            Self::AccessRevoked => CLOSE_REASON_ACCESS_REVOKED,
+        }
+    }
+
+    const fn code(self) -> CloseCode {
+        match self {
+            Self::AccessRevoked => CloseCode::Policy,
+            _ => CloseCode::Away,
         }
     }
 }
@@ -139,6 +154,8 @@ struct ActiveConn {
     /// `/invite` and `/tunnel` in spread mode): closes when the holder
     /// changes.
     holder_bound: bool,
+    /// The checked token of a cloud-host connection, for revocation.
+    cloud: Option<CloudIdentity>,
     close_tx: Option<oneshot::Sender<CloseReason>>,
 }
 
@@ -155,6 +172,7 @@ impl ActiveRegistry {
         holder_instance_id: String,
         holder_internal_addr: String,
         holder_bound: bool,
+        cloud: Option<CloudIdentity>,
     ) -> (u64, oneshot::Receiver<CloseReason>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -167,9 +185,33 @@ impl ActiveRegistry {
             holder_instance_id,
             holder_internal_addr,
             holder_bound,
+            cloud,
             close_tx: Some(tx),
         });
         (id, rx)
+    }
+
+    /// Closes with `1008` every cloud connection whose token `revoked`
+    /// says has ended. Returns how many.
+    fn close_revoked(&self, mut revoked: impl FnMut(&CloudIdentity) -> bool) -> usize {
+        let mut map = self
+            .by_tenant
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut closed = 0usize;
+        for conn in map.values_mut().flatten() {
+            let Some(identity) = &conn.cloud else {
+                continue;
+            };
+            if !revoked(identity) {
+                continue;
+            }
+            if let Some(tx) = conn.close_tx.take() {
+                let _ = tx.send(CloseReason::AccessRevoked);
+                closed += 1;
+            }
+        }
+        closed
     }
 
     fn unregister(&self, tenant: &str, id: u64) {
@@ -321,7 +363,8 @@ struct RouterState {
     conn_tasks: Arc<Mutex<HashMap<u64, JoinHandle<()>>>>,
     next_conn_task_id: AtomicU64,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
-    known_tenants: RwLock<HashSet<String>>,
+    /// Existing tenants and their class (a class never changes).
+    known_tenants: RwLock<HashMap<String, TenantClass>>,
     draining: AtomicBool,
     nats_health: AtomicU8,
     /// Spread mode only (`None` in holder-sticky mode, which never reads
@@ -329,29 +372,33 @@ struct RouterState {
     directory: Option<ProcessDirectory>,
     negative_routes: NegativeRoutes,
     pending_picks: Arc<PendingPicks>,
+    /// Cloud tenant hosts, when configured.
+    cloud: Option<Arc<CloudAuth>>,
 }
 
 impl RouterState {
-    async fn is_known_tenant(&self, tenant: &str) -> Result<bool> {
-        if self
+    /// `tenant`'s class, or `None` when it does not exist.
+    async fn tenant_class(&self, tenant: &str) -> Result<Option<TenantClass>> {
+        let cached = self
             .known_tenants
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(tenant)
-        {
-            return Ok(true);
+            .get(tenant)
+            .copied();
+        if cached.is_some() {
+            return Ok(cached);
         }
         let Ok(tid) = TenantId::new(tenant) else {
-            return Ok(false);
+            return Ok(None);
         };
-        let exists = tenant_exists(&self.pool, &tid).await?;
-        if exists {
+        let class = tenant_class(&self.pool, &tid).await?;
+        if let Some(class) = class {
             self.known_tenants
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(tenant.to_owned());
+                .insert(tenant.to_owned(), class);
         }
-        Ok(exists)
+        Ok(class)
     }
 
     fn nats_health(&self) -> NatsHealth {
@@ -446,6 +493,22 @@ impl Router {
         Self::start_with_protocol_version(pool, keyring, config, ROUTER_PROTOCOL_VERSION).await
     }
 
+    /// Like [`Self::start`], serving cloud tenant hosts with `cloud` (see
+    /// [`crate::cloud`]). The router refreshes its keys and certificate and
+    /// closes revoked connections until it stops; the caller feeds it
+    /// revocations ([`CloudAuth::notify_revoked`]).
+    ///
+    /// # Errors
+    /// As [`Self::start`].
+    pub async fn start_with_cloud(
+        pool: PgPool,
+        keyring: Arc<SecretKeyring>,
+        config: RouterConfig,
+        cloud: Option<Arc<CloudAuth>>,
+    ) -> Result<Self> {
+        Self::start_inner(pool, keyring, config, ROUTER_PROTOCOL_VERSION, cloud).await
+    }
+
     /// Like [`Self::start`], with an explicit expected `router_protocol_version`
     /// (for compatibility-mismatch tests).
     ///
@@ -456,6 +519,16 @@ impl Router {
         keyring: Arc<SecretKeyring>,
         config: RouterConfig,
         expected_protocol: u32,
+    ) -> Result<Self> {
+        Self::start_inner(pool, keyring, config, expected_protocol, None).await
+    }
+
+    async fn start_inner(
+        pool: PgPool,
+        keyring: Arc<SecretKeyring>,
+        config: RouterConfig,
+        expected_protocol: u32,
+        cloud: Option<Arc<CloudAuth>>,
     ) -> Result<Self> {
         config.validate().map_err(Error::InvalidParams)?;
         check_startup_compatibility(&pool, expected_protocol).await?;
@@ -513,12 +586,13 @@ impl Router {
             conn_tasks: Arc::new(Mutex::new(HashMap::new())),
             next_conn_task_id: AtomicU64::new(1),
             shutdown_tx,
-            known_tenants: RwLock::new(HashSet::new()),
+            known_tenants: RwLock::new(HashMap::new()),
             draining: AtomicBool::new(false),
             nats_health: AtomicU8::new(NatsHealth::NotUsed as u8),
             directory,
             negative_routes: NegativeRoutes::default(),
             pending_picks: Arc::new(PendingPicks::default()),
+            cloud,
         });
 
         let mut shutdown_txs = Vec::with_capacity(bound_listeners.len());
@@ -531,6 +605,18 @@ impl Router {
 
         let (poll_tx, poll_rx) = oneshot::channel();
         let poll_task = tokio::spawn(holder_poll_loop(state.clone(), poll_rx));
+        if let Some(cloud) = &state.cloud {
+            // Both end on the router's shutdown signal.
+            accept_tasks.push(tokio::spawn(cloud_maintenance_loop(
+                Arc::clone(cloud),
+                state.shutdown_tx.subscribe(),
+            )));
+            accept_tasks.push(tokio::spawn(cloud_revocation_loop(
+                Arc::clone(cloud),
+                state.active.clone(),
+                state.shutdown_tx.subscribe(),
+            )));
+        }
 
         Ok(Self {
             port,
@@ -734,6 +820,64 @@ async fn spread_poll_tick(state: &RouterState, shutdown: &mut oneshot::Receiver<
     false
 }
 
+/// Keeps the cloud key set and wildcard certificate current.
+async fn cloud_maintenance_loop(
+    cloud: Arc<CloudAuth>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut next_keys = tokio::time::Instant::now();
+    let mut certs = tokio::time::interval(CERT_RELOAD_INTERVAL);
+    certs.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = wait_shutdown(&mut shutdown) => return,
+            () = tokio::time::sleep_until(next_keys) => {
+                let ok = cloud.refresh_keys().await;
+                let wait = if ok || cloud.has_keys() { JWKS_REFRESH_INTERVAL } else { JWKS_RETRY_INTERVAL };
+                next_keys = tokio::time::Instant::now() + wait;
+            }
+            _ = certs.tick() => {
+                cloud.cert().reload_if_changed();
+            }
+        }
+    }
+}
+
+/// Closes proxied cloud connections that a new revocation covers. When it
+/// falls behind the broadcast, it re-checks every connection against the
+/// whole set instead.
+async fn cloud_revocation_loop(
+    cloud: Arc<CloudAuth>,
+    active: Arc<ActiveRegistry>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut revoked = cloud.subscribe_revoked();
+    loop {
+        let closed = tokio::select! {
+            () = wait_shutdown(&mut shutdown) => return,
+            event = revoked.recv() => match event {
+                Ok(event) => {
+                    let closed = active.close_revoked(|id| id.revoked_by(&event));
+                    if closed > 0 {
+                        tracing::info!(
+                            revocation = event.id,
+                            reason = %event.reason,
+                            closed,
+                            "revocation closed proxied connections with 1008"
+                        );
+                    }
+                    closed
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    active.close_revoked(|id| cloud.is_revoked(id))
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            },
+        };
+        let _ = closed;
+    }
+}
+
 async fn accept_loop(
     listener: TcpListener,
     state: Arc<RouterState>,
@@ -831,20 +975,30 @@ async fn handle_tcp(
         })??,
     };
     let sni = start.client_hello().server_name().map(str::to_owned);
-    let server_config = tokio::select! {
-        biased;
-        () = wait_shutdown(&mut shutdown_rx) => return Ok(()),
-        res = tokio::time::timeout(
-            CLIENT_HANDSHAKE_TIMEOUT,
-            state.certs.resolve_for_sni(sni.as_deref()),
-        ) => res
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "SNI cert resolution timed out",
-                )
-            })?
-            .map_err(|e| std::io::Error::other(format!("SNI cert resolution failed: {e}")))?,
+    let cloud_config = state.cloud.as_ref().and_then(|cloud| {
+        sni.as_deref()
+            .filter(|name| cloud.is_cloud_name(name))
+            .map(|_| cloud.cert().server_config())
+    });
+    let server_config = if let Some(config) = cloud_config {
+        // Cloud names never reach `tenant_tls_cert`.
+        config
+    } else {
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown_rx) => return Ok(()),
+            res = tokio::time::timeout(
+                CLIENT_HANDSHAKE_TIMEOUT,
+                state.certs.resolve_for_sni(sni.as_deref()),
+            ) => res
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "SNI cert resolution timed out",
+                    )
+                })?
+                .map_err(|e| std::io::Error::other(format!("SNI cert resolution failed: {e}")))?,
+        }
     };
     let tls = tokio::select! {
         biased;
@@ -894,23 +1048,50 @@ where
         return reject_retry_after(&mut stream, 503, "Service Unavailable", 1).await;
     }
 
-    let tenant = match select_public_tenant_with_bare(
-        sni.as_deref(),
-        head.host.as_deref(),
-        state.config.public_domain.as_deref(),
-        &state.config.public_hosts,
-        state.config.default_tenant.as_deref(),
-    ) {
-        Ok(t) => t,
-        Err(err) => {
-            let (code, reason) = err.http_status();
-            return reject(&mut stream, code, reason).await;
+    let host_class = state.cloud.as_ref().map_or(CloudHost::NotCloud, |cloud| {
+        cloud.classify(
+            sni.as_deref(),
+            head.host.as_deref(),
+            !state.config.insecure_public,
+        )
+    });
+    let mut cloud_upgrade: Option<CloudUpgrade> = None;
+    let tenant = match host_class {
+        CloudHost::Tenant(tenant) => {
+            match check_cloud_upgrade(&state, &tenant, &head, &raw_head).await {
+                Ok(upgrade) => cloud_upgrade = Some(upgrade),
+                Err(refusal) => return refusal.write(&mut stream).await,
+            }
+            tenant
         }
+        CloudHost::Invalid => return reject(&mut stream, 404, "Not Found").await,
+        CloudHost::Misdirected => return reject(&mut stream, 421, "Misdirected Request").await,
+        CloudHost::NotCloud => match select_public_tenant_with_bare(
+            sni.as_deref(),
+            head.host.as_deref(),
+            state.config.public_domain.as_deref(),
+            &state.config.public_hosts,
+            state.config.default_tenant.as_deref(),
+        ) {
+            Ok(t) => t,
+            Err(err) => {
+                let (code, reason) = err.http_status();
+                return reject(&mut stream, code, reason).await;
+            }
+        },
     };
+    let upstream_auth = cloud_upgrade.as_ref().map(|u| &u.credential);
 
-    match state.is_known_tenant(&tenant).await {
-        Ok(true) => {}
-        Ok(false) => {
+    // A cloud tenant is reached only through its cloud name (with a
+    // bearer), and a self-hosted one never through the cloud domain.
+    let want = if cloud_upgrade.is_some() {
+        TenantClass::Cloud
+    } else {
+        TenantClass::SelfHosted
+    };
+    match state.tenant_class(&tenant).await {
+        Ok(Some(class)) if class == want => {}
+        Ok(_) => {
             return reject(&mut stream, 404, "Not Found").await;
         }
         Err(err) => {
@@ -921,7 +1102,7 @@ where
 
     if state.directory.is_some() && head.path == SPREAD_PATH {
         let (upstream_ws, selected_protocol, bound, pick) =
-            match spread_dial(&state, &tenant, peer_ip, &head, &raw_head).await {
+            match spread_dial(&state, &tenant, peer_ip, &head, &raw_head, upstream_auth).await {
                 SpreadDial::Upgraded {
                     ws,
                     protocol,
@@ -951,6 +1132,7 @@ where
             tenant,
             state,
             Some(pick),
+            cloud_upgrade,
         )
         .await;
     }
@@ -968,59 +1150,68 @@ where
 
     // Dial upstream; on 421 Misdirected Request, invalidate cached route and
     // retry once if a different live holder or address exists.
-    let (upstream_ws, selected_protocol, bound_holder) =
-        match dial_upstream(&state, &target, &tenant, peer_ip, &head, &raw_head).await {
-            UpstreamDialResult::Upgraded { ws, protocol } => (ws, protocol, target),
-            UpstreamDialResult::BadRequest => {
-                return reject(&mut stream, 400, "Bad Request").await;
-            }
-            UpstreamDialResult::Misdirected => {
-                state.holders.invalidate(&tenant);
-                match state.holders.lookup_fresh(&tenant).await {
-                    HolderLookup::Live(new_target)
-                        if new_target.instance_id != target.instance_id
-                            || new_target.internal_addr != target.internal_addr =>
+    let (upstream_ws, selected_protocol, bound_holder) = match dial_upstream(
+        &state,
+        &target,
+        &tenant,
+        peer_ip,
+        &head,
+        &raw_head,
+        upstream_auth,
+    )
+    .await
+    {
+        UpstreamDialResult::Upgraded { ws, protocol } => (ws, protocol, target),
+        UpstreamDialResult::BadRequest => {
+            return reject(&mut stream, 400, "Bad Request").await;
+        }
+        UpstreamDialResult::Misdirected => {
+            state.holders.invalidate(&tenant);
+            match state.holders.lookup_fresh(&tenant).await {
+                HolderLookup::Live(new_target)
+                    if new_target.instance_id != target.instance_id
+                        || new_target.internal_addr != target.internal_addr =>
+                {
+                    match dial_upstream(
+                        &state,
+                        &new_target,
+                        &tenant,
+                        peer_ip,
+                        &head,
+                        &raw_head,
+                        upstream_auth,
+                    )
+                    .await
                     {
-                        match dial_upstream(&state, &new_target, &tenant, peer_ip, &head, &raw_head)
-                            .await
-                        {
-                            UpstreamDialResult::Upgraded { ws, protocol } => {
-                                (ws, protocol, new_target)
-                            }
-                            UpstreamDialResult::BadRequest => {
-                                return reject(&mut stream, 400, "Bad Request").await;
-                            }
-                            UpstreamDialResult::HttpRejection(resp) => {
-                                return forward_http_rejection(&mut stream, *resp).await;
-                            }
-                            UpstreamDialResult::Misdirected
-                            | UpstreamDialResult::IncompatibleProtocol
-                            | UpstreamDialResult::ConnectFailed => {
-                                state.holders.invalidate(&tenant);
-                                return reject_retry_after(
-                                    &mut stream,
-                                    503,
-                                    "Service Unavailable",
-                                    1,
-                                )
+                        UpstreamDialResult::Upgraded { ws, protocol } => (ws, protocol, new_target),
+                        UpstreamDialResult::BadRequest => {
+                            return reject(&mut stream, 400, "Bad Request").await;
+                        }
+                        UpstreamDialResult::HttpRejection(resp) => {
+                            return forward_http_rejection(&mut stream, *resp).await;
+                        }
+                        UpstreamDialResult::Misdirected
+                        | UpstreamDialResult::IncompatibleProtocol
+                        | UpstreamDialResult::ConnectFailed => {
+                            state.holders.invalidate(&tenant);
+                            return reject_retry_after(&mut stream, 503, "Service Unavailable", 1)
                                 .await;
-                            }
                         }
                     }
-                    _ => {
-                        return reject_retry_after(&mut stream, 503, "Service Unavailable", 1)
-                            .await;
-                    }
+                }
+                _ => {
+                    return reject_retry_after(&mut stream, 503, "Service Unavailable", 1).await;
                 }
             }
-            UpstreamDialResult::IncompatibleProtocol | UpstreamDialResult::ConnectFailed => {
-                state.holders.invalidate(&tenant);
-                return reject_retry_after(&mut stream, 503, "Service Unavailable", 1).await;
-            }
-            UpstreamDialResult::HttpRejection(resp) => {
-                return forward_http_rejection(&mut stream, *resp).await;
-            }
-        };
+        }
+        UpstreamDialResult::IncompatibleProtocol | UpstreamDialResult::ConnectFailed => {
+            state.holders.invalidate(&tenant);
+            return reject_retry_after(&mut stream, 503, "Service Unavailable", 1).await;
+        }
+        UpstreamDialResult::HttpRejection(resp) => {
+            return forward_http_rejection(&mut stream, *resp).await;
+        }
+    };
 
     proxy_upgraded(
         stream,
@@ -1031,8 +1222,79 @@ where
         tenant,
         state,
         None,
+        cloud_upgrade,
     )
     .await
+}
+
+/// A cloud upgrade that passed the token check.
+struct CloudUpgrade {
+    credential: CloudCredential,
+    identity: CloudIdentity,
+}
+
+/// Why a cloud upgrade was refused, as an HTTP answer with no detail.
+enum CloudRefusal {
+    BadRequest,
+    Unauthorized,
+    /// No keys or no revocation read yet: try again shortly.
+    NotReady,
+}
+
+impl CloudRefusal {
+    async fn write<W: AsyncWrite + Unpin>(self, stream: &mut W) -> std::io::Result<()> {
+        match self {
+            Self::BadRequest => reject(stream, 400, "Bad Request").await,
+            Self::Unauthorized => {
+                reject_with_headers(stream, 401, "Unauthorized", "WWW-Authenticate: Bearer\r\n")
+                    .await
+            }
+            Self::NotReady => reject_retry_after(stream, 503, "Service Unavailable", 5).await,
+        }
+    }
+}
+
+/// The cloud checks after the host gave the tenant: the credential, then
+/// the token (signature, `kid`, audience, times), then revocation. The
+/// tenant's existence is checked after, as for every host, so an
+/// unauthenticated client cannot probe which tenants exist.
+async fn check_cloud_upgrade(
+    state: &RouterState,
+    tenant: &str,
+    head: &ParsedUpgradeHead,
+    raw_head: &[u8],
+) -> std::result::Result<CloudUpgrade, CloudRefusal> {
+    let Some(cloud) = &state.cloud else {
+        return Err(CloudRefusal::Unauthorized);
+    };
+    let protocols = extract_raw_headers_joined(raw_head, "sec-websocket-protocol", ",");
+    let credential = extract_cloud_credential(
+        &head.target,
+        head.authorization.as_deref(),
+        protocols.as_deref(),
+    )
+    .map_err(|refusal| match refusal {
+        CredentialRefusal::BadRequest => CloudRefusal::BadRequest,
+        CredentialRefusal::Unauthorized => CloudRefusal::Unauthorized,
+    })?;
+    match cloud.authenticate(&credential.token, tenant).await {
+        Ok(identity) => Ok(CloudUpgrade {
+            credential,
+            identity,
+        }),
+        Err(TokenRefusal::NoKeys) => {
+            tracing::warn!(tenant, "cloud upgrade refused: no signing keys loaded yet");
+            Err(CloudRefusal::NotReady)
+        }
+        Err(TokenRefusal::NotCaughtUp) => {
+            tracing::warn!(tenant, "cloud upgrade refused: revocations not read yet");
+            Err(CloudRefusal::NotReady)
+        }
+        Err(refusal) => {
+            tracing::debug!(tenant, ?refusal, "cloud upgrade refused");
+            Err(CloudRefusal::Unauthorized)
+        }
+    }
 }
 
 /// Accept the client's WebSocket upgrade once the upstream one succeeded,
@@ -1051,11 +1313,22 @@ async fn proxy_upgraded<S>(
     tenant: String,
     state: Arc<RouterState>,
     pending_pick: Option<PendingPick>,
+    cloud_upgrade: Option<CloudUpgrade>,
 ) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let ws_config = ws_proxy_config();
+    let (selected_protocol, cloud_identity) = match cloud_upgrade {
+        Some(upgrade) => (
+            client_protocol(
+                selected_protocol.as_deref(),
+                upgrade.credential.via_subprotocol,
+            ),
+            Some(upgrade.identity),
+        ),
+        None => (selected_protocol, None),
+    };
     let prepended = PrependStream::new(raw_head, stream);
     let header_cb =
         move |_req: &Request, mut resp: Response| -> std::result::Result<Response, ErrorResponse> {
@@ -1083,6 +1356,7 @@ where
         bound_holder.instance_id.clone(),
         bound_holder.internal_addr.clone(),
         holder_bound,
+        cloud_identity.clone(),
     );
     let _guard = ActiveConnGuard {
         registry: state.active.clone(),
@@ -1091,6 +1365,15 @@ where
     };
     // Registered: the connection now counts in the active registry.
     drop(pending_pick);
+
+    // Re-check revocation after registration: an event that arrived
+    // between the upgrade check and here found no connection to close.
+    if let (Some(cloud), Some(identity)) = (&state.cloud, &cloud_identity) {
+        if cloud.is_revoked(identity) {
+            close_both_on_signal(client_ws, *upstream_ws, CloseReason::AccessRevoked).await;
+            return Ok(());
+        }
+    }
 
     // Re-check draining after registration so a connection racing with
     // `Router::stop()` never stays open past shutdown.
@@ -1133,6 +1416,7 @@ async fn spread_dial(
     peer_ip: IpAddr,
     head: &ParsedUpgradeHead,
     raw_head: &[u8],
+    upstream_auth: Option<&CloudCredential>,
 ) -> SpreadDial {
     let mut holder = match spread_holder(state.holders.lookup(tenant).await, tenant) {
         Ok(holder) => holder,
@@ -1154,7 +1438,17 @@ async fn spread_dial(
             break;
         };
         let pick = state.pending_picks.reserve(&target.instance_id);
-        match dial_upstream(state, &target, tenant, peer_ip, head, raw_head).await {
+        match dial_upstream(
+            state,
+            &target,
+            tenant,
+            peer_ip,
+            head,
+            raw_head,
+            upstream_auth,
+        )
+        .await
+        {
             UpstreamDialResult::Upgraded { ws, protocol } => {
                 return SpreadDial::Upgraded {
                     ws,
@@ -1233,6 +1527,7 @@ async fn dial_upstream(
     peer_ip: IpAddr,
     head: &ParsedUpgradeHead,
     raw_head: &[u8],
+    upstream_auth: Option<&CloudCredential>,
 ) -> UpstreamDialResult {
     let Ok(request) = build_upstream_request(
         target,
@@ -1241,6 +1536,7 @@ async fn dial_upstream(
         head,
         raw_head,
         state.holders.expected_protocol(),
+        upstream_auth,
     ) else {
         return UpstreamDialResult::BadRequest;
     };
@@ -1357,6 +1653,7 @@ fn build_upstream_request(
     head: &ParsedUpgradeHead,
     raw_head: &[u8],
     router_protocol_version: u32,
+    cloud: Option<&CloudCredential>,
 ) -> std::result::Result<http::Request<()>, http::Error> {
     let uri = format!("ws://{}{}", target.internal_addr, head.target);
     let mut builder = http::Request::builder()
@@ -1379,23 +1676,40 @@ fn build_upstream_request(
     if let Some(origin) = &head.origin {
         builder = builder.header(http::header::ORIGIN, origin.as_str());
     }
-    if let Some(auth) = &head.authorization {
-        builder = builder.header(http::header::AUTHORIZATION, auth.as_str());
-    }
-    for (name, value) in &head.binding_headers {
-        if name.eq_ignore_ascii_case(HEADER_INTENT_TENANT)
-            || name.eq_ignore_ascii_case(HEADER_ROUTER_PROTOCOL)
-        {
-            continue;
+    if let Some(cloud) = cloud {
+        // Cloud host: the token goes upstream only as `Authorization`, the
+        // bearer subprotocol is dropped, and no client `x-intent-*` header
+        // passes (the server trusts none of them).
+        builder = builder.header(
+            http::header::AUTHORIZATION,
+            format!("Bearer {}", cloud.token),
+        );
+        if let Some(proto) = &cloud.upstream_protocols {
+            builder = builder.header(http::header::SEC_WEBSOCKET_PROTOCOL, proto.as_str());
         }
-        builder = builder.header(name.as_str(), value.as_str());
+    } else {
+        if let Some(auth) = &head.authorization {
+            builder = builder.header(http::header::AUTHORIZATION, auth.as_str());
+        }
+        for (name, value) in &head.binding_headers {
+            if name.eq_ignore_ascii_case(HEADER_INTENT_TENANT)
+                || name.eq_ignore_ascii_case(HEADER_ROUTER_PROTOCOL)
+            {
+                continue;
+            }
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        // Forward all Sec-WebSocket-Protocol headers if present in the client head.
+        if let Some(proto) = extract_raw_headers_joined(raw_head, "sec-websocket-protocol", ", ") {
+            builder = builder.header(http::header::SEC_WEBSOCKET_PROTOCOL, proto);
+        }
     }
-    // Forward all Sec-WebSocket-Protocol and Cookie headers if present in the client head.
-    if let Some(proto) = extract_raw_headers_joined(raw_head, "sec-websocket-protocol", ", ") {
-        builder = builder.header(http::header::SEC_WEBSOCKET_PROTOCOL, proto);
-    }
-    if let Some(cookie) = extract_raw_headers_joined(raw_head, "cookie", "; ") {
-        builder = builder.header(http::header::COOKIE, cookie);
+    // A cloud server authenticates by the bearer alone; client cookies
+    // for the shared cloud domain are no business of the tenant server.
+    if cloud.is_none() {
+        if let Some(cookie) = extract_raw_headers_joined(raw_head, "cookie", "; ") {
+            builder = builder.header(http::header::COOKIE, cookie);
+        }
     }
 
     // Authoritative router headers (never taken from client input).
@@ -1475,7 +1789,7 @@ async fn close_both_on_signal<C, U>(
     U: AsyncRead + AsyncWrite + Unpin,
 {
     let frame = CloseFrame {
-        code: CloseCode::Away,
+        code: reason.code(),
         reason: reason.message().into(),
     };
     let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, client_ws.close(Some(frame.clone()))).await;
@@ -1635,10 +1949,24 @@ async fn write_ready<W: AsyncWrite + Unpin>(
     stream: &mut W,
     state: &RouterState,
 ) -> std::io::Result<()> {
-    // Phase 1 (R0 Q4): NATS loss NEVER fails /ready. Only router shutdown or
-    // Postgres unavailability returns 503.
+    // Phase 1 (R0 Q4): NATS loss NEVER fails /ready. Router shutdown,
+    // Postgres unavailability, and (with cloud hosts) a start that has not
+    // yet loaded the account API's keys and read its revocations (A0 §11,
+    // router restart) return 503. After the first good read the router
+    // fails open on the account API (A0 §13 Q9) and stays ready.
+    let cloud_pending = state.cloud.as_ref().and_then(|cloud| {
+        if !cloud.has_keys() {
+            Some("{\"status\":\"degraded\",\"cloud\":\"keys\"}")
+        } else if !cloud.revocations().is_caught_up() {
+            Some("{\"status\":\"degraded\",\"cloud\":\"revocations\"}")
+        } else {
+            None
+        }
+    });
     let (status, body) = if state.draining.load(Ordering::Relaxed) {
         ("503 Service Unavailable", "{\"status\":\"draining\"}")
+    } else if let Some(body) = cloud_pending {
+        ("503 Service Unavailable", body)
     } else if state.db_healthy().await {
         ("200 OK", "{\"status\":\"ready\"}")
     } else {

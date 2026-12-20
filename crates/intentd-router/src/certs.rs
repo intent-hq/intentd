@@ -13,12 +13,46 @@ use std::sync::{Arc, RwLock};
 
 use intent_core::{Error, Result};
 use intent_store::postgres::{
-    ensure_tenant_tls_cert, tenant_exists, PgPool, SecretKeyring, TenantId,
+    ensure_tenant_tls_cert, tenant_exists, tenant_placement, PgPool, PlacementKind, SecretKeyring,
+    TenantId,
 };
 use intent_transport::http_head::{extract_tenant_from_host_with_bare, HostTenant};
 use intent_transport::{
     build_server_tls_config, generate_certificate, load_or_generate_cert, TlsCertificate,
 };
+
+/// How an existing tenant is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TenantClass {
+    /// Through the public domain, public hosts or the default tenant, with
+    /// its own `tenant_tls_cert`.
+    SelfHosted,
+    /// Only as `<tenant>.<cloud domain>` with a bearer, under the wildcard
+    /// certificate. It never gets a `tenant_tls_cert` row.
+    Cloud,
+}
+
+/// `tenant`'s class, or `None` when it does not exist.
+///
+/// The provisioner writes a cloud tenant's placement row before the row
+/// that makes it exist, and a placement's kind never changes, so a `Some`
+/// answer holds for the tenant's life and may be cached.
+///
+/// # Errors
+/// Postgres errors.
+pub async fn tenant_class(pool: &PgPool, tenant: &TenantId) -> Result<Option<TenantClass>> {
+    if !tenant_exists(pool, tenant).await? {
+        return Ok(None);
+    }
+    let cloud = tenant_placement(pool, tenant)
+        .await?
+        .is_some_and(|p| p.kind == PlacementKind::Cloud);
+    Ok(Some(if cloud {
+        TenantClass::Cloud
+    } else {
+        TenantClass::SelfHosted
+    }))
+}
 
 /// Cached TLS server configuration and pinned fingerprint for one tenant.
 #[derive(Clone)]
@@ -137,6 +171,11 @@ impl TenantCertManager {
         }
 
         let tid = TenantId::new(tenant)?;
+        if tenant_class(&self.pool, &tid).await? == Some(TenantClass::Cloud) {
+            return Err(Error::InvalidInput(format!(
+                "tenant {tenant} is a cloud tenant: it is served under the wildcard certificate"
+            )));
+        }
         let domain = self.public_domain.clone();
         let tenant_owned = tenant.to_owned();
         let stored = ensure_tenant_tls_cert(&self.pool, &tid, &self.keyring, move || {
@@ -183,7 +222,9 @@ impl TenantCertManager {
         let Ok(tid) = TenantId::new(tenant) else {
             return Ok(self.fallback.clone());
         };
-        if !tenant_exists(&self.pool, &tid).await? {
+        // Unknown tenants and cloud tenants (reached here through a
+        // non-cloud name) get the fallback: nothing is minted for them.
+        if tenant_class(&self.pool, &tid).await? != Some(TenantClass::SelfHosted) {
             return Ok(self.fallback.clone());
         }
         Ok(self.ensure_tenant_cert(tenant).await?.server_config)

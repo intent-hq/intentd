@@ -25,6 +25,8 @@
 #[cfg(feature = "postgres")]
 pub mod certs;
 #[cfg(feature = "postgres")]
+pub mod cloud;
+#[cfg(feature = "postgres")]
 pub mod config;
 #[cfg(feature = "postgres")]
 pub mod holder;
@@ -36,12 +38,17 @@ mod spread;
 #[cfg(feature = "postgres")]
 pub use certs::TenantCertManager;
 #[cfg(feature = "postgres")]
+pub use cloud::{
+    CloudAuth, CloudCert, CloudHost, CloudIdentity, KeySource, CLOSE_REASON_ACCESS_REVOKED,
+};
+#[cfg(feature = "postgres")]
 pub use config::{
-    harden_process, keyring_from_env, InternalHopTls, RouterConfig, RouterMode, ACTIVE_KEY_ENV,
-    BIND_ENV, DEFAULT_TENANT_ENV, INSECURE_ENV, INSECURE_INTERNAL_ENV, INTERNAL_CA_ENV,
-    INTERNAL_CERT_ENV, INTERNAL_KEY_ENV, INTERNAL_SERVER_NAME_ENV, KEYS_FILE_ENV, KEY_ENV,
-    KEY_ID_ENV, MODE_ENV, PORT_ENV, POSTGRES_URL_ENV, PUBLIC_DOMAIN_ENV, PUBLIC_HOSTS_ENV,
-    TLS_DIR_ENV,
+    harden_process, keyring_from_env, CloudSettings, InternalHopTls, NatsSettings, RouterConfig,
+    RouterMode, ACCOUNTS_INTERNAL_URL_ENV, ACTIVE_KEY_ENV, BIND_ENV, CLOUD_CERT_ENV,
+    CLOUD_DOMAIN_ENV, CLOUD_KEY_ENV, DEFAULT_TENANT_ENV, INSECURE_ENV, INSECURE_INTERNAL_ENV,
+    INTERNAL_CA_ENV, INTERNAL_CERT_ENV, INTERNAL_KEY_ENV, INTERNAL_SERVER_NAME_ENV, KEYS_FILE_ENV,
+    KEY_ENV, KEY_ID_ENV, MODE_ENV, NATS_CREDS_ENV, NATS_URL_ENV, PORT_ENV, POSTGRES_URL_ENV,
+    PUBLIC_DOMAIN_ENV, PUBLIC_HOSTS_ENV, TLS_DIR_ENV,
 };
 #[cfg(feature = "postgres")]
 pub use holder::{check_startup_compatibility, HolderLookup, HolderResolver, HolderTarget};

@@ -3,8 +3,12 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use intent_cloud_auth::{
+    run_revocation_feed, FeedConfig, InternalAccountsClient, SharedRevocations,
+};
 use intentd_router::{
-    harden_process, keyring_from_env, Router, RouterConfig, KEY_ENV, POSTGRES_URL_ENV,
+    harden_process, keyring_from_env, CloudAuth, CloudCert, CloudSettings, InternalHopTls,
+    KeySource, NatsSettings, Router, RouterConfig, KEY_ENV, POSTGRES_URL_ENV,
 };
 
 const POOL_CONNECTIONS: u32 = 16;
@@ -99,15 +103,121 @@ async fn run(
         }
     };
 
-    let router = Router::start(pool, keyring, config)
-        .await
-        .map_err(|e| format!("router start: {e}"))?;
+    let cloud = match &config.cloud {
+        Some(settings) => Some(start_cloud(settings, &config.internal_tls).await?),
+        None => None,
+    };
+    let router = Router::start_with_cloud(
+        pool,
+        keyring,
+        config,
+        cloud.as_ref().map(|(auth, _)| Arc::clone(auth)),
+    )
+    .await
+    .map_err(|e| format!("router start: {e}"))?;
     tracing::info!(port = router.port(), "intentd-router listening");
 
     shutdown.await;
     tracing::info!("intentd-router shutting down");
+    if let Some((_, stop_feed)) = cloud {
+        let _ = stop_feed.send(());
+    }
     router.stop().await;
     Ok(())
+}
+
+/// Builds the cloud auth (keys from the account API's internal listener,
+/// the wildcard certificate) and starts the revocation feed, which runs
+/// until the returned sender fires.
+async fn start_cloud(
+    settings: &CloudSettings,
+    internal_tls: &InternalHopTls,
+) -> Result<(Arc<CloudAuth>, tokio::sync::oneshot::Sender<()>), String> {
+    let tls = match internal_tls {
+        InternalHopTls::Mtls {
+            client_cert_pem,
+            client_key_pem,
+            server_ca_pem,
+            ..
+        } => (*intent_transport::build_internal_client_tls_config(
+            client_cert_pem,
+            client_key_pem,
+            server_ca_pem,
+        )
+        .map_err(|e| format!("account API client certificate: {e}"))?)
+        .clone(),
+        InternalHopTls::Insecure => insecure_dev_client_tls(),
+    };
+    let accounts = Arc::new(
+        InternalAccountsClient::new(&settings.accounts_url, tls).map_err(|e| e.to_string())?,
+    );
+    let cert = CloudCert::from_files(settings.cert_path.clone(), settings.key_path.clone())
+        .map_err(|e| e.to_string())?;
+    let source = Arc::clone(&accounts);
+    let key_source: KeySource = Arc::new(move || {
+        let source = Arc::clone(&source);
+        Box::pin(async move { source.jwks().await.map_err(|e| e.to_string()) })
+    });
+    let revocations = SharedRevocations::new();
+    let auth = Arc::new(CloudAuth::new(
+        &settings.domain,
+        cert,
+        key_source,
+        revocations.clone(),
+    ));
+    if !auth.refresh_keys().await {
+        tracing::warn!(
+            "cloud signing keys not loaded yet: cloud upgrades answer 503 until they are"
+        );
+    }
+    let nats = if let Some(nats) = &settings.nats {
+        Some(connect_nats(nats).await?)
+    } else {
+        tracing::warn!(
+            "no NATS for revocations: open cloud connections close within the catch-up interval"
+        );
+        None
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let notify = Arc::clone(&auth);
+    tokio::spawn(run_revocation_feed(
+        nats,
+        accounts,
+        revocations,
+        FeedConfig::default(),
+        move |event| notify.notify_revoked(event),
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    tracing::info!(domain = settings.domain, "cloud tenant hosts enabled");
+    Ok((auth, stop))
+}
+
+/// With `--insecure-internal` (loopback only) the account API URL is a
+/// loopback `http://` one, so no certificate is presented.
+fn insecure_dev_client_tls() -> rustls::ClientConfig {
+    rustls::ClientConfig::builder_with_provider(Arc::new(intent_transport::ring_crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default protocol versions")
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth()
+}
+
+async fn connect_nats(nats: &NatsSettings) -> Result<async_nats::Client, String> {
+    let options = match &nats.creds {
+        Some(path) => async_nats::ConnectOptions::with_credentials_file(path)
+            .await
+            .map_err(|e| format!("NATS credentials {}: {e}", path.display()))?,
+        None => async_nats::ConnectOptions::new(),
+    };
+    options
+        .name("intentd-router revocations")
+        .retry_on_initial_connect()
+        .require_tls(nats.require_tls)
+        .connect(nats.servers.as_slice())
+        .await
+        .map_err(|e| format!("NATS connect: {e}"))
 }
 
 async fn shutdown_signal() {

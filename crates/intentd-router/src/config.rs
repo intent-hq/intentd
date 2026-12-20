@@ -58,6 +58,29 @@ pub const INTERNAL_SERVER_NAME_ENV: &str = "INTENTD_ROUTER_INTERNAL_SERVER_NAME"
 /// Router upgrade policy: `holder-sticky` (default) or `spread`.
 pub const MODE_ENV: &str = "INTENTD_ROUTER_MODE";
 
+/// Cloud tenant domain (`<tenant>.<cloud domain>`, e.g.
+/// `cloud.intentapp.dev`). Upgrades to hosts under it need a tenant access
+/// token; unset: no cloud hosts.
+pub const CLOUD_DOMAIN_ENV: &str = "INTENTD_ROUTER_CLOUD_DOMAIN";
+
+/// PEM file of the public wildcard certificate (`*.<cloud domain>`, chain
+/// included), reloaded when it changes.
+pub const CLOUD_CERT_ENV: &str = "INTENTD_ROUTER_CLOUD_CERT";
+
+/// PEM file of the wildcard certificate's private key.
+pub const CLOUD_KEY_ENV: &str = "INTENTD_ROUTER_CLOUD_KEY";
+
+/// Base URL of the account API's internal listener (keys and revocation
+/// catch-up), reached with the internal mTLS client certificate.
+pub const ACCOUNTS_INTERNAL_URL_ENV: &str = "INTENTD_ROUTER_ACCOUNTS_INTERNAL_URL";
+
+/// Comma-separated NATS servers for revocations (`tls://`, or `nats://` on
+/// loopback). Unset: revocations arrive by timed catch-up only.
+pub const NATS_URL_ENV: &str = "INTENTD_ROUTER_NATS_URL";
+
+/// Optional `.creds` file for [`NATS_URL_ENV`].
+pub const NATS_CREDS_ENV: &str = "INTENTD_ROUTER_NATS_CREDS";
+
 /// Keyring environment variables (same contract as `intentd-server`).
 pub const KEYS_FILE_ENV: &str = "INTENTD_SECRETS_KEYS_FILE";
 pub const ACTIVE_KEY_ENV: &str = "INTENTD_SECRETS_ACTIVE_KEY";
@@ -156,6 +179,95 @@ impl std::fmt::Debug for InternalHopTls {
     }
 }
 
+/// NATS servers the router reads revocations from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NatsSettings {
+    /// Server URLs, each `tls://` or loopback `nats://`.
+    pub servers: Vec<String>,
+    /// The `.creds` file, when the servers need one.
+    pub creds: Option<PathBuf>,
+    /// Whether any server is `tls://` (then every connection must be TLS).
+    pub require_tls: bool,
+}
+
+impl NatsSettings {
+    /// Parses [`NATS_URL_ENV`] and [`NATS_CREDS_ENV`]; `None` without a URL.
+    ///
+    /// # Errors
+    /// A malformed server, plain `nats://` off loopback, or credentials
+    /// without a URL.
+    pub fn parse(url: Option<&str>, creds: Option<&str>) -> Result<Option<Self>, String> {
+        let Some(url) = url.map(str::trim).filter(|u| !u.is_empty()) else {
+            return match creds {
+                Some(_) => Err(format!(
+                    "{NATS_CREDS_ENV} is set, but {NATS_URL_ENV} is not"
+                )),
+                None => Ok(None),
+            };
+        };
+        let mut servers = Vec::new();
+        let mut require_tls = false;
+        for raw in url.split(',').map(str::trim) {
+            let full = if raw.contains("://") {
+                raw.to_owned()
+            } else {
+                format!("nats://{raw}")
+            };
+            let parsed = url::Url::parse(&full)
+                .map_err(|e| format!("{NATS_URL_ENV}: {raw:?} is not a server URL: {e}"))?;
+            let host = parsed
+                .host_str()
+                .filter(|h| !h.is_empty())
+                .ok_or_else(|| format!("{NATS_URL_ENV}: {raw:?} has no host"))?;
+            let loopback = host == "localhost"
+                || host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            match parsed.scheme() {
+                "tls" => require_tls = true,
+                "nats" if loopback => {}
+                "nats" => {
+                    return Err(format!(
+                        "{NATS_URL_ENV}: {raw:?} is not on loopback, so it needs tls://"
+                    ))
+                }
+                other => {
+                    return Err(format!(
+                        "{NATS_URL_ENV}: {raw:?}: scheme {other:?} is not nats or tls"
+                    ))
+                }
+            }
+            servers.push(full);
+        }
+        let creds = creds
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(PathBuf::from);
+        Ok(Some(Self {
+            servers,
+            creds,
+            require_tls,
+        }))
+    }
+}
+
+/// Cloud tenant hosts (see [`crate::cloud`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudSettings {
+    /// The cloud domain, lowercase, without dots at the ends.
+    pub domain: String,
+    /// The wildcard certificate PEM file.
+    pub cert_path: PathBuf,
+    /// The wildcard key PEM file.
+    pub key_path: PathBuf,
+    /// The account API's internal base URL.
+    pub accounts_url: String,
+    /// NATS for revocations, when set.
+    pub nats: Option<NatsSettings>,
+}
+
 /// Full runtime configuration for [`crate::Router`].
 #[derive(Debug, Clone)]
 pub struct RouterConfig {
@@ -174,6 +286,9 @@ pub struct RouterConfig {
     pub mode: RouterMode,
     pub nats_unhealthy_grace: Duration,
     pub negative_route_ttl: Duration,
+    /// Cloud tenant hosts, when [`CLOUD_DOMAIN_ENV`] is set. The binary
+    /// builds the [`crate::CloudAuth`] from it.
+    pub cloud: Option<CloudSettings>,
 }
 
 impl RouterConfig {
@@ -200,6 +315,7 @@ impl RouterConfig {
             mode: RouterMode::HolderSticky,
             nats_unhealthy_grace: DEFAULT_NATS_UNHEALTHY_GRACE,
             negative_route_ttl: DEFAULT_NEGATIVE_ROUTE_TTL,
+            cloud: None,
         }
     }
 
@@ -328,6 +444,53 @@ impl RouterConfig {
             }
         };
 
+        let cloud = match non_empty(CLOUD_DOMAIN_ENV) {
+            None => None,
+            Some(raw) => {
+                let domain = raw.trim_matches('.').to_ascii_lowercase();
+                if insecure_public {
+                    return Err(format!(
+                        "{CLOUD_DOMAIN_ENV} needs TLS: unset {INSECURE_ENV} (cloud bearers never cross plain WS)"
+                    ));
+                }
+                if domain.is_empty() || !domain.contains('.') {
+                    return Err(format!(
+                        "{CLOUD_DOMAIN_ENV}={raw:?}: expected a domain such as cloud.intentapp.dev"
+                    ));
+                }
+                if public_domain.as_deref().is_some_and(|p| {
+                    p == domain
+                        || p.ends_with(&format!(".{domain}"))
+                        || domain.ends_with(&format!(".{p}"))
+                }) {
+                    return Err(format!(
+                        "{CLOUD_DOMAIN_ENV} and {PUBLIC_DOMAIN_ENV} must not overlap"
+                    ));
+                }
+                let need = |name: &str| {
+                    non_empty(name)
+                        .ok_or_else(|| format!("{name} is required when {CLOUD_DOMAIN_ENV} is set"))
+                };
+                Some(CloudSettings {
+                    domain,
+                    cert_path: PathBuf::from(need(CLOUD_CERT_ENV)?),
+                    key_path: PathBuf::from(need(CLOUD_KEY_ENV)?),
+                    accounts_url: need(ACCOUNTS_INTERNAL_URL_ENV)?,
+                    nats: NatsSettings::parse(
+                        non_empty(NATS_URL_ENV).as_deref(),
+                        non_empty(NATS_CREDS_ENV).as_deref(),
+                    )?,
+                })
+            }
+        };
+        if cloud.is_none()
+            && (non_empty(NATS_URL_ENV).is_some() || non_empty(ACCOUNTS_INTERNAL_URL_ENV).is_some())
+        {
+            return Err(format!(
+                "{NATS_URL_ENV} and {ACCOUNTS_INTERNAL_URL_ENV} are for cloud hosts: set {CLOUD_DOMAIN_ENV} too"
+            ));
+        }
+
         let config = Self {
             bind_addresses,
             port,
@@ -344,6 +507,7 @@ impl RouterConfig {
             mode,
             nats_unhealthy_grace: DEFAULT_NATS_UNHEALTHY_GRACE,
             negative_route_ttl: DEFAULT_NEGATIVE_ROUTE_TTL,
+            cloud,
         };
         config.validate()?;
         Ok(config)
@@ -551,6 +715,69 @@ mod tests {
         })
         .unwrap();
         assert_eq!(ring.active_key_id(), "k1");
+    }
+
+    #[test]
+    fn cloud_settings_need_cert_key_and_accounts_url() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        let cfg = RouterConfig::from_env(|_| None, true).unwrap();
+        assert_eq!(cfg.cloud, None, "self-hosted by default");
+
+        let err = RouterConfig::from_env(env(&[(CLOUD_DOMAIN_ENV, "cloud.intentapp.dev")]), true)
+            .unwrap_err();
+        assert!(err.contains(CLOUD_CERT_ENV), "{err}");
+
+        let full: &'static [(&'static str, &'static str)] = &[
+            (CLOUD_DOMAIN_ENV, ".Cloud.IntentApp.dev."),
+            (CLOUD_CERT_ENV, "/certs/tls.crt"),
+            (CLOUD_KEY_ENV, "/certs/tls.key"),
+            (ACCOUNTS_INTERNAL_URL_ENV, "https://accounts-internal:8443"),
+            (NATS_URL_ENV, "tls://nats:4222"),
+        ];
+        let cloud = RouterConfig::from_env(env(full), true)
+            .unwrap()
+            .cloud
+            .unwrap();
+        assert_eq!(cloud.domain, "cloud.intentapp.dev");
+        assert_eq!(cloud.accounts_url, "https://accounts-internal:8443");
+        assert!(cloud.nats.unwrap().require_tls);
+
+        let overlap: &'static [(&'static str, &'static str)] = &[
+            (CLOUD_DOMAIN_ENV, "cloud.intentapp.dev"),
+            (PUBLIC_DOMAIN_ENV, "intentapp.dev"),
+            (CLOUD_CERT_ENV, "/c"),
+            (CLOUD_KEY_ENV, "/k"),
+            (ACCOUNTS_INTERNAL_URL_ENV, "https://a"),
+        ];
+        assert!(RouterConfig::from_env(env(overlap), true).is_err());
+
+        let plain_nats: &'static [(&'static str, &'static str)] = &[
+            (CLOUD_DOMAIN_ENV, "cloud.intentapp.dev"),
+            (CLOUD_CERT_ENV, "/c"),
+            (CLOUD_KEY_ENV, "/k"),
+            (ACCOUNTS_INTERNAL_URL_ENV, "https://a"),
+            (NATS_URL_ENV, "nats://nats.internal:4222"),
+        ];
+        assert!(RouterConfig::from_env(env(plain_nats), true).is_err());
+        assert!(RouterConfig::from_env(env(&[(NATS_URL_ENV, "tls://n:4222")]), true).is_err());
+
+        // Cloud hosts are TLS only: their bearer must never cross plain WS.
+        let plain_ws: &'static [(&'static str, &'static str)] = &[
+            (CLOUD_DOMAIN_ENV, "cloud.intentapp.dev"),
+            (CLOUD_CERT_ENV, "/c"),
+            (CLOUD_KEY_ENV, "/k"),
+            (ACCOUNTS_INTERNAL_URL_ENV, "https://a"),
+            (INSECURE_ENV, "1"),
+        ];
+        let err = RouterConfig::from_env(env(plain_ws), true).unwrap_err();
+        assert!(err.contains(INSECURE_ENV), "{err}");
     }
 
     #[test]
