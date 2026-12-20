@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.511] - 2026-12-20
+
+### 🧪 Testing
+
+- Fix npx mid-reap cancel test races (trap order, SIGKILL vs trap) ([#4586](https://github.com/intent-hq/intentd/pull/4586))
+
+
 ## [0.11.510] - 2026-12-20
 
 ### 🐛 Bug Fixes
