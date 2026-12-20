@@ -5333,13 +5333,13 @@ async fn assert_explicit_cancellation_is_not_recovered(
         crate::agent_manager::prompt_cancellation_error(&err),
         "cancellation must reach the worker, not the suspend marker: {err}"
     );
+    // Store-wide (every earlier case too); name who enrolled so a late
+    // enrollment is not blamed on this case.
+    let interrupted = bus.store().list_interrupted_agents().await.unwrap();
     assert!(
-        bus.store()
-            .list_interrupted_agents()
-            .await
-            .unwrap()
-            .is_empty(),
-        "cancelled work must not enroll for wake recovery"
+        interrupted.is_empty(),
+        "cancelled work must not enroll for wake recovery (checking {}): {interrupted:?}",
+        agent_id.0
     );
     let stored = bus
         .store()
