@@ -212,7 +212,7 @@ async fn serve(pool: sqlx::PgPool, settings: ServeSettings) -> Result<(), String
         .await
         .map_err(|e| format!("listen on {}: {e}", settings.listen))?;
     tracing::info!(addr = %settings.listen, "intentd-accounts listening");
-    intent_accounts::http::serve(listener, service, shutdown_signal()).await;
+    intent_accounts::http::serve_with(listener, service, settings.limits, shutdown_signal()).await;
     rotation.abort();
     tracing::info!("intentd-accounts stopped");
     Ok(())

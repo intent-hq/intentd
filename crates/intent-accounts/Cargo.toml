@@ -52,6 +52,8 @@ zeroize = "1.9"
 nix = { workspace = true }
 
 [dev-dependencies]
+# Paused-clock tests of the connection timeouts.
+tokio = { workspace = true, features = ["test-util"] }
 # The desktop-isolation test finds the workspace root with it.
 intentd-test-support = { path = "../intentd-test-support" }
 

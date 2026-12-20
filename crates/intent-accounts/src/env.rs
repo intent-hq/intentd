@@ -9,7 +9,9 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use url::{Host, Url};
 
-use crate::{AccountsConfig, OAuthApp, Provider};
+use std::time::Duration;
+
+use crate::{AccountsConfig, ConnLimits, OAuthApp, Provider};
 
 /// The account database URL (secret; cleared after reading).
 pub const DATABASE_URL_ENV: &str = "INTENTD_ACCOUNTS_DATABASE_URL";
@@ -19,6 +21,9 @@ pub const LISTEN_ENV: &str = "INTENTD_ACCOUNTS_LISTEN";
 pub const PUBLIC_URL_ENV: &str = "INTENTD_ACCOUNTS_PUBLIC_URL";
 /// Comma-separated client redirect URIs accepted besides loopback.
 pub const EXTRA_REDIRECTS_ENV: &str = "INTENTD_ACCOUNTS_EXTRA_REDIRECT_URIS";
+/// Seconds an idle keep-alive connection stays open; default 75. Keep it
+/// above the load balancer's idle timeout (60 s on the AWS ALB).
+pub const KEEP_ALIVE_IDLE_ENV: &str = "INTENTD_ACCOUNTS_KEEP_ALIVE_IDLE_SECS";
 
 /// The key file sealing the signing keys: `key_id=<base64 of 32 bytes>`
 /// lines, the server's key-file format; mode 600.
@@ -73,6 +78,8 @@ pub struct ServeSettings {
     pub listen: SocketAddr,
     /// API settings.
     pub config: AccountsConfig,
+    /// Connection timeouts.
+    pub limits: ConnLimits,
     /// Configured providers; a provider with no client id is off.
     pub providers: Vec<(Provider, OAuthApp)>,
     /// Where the keyring comes from.
@@ -244,6 +251,18 @@ impl ServeSettings {
             })
             .transpose()?
             .unwrap_or_default();
+        let mut limits = ConnLimits::default();
+        if let Some(secs) = nonempty(KEEP_ALIVE_IDLE_ENV) {
+            limits.keep_alive_idle = secs
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|s| *s > 0)
+                .map(Duration::from_secs)
+                .ok_or_else(|| {
+                    format!("{KEEP_ALIVE_IDLE_ENV}: {secs:?} is not a positive number of seconds")
+                })?;
+        }
         let mut providers = Vec::new();
         for provider in Provider::ALL {
             let (id_var, secret_var) = (client_id_env(provider), client_secret_env(provider));
@@ -266,6 +285,7 @@ impl ServeSettings {
         Ok(Self {
             listen,
             config,
+            limits,
             providers,
             keys,
         })
@@ -318,6 +338,7 @@ mod tests {
         assert_eq!(settings.listen.to_string(), DEFAULT_LISTEN);
         assert_eq!(settings.config.public_url.as_str(), DEFAULT_PUBLIC_URL);
         assert_eq!(settings.providers.len(), 1);
+        assert_eq!(settings.limits, ConnLimits::default());
         assert!(!format!("{settings:?}").contains("s3cret"));
         assert!(
             matches!(&settings.keys, KeySource::File { path, active }
@@ -403,6 +424,17 @@ mod tests {
             ("INTENTD_ACCOUNTS_GOOGLE_CLIENT_ID", "id"),
             ("INTENTD_ACCOUNTS_GOOGLE_CLIENT_SECRET", "s"),
         ];
+        let mut keep_alive = both.to_vec();
+        keep_alive.push((KEEP_ALIVE_IDLE_ENV, "90"));
+        assert_eq!(
+            read(&keep_alive).unwrap().limits.keep_alive_idle,
+            Duration::from_secs(90)
+        );
+        for bad in ["0", "-1", "1m"] {
+            let mut keep_alive = both.to_vec();
+            keep_alive.push((KEEP_ALIVE_IDLE_ENV, bad));
+            assert!(read(&keep_alive).is_err(), "{bad}");
+        }
         let mut bad_listen = both.to_vec();
         bad_listen.push((LISTEN_ENV, "nope"));
         assert!(read(&bad_listen).is_err());

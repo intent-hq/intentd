@@ -377,14 +377,13 @@ impl AccountService {
         let code = code
             .filter(|c| !c.is_empty())
             .ok_or_else(|| AccountError::Provider("no code".into()))?;
-        let profile = self
-            .provider(provider)?
-            .exchange(
-                &code,
-                &self.config.callback_url(provider),
-                &pending.provider_verifier,
-            )
-            .await?;
+        let callback_url = self.config.callback_url(provider);
+        let exchange =
+            self.provider(provider)?
+                .exchange(&code, &callback_url, &pending.provider_verifier);
+        let profile = tokio::time::timeout(self.config.provider_budget, exchange)
+            .await
+            .map_err(|_| AccountError::Provider("the provider took too long".into()))??;
         if profile.subject.is_empty() {
             return Err(AccountError::Provider("empty subject".into()));
         }
