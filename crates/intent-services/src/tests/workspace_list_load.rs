@@ -93,12 +93,13 @@ struct LoadReport {
     read_pool_peak_in_use: u32,
 }
 
-fn percentile(sorted: &[f64], p: f64) -> f64 {
+fn percentile(sorted: &[f64], p: usize) -> f64 {
     if sorted.is_empty() {
         return 0.0;
     }
-    let rank = ((p / 100.0) * (sorted.len() - 1) as f64).round() as usize;
-    sorted[rank.min(sorted.len() - 1)]
+    let last = sorted.len() - 1;
+    let rank = (last * p) / 100;
+    sorted[rank.min(last)]
 }
 
 fn ms(d: Duration) -> f64 {
@@ -121,7 +122,9 @@ async fn run_load(seeded: &Seeded, callers: usize, duration: Duration) -> LoadRe
         let pool = seeded.store.read_pool().clone();
         tokio::spawn(async move {
             while !stop.load(Ordering::Relaxed) {
-                let in_use = pool.size().saturating_sub(pool.num_idle() as u32);
+                let in_use = pool
+                    .size()
+                    .saturating_sub(u32::try_from(pool.num_idle()).unwrap_or(u32::MAX));
                 peak.fetch_max(in_use, Ordering::Relaxed);
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -134,31 +137,35 @@ async fn run_load(seeded: &Seeded, callers: usize, duration: Duration) -> LoadRe
         let stop = stop.clone();
         let list_times = list_times.clone();
         let list_errors = list_errors.clone();
-        workers.push(tokio::spawn(async move {
-            while !stop.load(Ordering::Relaxed) {
-                let mut token = None;
-                loop {
-                    let t = Instant::now();
-                    let page = svc
-                        .list_workspaces_page(WorkspaceListFilter::WITH_ARCHIVED, false, None, token)
-                        .await;
-                    let elapsed = ms(t.elapsed());
-                    match page {
-                        Ok(page) => {
-                            list_times.lock().unwrap().push(elapsed);
-                            token = page.next_token;
-                        }
-                        Err(_) => {
+        workers.push(tokio::spawn(intent_core::with_caller(
+            intent_core::Caller::Daemon,
+            async move {
+                while !stop.load(Ordering::Relaxed) {
+                    let mut token = None;
+                    loop {
+                        let t = Instant::now();
+                        let page = svc
+                            .list_workspaces_page(
+                                WorkspaceListFilter::WITH_ARCHIVED,
+                                false,
+                                None,
+                                token,
+                            )
+                            .await;
+                        let elapsed = ms(t.elapsed());
+                        let Ok(page) = page else {
                             list_errors.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        };
+                        list_times.lock().unwrap().push(elapsed);
+                        token = page.next_token;
+                        if token.is_none() || stop.load(Ordering::Relaxed) {
                             break;
                         }
                     }
-                    if token.is_none() || stop.load(Ordering::Relaxed) {
-                        break;
-                    }
                 }
-            }
-        }));
+            },
+        )));
     }
 
     let probe = {
@@ -198,13 +205,13 @@ async fn run_load(seeded: &Seeded, callers: usize, duration: Duration) -> LoadRe
         seconds: started.elapsed().as_secs_f64(),
         list_pages: list_times.len(),
         list_errors: list_errors.load(Ordering::Relaxed) as usize,
-        list_p50_ms: percentile(&list_times, 50.0),
-        list_p99_ms: percentile(&list_times, 99.0),
+        list_p50_ms: percentile(&list_times, 50),
+        list_p99_ms: percentile(&list_times, 99),
         list_max_ms: list_times.last().copied().unwrap_or(0.0),
         probe_reads: probe_times.len(),
         probe_errors,
-        probe_p50_ms: percentile(&probe_times, 50.0),
-        probe_p99_ms: percentile(&probe_times, 99.0),
+        probe_p50_ms: percentile(&probe_times, 50),
+        probe_p99_ms: percentile(&probe_times, 99),
         probe_max_ms: probe_times.last().copied().unwrap_or(0.0),
         read_pool_max: seeded.store.read_pool().options().get_max_connections(),
         read_pool_peak_in_use: peak.load(Ordering::Relaxed),
@@ -255,4 +262,41 @@ async fn workspace_list_load_report() {
     if let Ok(path) = std::env::var("WORKSPACE_LIST_LOAD_REPORT") {
         std::fs::write(&path, &json).expect("write report");
     }
+}
+
+/// A list read stuck past the deadline fails with `StoreBusy` and frees its
+/// slot; callers queued behind a full gate fail the same way instead of
+/// waiting without end.
+#[tokio::test]
+async fn gated_workspace_list_fails_busy_and_frees_slots_past_deadline() {
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let svc = Services::new_isolated(store);
+    // Paused after the store opens, so pool setup never sees virtual time.
+    tokio::time::pause();
+
+    let stuck: Vec<_> = (0..crate::WORKSPACE_LIST_CONCURRENCY)
+        .map(|_| {
+            let svc = svc.clone();
+            tokio::spawn(async move {
+                svc.gated_workspace_list(std::future::pending::<intent_core::Result<()>>())
+                    .await
+            })
+        })
+        .collect();
+    tokio::task::yield_now().await;
+    let queued = svc
+        .gated_workspace_list(async { Ok::<_, intent_core::Error>(()) })
+        .await;
+    assert!(
+        matches!(queued, Err(intent_core::Error::StoreBusy(_))),
+        "a caller behind a full gate must fail busy: {queued:?}"
+    );
+    for handle in stuck {
+        let result = handle.await.expect("stuck read");
+        assert!(matches!(result, Err(intent_core::Error::StoreBusy(_))));
+    }
+    svc.gated_workspace_list(async { Ok::<_, intent_core::Error>(()) })
+        .await
+        .expect("slots are free again after the deadline");
 }
