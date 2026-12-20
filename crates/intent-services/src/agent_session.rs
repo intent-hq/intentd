@@ -1146,12 +1146,23 @@ mod transcript {
             let use_index = match self.tool_use_index.get(&tc.tool_call_id) {
                 Some(&i) => {
                     let block = Arc::make_mut(&mut self.blocks[i]);
-                    // A non-empty title refreshes the echoed `_acpTitle` (and the
-                    // derived name when non-empty); a non-null input replaces the
-                    // block input, re-attaching the freshest title.
-                    if !tc.title.is_empty() && !tc.tool_name.trim().is_empty() {
+                    // The MCP identity (§7.1 `mcp`) names the call: this update's,
+                    // else the one already on the block. Without one, a non-empty
+                    // title refreshes the derived name when non-empty. A non-null
+                    // input replaces the block input, re-attaching the freshest title.
+                    let mcp = tc.mcp.clone().or_else(|| {
+                        block["metadata"]
+                            .get("mcp")
+                            .and_then(|m| serde_json::from_value(m.clone()).ok())
+                    });
+                    let name = match &mcp {
+                        Some(mcp) => Some(mcp.tool_name()),
+                        None => (!tc.title.is_empty() && !tc.tool_name.trim().is_empty())
+                            .then(|| tc.tool_name.clone()),
+                    };
+                    if let Some(name) = name {
                         if let Some(obj) = block.as_object_mut() {
-                            obj.insert("name".to_string(), Value::String(tc.tool_name.clone()));
+                            obj.insert("name".to_string(), Value::String(name));
                         }
                     }
                     if !tc.input.is_null() {

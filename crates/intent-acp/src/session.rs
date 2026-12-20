@@ -719,7 +719,8 @@ impl McpIdentity {
 
     /// The `{server}_{tool}` tool name, with the `workspace-mcp` affix
     /// stripped (`workspace_api`, `github_list_issues`).
-    fn tool_name(&self) -> String {
+    #[must_use]
+    pub fn tool_name(&self) -> String {
         strip_workspace_mcp_affix(&format!("{}_{}", self.server, self.tool))
     }
 }
