@@ -1,6 +1,6 @@
 [package]
 name = "intent-context"
-version = "0.11.525"
+version = "0.11.526"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
