@@ -1110,7 +1110,9 @@ async fn cancel_safety_git_tracked_changes_sweep() {
                 .upsert_tracked_change(&NewTrackedChange {
                     workspace_id: ws.id.clone(),
                     path: "README.md".to_owned(),
-                    stage: "working".to_owned(),
+                    // A working-tree change: the only stages the sweep
+                    // lists and scans ("unstaged" / "staged").
+                    stage: "unstaged".to_owned(),
                     status: "modified".to_owned(),
                     agent_id: Some("agent-1".to_owned()),
                     session_id: None,
@@ -1123,6 +1125,17 @@ async fn cancel_safety_git_tracked_changes_sweep() {
                 })
                 .await
                 .unwrap();
+            // The sweep must reach this workspace's git scan: a row it does
+            // not list leaves the job one store read long, with no real
+            // async work for the harness to cancel.
+            assert_eq!(
+                f.store
+                    .list_workspaces_with_working_tracked_changes()
+                    .await
+                    .unwrap(),
+                vec![ws.id.clone()],
+                "the sweep must list the fixture workspace"
+            );
             let services = compose(f.svc.clone());
             let root = f.root.clone();
             JobCancelCase {
