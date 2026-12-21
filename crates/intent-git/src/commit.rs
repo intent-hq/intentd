@@ -179,7 +179,7 @@ pub fn commit_with_trailers(
 ///
 /// # Errors
 ///
-/// Returns `Error::Internal` if a merge is pending (`MERGE_HEAD` present), a path is inside a registered submodule, a pathspec matches no files, or another libgit2 operation fails.
+/// Returns `Error::Internal` if a merge is pending (`MERGE_HEAD` present), a path is inside a registered submodule or a nested repository, a pathspec matches no files, or another libgit2 operation fails.
 pub fn commit_paths_with_trailers(
     worktree_path: &Path,
     message: &str,
@@ -645,6 +645,46 @@ mod tests {
             st.files.iter().all(|f| f.path != "sub/a.txt"),
             "submodule-internal path must not be staged/committed: {st:?}"
         );
+    }
+
+    /// A path inside an unregistered nested repository (no gitlink, no
+    /// `.gitmodules` entry) belongs to that repository: it is refused, also as
+    /// a deletion, and HEAD and the index stay unchanged.
+    #[test]
+    fn commit_paths_rejects_path_inside_nested_repository() {
+        let dir = init_repo("commit-nested-parent");
+        commit_file(dir.path(), "seed.txt", "seed\n");
+        let nested = dir.path().join("vendor").join("inner");
+        std::fs::create_dir_all(&nested).unwrap();
+        Repository::init(&nested).unwrap();
+        write_file(&nested, "a.txt", "a\n");
+        let head_before = crate::history::history(dir.path(), 1).unwrap()[0]
+            .hash
+            .clone();
+
+        for raw in ["vendor/inner/a.txt", "vendor/inner/gone.txt"] {
+            let err = commit_paths_with_trailers(
+                dir.path(),
+                "flatten nested",
+                Some("agent-1"),
+                None,
+                &["seed.txt".to_string(), raw.to_string()],
+            )
+            .unwrap_err();
+            let msg = format!("{err}");
+            assert!(msg.contains("belongs to another git repository"), "{msg}");
+            assert!(msg.contains("vendor/inner"), "{msg}");
+        }
+        let head_after = crate::history::history(dir.path(), 1).unwrap()[0]
+            .hash
+            .clone();
+        assert_eq!(head_before, head_after);
+        let repo = Repository::open(dir.path()).unwrap();
+        assert!(repo
+            .index()
+            .unwrap()
+            .iter()
+            .all(|e| !String::from_utf8_lossy(&e.path).starts_with("vendor/")));
     }
 
     /// Regression companion to `stage_rejects_absolute_submodule_internal_path`:
