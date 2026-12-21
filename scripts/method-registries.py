@@ -58,6 +58,7 @@ REPLICA_RESOURCE = f"{TRANSPORT}/src/replica_resource.rs"
 GOLDENS = f"{TRANSPORT}/tests/goldens"
 HELLO_FIXTURE = f"{TRANSPORT}/tests/fixtures/hello-capabilities.json"
 PAYLOAD_ROWS = "crates/intent-app/tests/payload_budget/rows.rs"
+PAYLOAD_BULK = "crates/intent-app/tests/payload_budget/bulk.rs"
 UNBOUND_OWNER = "crates/intent-app/tests/unbound_owner_only_methods.rs"
 WRITE_SCOPE = "crates/intentd-server/tests/request_write_scope.rs"
 
@@ -136,6 +137,13 @@ def const_block(text, name, path):
                 in_str = False
         elif text.startswith("//", i):
             i = text.find("\n", i)
+            if i < 0:
+                break
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end < 0:
+                break
+            i = end + 1
         elif c == '"':
             in_str = True
         elif c in "([{":
@@ -201,16 +209,17 @@ def golden_methods(text, column):
 
 
 def capabilities_announced(text):
-    match = re.search(r"fn server_json\(.*?\n}\n", text, re.S)
-    if not match:
+    """Every capability client.rs sets: the server_json literal, and each later
+    `capabilities["x"] =` / `["capabilities"]["x"] =` (runtime and mode-gated
+    ones too), except the test-only monitor support."""
+    if "fn server_json(" not in text:
         raise LayoutError(f"{CLIENT}: fn server_json not found")
-    body = match.group(0)
-    keys = set(re.findall(r'capabilities\["([A-Za-z0-9_]+)"\]\s*=', body))
-    literal = re.search(r"let capabilities = json!\(\{(.*?)\}\);", body, re.S)
-    if literal:
-        keys |= set(re.findall(r'"([A-Za-z0-9_]+)"\s*:', literal.group(1)))
-    if not keys:
-        raise LayoutError(f"{CLIENT}: no capability keys found in server_json")
+    text = re.sub(r"fn apply_monitor_test_support\(.*?\n}\n", "", text, flags=re.S)
+    keys = set(re.findall(r'capabilities(?:"\])?\["([A-Za-z0-9_]+)"\]\s*=(?!=)', text))
+    literal = re.search(r"let capabilities = json!\(\{(.*?)\}\);", text, re.S)
+    if not literal:
+        raise LayoutError(f"{CLIENT}: the server_json capabilities literal is not found")
+    keys |= set(re.findall(r'"([A-Za-z0-9_]+)"\s*:', literal.group(1)))
     return keys
 
 
@@ -233,12 +242,14 @@ class Tree:
         catalog = read(CATALOG)
         self.router_methods = [m for m, _ in entries(catalog, "ROUTER_METHODS", CATALOG)]
         self.fastpath = [m for m, _ in entries(catalog, "FASTPATH_METHODS", CATALOG)]
-        self.aliases = {m for m, _ in entries(catalog, "METHOD_ALIASES", CATALOG)}
+        self.aliases = dict(re.findall(r'\(\s*"([^"]+)",\s*"([^"]+)"\s*\)',
+                                      const_block(catalog, "METHOD_ALIASES", CATALOG)))
+        self.channels = [m for m, _ in entries(catalog, "SUBSCRIPTION_CHANNEL_METHODS", CATALOG)]
         self.payload = [(m, x[0] if x else "") for m, x in entries(catalog, "PAYLOAD_CLASSES", CATALOG)]
         self.payload_class = dict(self.payload)
         self.collaborator = {m for m, _ in entries(catalog, "COLLABORATOR_METHODS", CATALOG)}
         self.node_mode = {m for m, _ in entries(catalog, "NODE_MODE_METHODS", CATALOG)}
-        self.arms = router_arms(read(ROUTER)) - self.aliases
+        self.arms = router_arms(read(ROUTER)) - set(self.aliases)
         role = read(REQUEST_ROLE)
         self.labels_list = entries(role, "REQUEST_WRITE_LABELS", REQUEST_ROLE)
         self.labels = {m: (x[-1].split("::")[-1] if x else None) for m, x in self.labels_list}
@@ -265,6 +276,7 @@ class Tree:
             "replica_forward_deadlines.txt": golden_methods(read(f"{GOLDENS}/replica_forward_deadlines.txt"), 0),
         }
         self.payload_rows = read(PAYLOAD_ROWS)
+        self.payload_bulk = read(PAYLOAD_BULK)
         self.write_scope = read(WRITE_SCOPE)
         self.capabilities = capabilities_announced(read(CLIENT))
         self.fixture_capabilities = capabilities_in_fixture(read(HELLO_FIXTURE))
@@ -274,15 +286,18 @@ class Tree:
                 raise LayoutError(f"{name}: parsed only {len(value)} entries; the layout changed")
 
     def universe(self):
-        return sorted(self.arms | set(self.router_methods) | set(self.fastpath))
+        return sorted(self.arms | set(self.router_methods) | set(self.fastpath) | set(self.channels))
 
     def is_router(self, method):
-        return method in self.arms or method in self.router_methods or method not in self.fastpath
+        """A router method; a name not yet anywhere counts as one (the usual new method)."""
+        if method in self.arms or method in self.router_methods:
+            return True
+        return method not in self.fastpath and method not in self.channels
 
     def replica_refuses(self, method):
-        """replica_gate.rs const_method_decision; an unlabelled router method falls through to Refuse."""
-        if self.is_router(method):
-            label = self.labels.get(method)
+        """replica_gate.rs const_method_decision; an unlabelled new router method falls through to Refuse."""
+        label = self.labels.get(method)
+        if label is not None or (self.is_router(method) and method not in self.outside_router):
             if label == "RequestSafe":
                 return method in self.refused_request_safe
             if label == "ReadOnly":
@@ -304,8 +319,10 @@ def check(tree, method):
     if router:
         add(method in tree.router_methods, "ROUTER_METHODS", CATALOG,
             "add it in sorted position (and to docs/protocol/05-method-catalog.md in the monorepo)")
-    add(payload is not None, "PAYLOAD_CLASSES", CATALOG,
-        "add one sorted row: bounded / bulk / proxy / subscription / mutation, with a short reason")
+    channel_only = not router and method not in tree.fastpath
+    if not channel_only:
+        add(payload is not None, "PAYLOAD_CLASSES", CATALOG,
+            "add one sorted row: bounded / bulk / proxy / subscription / mutation, with a short reason")
     if router:
         add(label is not None, "REQUEST_WRITE_LABELS", REQUEST_ROLE,
             "add (method, OwnerOnly | ReadOnly | RequestSafe) in ROUTER_METHODS order")
@@ -317,8 +334,8 @@ def check(tree, method):
         add(method in tree.resource_list, "REPLICA_RESOURCE_CLASSES", REPLICA_RESOURCE,
             f"{why}: map it, sorted, to its resource class (e.g. (\"{method}\", TM_WS))")
 
-    goldens = ["method_catalog.txt", "agent_rpc_classes.txt", "method_access.txt",
-               "cloud_tenant_methods.txt", "replica_methods.txt"]
+    goldens = [] if channel_only else ["method_catalog.txt", "agent_rpc_classes.txt"]
+    goldens += ["method_access.txt", "cloud_tenant_methods.txt", "replica_methods.txt"]
     if method not in tree.node_mode:
         goldens.append("node_mode_refused.txt")
     if refuses:
@@ -333,9 +350,12 @@ def check(tree, method):
     if payload in ("bounded", "proxy"):
         add(quoted in tree.payload_rows, "payload budget row", PAYLOAD_ROWS,
             f"{payload} methods need a sweep row (or a CANNOT_EXERCISE entry with its reason)")
-    elif payload is None:
-        add(quoted in tree.payload_rows, "payload budget row", PAYLOAD_ROWS,
-            "needed if you classify it bounded or proxy", "maybe")
+    elif payload == "bulk":
+        add(quoted in tree.payload_bulk, "payload budget bulk method", PAYLOAD_BULK,
+            "bulk methods need an entry in METHODS (and only on a transfer connection)")
+    elif payload is None and not channel_only:
+        add(quoted in tree.payload_rows or quoted in tree.payload_bulk, "payload budget row", PAYLOAD_ROWS,
+            f"needed if you classify it bounded or proxy (bulk: {PAYLOAD_BULK} METHODS)", "maybe")
     if router:
         if label == "RequestSafe":
             add(quoted in tree.write_scope, "RequestSafe fixture", WRITE_SCOPE,
@@ -438,6 +458,9 @@ def main(argv=None):
     except (LayoutError, OSError, ValueError) as error:
         print(f"method-registries: cannot read the registries: {error}", file=sys.stderr)
         return 2
+    if args.method in tree.aliases:
+        print(f"{args.method} is an alias of {tree.aliases[args.method]}; checking that")
+        args.method = tree.aliases[args.method]
     return report_method(tree, args.method) if args.method else report_all(tree)
 
 

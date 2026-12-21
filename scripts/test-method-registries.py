@@ -6,6 +6,7 @@ layout change that the parser no longer follows fails on that PR.
 """
 import importlib.util
 import io
+import re
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import shutil
@@ -19,7 +20,7 @@ SPEC.loader.exec_module(mr)
 
 FILES = (
     mr.CATALOG, mr.ROUTER, mr.CLIENT, mr.REQUEST_ROLE, mr.RETIRED_GATE, mr.REPLICA_GATE,
-    mr.REPLICA_RESOURCE, mr.HELLO_FIXTURE, mr.PAYLOAD_ROWS, mr.UNBOUND_OWNER, mr.WRITE_SCOPE,
+    mr.REPLICA_RESOURCE, mr.HELLO_FIXTURE, mr.PAYLOAD_ROWS, mr.PAYLOAD_BULK, mr.UNBOUND_OWNER, mr.WRITE_SCOPE,
 )
 DUMMY = "zz.registryProbe"
 
@@ -107,6 +108,26 @@ class MethodRegistriesTest(unittest.TestCase):
         code, out = self.run_check()
         self.assertEqual(code, 1, out)
         self.assertIn("lacks registryProbe", out)
+
+    def test_runtime_capability_missing_from_the_fixture_copy_is_reported(self):
+        self.edit(mr.CLIENT, 'capabilities["terminalTargets"] = json!(1);',
+                  'capabilities["terminalTargets"] = json!(1);\n                capabilities["runtimeProbe"] = json!(1);')
+        code, out = self.run_check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("lacks runtimeProbe", out)
+
+    def test_bulk_method_needs_a_bulk_entry(self):
+        self.edit(mr.CATALOG, '    bounded("terminal.targets",',
+                  f'    bulk("{DUMMY}", None, 1024, "probe"),\n    bounded("terminal.targets",')
+        code, out = self.run_check("--method", DUMMY)
+        self.assertEqual(code, 1, out)
+        self.assertRegex(out, r"MISSING payload budget bulk method +" + re.escape(mr.PAYLOAD_BULK))
+
+    def test_subscription_channels_and_aliases_are_clean(self):
+        for method in ("chat.subscribe", "chat.unsubscribe", "agent.subscribe", "workspace.getBrowserClient"):
+            code, out = self.run_check("--method", method)
+            self.assertEqual(code, 0, out)
+            self.assertNotIn("MISSING", out)
 
     def test_layout_change_exits_2(self):
         self.edit(mr.CATALOG, "pub const PAYLOAD_CLASSES:", "pub const PAYLOAD_CLASSES_RENAMED:")
