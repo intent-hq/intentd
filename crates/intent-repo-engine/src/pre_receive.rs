@@ -137,26 +137,37 @@ impl PreReceiveServer {
         F: FnOnce(PreReceiveRequest) -> Fut,
         Fut: std::future::Future<Output = PreReceiveResponse>,
     {
-        let (stream, _) = self.listener.accept().await?;
-        let mut reader = TokioBufReader::new(stream);
-        let mut line = String::new();
-        reader.read_line(&mut line).await?;
-        let req: PreReceiveRequest = serde_json::from_str(line.trim())
-            .map_err(|e| EngineError::Internal(format!("pre-receive decode: {e}")))?;
+        loop {
+            let (stream, _) = self.listener.accept().await?;
+            let mut reader = TokioBufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await?;
+            let Ok(req) = serde_json::from_str::<PreReceiveRequest>(line.trim()) else {
+                let mut stream = reader.into_inner();
+                let _ = stream.shutdown().await;
+                continue;
+            };
 
-        let resp = if req.token == self.token {
-            handler(req).await
-        } else {
-            PreReceiveResponse::reject("intent: invalid pre-receive session token")
-        };
+            if req.token != self.token {
+                let resp = PreReceiveResponse::reject("intent: invalid pre-receive session token");
+                if let Ok(mut encoded) = serde_json::to_string(&resp) {
+                    encoded.push('\n');
+                    let mut stream = reader.into_inner();
+                    let _ = stream.write_all(encoded.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+                continue;
+            }
 
-        let mut encoded = serde_json::to_string(&resp)
-            .map_err(|e| EngineError::Internal(format!("pre-receive encode: {e}")))?;
-        encoded.push('\n');
-        let mut stream = reader.into_inner();
-        stream.write_all(encoded.as_bytes()).await?;
-        stream.shutdown().await?;
-        Ok(())
+            let resp = handler(req).await;
+            let mut encoded = serde_json::to_string(&resp)
+                .map_err(|e| EngineError::Internal(format!("pre-receive encode: {e}")))?;
+            encoded.push('\n');
+            let mut stream = reader.into_inner();
+            stream.write_all(encoded.as_bytes()).await?;
+            stream.shutdown().await?;
+            return Ok(());
+        }
     }
 }
 

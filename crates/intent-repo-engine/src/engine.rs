@@ -24,8 +24,8 @@ use crate::pre_receive::{
     PreReceiveRequest, PreReceiveResponse, PreReceiveServer, ENDPOINT_ENV, TOKEN_ENV,
 };
 use crate::ref_store::{
-    CommitPushOutcome, EnsureRepository, EnsureRepositoryOutcome, InsertPackOutcome,
-    NewRepositoryPack, RefExpectation, RefStore, RefUpdate, RefUpdateOutcome,
+    CommitPushOutcome, EnsureRepository, EnsureRepositoryOutcome, NewRepositoryPack,
+    RefExpectation, RefStore, RefUpdate,
 };
 use crate::scratch::{collect_packs, CollectedPack, ScratchRepo};
 
@@ -298,12 +298,71 @@ where
     Ok(status.success())
 }
 
+fn is_valid_session_prefix(prefix: &str) -> bool {
+    prefix
+        .strip_prefix("refs/intent/ws/")
+        .is_some_and(|rest| !rest.is_empty() && rest.ends_with('/'))
+}
+
+fn is_allowed_fetch_ref(name: &str) -> bool {
+    name.starts_with("refs/remotes/origin/") || name.starts_with("refs/tags/")
+}
+
+fn validate_fetch_refspec(spec: &str) -> Result<()> {
+    if spec.is_empty()
+        || spec.starts_with('-')
+        || spec.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(EngineError::InvalidInput(format!(
+            "invalid fetch refspec: {spec:?}"
+        )));
+    }
+    let body = spec.strip_prefix('+').unwrap_or(spec);
+    let Some((_src, dst)) = body.split_once(':') else {
+        return Err(EngineError::InvalidInput(format!(
+            "fetch refspec must specify a destination under refs/remotes/origin/ or refs/tags/: {spec:?}"
+        )));
+    };
+    if !is_allowed_fetch_ref(dst) {
+        return Err(EngineError::InvalidInput(format!(
+            "fetch refspec destination must be under refs/remotes/origin/ or refs/tags/: {spec:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_branch_name(branch: &str) -> Result<()> {
+    if branch.is_empty()
+        || branch.starts_with('-')
+        || branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch.starts_with('.')
+        || branch.ends_with('.')
+        || branch.contains("..")
+        || branch.contains("@{")
+        || branch.contains("//")
+        || branch.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, ':' | '~' | '^' | '?' | '*' | '[' | '\\')
+        })
+    {
+        return Err(EngineError::InvalidInput(format!(
+            "invalid branch name: {branch:?}"
+        )));
+    }
+    Ok(())
+}
+
+type EnsureSlot = Arc<tokio::sync::Mutex<()>>;
+
 /// Central repository service git engine.
 pub struct RepoEngine<R: RefStore> {
     ref_store: Arc<R>,
     cache: Arc<RepoCache>,
     empty_hooks_dir: PathBuf,
     config: EngineConfig,
+    ensure_slots: Mutex<HashMap<(String, String), EnsureSlot>>,
     fetch_slots: Mutex<HashMap<(String, String), FetchSlot>>,
 }
 
@@ -323,6 +382,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             cache,
             empty_hooks_dir,
             config,
+            ensure_slots: Mutex::new(HashMap::new()),
             fetch_slots: Mutex::new(HashMap::new()),
         })
     }
@@ -335,6 +395,17 @@ impl<R: RefStore + 'static> RepoEngine<R> {
     #[must_use]
     pub fn ref_store(&self) -> &Arc<R> {
         &self.ref_store
+    }
+
+    fn ensure_slot(&self, tenant: &str, hub_key: &str) -> EnsureSlot {
+        let mut guard = self
+            .ensure_slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .entry((tenant.to_owned(), hub_key.to_owned()))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     fn fetch_slot(&self, tenant: &str, repo_id: &str) -> FetchSlot {
@@ -362,6 +433,9 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         req: EnsureRequest,
         token: Option<Zeroizing<String>>,
     ) -> Result<EnsureResponse> {
+        let ensure_lock = self.ensure_slot(tenant.tenant().as_str(), &req.hub_key);
+        let _ensure_guard = ensure_lock.lock().await;
+
         if let Some(existing) = self
             .ref_store
             .get_repository_by_hub_key(tenant.tenant(), &req.hub_key)
@@ -375,6 +449,11 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             });
         }
 
+        // Verify the tenant-lease fence before cloning or creating any row so a
+        // stale holder never leaves behind a broken Ready repository.
+        self.ref_store
+            .verify_lease(tenant.tenant(), req.tenant_lease_epoch)
+            .await?;
         validate_remote_url(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
 
         let scratch = ScratchRepo::new_temp()?;
@@ -419,6 +498,10 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         .await?;
 
         let repo_id = uuid::Uuid::new_v4().to_string();
+        // Upload packs before committing metadata/refs so refs never point at
+        // objects missing from the object store.
+        upload_and_cache_packs(tenant, &self.cache, &repo_id, &packs).await?;
+
         let ensure_outcome = self
             .ref_store
             .ensure_repository(
@@ -454,58 +537,45 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             EnsureRepositoryOutcome::Created(rec) => rec,
         };
 
-        // Upload packs to object store and populate local cache.
-        upload_and_cache_packs(tenant, &self.cache, &record.repo_id, &packs).await?;
+        let pack_rows: Vec<NewRepositoryPack> = packs
+            .iter()
+            .map(|p| NewRepositoryPack {
+                pack_sha: p.pack_sha.clone(),
+                bytes: p.bytes,
+                objects: p.objects,
+                generation: 0,
+            })
+            .collect();
+        let total_bytes: i64 = pack_rows.iter().map(|p| p.bytes).sum();
+        let updates: Vec<RefUpdate> = initial_refs
+            .into_iter()
+            .map(|(name, target)| RefUpdate {
+                name,
+                expected: RefExpectation::Any,
+                new_target: Some(target),
+            })
+            .collect();
 
-        let mut total_bytes: i64 = 0;
-        for pack in &packs {
+        if !pack_rows.is_empty() || !updates.is_empty() {
             match self
                 .ref_store
-                .insert_pack(
-                    tenant.tenant(),
-                    &record.repo_id,
-                    &NewRepositoryPack {
-                        pack_sha: pack.pack_sha.clone(),
-                        bytes: pack.bytes,
-                        objects: pack.objects,
-                        generation: 0,
-                    },
-                    self.config.max_bytes_per_tenant,
-                )
-                .await?
-            {
-                InsertPackOutcome::Inserted(p) | InsertPackOutcome::AlreadyExists(p) => {
-                    total_bytes = total_bytes.saturating_add(p.bytes);
-                }
-                InsertPackOutcome::QuotaExceeded { used_bytes } => {
-                    return Err(EngineError::QuotaExceeded(format!(
-                        "stored bytes ({used_bytes}) exceeded tenant limit"
-                    )));
-                }
-            }
-        }
-
-        if !initial_refs.is_empty() {
-            let updates: Vec<RefUpdate> = initial_refs
-                .into_iter()
-                .map(|(name, target)| RefUpdate {
-                    name,
-                    expected: RefExpectation::Any,
-                    new_target: Some(target),
-                })
-                .collect();
-            match self
-                .ref_store
-                .update_refs(
+                .commit_push(
                     tenant.tenant(),
                     &record.repo_id,
                     req.tenant_lease_epoch,
+                    &pack_rows,
+                    self.config.max_bytes_per_tenant,
                     &updates,
                 )
                 .await?
             {
-                RefUpdateOutcome::Applied => {}
-                RefUpdateOutcome::Conflict(c) => return Err(EngineError::RefConflict(c)),
+                CommitPushOutcome::Applied => {}
+                CommitPushOutcome::Conflict(c) => return Err(EngineError::RefConflict(c)),
+                CommitPushOutcome::QuotaExceeded { used_bytes } => {
+                    return Err(EngineError::QuotaExceeded(format!(
+                        "stored bytes ({used_bytes}) exceeded tenant limit"
+                    )));
+                }
             }
         }
 
@@ -617,6 +687,13 @@ impl<R: RefStore + 'static> RepoEngine<R> {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
+        if !is_valid_session_prefix(&req.policy.prefix) {
+            return Err(EngineError::InvalidInput(format!(
+                "invalid receive policy prefix: {:?}",
+                req.policy.prefix
+            )));
+        }
+
         if self
             .ref_store
             .get_repository(tenant.tenant(), &req.repo_id)
@@ -764,6 +841,10 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         req: FetchRequest,
         token: Option<Zeroizing<String>>,
     ) -> Result<FetchResult> {
+        for spec in &req.refspecs {
+            validate_fetch_refspec(spec)?;
+        }
+
         if self
             .ref_store
             .get_repository(tenant.tenant(), &req.repo_id)
@@ -776,11 +857,12 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             )));
         }
 
+        let use_coalesce = !req.force && req.refspecs.is_empty();
         let slot = self.fetch_slot(tenant.tenant().as_str(), &req.repo_id);
         let arrived = Instant::now();
         let mut state = slot.lock().await;
 
-        if !req.force {
+        if use_coalesce {
             if let Some((ended, ok)) = state.ended {
                 if ended > arrived && ok {
                     return Ok(FetchResult {
@@ -802,18 +884,19 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         }
 
         let outcome = self.fetch_uncached(tenant, &req, token.as_ref()).await;
-        let now = Instant::now();
-        match outcome {
-            Ok(result) => {
-                state.ended = Some((now, true));
-                state.succeeded = Some(now);
-                Ok(result)
-            }
-            Err(err) => {
-                state.ended = Some((now, false));
-                Err(err)
+        if req.refspecs.is_empty() {
+            let now = Instant::now();
+            match &outcome {
+                Ok(_) => {
+                    state.ended = Some((now, true));
+                    state.succeeded = Some(now);
+                }
+                Err(_) => {
+                    state.ended = Some((now, false));
+                }
             }
         }
+        outcome
     }
 
     async fn fetch_uncached(
@@ -842,16 +925,26 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             .ref_store
             .list_refs_by_prefix(tenant.tenant(), &req.repo_id, "refs/tags/")
             .await?;
+        // Also seed refs/heads/* into scratch as read-only `have` tips so the
+        // first fetch after `ensure` avoids re-downloading history.
+        let existing_heads = self
+            .ref_store
+            .list_refs_by_prefix(tenant.tenant(), &req.repo_id, "refs/heads/")
+            .await?;
+
         let mut before_map: BTreeMap<String, String> = BTreeMap::new();
         for r in existing_origin.into_iter().chain(existing_tags) {
             before_map.insert(r.name, r.target);
         }
-        let before_pairs: Vec<(String, String)> = before_map
+        let mut seed_pairs: Vec<(String, String)> = before_map
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        for r in existing_heads {
+            seed_pairs.push((r.name, r.target));
+        }
         scratch
-            .populate_refs(&self.empty_hooks_dir, &before_pairs)
+            .populate_refs(&self.empty_hooks_dir, &seed_pairs)
             .await?;
 
         let mut cmd = forge_git(
@@ -897,7 +990,10 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         upload_and_cache_packs(tenant, &self.cache, &req.repo_id, &packs).await?;
 
         let after_refs = list_scratch_refs(scratch.path(), &self.empty_hooks_dir).await?;
-        let after_map: BTreeMap<String, String> = after_refs.into_iter().collect();
+        let after_map: BTreeMap<String, String> = after_refs
+            .into_iter()
+            .filter(|(name, _)| is_allowed_fetch_ref(name))
+            .collect();
 
         let mut updates = Vec::new();
         for (name, new_target) in &after_map {
@@ -919,50 +1015,26 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             }
         }
 
-        // Insert any extra packs beyond the primary one, then commit primary pack + refs atomically.
-        let (first_pack, rest_packs) = match packs.split_first() {
-            Some((first, rest)) => (Some(first), rest),
-            None => (None, &[][..]),
-        };
-        for extra in rest_packs {
-            if let InsertPackOutcome::QuotaExceeded { used_bytes } = self
-                .ref_store
-                .insert_pack(
-                    tenant.tenant(),
-                    &req.repo_id,
-                    &NewRepositoryPack {
-                        pack_sha: extra.pack_sha.clone(),
-                        bytes: extra.bytes,
-                        objects: extra.objects,
-                        generation: 0,
-                    },
-                    self.config.max_bytes_per_tenant,
-                )
-                .await?
-            {
-                return Err(EngineError::QuotaExceeded(format!(
-                    "stored bytes ({used_bytes}) exceeded tenant limit"
-                )));
-            }
-        }
-
-        let pack_meta = first_pack.map(|p| NewRepositoryPack {
-            pack_sha: p.pack_sha.clone(),
-            bytes: p.bytes,
-            objects: p.objects,
-            generation: 0,
-        });
-        let pack_sha = first_pack.map(|p| p.pack_sha.clone());
+        let pack_rows: Vec<NewRepositoryPack> = packs
+            .iter()
+            .map(|p| NewRepositoryPack {
+                pack_sha: p.pack_sha.clone(),
+                bytes: p.bytes,
+                objects: p.objects,
+                generation: 0,
+            })
+            .collect();
+        let pack_sha = pack_rows.first().map(|p| p.pack_sha.clone());
         let refs_updated = updates.len();
 
-        if pack_meta.is_some() || !updates.is_empty() {
+        if !pack_rows.is_empty() || !updates.is_empty() {
             match self
                 .ref_store
                 .commit_push(
                     tenant.tenant(),
                     &req.repo_id,
                     req.tenant_lease_epoch,
-                    pack_meta.as_ref(),
+                    &pack_rows,
                     self.config.max_bytes_per_tenant,
                     &updates,
                 )
@@ -999,17 +1071,13 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         token: Option<Zeroizing<String>>,
     ) -> Result<PushToForgeResult> {
         validate_remote_url(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
-        if req.branch.is_empty()
-            || req.branch.starts_with('-')
-            || req
-                .branch
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace())
-        {
-            return Err(EngineError::InvalidInput(format!(
-                "invalid branch name: {:?}",
-                req.branch
-            )));
+        validate_branch_name(&req.branch)?;
+        if let ExpectedRemoteHead::Exact(expected) = &req.expected_remote_head {
+            if !is_hex_oid(expected) {
+                return Err(EngineError::InvalidInput(format!(
+                    "invalid expected_remote_head OID: {expected:?}"
+                )));
+            }
         }
 
         if self
@@ -1210,47 +1278,24 @@ async fn handle_pre_receive<R: RefStore>(
         }
     }
 
-    // 4. Commit pack(s) + refs in one fenced CAS transaction.
-    let (first_pack, rest_packs) = match collected_packs.split_first() {
-        Some((first, rest)) => (Some(first), rest),
-        None => (None, &[][..]),
-    };
-    for extra in rest_packs {
-        match ref_store
-            .insert_pack(
-                tenant.tenant(),
-                repo_id,
-                &NewRepositoryPack {
-                    pack_sha: extra.pack_sha.clone(),
-                    bytes: extra.bytes,
-                    objects: extra.objects,
-                    generation: 0,
-                },
-                max_bytes,
-            )
-            .await
-        {
-            Ok(InsertPackOutcome::Inserted(_) | InsertPackOutcome::AlreadyExists(_)) => {}
-            Ok(InsertPackOutcome::QuotaExceeded { .. }) => {
-                return PreReceiveResponse::reject("intent: repository quota exceeded");
-            }
-            Err(e) => return PreReceiveResponse::reject(format!("intent: {e}")),
-        }
-    }
-
-    let primary_pack = first_pack.map(|p| NewRepositoryPack {
-        pack_sha: p.pack_sha.clone(),
-        bytes: p.bytes,
-        objects: p.objects,
-        generation: 0,
-    });
+    // 4. Commit all pack(s) + refs in one fenced CAS transaction.
+    let pack_rows: Vec<NewRepositoryPack> = collected_packs
+        .iter()
+        .map(|p| NewRepositoryPack {
+            pack_sha: p.pack_sha.clone(),
+            bytes: p.bytes,
+            objects: p.objects,
+            generation: 0,
+        })
+        .collect();
+    let first_pack_sha = pack_rows.first().map(|p| p.pack_sha.clone());
 
     match ref_store
         .commit_push(
             tenant.tenant(),
             repo_id,
             tenant_lease_epoch,
-            primary_pack.as_ref(),
+            &pack_rows,
             max_bytes,
             &updates,
         )
@@ -1269,10 +1314,10 @@ async fn handle_pre_receive<R: RefStore>(
                     )
                     .await;
             }
-            if let Some(p) = first_pack {
+            if let Some(sha) = first_pack_sha {
                 *committed_pack_out
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(p.pack_sha.clone());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sha);
             }
             *committed_refs_out
                 .lock()

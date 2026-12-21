@@ -60,7 +60,7 @@ impl CacheInner {
         key: &CacheKey,
         bytes: u64,
         pin_delta: usize,
-    ) -> Vec<PathBuf> {
+    ) -> Vec<(PathBuf, tokio::sync::OwnedMutexGuard<()>)> {
         state.clock = state.clock.saturating_add(1);
         let now = state.clock;
         if let Some(entry) = state.entries.get_mut(key) {
@@ -85,23 +85,44 @@ impl CacheInner {
         self.collect_evictions_locked(state)
     }
 
-    fn collect_evictions_locked(&self, state: &mut CacheState) -> Vec<PathBuf> {
+    fn collect_evictions_locked(
+        &self,
+        state: &mut CacheState,
+    ) -> Vec<(PathBuf, tokio::sync::OwnedMutexGuard<()>)> {
         let mut to_remove = Vec::new();
         while state.total_bytes > self.budget_bytes {
-            let victim = state
+            let mut candidates: Vec<(CacheKey, u64)> = state
                 .entries
                 .iter()
                 .filter(|(_, e)| e.pins == 0)
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| k.clone());
-            let Some(victim_key) = victim else {
+                .map(|(k, e)| (k.clone(), e.last_used))
+                .collect();
+            candidates.sort_by_key(|(_, last_used)| *last_used);
+
+            let mut evicted_one = false;
+            for (victim_key, _) in candidates {
+                let lock = state
+                    .inflight
+                    .entry(victim_key.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                    .clone();
+                let Ok(guard) = lock.try_lock_owned() else {
+                    continue;
+                };
+                if let Some(removed) = state.entries.remove(&victim_key) {
+                    state.total_bytes = state.total_bytes.saturating_sub(removed.bytes);
+                    to_remove.push((self.repo_dir(&victim_key), guard));
+                    evicted_one = true;
+                    break;
+                }
+            }
+            if !evicted_one {
                 break;
-            };
-            if let Some(removed) = state.entries.remove(&victim_key) {
-                state.total_bytes = state.total_bytes.saturating_sub(removed.bytes);
-                to_remove.push(self.repo_dir(&victim_key));
             }
         }
+        state
+            .inflight
+            .retain(|k, lock| state.entries.contains_key(k) || Arc::strong_count(lock) > 1);
         to_remove
     }
 }
@@ -235,6 +256,7 @@ impl RepoCache {
 
         let dl_cfg = ParallelDownloadConfig::default();
         for pack in packs {
+            validate_path_component("pack_sha", &pack.pack_sha)?;
             let pack_dest = pack_dir.join(format!("pack-{}.pack", pack.pack_sha));
             let idx_dest = pack_dir.join(format!("pack-{}.idx", pack.pack_sha));
             let pack_present = tokio::fs::try_exists(&pack_dest).await.unwrap_or(false);
@@ -262,7 +284,7 @@ impl RepoCache {
             self.inner
                 .touch_and_evict_locked(&mut state, &key, bytes, 1)
         };
-        for dir in evicted {
+        for (dir, _victim_guard) in evicted {
             let _ = tokio::fs::remove_dir_all(&dir).await;
         }
 
@@ -319,7 +341,7 @@ impl RepoCache {
             self.inner
                 .touch_and_evict_locked(&mut state, &key, bytes, 0)
         };
-        for dir in evicted {
+        for (dir, _victim_guard) in evicted {
             let _ = tokio::fs::remove_dir_all(&dir).await;
         }
         Ok(())

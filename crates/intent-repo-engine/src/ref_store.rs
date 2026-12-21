@@ -194,14 +194,17 @@ pub trait RefStore: Send + Sync {
         updates: &[RefUpdate],
     ) -> Result<RefUpdateOutcome>;
 
-    /// Atomically verifies `tenant_lease_epoch`, optionally inserts `pack`
+    /// Verify that `tenant_lease_epoch` matches the tenant's active lease.
+    async fn verify_lease(&self, tenant: &TenantId, tenant_lease_epoch: i64) -> Result<()>;
+
+    /// Atomically verifies `tenant_lease_epoch`, inserts all `packs`
     /// (enforcing `max_bytes`), and applies `updates` all-or-nothing.
     async fn commit_push(
         &self,
         tenant: &TenantId,
         repo_id: &str,
         tenant_lease_epoch: i64,
-        pack: Option<&NewRepositoryPack>,
+        packs: &[NewRepositoryPack],
         max_bytes: Option<u64>,
         updates: &[RefUpdate],
     ) -> Result<CommitPushOutcome>;
@@ -543,16 +546,24 @@ impl RefStore for InMemoryRefStore {
         Self::apply_updates_in_memory(refs_map, tenant, repo_id, updates)
     }
 
+    async fn verify_lease(&self, tenant: &TenantId, tenant_lease_epoch: i64) -> Result<()> {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::check_fence(&guard, tenant, tenant_lease_epoch)
+    }
+
     async fn commit_push(
         &self,
         tenant: &TenantId,
         repo_id: &str,
         tenant_lease_epoch: i64,
-        pack: Option<&NewRepositoryPack>,
+        packs: &[NewRepositoryPack],
         max_bytes: Option<u64>,
         updates: &[RefUpdate],
     ) -> Result<CommitPushOutcome> {
-        if let Some(p) = pack {
+        for p in packs {
             if p.bytes < 0 || p.objects < 0 || p.generation < 0 {
                 return Err(EngineError::InvalidInput(
                     "pack bytes, objects, and generation must be non-negative".to_owned(),
@@ -571,25 +582,32 @@ impl RefStore for InMemoryRefStore {
             )));
         }
 
-        // Check pack quota before mutating anything.
-        let need_insert_pack = if let Some(p) = pack {
+        // Determine which packs are new (deduplicating within the batch too)
+        // and check byte quota before mutating anything.
+        let mut to_insert: Vec<&NewRepositoryPack> = Vec::new();
+        let mut batch_seen: BTreeSet<&str> = BTreeSet::new();
+        let mut add_bytes = 0u64;
+        for p in packs {
+            if !batch_seen.insert(p.pack_sha.as_str()) {
+                continue;
+            }
             let exists = guard
                 .packs
                 .get(&key)
                 .is_some_and(|list| list.iter().any(|e| e.pack_sha == p.pack_sha));
             if !exists {
-                if let Some(cap) = max_bytes {
-                    let used_bytes = Self::tenant_live_bytes(&guard, tenant.as_str());
-                    let add_bytes = u64::try_from(p.bytes).unwrap_or_default();
-                    if used_bytes.saturating_add(add_bytes) > cap {
-                        return Ok(CommitPushOutcome::QuotaExceeded { used_bytes });
-                    }
+                add_bytes = add_bytes.saturating_add(u64::try_from(p.bytes).unwrap_or_default());
+                to_insert.push(p);
+            }
+        }
+        if !to_insert.is_empty() {
+            if let Some(cap) = max_bytes {
+                let used_bytes = Self::tenant_live_bytes(&guard, tenant.as_str());
+                if used_bytes.saturating_add(add_bytes) > cap {
+                    return Ok(CommitPushOutcome::QuotaExceeded { used_bytes });
                 }
             }
-            !exists
-        } else {
-            false
-        };
+        }
 
         // Apply ref updates (validates all preconditions before mutating).
         let refs_map = guard.refs.entry(key.clone()).or_default();
@@ -600,8 +618,9 @@ impl RefStore for InMemoryRefStore {
             }
         }
 
-        if need_insert_pack {
-            if let Some(p) = pack {
+        if !to_insert.is_empty() {
+            let now = OffsetDateTime::now_utc();
+            for p in to_insert {
                 let rec = RepositoryPackRecord {
                     tenant_id: tenant.as_str().to_owned(),
                     repo_id: repo_id.to_owned(),
@@ -609,19 +628,19 @@ impl RefStore for InMemoryRefStore {
                     bytes: p.bytes,
                     objects: p.objects,
                     generation: p.generation,
-                    created_at: OffsetDateTime::now_utc(),
+                    created_at: now,
                     retired_at: None,
                 };
                 guard.packs.entry(key.clone()).or_default().push(rec);
-                let repo_bytes: i64 = guard.packs.get(&key).map_or(0, |list| {
-                    list.iter()
-                        .filter(|row| row.retired_at.is_none())
-                        .map(|row| row.bytes)
-                        .sum()
-                });
-                if let Some(repo) = guard.repos.get_mut(&key) {
-                    repo.bytes_stored = repo_bytes;
-                }
+            }
+            let repo_bytes: i64 = guard.packs.get(&key).map_or(0, |list| {
+                list.iter()
+                    .filter(|row| row.retired_at.is_none())
+                    .map(|row| row.bytes)
+                    .sum()
+            });
+            if let Some(repo) = guard.repos.get_mut(&key) {
+                repo.bytes_stored = repo_bytes;
             }
         }
 

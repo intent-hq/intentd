@@ -586,3 +586,92 @@ async fn ensure_times_out_with_clone_timeout_error() {
         .unwrap_err();
     assert!(matches!(err, EngineError::CloneTimeout(_)), "got {err:?}");
 }
+
+#[tokio::test]
+async fn ensure_with_stale_lease_fails_without_creating_broken_repo() {
+    let h = TestHarness::new();
+    let err = h
+        .engine
+        .ensure(
+            &h.tenant,
+            EnsureRequest {
+                provider: "github".into(),
+                host: "github.com".into(),
+                owner: "acme".into(),
+                name: "fenced".into(),
+                hub_key: "hub-acme-fenced".into(),
+                remote_url: format!("file://{}", h.forge_bare.display()),
+                tenant_lease_epoch: LEASE_EPOCH - 1,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, EngineError::Fenced(_)), "got {err:?}");
+    assert!(h
+        .ref_store
+        .get_repository_by_hub_key(h.tenant.tenant(), "hub-acme-fenced")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn fetch_and_push_reject_invalid_refspecs_branches_and_expected_oids() {
+    let h = TestHarness::new();
+    let repo = h.ensure_default_repo().await;
+    let remote_url = format!("file://{}", h.forge_bare.display());
+
+    // Fetch refspec targeting refs/intent/... is refused.
+    let err = h
+        .engine
+        .fetch(
+            &h.tenant,
+            FetchRequest {
+                repo_id: repo.repo_id.clone(),
+                remote_url: remote_url.clone(),
+                refspecs: vec!["+refs/heads/main:refs/intent/ws/w1/home/head".into()],
+                tenant_lease_epoch: LEASE_EPOCH,
+                force: false,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, EngineError::InvalidInput(_)), "got {err:?}");
+
+    // push_to_forge rejects empty ExpectedRemoteHead::Exact and colon in branch name.
+    let err = h
+        .engine
+        .push_to_forge(
+            &h.tenant,
+            PushToForgeRequest {
+                repo_id: repo.repo_id.clone(),
+                remote_url: remote_url.clone(),
+                branch: "main".into(),
+                from_ref_or_commit: h.initial_sha.clone(),
+                expected_remote_head: ExpectedRemoteHead::Exact(String::new()),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, EngineError::InvalidInput(_)), "got {err:?}");
+
+    let err = h
+        .engine
+        .push_to_forge(
+            &h.tenant,
+            PushToForgeRequest {
+                repo_id: repo.repo_id.clone(),
+                remote_url,
+                branch: "bad:branch".into(),
+                from_ref_or_commit: h.initial_sha.clone(),
+                expected_remote_head: ExpectedRemoteHead::Any,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, EngineError::InvalidInput(_)), "got {err:?}");
+}

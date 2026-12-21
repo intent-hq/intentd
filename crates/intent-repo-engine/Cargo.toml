@@ -18,7 +18,7 @@ path = "src/bin/intent-repo-pre-receive.rs"
 [dependencies]
 async-trait = "0.1"
 intent-git = { workspace = true }
-intent-object-store = { path = "../intent-object-store" }
+intent-object-store = { path = "../intent-object-store", version = "0.0.0" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3"

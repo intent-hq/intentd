@@ -84,24 +84,30 @@ impl ScratchRepo {
         if refs.is_empty() {
             return Ok(());
         }
-        let mut batch = String::new();
+        let mut batch = Vec::new();
         let mut symrefs = Vec::new();
         for (name, target) in refs {
             if let Some(sym) = target.strip_prefix("ref: ") {
                 symrefs.push((name.as_str(), sym));
             } else {
-                let _ = writeln!(batch, "update {name} {target}");
+                // `git update-ref --stdin -z` format: `update <ref>\0<newvalue>\0\0`
+                batch.extend_from_slice(b"update ");
+                batch.extend_from_slice(name.as_bytes());
+                batch.push(0);
+                batch.extend_from_slice(target.as_bytes());
+                batch.push(0);
+                batch.push(0);
             }
         }
         if !batch.is_empty() {
             let mut cmd = sanitized_git(empty_hooks_dir);
             cmd.arg("-C")
                 .arg(self.path())
-                .args(["update-ref", "--stdin"])
+                .args(["update-ref", "--stdin", "-z"])
                 .stdin(Stdio::piped());
             let mut child = cmd.spawn()?;
             if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(batch.as_bytes()).await?;
+                stdin.write_all(&batch).await?;
                 stdin.shutdown().await?;
             }
             let output = child.wait_with_output().await?;
