@@ -120,7 +120,7 @@ async fn two_replicas_compaction_single_runner_and_lease_takeover() {
         .expect("connect to test Postgres");
     migrate(&admin_pool).await.expect("migrate Postgres schema");
 
-    // Both replicas connect through the narrow intentd-repos DB role!
+    // Two independent pools (two replicas) sharing one Postgres database.
     let pool_a = connect_with(&url, PoolSettings::new(4))
         .await
         .expect("connect replica A pool");
@@ -266,15 +266,16 @@ async fn two_replicas_compaction_single_runner_and_lease_takeover() {
         },
     );
 
-    // 1. Replica A acquires the compaction lease with a short TTL (250 ms).
-    //    While A holds it, Replica B's compaction pass MUST skip the repo!
-    let lease_a = store_a
+    // 1. Replica A acquires the compaction lease with a long TTL (30 s) so
+    //    CI load cannot expire it early. While A holds it, Replica B's
+    //    compaction pass MUST skip the repo!
+    let lease_a_long = store_a
         .acquire_repo_lease(
             &obj_tenant,
             SCOPE_COMPACT,
             &ensured.repo_id,
             "replica-a",
-            Duration::from_millis(250),
+            Duration::from_secs(30),
         )
         .await
         .unwrap()
@@ -294,8 +295,21 @@ async fn two_replicas_compaction_single_runner_and_lease_takeover() {
         5
     );
 
-    // 2. Wait for Replica A's short lease to expire on the DB clock (no renewal),
-    //    then Replica B takes over and compacts!
+    // 2. Release long lease and acquire a short-TTL (250 ms) lease without
+    //    renewing; once it expires on the DB clock, Replica B takes over and
+    //    compacts!
+    store_a.release_repo_lease(&lease_a_long).await.unwrap();
+    let lease_a = store_a
+        .acquire_repo_lease(
+            &obj_tenant,
+            SCOPE_COMPACT,
+            &ensured.repo_id,
+            "replica-a",
+            Duration::from_millis(250),
+        )
+        .await
+        .unwrap()
+        .expect("replica-a acquires short compaction lease");
     tokio::time::timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
         async {

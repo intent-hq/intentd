@@ -348,6 +348,9 @@ const SELECT_REPO_BY_HUB_KEY_SQL: &str = "SELECT tenant_id, repo_id, provider, h
 const SELECT_REPO_STATE_SQL: &str =
     "SELECT state FROM repository WHERE tenant_id = $1 AND repo_id = $2";
 
+const SELECT_REPO_STATE_FOR_SHARE_SQL: &str =
+    "SELECT state FROM repository WHERE tenant_id = $1 AND repo_id = $2 FOR SHARE";
+
 const INSERT_REPO_SQL: &str = "INSERT INTO repository \
      (tenant_id, repo_id, provider, host, owner, name, hub_key, remote_url, default_branch) \
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
@@ -408,7 +411,12 @@ async fn require_repo_state(
     repo_id: &str,
     require_ready: bool,
 ) -> Result<()> {
-    let state: Option<String> = sqlx::query_scalar(SELECT_REPO_STATE_SQL)
+    let sql = if require_ready {
+        SELECT_REPO_STATE_FOR_SHARE_SQL
+    } else {
+        SELECT_REPO_STATE_SQL
+    };
+    let state: Option<String> = sqlx::query_scalar(sql)
         .bind(tenant)
         .bind(repo_id)
         .fetch_optional(&mut **tx)
@@ -1529,6 +1537,59 @@ impl RepositoryStore {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
+    /// Reads all refs and all live packs for `(tenant, repo_id)` from one
+    /// consistent `REPEATABLE READ, READ ONLY` snapshot so a concurrent push
+    /// is either in both lists or in neither (required for full repack).
+    ///
+    /// # Errors
+    /// `Error::StoreBusy` / `Error::Internal` on DB failure.
+    pub async fn snapshot_refs_and_live_packs(
+        &self,
+        tenant: &TenantId,
+        repo_id: &str,
+    ) -> Result<(Vec<RepositoryRefRecord>, Vec<RepositoryPackRecord>)> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .await
+            .map_err(|e| self.pool_err(e))?;
+        let ref_rows: Vec<RepositoryRefRow> = sqlx::query_as(
+            "SELECT tenant_id, repo_id, name, target, \
+             (extract(epoch FROM updated_at) * 1000)::bigint AS updated_at_ms \
+             FROM repository_ref \
+             WHERE tenant_id = $1 AND repo_id = $2 \
+             ORDER BY name ASC",
+        )
+        .bind(tenant.as_str())
+        .bind(repo_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        let pack_rows: Vec<RepositoryPackRow> = sqlx::query_as(
+            "SELECT tenant_id, repo_id, pack_sha, bytes, objects, generation, \
+             (extract(epoch FROM created_at) * 1000)::bigint AS created_at_ms, \
+             (extract(epoch FROM retired_at) * 1000)::bigint AS retired_at_ms \
+             FROM repository_pack \
+             WHERE tenant_id = $1 AND repo_id = $2 AND retired_at IS NULL \
+             ORDER BY generation ASC, created_at ASC, pack_sha ASC",
+        )
+        .bind(tenant.as_str())
+        .bind(repo_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        let refs = ref_rows
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<Vec<_>>>()?;
+        let packs = pack_rows
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<Vec<_>>>()?;
+        Ok((refs, packs))
+    }
+
     /// Lists all packs (both live and retired) for `(tenant, repo_id)`.
     ///
     /// # Errors
@@ -1648,6 +1709,18 @@ impl RepositoryStore {
         repo_id: &str,
     ) -> Result<Option<OffsetDateTime>> {
         let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
+        let exists: Option<String> = sqlx::query_scalar(
+            "SELECT state FROM repository WHERE tenant_id = $1 AND repo_id = $2 FOR UPDATE",
+        )
+        .bind(tenant.as_str())
+        .bind(repo_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        if exists.is_none() {
+            tx.commit().await.map_err(db)?;
+            return Ok(None);
+        }
         let has_active_ref: bool = sqlx::query_scalar(
             "SELECT EXISTS ( \
                SELECT 1 FROM repository_ref \
@@ -1744,16 +1817,45 @@ impl RepositoryStore {
     pub async fn mark_repository_deleting(&self, tenant: &TenantId, repo_id: &str) -> Result<bool> {
         let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
         lock_repo_quota(&mut tx, tenant.as_str()).await?;
+        // Lock the repository row FOR UPDATE to serialize against concurrent
+        // FOR SHARE ref writers (`update_refs` / `commit_push`) before checking
+        // for active refs.
+        let state: Option<String> = sqlx::query_scalar(
+            "SELECT state FROM repository WHERE tenant_id = $1 AND repo_id = $2 FOR UPDATE",
+        )
+        .bind(tenant.as_str())
+        .bind(repo_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        let Some(state) = state else {
+            tx.commit().await.map_err(db)?;
+            return Ok(false);
+        };
+        if state == "deleting" {
+            tx.commit().await.map_err(db)?;
+            return Ok(true);
+        }
+        let has_active_ref: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+               SELECT 1 FROM repository_ref \
+               WHERE tenant_id = $1 AND repo_id = $2 \
+                 AND NOT starts_with(name, 'refs/heads/') \
+                 AND NOT starts_with(name, 'refs/remotes/') \
+             )",
+        )
+        .bind(tenant.as_str())
+        .bind(repo_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        if has_active_ref {
+            tx.commit().await.map_err(db)?;
+            return Ok(false);
+        }
         let marked = sqlx::query(
             "UPDATE repository SET state = 'deleting' \
-             WHERE tenant_id = $1 AND repo_id = $2 AND ( \
-               state = 'deleting' OR NOT EXISTS ( \
-                 SELECT 1 FROM repository_ref \
-                 WHERE tenant_id = $1 AND repo_id = $2 \
-                   AND NOT starts_with(name, 'refs/heads/') \
-                   AND NOT starts_with(name, 'refs/remotes/') \
-               ) \
-             )",
+             WHERE tenant_id = $1 AND repo_id = $2",
         )
         .bind(tenant.as_str())
         .bind(repo_id)

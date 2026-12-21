@@ -4557,7 +4557,7 @@ SET search_path FROM CURRENT AS $$
 DECLARE
     v_token bigint;
 BEGIN
-    IF left(p_scope, 6) <> 'repos.' THEN
+    IF p_scope IS NULL OR left(p_scope, 6) <> 'repos.' OR length(p_scope) <= 6 THEN
         RAISE EXCEPTION 'intentd-repos lease scope must start with repos., got %', p_scope;
     END IF;
     IF p_ttl_ms IS NULL OR p_ttl_ms <= 0 THEN
@@ -4578,6 +4578,7 @@ BEGIN
     RETURN v_token;
 END
 $$;
+REVOKE ALL ON FUNCTION intent_repos_lease_acquire(text, text, text, text, text, bigint) FROM PUBLIC;
 
 CREATE OR REPLACE FUNCTION intent_repos_lease_renew(
     p_tenant text,
@@ -4593,7 +4594,7 @@ SET search_path FROM CURRENT AS $$
 DECLARE
     v_rows integer;
 BEGIN
-    IF left(p_scope, 6) <> 'repos.' THEN
+    IF p_scope IS NULL OR left(p_scope, 6) <> 'repos.' OR length(p_scope) <= 6 THEN
         RAISE EXCEPTION 'intentd-repos lease scope must start with repos., got %', p_scope;
     END IF;
     IF p_ttl_ms IS NULL OR p_ttl_ms <= 0 THEN
@@ -4611,6 +4612,7 @@ BEGIN
     RETURN v_rows > 0;
 END
 $$;
+REVOKE ALL ON FUNCTION intent_repos_lease_renew(text, text, text, text, bigint, bigint) FROM PUBLIC;
 
 CREATE OR REPLACE FUNCTION intent_repos_lease_release(
     p_tenant text,
@@ -4623,7 +4625,7 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path FROM CURRENT AS $$
 BEGIN
-    IF left(p_scope, 6) <> 'repos.' THEN
+    IF p_scope IS NULL OR left(p_scope, 6) <> 'repos.' OR length(p_scope) <= 6 THEN
         RAISE EXCEPTION 'intentd-repos lease scope must start with repos., got %', p_scope;
     END IF;
     UPDATE lease
@@ -4635,6 +4637,7 @@ BEGIN
       AND lease.token = p_token;
 END
 $$;
+REVOKE ALL ON FUNCTION intent_repos_lease_release(text, text, text, text, bigint) FROM PUBLIC;
 
 CREATE OR REPLACE FUNCTION intent_repos_lease_guard(
     p_tenant text,
@@ -4647,7 +4650,7 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path FROM CURRENT AS $$
 BEGIN
-    IF left(p_scope, 6) <> 'repos.' THEN
+    IF p_scope IS NULL OR left(p_scope, 6) <> 'repos.' OR length(p_scope) <= 6 THEN
         RAISE EXCEPTION 'intentd-repos lease scope must start with repos., got %', p_scope;
     END IF;
     PERFORM 1 FROM lease
@@ -4661,3 +4664,4 @@ BEGIN
     RETURN FOUND;
 END
 $$;
+REVOKE ALL ON FUNCTION intent_repos_lease_guard(text, text, text, text, bigint) FROM PUBLIC;

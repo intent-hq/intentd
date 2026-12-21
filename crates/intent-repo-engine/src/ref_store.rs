@@ -288,6 +288,12 @@ pub trait RefStore: Send + Sync {
         repo_id: &str,
     ) -> Result<Vec<RepositoryPackRecord>>;
 
+    async fn snapshot_refs_and_live_packs(
+        &self,
+        tenant: &TenantId,
+        repo_id: &str,
+    ) -> Result<(Vec<RepositoryRefRecord>, Vec<RepositoryPackRecord>)>;
+
     async fn list_expired_retired_packs(
         &self,
         tenant: &TenantId,
@@ -1051,6 +1057,40 @@ impl RefStore for InMemoryRefStore {
                 .then_with(|| a.pack_sha.cmp(&b.pack_sha))
         });
         Ok(packs)
+    }
+
+    async fn snapshot_refs_and_live_packs(
+        &self,
+        tenant: &TenantId,
+        repo_id: &str,
+    ) -> Result<(Vec<RepositoryRefRecord>, Vec<RepositoryPackRecord>)> {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (tenant.as_str().to_owned(), repo_id.to_owned());
+        let refs: Vec<RepositoryRefRecord> = guard
+            .refs
+            .get(&key)
+            .map(|map| map.values().cloned().collect())
+            .unwrap_or_default();
+        let mut packs: Vec<RepositoryPackRecord> = guard
+            .packs
+            .get(&key)
+            .map(|list| {
+                list.iter()
+                    .filter(|p| p.retired_at.is_none())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        packs.sort_by(|a, b| {
+            a.generation
+                .cmp(&b.generation)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.pack_sha.cmp(&b.pack_sha))
+        });
+        Ok((refs, packs))
     }
 
     async fn list_expired_retired_packs(

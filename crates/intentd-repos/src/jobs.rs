@@ -12,8 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use intent_object_store::{ObjectStore, TenantId, TenantStore};
 use intent_repo_engine::{
-    needs_full_repack_now, CompactionConfig, CompactionReport, FullRepackReport, RefStore,
-    RepoEngine, RepoLease, RetentionConfig,
+    needs_full_repack_now, needs_geometric_compaction, CompactionConfig, CompactionReport,
+    FullRepackReport, RefStore, RepoEngine, RepoLease, RetentionConfig,
 };
 use tokio::sync::watch;
 
@@ -362,6 +362,31 @@ impl<R: RefStore + 'static> MaintenanceRunner<R> {
                     }
                 }
 
+                // Pre-check pack thresholds before acquiring a DB lease to avoid
+                // write churn on idle repositories.
+                match self
+                    .engine
+                    .ref_store()
+                    .list_live_packs(tenant, &repo.repo_id)
+                    .await
+                {
+                    Ok(packs) if !needs_geometric_compaction(&packs, &self.config.compaction) => {
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            tenant = %tenant.as_str(),
+                            repo_id = %repo.repo_id,
+                            %err,
+                            "list_live_packs failed during compaction scan"
+                        );
+                        self.metrics.record_maintenance_error();
+                        summary.errors += 1;
+                        continue;
+                    }
+                }
+
                 match self.run_repo_compaction_for(tenant, &repo.repo_id).await {
                     Ok(Some(rep)) if rep.compacted => summary.compacted_repos += 1,
                     Ok(Some(_)) => {}
@@ -553,31 +578,61 @@ impl<R: RefStore + 'static> MaintenanceRunner<R> {
                     break;
                 }
                 _ = compaction_tick.tick() => {
-                    if let Ok((active, _)) = self.discover_tenants().await {
-                        let _ = self.run_compaction_pass(&active).await;
+                    match self.discover_tenants().await {
+                        Ok((active, _)) => {
+                            let _ = self.run_compaction_pass(&active).await;
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, "discover_tenants failed for compaction tick");
+                            self.metrics.record_maintenance_error();
+                        }
                     }
                 }
                 _ = retention_tick.tick() => {
-                    if let Ok((active, _)) = self.discover_tenants().await {
-                        let _ = self.run_retention_pass(&active).await;
+                    match self.discover_tenants().await {
+                        Ok((active, _)) => {
+                            let _ = self.run_retention_pass(&active).await;
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, "discover_tenants failed for retention tick");
+                            self.metrics.record_maintenance_error();
+                        }
                     }
                 }
                 _ = orphan_tick.tick() => {
-                    if let Ok((active, _)) = self.discover_tenants().await {
-                        let _ = self.run_orphan_sweep_pass(&active, SystemTime::now()).await;
+                    match self.discover_tenants().await {
+                        Ok((active, _)) => {
+                            let _ = self.run_orphan_sweep_pass(&active, SystemTime::now()).await;
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, "discover_tenants failed for orphan sweep tick");
+                            self.metrics.record_maintenance_error();
+                        }
                     }
                 }
                 _ = unused_tick.tick() => {
-                    if let Ok((active, deleted)) = self.discover_tenants().await {
-                        let _ = self.run_unused_repo_deletion_pass(&active).await;
-                        if !deleted.is_empty() {
-                            let _ = self.run_tenant_deletion_pass(&deleted).await;
+                    match self.discover_tenants().await {
+                        Ok((active, deleted)) => {
+                            let _ = self.run_unused_repo_deletion_pass(&active).await;
+                            if !deleted.is_empty() {
+                                let _ = self.run_tenant_deletion_pass(&deleted).await;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, "discover_tenants failed for unused-repo tick");
+                            self.metrics.record_maintenance_error();
                         }
                     }
                 }
                 _ = quota_tick.tick() => {
-                    if let Ok((active, _)) = self.discover_tenants().await {
-                        let _ = self.run_quota_upkeep_pass(&active).await;
+                    match self.discover_tenants().await {
+                        Ok((active, _)) => {
+                            let _ = self.run_quota_upkeep_pass(&active).await;
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, "discover_tenants failed for quota upkeep tick");
+                            self.metrics.record_maintenance_error();
+                        }
                     }
                 }
             }

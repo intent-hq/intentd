@@ -466,15 +466,12 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         repo_id: &str,
         lease: Option<&RepoLease>,
     ) -> Result<FullRepackReport> {
-        // Read refs FIRST, then live packs SECOND so every snapshotted ref's
-        // objects are guaranteed to be in `live_packs`.
-        let refs = self
+        // Read refs and live packs from ONE REPEATABLE READ snapshot so a
+        // concurrent push is either in both or in neither (never retiring a
+        // concurrently pushed pack whose ref was missed).
+        let (refs, live_packs) = self
             .ref_store()
-            .list_refs_by_prefix(tenant.tenant(), repo_id, "")
-            .await?;
-        let live_packs = self
-            .ref_store()
-            .list_live_packs(tenant.tenant(), repo_id)
+            .snapshot_refs_and_live_packs(tenant.tenant(), repo_id)
             .await?;
 
         if refs.is_empty() || live_packs.is_empty() {
@@ -696,13 +693,16 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             {
                 continue;
             }
+            // Delete S3 objects BEFORE removing the `deleting` DB row so a
+            // failure or crash mid-delete leaves the `deleting` row intact for
+            // retry on the next sweep.
+            let prefix = tenant.prefix(ObjectKind::Repos, &[&repo.repo_id])?;
+            let _ = tenant.delete_prefix(&prefix).await?;
             if self
                 .ref_store()
                 .delete_repository_row(tenant.tenant(), &repo.repo_id)
                 .await?
             {
-                let prefix = tenant.prefix(ObjectKind::Repos, &[&repo.repo_id])?;
-                let _ = tenant.delete_prefix(&prefix).await?;
                 self.cache()
                     .evict(tenant.tenant().as_str(), &repo.repo_id)
                     .await;
@@ -719,12 +719,14 @@ impl<R: RefStore + 'static> RepoEngine<R> {
     /// # Errors
     /// Propagates store or object-store errors.
     pub async fn delete_tenant_repos(&self, tenant: &TenantStore) -> Result<TenantDeletionReport> {
+        // Delete S3 prefix BEFORE DB rows so a failure or crash mid-delete
+        // leaves the DB rows intact for retry on the next sweep.
+        let prefix = tenant.prefix(ObjectKind::Repos, &[])?;
+        let objects_deleted = tenant.delete_prefix(&prefix).await?;
         let rows_deleted = self
             .ref_store()
             .delete_tenant_repositories(tenant.tenant())
             .await?;
-        let prefix = tenant.prefix(ObjectKind::Repos, &[])?;
-        let objects_deleted = tenant.delete_prefix(&prefix).await?;
         self.cache().evict_tenant(tenant.tenant().as_str()).await;
         Ok(TenantDeletionReport {
             rows_deleted,

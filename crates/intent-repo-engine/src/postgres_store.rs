@@ -438,6 +438,23 @@ impl RefStore for PostgresRefStore {
         Ok(packs.into_iter().map(map_pack).collect())
     }
 
+    async fn snapshot_refs_and_live_packs(
+        &self,
+        tenant: &TenantId,
+        repo_id: &str,
+    ) -> Result<(Vec<RepositoryRefRecord>, Vec<RepositoryPackRecord>)> {
+        let t = pg_tenant(tenant)?;
+        let (refs, packs) = self
+            .inner
+            .snapshot_refs_and_live_packs(&t, repo_id)
+            .await
+            .map_err(map_err)?;
+        Ok((
+            refs.into_iter().map(map_ref).collect(),
+            packs.into_iter().map(map_pack).collect(),
+        ))
+    }
+
     async fn list_expired_retired_packs(
         &self,
         tenant: &TenantId,
