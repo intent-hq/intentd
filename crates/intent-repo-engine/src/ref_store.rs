@@ -131,12 +131,23 @@ pub enum RefUpdateOutcome {
 }
 
 /// Outcome of [`RefStore::commit_push`], which atomically checks the tenant-lease
-/// fence, optionally inserts a pack (checking byte quota), and applies ref CAS updates.
+/// fence, inserts packs (checking byte quota), and applies ref CAS updates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitPushOutcome {
     Applied,
     Conflict(RefConflict),
     QuotaExceeded { used_bytes: u64 },
+}
+
+/// Outcome of [`RefStore::create_repository_with_initial_state`], which
+/// atomically publishes a `Ready` repository together with its initial packs
+/// and refs in one fenced transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateRepoWithStateOutcome {
+    Created(RepositoryRecord),
+    Existing(RepositoryRecord),
+    RepoQuotaExceeded { active_repos: u64 },
+    ByteQuotaExceeded { used_bytes: u64 },
 }
 
 /// Persistence seam for repository metadata, live pack inventory, and fenced
@@ -196,6 +207,24 @@ pub trait RefStore: Send + Sync {
 
     /// Verify that `tenant_lease_epoch` matches the tenant's active lease.
     async fn verify_lease(&self, tenant: &TenantId, tenant_lease_epoch: i64) -> Result<()>;
+
+    /// Atomically creates a `Ready` repository row together with its initial
+    /// packs and refs in one fenced transaction, checking both repo-count and
+    /// byte quotas. Never leaves a `Ready` repository without its packs/refs.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "atomic initial repo creation carries repo metadata, quotas, lease fence, packs, and initial refs"
+    )]
+    async fn create_repository_with_initial_state(
+        &self,
+        tenant: &TenantId,
+        input: &EnsureRepository,
+        max_repos: Option<u64>,
+        tenant_lease_epoch: i64,
+        packs: &[NewRepositoryPack],
+        max_bytes: Option<u64>,
+        initial_refs: &[(String, String)],
+    ) -> Result<CreateRepoWithStateOutcome>;
 
     /// Atomically verifies `tenant_lease_epoch`, inserts all `packs`
     /// (enforcing `max_bytes`), and applies `updates` all-or-nothing.
@@ -552,6 +581,109 @@ impl RefStore for InMemoryRefStore {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self::check_fence(&guard, tenant, tenant_lease_epoch)
+    }
+
+    async fn create_repository_with_initial_state(
+        &self,
+        tenant: &TenantId,
+        input: &EnsureRepository,
+        max_repos: Option<u64>,
+        tenant_lease_epoch: i64,
+        packs: &[NewRepositoryPack],
+        max_bytes: Option<u64>,
+        initial_refs: &[(String, String)],
+    ) -> Result<CreateRepoWithStateOutcome> {
+        for p in packs {
+            if p.bytes < 0 || p.objects < 0 || p.generation < 0 {
+                return Err(EngineError::InvalidInput(
+                    "pack bytes, objects, and generation must be non-negative".to_owned(),
+                ));
+            }
+        }
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::check_fence(&guard, tenant, tenant_lease_epoch)?;
+        let t = tenant.as_str();
+        if let Some(existing) = guard
+            .repos
+            .values()
+            .find(|r| r.tenant_id == t && r.hub_key == input.hub_key)
+            .cloned()
+        {
+            return Ok(CreateRepoWithStateOutcome::Existing(existing));
+        }
+        if let Some(cap) = max_repos {
+            let active_repos = guard
+                .repos
+                .values()
+                .filter(|r| r.tenant_id == t && r.state == RepositoryState::Ready)
+                .count() as u64;
+            if active_repos >= cap {
+                return Ok(CreateRepoWithStateOutcome::RepoQuotaExceeded { active_repos });
+            }
+        }
+        let add_bytes: u64 = packs
+            .iter()
+            .map(|p| u64::try_from(p.bytes).unwrap_or_default())
+            .sum();
+        if add_bytes > 0 {
+            if let Some(cap) = max_bytes {
+                let used_bytes = Self::tenant_live_bytes(&guard, t);
+                if used_bytes.saturating_add(add_bytes) > cap {
+                    return Ok(CreateRepoWithStateOutcome::ByteQuotaExceeded { used_bytes });
+                }
+            }
+        }
+        let now = OffsetDateTime::now_utc();
+        let bytes_stored: i64 = packs.iter().map(|p| p.bytes).sum();
+        let rec = RepositoryRecord {
+            tenant_id: t.to_owned(),
+            repo_id: input.repo_id.clone(),
+            provider: input.provider.clone(),
+            host: input.host.clone(),
+            owner: input.owner.clone(),
+            name: input.name.clone(),
+            hub_key: input.hub_key.clone(),
+            remote_url: input.remote_url.clone(),
+            default_branch: input.default_branch.clone(),
+            bytes_stored,
+            state: RepositoryState::Ready,
+            created_at: now,
+        };
+        let key = (t.to_owned(), input.repo_id.clone());
+        guard.repos.insert(key.clone(), rec.clone());
+        for p in packs {
+            guard
+                .packs
+                .entry(key.clone())
+                .or_default()
+                .push(RepositoryPackRecord {
+                    tenant_id: t.to_owned(),
+                    repo_id: input.repo_id.clone(),
+                    pack_sha: p.pack_sha.clone(),
+                    bytes: p.bytes,
+                    objects: p.objects,
+                    generation: p.generation,
+                    created_at: now,
+                    retired_at: None,
+                });
+        }
+        let refs_map = guard.refs.entry(key).or_default();
+        for (name, target) in initial_refs {
+            refs_map.insert(
+                name.clone(),
+                RepositoryRefRecord {
+                    tenant_id: t.to_owned(),
+                    repo_id: input.repo_id.clone(),
+                    name: name.clone(),
+                    target: target.clone(),
+                    updated_at: now,
+                },
+            );
+        }
+        Ok(CreateRepoWithStateOutcome::Created(rec))
     }
 
     async fn commit_push(

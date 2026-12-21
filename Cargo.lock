@@ -2932,8 +2932,10 @@ name = "intent-repo-engine"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "intent-core",
  "intent-git",
  "intent-object-store",
+ "intent-store",
  "intentd-test-support",
  "serde",
  "serde_json",

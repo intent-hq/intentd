@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use intent_core::Error;
 use intent_store::postgres::{
-    EnsureRepository, EnsureRepositoryOutcome, InsertPackOutcome, NewRepositoryPack,
-    PostgresOptions, RefConflict, RefExpectation, RefUpdate, RefUpdateOutcome, RepositoryState,
-    RepositoryStore, TenantId, REPOSITORY_SERVICE_GRANTS,
+    CommitPushOutcome, CreateRepoWithStateOutcome, EnsureRepository, EnsureRepositoryOutcome,
+    InsertPackOutcome, NewRepositoryPack, PostgresOptions, RefConflict, RefExpectation, RefUpdate,
+    RefUpdateOutcome, RepositoryState, RepositoryStore, TenantId, REPOSITORY_SERVICE_GRANTS,
 };
 use intent_store::{OrchestratorOnly, Store};
 
@@ -1330,4 +1330,129 @@ async fn workspace_repo_id_column_is_nullable() {
     .await
     .expect("workspace.repo_id column must exist");
     assert!(repo_id.is_none());
+}
+
+#[tokio::test]
+async fn create_repository_with_initial_state_and_commit_push_are_atomic() {
+    let Some(db) = test_db(false).await else {
+        return;
+    };
+    let store = RepositoryStore::new(db.app.clone());
+    let tenant = tid("trepoatom0001");
+    let (_owned, epoch) = claim_tenant_epoch(&db, &tenant, "srv-1").await;
+
+    let pack1 = NewRepositoryPack {
+        pack_sha: "1".repeat(40),
+        bytes: 512,
+        objects: 3,
+        generation: 0,
+    };
+    let initial_refs = vec![("refs/heads/main".to_owned(), "a".repeat(40))];
+
+    // 1. Stale lease fails without creating a repository row.
+    let err = store
+        .create_repository_with_initial_state(
+            &tenant,
+            &sample_repo("repo-fenced", "hub-fenced"),
+            Some(10),
+            epoch - 1,
+            std::slice::from_ref(&pack1),
+            Some(1024),
+            &initial_refs,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::NotOwner(_)), "got {err:?}");
+    assert!(store
+        .get_repository_by_hub_key(&tenant, "hub-fenced")
+        .await
+        .unwrap()
+        .is_none());
+
+    // 2. Byte quota exceeded rolls back repository creation too.
+    let outcome = store
+        .create_repository_with_initial_state(
+            &tenant,
+            &sample_repo("repo-quota", "hub-quota"),
+            Some(10),
+            epoch,
+            std::slice::from_ref(&pack1),
+            Some(100),
+            &initial_refs,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        CreateRepoWithStateOutcome::ByteQuotaExceeded { used_bytes: 0 }
+    ));
+    assert!(store
+        .get_repository_by_hub_key(&tenant, "hub-quota")
+        .await
+        .unwrap()
+        .is_none());
+
+    // 3. Succeeding call publishes repo, packs, and refs together.
+    let created = store
+        .create_repository_with_initial_state(
+            &tenant,
+            &sample_repo("repo-ok", "hub-ok"),
+            Some(10),
+            epoch,
+            std::slice::from_ref(&pack1),
+            Some(2048),
+            &initial_refs,
+        )
+        .await
+        .unwrap();
+    match created {
+        CreateRepoWithStateOutcome::Created(rec) => assert_eq!(rec.bytes_stored, 512),
+        other => panic!("expected Created, got {other:?}"),
+    }
+
+    // 4. commit_push rolls back pack insertion on ref CAS conflict.
+    let pack2 = NewRepositoryPack {
+        pack_sha: "2".repeat(40),
+        bytes: 256,
+        objects: 2,
+        generation: 0,
+    };
+    let conflict = store
+        .commit_push(
+            &tenant,
+            "repo-ok",
+            epoch,
+            std::slice::from_ref(&pack2),
+            Some(2048),
+            &[RefUpdate {
+                name: "refs/heads/main".to_owned(),
+                expected: RefExpectation::Exact("b".repeat(40)),
+                new_target: Some("c".repeat(40)),
+            }],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(conflict, CommitPushOutcome::Conflict(_)));
+    let live_packs = store.list_live_packs(&tenant, "repo-ok").await.unwrap();
+    assert_eq!(live_packs.len(), 1, "pack2 must roll back on ref conflict");
+
+    // 5. commit_push with matching expectation commits pack and ref atomically.
+    let applied = store
+        .commit_push(
+            &tenant,
+            "repo-ok",
+            epoch,
+            std::slice::from_ref(&pack2),
+            Some(2048),
+            &[RefUpdate {
+                name: "refs/heads/main".to_owned(),
+                expected: RefExpectation::Exact("a".repeat(40)),
+                new_target: Some("c".repeat(40)),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(applied, CommitPushOutcome::Applied);
+    let live_packs = store.list_live_packs(&tenant, "repo-ok").await.unwrap();
+    assert_eq!(live_packs.len(), 2);
 }

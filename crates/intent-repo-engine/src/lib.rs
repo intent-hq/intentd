@@ -17,6 +17,8 @@ pub mod cache;
 pub mod engine;
 pub mod error;
 pub mod git_exec;
+#[cfg(feature = "postgres")]
+pub mod postgres_store;
 pub mod pre_receive;
 pub mod ref_store;
 pub mod scratch;
@@ -29,8 +31,10 @@ pub use engine::{
 };
 pub use error::{EngineError, Result};
 pub use intent_git::node_git::{ReceiveRefAllow, ReceiveRefPolicy, MAX_RECEIVE_BYTES};
+#[cfg(feature = "postgres")]
+pub use postgres_store::PostgresRefStore;
 pub use ref_store::{
-    CommitPushOutcome, EnsureRepository, EnsureRepositoryOutcome, InMemoryRefStore,
-    InsertPackOutcome, NewRepositoryPack, RefConflict, RefExpectation, RefStore, RefUpdate,
-    RefUpdateOutcome, RepositoryPackRecord, RepositoryRecord, RepositoryState,
+    CommitPushOutcome, CreateRepoWithStateOutcome, EnsureRepository, EnsureRepositoryOutcome,
+    InMemoryRefStore, InsertPackOutcome, NewRepositoryPack, RefConflict, RefExpectation, RefStore,
+    RefUpdate, RefUpdateOutcome, RepositoryPackRecord, RepositoryRecord, RepositoryState,
 };

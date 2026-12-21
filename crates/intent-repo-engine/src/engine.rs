@@ -24,7 +24,7 @@ use crate::pre_receive::{
     PreReceiveRequest, PreReceiveResponse, PreReceiveServer, ENDPOINT_ENV, TOKEN_ENV,
 };
 use crate::ref_store::{
-    CommitPushOutcome, EnsureRepository, EnsureRepositoryOutcome, NewRepositoryPack,
+    CommitPushOutcome, CreateRepoWithStateOutcome, EnsureRepository, NewRepositoryPack,
     RefExpectation, RefStore, RefUpdate,
 };
 use crate::scratch::{collect_packs, CollectedPack, ScratchRepo};
@@ -498,44 +498,9 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         .await?;
 
         let repo_id = uuid::Uuid::new_v4().to_string();
-        // Upload packs before committing metadata/refs so refs never point at
-        // objects missing from the object store.
+        // Upload packs before publishing the repository so a Ready row is never
+        // visible without durable packs and refs.
         upload_and_cache_packs(tenant, &self.cache, &repo_id, &packs).await?;
-
-        let ensure_outcome = self
-            .ref_store
-            .ensure_repository(
-                tenant.tenant(),
-                &EnsureRepository {
-                    repo_id: repo_id.clone(),
-                    provider: req.provider,
-                    host: req.host,
-                    owner: req.owner,
-                    name: req.name,
-                    hub_key: req.hub_key,
-                    remote_url: req.remote_url,
-                    default_branch: default_branch.clone(),
-                },
-                self.config.max_repos_per_tenant,
-            )
-            .await?;
-
-        let record = match ensure_outcome {
-            EnsureRepositoryOutcome::Existing(existing) => {
-                return Ok(EnsureResponse {
-                    repo_id: existing.repo_id,
-                    default_branch: existing.default_branch,
-                    bytes: existing.bytes_stored,
-                    created: false,
-                });
-            }
-            EnsureRepositoryOutcome::QuotaExceeded { active_repos } => {
-                return Err(EngineError::QuotaExceeded(format!(
-                    "active repositories ({active_repos}) reached tenant limit"
-                )));
-            }
-            EnsureRepositoryOutcome::Created(rec) => rec,
-        };
 
         let pack_rows: Vec<NewRepositoryPack> = packs
             .iter()
@@ -546,45 +511,52 @@ impl<R: RefStore + 'static> RepoEngine<R> {
                 generation: 0,
             })
             .collect();
-        let total_bytes: i64 = pack_rows.iter().map(|p| p.bytes).sum();
-        let updates: Vec<RefUpdate> = initial_refs
-            .into_iter()
-            .map(|(name, target)| RefUpdate {
-                name,
-                expected: RefExpectation::Any,
-                new_target: Some(target),
-            })
-            .collect();
 
-        if !pack_rows.is_empty() || !updates.is_empty() {
-            match self
-                .ref_store
-                .commit_push(
-                    tenant.tenant(),
-                    &record.repo_id,
-                    req.tenant_lease_epoch,
-                    &pack_rows,
-                    self.config.max_bytes_per_tenant,
-                    &updates,
-                )
-                .await?
-            {
-                CommitPushOutcome::Applied => {}
-                CommitPushOutcome::Conflict(c) => return Err(EngineError::RefConflict(c)),
-                CommitPushOutcome::QuotaExceeded { used_bytes } => {
-                    return Err(EngineError::QuotaExceeded(format!(
-                        "stored bytes ({used_bytes}) exceeded tenant limit"
-                    )));
-                }
+        match self
+            .ref_store
+            .create_repository_with_initial_state(
+                tenant.tenant(),
+                &EnsureRepository {
+                    repo_id,
+                    provider: req.provider,
+                    host: req.host,
+                    owner: req.owner,
+                    name: req.name,
+                    hub_key: req.hub_key,
+                    remote_url: req.remote_url,
+                    default_branch: default_branch.clone(),
+                },
+                self.config.max_repos_per_tenant,
+                req.tenant_lease_epoch,
+                &pack_rows,
+                self.config.max_bytes_per_tenant,
+                &initial_refs,
+            )
+            .await?
+        {
+            CreateRepoWithStateOutcome::Existing(existing) => Ok(EnsureResponse {
+                repo_id: existing.repo_id,
+                default_branch: existing.default_branch,
+                bytes: existing.bytes_stored,
+                created: false,
+            }),
+            CreateRepoWithStateOutcome::RepoQuotaExceeded { active_repos } => {
+                Err(EngineError::QuotaExceeded(format!(
+                    "active repositories ({active_repos}) reached tenant limit"
+                )))
             }
+            CreateRepoWithStateOutcome::ByteQuotaExceeded { used_bytes } => {
+                Err(EngineError::QuotaExceeded(format!(
+                    "stored bytes ({used_bytes}) exceeded tenant limit"
+                )))
+            }
+            CreateRepoWithStateOutcome::Created(record) => Ok(EnsureResponse {
+                repo_id: record.repo_id,
+                default_branch: record.default_branch,
+                bytes: record.bytes_stored,
+                created: true,
+            }),
         }
-
-        Ok(EnsureResponse {
-            repo_id: record.repo_id,
-            default_branch,
-            bytes: total_bytes,
-            created: true,
-        })
     }
 
     /// Serve `git upload-pack` from a per-session scratch repository backed by

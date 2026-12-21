@@ -15,10 +15,15 @@ dist = false
 name = "intent-repo-pre-receive"
 path = "src/bin/intent-repo-pre-receive.rs"
 
+[features]
+postgres = ["dep:intent-core", "dep:intent-store", "intent-store/postgres"]
+
 [dependencies]
 async-trait = "0.1"
+intent-core = { workspace = true, optional = true }
 intent-git = { workspace = true }
 intent-object-store = { path = "../intent-object-store", version = "0.0.0" }
+intent-store = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3"
