@@ -253,6 +253,60 @@ const UNLOCKED_TABLE_WRITES: &[(&str, &str, &str, &str)] = &[
         "routers do not hold tenant leases and race safely on certificate creation via \
          INSERT ... ON CONFLICT (tenant_id) DO NOTHING followed by a re-read of the winning row",
     ),
+    (
+        "repo_store.rs",
+        "lock_repo_quota",
+        "quota_lock",
+        "intentd-repos uses a narrow DB role without tenant_writer access and serializes \
+         repository quota admissions via the tenant's quota_lock row",
+    ),
+    (
+        "repo_store.rs",
+        "ensure_repository",
+        "repository",
+        "intentd-repos uses a narrow DB role without tenant_writer access; repository creation \
+         is serialized by quota_lock and UNIQUE (tenant_id, hub_key)",
+    ),
+    (
+        "repo_store.rs",
+        "insert_pack",
+        "repository_pack",
+        "intentd-repos uses a narrow DB role without tenant_writer access; pack admission is \
+         serialized by quota_lock and PRIMARY KEY (tenant_id, repo_id, pack_sha)",
+    ),
+    (
+        "repo_store.rs",
+        "insert_pack",
+        "repository",
+        "intentd-repos recomputes repository.bytes_stored under the tenant's quota_lock row",
+    ),
+    (
+        "repo_store.rs",
+        "retire_packs",
+        "repository_pack",
+        "intentd-repos compacts/retires packs under the tenant's quota_lock row without \
+         tenant_writer access",
+    ),
+    (
+        "repo_store.rs",
+        "retire_packs",
+        "repository",
+        "intentd-repos recomputes repository.bytes_stored under the tenant's quota_lock row",
+    ),
+    (
+        "repo_store.rs",
+        "update_refs",
+        "repository_ref",
+        "intentd-repos uses a narrow DB role without tenant_writer access; ref updates are \
+         guarded by per-ref CAS expectations and the tenant lease epoch fence in one transaction",
+    ),
+    (
+        "repo_store.rs",
+        "delete_refs_by_prefix",
+        "repository_ref",
+        "intentd-repos uses a narrow DB role without tenant_writer access; prefix deletes check \
+         the optional tenant lease epoch fence in the same transaction",
+    ),
 ];
 
 /// Reads allowed to run more than one statement without one snapshot (on
@@ -289,6 +343,31 @@ const MULTI_READ_ALLOWED: &[(&str, &str, &str)] = &[
         "ensure_tenant_tls_cert",
         "race-safe insert-if-absent: reads existing cert, inserts ON CONFLICT (tenant_id) DO NOTHING \
          if absent, then re-reads the winning row so concurrent routers converge on one certificate",
+    ),
+    (
+        "repo_store.rs",
+        "ensure_repository",
+        "not a read: write transaction serialized by quota_lock for repository creation",
+    ),
+    (
+        "repo_store.rs",
+        "insert_pack",
+        "not a read: write transaction serialized by quota_lock for pack insertion and bytes_stored update",
+    ),
+    (
+        "repo_store.rs",
+        "retire_packs",
+        "not a read: write transaction serialized by quota_lock for pack retirement and bytes_stored update",
+    ),
+    (
+        "repo_store.rs",
+        "update_refs",
+        "not a read: all-or-nothing CAS ref update transaction with tenant-lease epoch fence",
+    ),
+    (
+        "repo_store.rs",
+        "delete_refs_by_prefix",
+        "not a read: ref prefix delete transaction with optional tenant-lease epoch fence",
     ),
 ];
 

@@ -134,6 +134,13 @@ mod scripts;
 mod secrets;
 mod server_process;
 pub use provision::{provision_tenant, PROVISIONER_GRANTS};
+mod repo_store;
+pub use repo_store::{
+    EnsureRepository, EnsureRepositoryOutcome, InsertPackOutcome, NewRepositoryPack, RefConflict,
+    RefExpectation, RefUpdate, RefUpdateOutcome, RepositoryPackRecord, RepositoryQuotaUsage,
+    RepositoryRecord, RepositoryRefRecord, RepositoryState, RepositoryStore,
+    REPOSITORY_SERVICE_GRANTS,
+};
 mod tenant_placement;
 pub use tenant_placement::{
     add_tenant_placement, clear_holder_hint, record_holder_hints, set_tenant_placement_status,
