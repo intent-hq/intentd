@@ -5,11 +5,15 @@
 //! intentd-repos --version  # print version and embedded build commit
 //! ```
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use intentd_repos::api::{serve_internal_h2, ReposApiState};
+use intent_repo_engine::{EngineConfig, PostgresRefStore, RepoEngine};
+use intentd_repos::api::{serve_internal_h2, ReposApiState, ReposBackend};
+use intentd_repos::backend::{BackendReadyCheck, EngineBackend};
 use intentd_repos::config::{secret_vars, ReposConfig, StorageConfig};
+use intentd_repos::error::ApiError;
 use intentd_repos::health::{serve_health, ReadyProbe};
 use intentd_repos::metrics::ReposMetrics;
 use intentd_repos::tls::repos_tls_config;
@@ -43,6 +47,18 @@ fn harden_process() -> Result<(), String> {
             .map_err(|e| format!("prctl(PR_SET_DUMPABLE, 0): {e}"))?;
     }
     Ok(())
+}
+
+fn resolve_pre_receive_bin(configured: Option<&PathBuf>) -> Result<PathBuf, String> {
+    if let Some(path) = configured {
+        return Ok(path.clone());
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("locate current executable: {e}"))?;
+    let sibling = exe
+        .parent()
+        .map(|dir| dir.join("intent-repo-pre-receive"))
+        .ok_or_else(|| "cannot resolve sibling intent-repo-pre-receive binary".to_owned())?;
+    Ok(sibling)
 }
 
 fn main() -> ExitCode {
@@ -122,6 +138,8 @@ async fn serve(cfg: ReposConfig) -> Result<(), String> {
     let tls = repos_tls_config(&cert_pem, &key_pem, &ca_pem)?;
     drop(key_pem);
 
+    let pre_receive_bin = resolve_pre_receive_bin(cfg.pre_receive_bin.as_ref())?;
+
     let pool = intent_store::postgres::connect(cfg.postgres_url.as_str(), POOL_CONNECTIONS)
         .await
         .map_err(|e| format!("connect to postgres: {e}"))?;
@@ -129,7 +147,7 @@ async fn serve(cfg: ReposConfig) -> Result<(), String> {
         .await
         .map_err(|e| format!("postgres schema check failed: {e}"))?;
 
-    let _object_store: Arc<dyn intent_object_store::ObjectStore> = match &cfg.storage {
+    let object_store: Arc<dyn intent_object_store::ObjectStore> = match &cfg.storage {
         StorageConfig::S3 {
             config,
             kms_key_arn,
@@ -148,10 +166,36 @@ async fn serve(cfg: ReposConfig) -> Result<(), String> {
         }
     };
 
-    // Placeholder backend until R5 (`intent-repo-engine`) merges on main.
-    let backend: Arc<dyn intentd_repos::api::ReposBackend> = Arc::new(PendingEngineBackend {
-        repo_store: intent_store::postgres::RepositoryStore::new(pool),
+    let repo_store = intent_store::postgres::RepositoryStore::new(pool);
+    let ping_store = repo_store.clone();
+    let ready_check: BackendReadyCheck = Arc::new(move || {
+        let store = ping_store.clone();
+        Box::pin(async move {
+            store
+                .ping()
+                .await
+                .map_err(|e| ApiError::RepositoryUnavailable(e.to_string()))
+        })
     });
+
+    let mut engine_cfg = EngineConfig::new(cfg.cache_dir.clone(), pre_receive_bin);
+    engine_cfg.cache_budget_bytes = cfg.cache_budget_bytes;
+    engine_cfg.clone_timeout = cfg.limits.clone_timeout;
+    engine_cfg.forge_timeout = cfg.limits.forge_timeout;
+    engine_cfg.max_repos_per_tenant = Some(cfg.limits.max_repos_per_tenant);
+    engine_cfg.max_bytes_per_tenant = Some(cfg.limits.max_tenant_bytes);
+
+    let ref_store = Arc::new(PostgresRefStore::new(repo_store));
+    let engine = Arc::new(
+        RepoEngine::new(ref_store, engine_cfg)
+            .map_err(|e| format!("init repository engine: {e}"))?,
+    );
+    let backend: Arc<dyn ReposBackend> = Arc::new(EngineBackend::new(
+        engine,
+        object_store,
+        cfg.limits.clone(),
+        Some(ready_check),
+    ));
 
     let metrics = Arc::new(ReposMetrics::new());
     let state = Arc::new(ReposApiState::new(
@@ -219,131 +263,5 @@ async fn shutdown_signal() {
     tokio::select! {
         () = ctrl_c => {}
         () = terminate => {}
-    }
-}
-
-struct PendingEngineBackend {
-    repo_store: intent_store::postgres::RepositoryStore,
-}
-
-#[async_trait::async_trait]
-impl intentd_repos::api::ReposBackend for PendingEngineBackend {
-    async fn ensure(
-        &self,
-        _tenant: &intent_object_store::TenantId,
-        _req: intentd_repos::api::EnsureApiRequest,
-    ) -> Result<intentd_repos::api::EnsureApiResponse, intentd_repos::error::ApiError> {
-        Err(intentd_repos::error::ApiError::Internal(
-            "engine backend pending R5 merge".into(),
-        ))
-    }
-
-    async fn fetch(
-        &self,
-        _tenant: &intent_object_store::TenantId,
-        _repo_id: &str,
-        _req: intentd_repos::api::FetchApiRequest,
-    ) -> Result<intentd_repos::api::FetchApiResponse, intentd_repos::error::ApiError> {
-        Err(intentd_repos::error::ApiError::Internal(
-            "engine backend pending R5 merge".into(),
-        ))
-    }
-
-    async fn verify_repo_access(
-        &self,
-        tenant: &intent_object_store::TenantId,
-        repo_id: &str,
-    ) -> Result<(), intentd_repos::error::ApiError> {
-        let pg_tenant = intent_store::postgres::TenantId::new(tenant.as_str())
-            .map_err(|e| intentd_repos::error::ApiError::InvalidInput(e.to_string()))?;
-        let found = self
-            .repo_store
-            .get_repository(&pg_tenant, repo_id)
-            .await
-            .map_err(|e| intentd_repos::error::ApiError::RepositoryUnavailable(e.to_string()))?;
-        if found.is_none() {
-            return Err(intentd_repos::error::ApiError::NotFound(format!(
-                "repository {repo_id} not found"
-            )));
-        }
-        Ok(())
-    }
-
-    async fn upload_pack(
-        &self,
-        _tenant: &intent_object_store::TenantId,
-        _repo_id: &str,
-        _req: intentd_repos::api::UploadPackHeader,
-        _stdin: intentd_repos::api::BoxAsyncRead,
-        _stdout: intentd_repos::api::BoxAsyncWrite,
-    ) -> Result<(), intentd_repos::error::ApiError> {
-        Err(intentd_repos::error::ApiError::Internal(
-            "engine backend pending R5 merge".into(),
-        ))
-    }
-
-    async fn receive_pack(
-        &self,
-        _tenant: &intent_object_store::TenantId,
-        _repo_id: &str,
-        _req: intentd_repos::api::ReceivePackHeader,
-        _stdin: intentd_repos::api::BoxAsyncRead,
-        _stdout: intentd_repos::api::BoxAsyncWrite,
-    ) -> Result<(), intentd_repos::error::ApiError> {
-        Err(intentd_repos::error::ApiError::Internal(
-            "engine backend pending R5 merge".into(),
-        ))
-    }
-
-    async fn list_refs(
-        &self,
-        _tenant: &intent_object_store::TenantId,
-        _repo_id: &str,
-        _prefix: Option<&str>,
-    ) -> Result<Vec<intentd_repos::api::RefEntry>, intentd_repos::error::ApiError> {
-        Err(intentd_repos::error::ApiError::Internal(
-            "engine backend pending R5 merge".into(),
-        ))
-    }
-
-    async fn update_refs(
-        &self,
-        _tenant: &intent_object_store::TenantId,
-        _repo_id: &str,
-        _req: intentd_repos::api::UpdateRefsRequest,
-    ) -> Result<(), intentd_repos::error::ApiError> {
-        Err(intentd_repos::error::ApiError::Internal(
-            "engine backend pending R5 merge".into(),
-        ))
-    }
-
-    async fn push_to_forge(
-        &self,
-        _tenant: &intent_object_store::TenantId,
-        _repo_id: &str,
-        _req: intentd_repos::api::PushToForgeApiRequest,
-    ) -> Result<intentd_repos::api::PushToForgeApiResponse, intentd_repos::error::ApiError> {
-        Err(intentd_repos::error::ApiError::Internal(
-            "engine backend pending R5 merge".into(),
-        ))
-    }
-
-    async fn delete_refs_by_prefix(
-        &self,
-        _tenant: &intent_object_store::TenantId,
-        _repo_id: &str,
-        _prefix: &str,
-        _tenant_lease_epoch: i64,
-    ) -> Result<u64, intentd_repos::error::ApiError> {
-        Err(intentd_repos::error::ApiError::Internal(
-            "engine backend pending R5 merge".into(),
-        ))
-    }
-
-    async fn ready(&self) -> Result<(), intentd_repos::error::ApiError> {
-        self.repo_store
-            .ping()
-            .await
-            .map_err(|e| intentd_repos::error::ApiError::RepositoryUnavailable(e.to_string()))
     }
 }

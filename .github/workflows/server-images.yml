@@ -149,11 +149,11 @@ jobs:
         run: |
           start=$SECONDS
           ./scripts/ci-lld-retry.sh cargo build --locked --release \
-            -p intentd-server -p intentd-router -p intent-accounts -p intentd-repos \
-            --features intentd-server/postgres,intentd-router/postgres,intent-accounts/postgres,intentd-repos/postgres
+            -p intentd-server -p intentd-router -p intent-accounts -p intentd-repos -p intent-repo-engine \
+            --features intentd-server/postgres,intentd-router/postgres,intent-accounts/postgres,intentd-repos/postgres,intent-repo-engine/postgres
           echo "seconds=$((SECONDS - start))" >> "$GITHUB_OUTPUT"
           mkdir -p dist
-          cp target/release/intentd-server target/release/intentd-router target/release/intentd-accounts target/release/intentd-repos dist/
+          cp target/release/intentd-server target/release/intentd-router target/release/intentd-accounts target/release/intentd-repos target/release/intent-repo-pre-receive dist/
           ls -l dist
       - name: Save prebuilt Cargo dependencies
         shell: bash

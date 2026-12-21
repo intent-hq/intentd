@@ -8,6 +8,7 @@
 //! Server-only: the desktop `intentd` binary never links this crate.
 
 pub mod api;
+pub mod backend;
 pub mod config;
 pub mod error;
 pub mod health;

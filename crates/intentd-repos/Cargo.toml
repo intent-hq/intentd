@@ -21,7 +21,7 @@ path = "src/main.rs"
 required-features = ["postgres"]
 
 [features]
-postgres = ["intent-store/postgres"]
+postgres = ["intent-store/postgres", "intent-repo-engine/postgres"]
 
 [dependencies]
 async-trait = "0.1"
@@ -32,6 +32,7 @@ hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["server-graceful", "tokio"] }
 intent-git = { workspace = true }
 intent-object-store = { path = "../intent-object-store", version = "0.0.0" }
+intent-repo-engine = { path = "../intent-repo-engine", version = "0.0.0" }
 intent-store = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
@@ -51,10 +52,12 @@ nix = { workspace = true }
 
 [dev-dependencies]
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+intent-store = { workspace = true, features = ["test-support"] }
 intentd-test-support = { path = "../intentd-test-support", features = ["mtls"] }
 rcgen = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
+uuid = { workspace = true }
 
 [lints]
 workspace = true

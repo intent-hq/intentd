@@ -51,13 +51,13 @@ ENV INTENTD_BUILD_COMMIT=${INTENTD_BUILD_COMMIT} \
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --locked --release \
-      -p intentd-server -p intentd-router -p intent-accounts -p intentd-repos \
-      --features intentd-server/postgres,intentd-router/postgres,intent-accounts/postgres,intentd-repos/postgres \
+      -p intentd-server -p intentd-router -p intent-accounts -p intentd-repos -p intent-repo-engine \
+      --features intentd-server/postgres,intentd-router/postgres,intent-accounts/postgres,intentd-repos/postgres,intent-repo-engine/postgres \
  && mkdir -p /out \
- && cp target/release/intentd-server target/release/intentd-router target/release/intentd-accounts target/release/intentd-repos /out/
+ && cp target/release/intentd-server target/release/intentd-router target/release/intentd-accounts target/release/intentd-repos target/release/intent-repo-pre-receive /out/
 
 FROM scratch AS prebuilt
-COPY intentd-server intentd-router intentd-accounts intentd-repos /out/
+COPY intentd-server intentd-router intentd-accounts intentd-repos intent-repo-pre-receive /out/
 
 FROM ${BINARIES} AS binaries
 
@@ -98,6 +98,7 @@ RUN apt-get update \
  && mkdir -p /home/nonroot /var/cache/intentd-repos \
  && chown 65532:65532 /home/nonroot /var/cache/intentd-repos
 COPY --from=binaries --chmod=0755 /out/intentd-repos /usr/local/bin/intentd-repos
+COPY --from=binaries --chmod=0755 /out/intent-repo-pre-receive /usr/local/bin/intent-repo-pre-receive
 USER 65532:65532
 WORKDIR /home/nonroot
 EXPOSE 8444 8081
