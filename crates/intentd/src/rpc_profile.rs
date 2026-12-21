@@ -32,6 +32,12 @@
 //! every WARN additionally carries it as `request_shape`; the field is
 //! omitted for dispatches that recorded none.
 //!
+//! Every WARN also names the caller when the transport bound one
+//! ([`intent_transport::context::RpcOrigin`], intent-hq/intent#11812):
+//! `transport` (`uds` / `wss` / `forwarded`), the daemon's `conn_id`, and the
+//! `client_id` from `client.hello`. Ids only, never a credential. The fields
+//! live on the `rpc_dispatch` span, so events inside it inherit them too.
+//!
 //! Duration budgets are tiered: methods that fan out to a network-bound
 //! upstream ([`is_network_tier_method`] — `github.*`, `linear.*`, `sentry.*`,
 //! `pr.refresh`, `pr.state`, `workspace.create`) get a higher default budget
@@ -372,6 +378,12 @@ struct DispatchProfile {
     /// attributable to a read shape (intent-hq/intent#5531). `None` when
     /// the handler recorded nothing; the field is then omitted.
     request_shape: Option<String>,
+    /// Who sent the call: `uds` / `wss` / `forwarded`, the daemon's
+    /// connection id and the `client.hello` client id, as the transport
+    /// recorded them on the span. Each is omitted from the WARNs when unknown.
+    transport: Option<String>,
+    conn_id: Option<u64>,
+    client_id: Option<String>,
     /// Shared atomic counter held by the span and cloned into `intent-store`'s
     /// TLS stack on `on_enter` so even forgotten span guards remain memory-safe.
     statements: Arc<AtomicU64>,
@@ -404,13 +416,17 @@ struct ResponseFieldsVisitor<'a>(&'a mut DispatchProfile);
 
 impl Visit for ResponseFieldsVisitor<'_> {
     fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == RPC_REQUEST_SHAPE_FIELD {
-            self.0.request_shape = Some(value.to_string());
+        match field.name() {
+            RPC_REQUEST_SHAPE_FIELD => self.0.request_shape = Some(value.to_string()),
+            "transport" => self.0.transport = Some(value.to_string()),
+            "client_id" => self.0.client_id = Some(value.to_string()),
+            _ => {}
         }
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
         match field.name() {
+            "conn_id" => self.0.conn_id = Some(value),
             "response_bytes" => self.0.response_bytes = value,
             "encode_elapsed_ms" => self.0.encode_elapsed_ms = value,
             _ => {}
@@ -443,6 +459,9 @@ where
             span.extensions_mut().insert(DispatchProfile {
                 method,
                 request_shape: None,
+                transport: None,
+                conn_id: None,
+                client_id: None,
                 statements: Arc::new(AtomicU64::new(0)),
                 started: Instant::now(),
                 response_bytes: 0,
@@ -495,11 +514,17 @@ where
             u64::try_from(elapsed.as_millis().min(u128::from(u64::MAX))).unwrap_or(u64::MAX);
         let statement_threshold = self.statement_threshold_for(&profile.method);
         let request_shape = profile.request_shape.as_deref();
+        let transport = profile.transport.as_deref();
+        let conn_id = profile.conn_id;
+        let client_id = profile.client_id.as_deref();
         if statements > statement_threshold {
             tracing::warn!(
                 target: WARN_TARGET,
                 method = %profile.method,
                 request_shape,
+                transport,
+                conn_id,
+                client_id,
                 statements,
                 threshold = statement_threshold,
                 elapsed_ms,
@@ -516,6 +541,9 @@ where
                 target: WARN_TARGET,
                 method = %profile.method,
                 request_shape,
+                transport,
+                conn_id,
+                client_id,
                 statements,
                 threshold_ms = u64::try_from(duration_threshold.as_millis().min(u128::from(u64::MAX))).unwrap_or(u64::MAX),
                 elapsed_ms,
@@ -531,6 +559,9 @@ where
                 target: WARN_TARGET,
                 method = %profile.method,
                 request_shape,
+                transport,
+                conn_id,
+                client_id,
                 statements,
                 threshold_bytes = RESPONSE_SIZE_WARN_THRESHOLD_BYTES,
                 elapsed_ms,
@@ -546,6 +577,9 @@ where
                 target: WARN_TARGET,
                 method = %profile.method,
                 request_shape,
+                transport,
+                conn_id,
+                client_id,
                 statements,
                 elapsed_ms,
                 response_bytes = profile.response_bytes,

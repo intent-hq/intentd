@@ -127,6 +127,20 @@ fn count_lines(log: &str, needles: &[&str]) -> usize {
         .count()
 }
 
+/// Read the daemon log until `done` holds or the RPC timeout passes. The
+/// WARNs are emitted on span close, before the response frame is written, but
+/// this absorbs stderr write scheduling.
+async fn wait_for_log(log_path: &Path, done: impl Fn(&str) -> bool) -> String {
+    let deadline = tokio::time::Instant::now() + common::rpc_read_timeout();
+    loop {
+        let log = std::fs::read_to_string(log_path).expect("read daemon log");
+        if done(&log) || tokio::time::Instant::now() >= deadline {
+            return log;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn lowered_thresholds_fire_statement_and_duration_warns() {
     let (_daemon, socket, log_path) = spawn_daemon(
@@ -141,21 +155,14 @@ async fn lowered_thresholds_fire_statement_and_duration_warns() {
     let resp = rpc(&socket, "workspace.list").await;
     assert!(resp["result"]["workspaces"].is_array(), "resp: {resp}");
 
-    // The WARNs are emitted on span close, before the response frame is
-    // written, but poll briefly to absorb stderr write scheduling.
-    let deadline = tokio::time::Instant::now() + common::rpc_read_timeout();
-    let log = loop {
-        let log = std::fs::read_to_string(&log_path).expect("read daemon log");
-        let stmt = count_lines(
-            &log,
+    let log = wait_for_log(&log_path, |log| {
+        count_lines(
+            log,
             &["exceeded SQL statement budget", "method=workspace.list"],
-        );
-        let dur = count_lines(&log, &["exceeded duration budget", "method=workspace.list"]);
-        if (stmt >= 1 && dur >= 1) || tokio::time::Instant::now() >= deadline {
-            break log;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+        ) >= 1
+            && count_lines(log, &["exceeded duration budget", "method=workspace.list"]) >= 1
+    })
+    .await;
 
     assert_eq!(
         count_lines(
@@ -169,6 +176,88 @@ async fn lowered_thresholds_fire_statement_and_duration_warns() {
         count_lines(&log, &["exceeded duration budget", "method=workspace.list"]),
         1,
         "expected exactly one duration-budget WARN, log:\n{log}"
+    );
+}
+
+/// Send `frames` in order on ONE UDS connection, returning each response.
+async fn rpc_session(socket: &PathBuf, frames: &[Value]) -> Vec<Value> {
+    let stream = UnixStream::connect(socket).await.expect("connect uds");
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut responses = Vec::new();
+    for frame in frames {
+        let mut line = serde_json::to_string(frame).unwrap();
+        line.push('\n');
+        write_half.write_all(line.as_bytes()).await.unwrap();
+        write_half.flush().await.unwrap();
+        let mut buf = String::new();
+        timeout(common::rpc_read_timeout(), reader.read_line(&mut buf))
+            .await
+            .expect("rpc timed out")
+            .expect("read rpc response");
+        responses.push(serde_json::from_str(buf.trim_end()).expect("invalid JSON frame"));
+    }
+    responses
+}
+
+/// The 2026-12-20 intent1 retry storm logged hundreds of slow
+/// `workspace.list` WARNs that did not say who sent them (intent-hq/intent#11812).
+/// Every profiling WARN now names the transport, the daemon's connection id
+/// and the `client.hello` client id, so a log reader can count calls per client.
+#[tokio::test]
+async fn profile_warns_name_the_calling_client() {
+    let (_daemon, socket, log_path) = spawn_daemon(
+        "itdp-who",
+        &[
+            ("INTENTD_RPC_STATEMENT_WARN_THRESHOLD", "0"),
+            ("INTENTD_RPC_DURATION_WARN_MS", "0"),
+        ],
+    );
+    assert!(await_socket(&socket).await, "daemon did not start");
+
+    let responses = rpc_session(
+        &socket,
+        &[
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "client.hello", "params": { "name": "profile-test" } }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "workspace.list", "params": {} }),
+        ],
+    )
+    .await;
+    let client_id = responses[0]["result"]["clientId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("hello minted no clientId: {}", responses[0]))
+        .to_string();
+    assert!(
+        responses[1]["result"]["workspaces"].is_array(),
+        "resp: {}",
+        responses[1]
+    );
+
+    let client_needle = format!("client_id=\"{client_id}\"");
+    let needles = |budget: &'static str| {
+        [
+            budget,
+            "method=workspace.list",
+            "transport=\"uds\"",
+            "conn_id=",
+            client_needle.as_str(),
+        ]
+    };
+    let log = wait_for_log(&log_path, |log| {
+        count_lines(log, &needles("exceeded SQL statement budget")) >= 1
+            && count_lines(log, &needles("exceeded duration budget")) >= 1
+    })
+    .await;
+
+    assert_eq!(
+        count_lines(&log, &needles("exceeded SQL statement budget")),
+        1,
+        "statement-budget WARN must name transport, connection and client, log:\n{log}"
+    );
+    assert_eq!(
+        count_lines(&log, &needles("exceeded duration budget")),
+        1,
+        "duration-budget WARN must name transport, connection and client, log:\n{log}"
     );
 }
 

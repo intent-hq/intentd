@@ -3650,11 +3650,13 @@ where
     let caller = crate::context::current_caller();
     let credential = intent_core::caller::current_wire_credential();
     let desktop = intent_core::desktop::current_connection();
+    let origin = crate::context::current_rpc_origin();
     // Heap-pin before composing task-local scopes: large chat forwarders would
     // otherwise be copied through each wrapper on the subscribing task's stack.
     let forwarder = Box::pin(forwarder);
-    tokio::spawn(crate::context::with_credential_context(
-        is_tcp, caller, credential, desktop, forwarder,
+    tokio::spawn(crate::context::with_rpc_origin(
+        origin,
+        crate::context::with_credential_context(is_tcp, caller, credential, desktop, forwarder),
     ))
 }
 
@@ -4964,7 +4966,7 @@ async fn forward_channel_subscription(
     // runtime guardrail and real-daemon integration tests can attribute
     // sqlx statements to `workspace.subscribe`.
     let workspace_span = || {
-        tracing::info_span!(
+        let span = tracing::info_span!(
             target: RPC_DISPATCH_SPAN_TARGET,
             RPC_DISPATCH_SPAN_NAME,
             method = "workspace.subscribe",
@@ -4972,7 +4974,12 @@ async fn forward_channel_subscription(
             encode_elapsed_ms = tracing::field::Empty,
             oversized_replacement = tracing::field::Empty,
             encode_failed = tracing::field::Empty,
-        )
+            transport = tracing::field::Empty,
+            conn_id = tracing::field::Empty,
+            client_id = tracing::field::Empty,
+        );
+        crate::router::record_rpc_origin(&span);
+        span
     };
     let paged = if matches!(channel, Channel::Workspace | Channel::Agent) {
         let read = subscriptions::paged_collection_snapshot(
