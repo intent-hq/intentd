@@ -76,8 +76,8 @@ fn exhausted() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, "pty ids exhausted")
 }
 
-/// Atomically replace the floor file. The directory sync is best-effort:
-/// some mounts refuse it, and failing there would block every terminal.
+/// Atomically and durably replace the floor file. A mount that does not
+/// support a directory sync is accepted; any other sync error fails the write.
 fn write_floor(path: &Path, floor: u64) -> std::io::Result<()> {
     static WRITES: AtomicU64 = AtomicU64::new(0);
     let tmp = path.with_extension(format!(
@@ -98,7 +98,22 @@ fn write_floor(path: &Path, floor: u64) -> std::io::Result<()> {
     written?;
     #[cfg(unix)]
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+        if let Err(err) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+            if !dir_sync_unsupported(&err) {
+                return Err(err);
+            }
+        }
     }
     Ok(())
+}
+
+/// Some mounts (FUSE, SMB, some network filesystems) refuse an fsync on a
+/// directory; the rename is as durable as such a mount allows.
+#[cfg(unix)]
+fn dir_sync_unsupported(err: &std::io::Error) -> bool {
+    use nix::errno::Errno;
+    err.kind() == std::io::ErrorKind::Unsupported
+        || [Errno::EINVAL, Errno::ENOTSUP, Errno::EOPNOTSUPP]
+            .iter()
+            .any(|e| err.raw_os_error() == Some(*e as i32))
 }
