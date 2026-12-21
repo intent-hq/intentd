@@ -1466,3 +1466,327 @@ async fn create_repository_with_initial_state_and_commit_push_are_atomic() {
     let live_packs = store.list_live_packs(&tenant, "repo-ok").await.unwrap();
     assert_eq!(live_packs.len(), 2);
 }
+
+#[tokio::test]
+async fn repos_narrow_role_leases_are_scoped_and_guard_compaction() {
+    let Some(db) = test_db(false).await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "DO $$ BEGIN CREATE ROLE intent_store_test_repos NOSUPERUSER NOLOGIN; \
+         EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$",
+    )
+    .execute(&db.admin)
+    .await
+    .unwrap();
+    let grants = REPOSITORY_SERVICE_GRANTS.join(" TO intent_store_test_repos; ");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "GRANT USAGE ON SCHEMA public TO intent_store_test_repos; \
+         {grants} TO intent_store_test_repos;"
+    )))
+    .execute(&db.admin)
+    .await
+    .unwrap();
+
+    let narrow = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::raw_sql("SET ROLE intent_store_test_repos")
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&db.url)
+        .await
+        .unwrap();
+
+    let tenant = tid("trepolease001");
+    let store = RepositoryStore::new(narrow.clone());
+    store
+        .ensure_repository(&tenant, &sample_repo("repo-1", "hub-1"), None)
+        .await
+        .unwrap();
+
+    // Non-repos.* scopes are refused at both Rust and SQL boundaries.
+    let err = store
+        .acquire_repo_lease(&tenant, "tenant", "", "replica-a", Duration::from_secs(30))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidParams(_)), "got {err:?}");
+    let sql_err = sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT intent_repos_lease_acquire($1, 'tenant', '', 'replica-a', 'lid-1', 30000)",
+    )
+    .bind(tenant.as_str())
+    .fetch_one(&narrow)
+    .await
+    .unwrap_err();
+    assert!(
+        sql_err.to_string().contains("repos."),
+        "expected repos.* scope rejection, got {sql_err}"
+    );
+
+    // Acquire, mutual exclusion, renew, release, re-acquire with monotonic token.
+    let lease_a = store
+        .acquire_repo_lease(
+            &tenant,
+            "repos.compact",
+            "repo-1",
+            "replica-a",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .expect("replica-a acquires lease");
+    assert_eq!(lease_a.token, 1);
+
+    let contended = store
+        .acquire_repo_lease(
+            &tenant,
+            "repos.compact",
+            "repo-1",
+            "replica-b",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+    assert!(
+        contended.is_none(),
+        "second replica must not acquire held lease"
+    );
+
+    assert!(store
+        .renew_repo_lease(&lease_a, Duration::from_secs(30))
+        .await
+        .unwrap());
+
+    // Insert packs and compact with valid lease_a.
+    let p1 = NewRepositoryPack {
+        pack_sha: "11".repeat(20),
+        bytes: 100,
+        objects: 2,
+        generation: 0,
+    };
+    let p2 = NewRepositoryPack {
+        pack_sha: "22".repeat(20),
+        bytes: 200,
+        objects: 3,
+        generation: 0,
+    };
+    let merged = NewRepositoryPack {
+        pack_sha: "33".repeat(20),
+        bytes: 250,
+        objects: 5,
+        generation: 1,
+    };
+    store
+        .insert_pack(&tenant, "repo-1", &p1, None)
+        .await
+        .unwrap();
+    store
+        .insert_pack(&tenant, "repo-1", &p2, None)
+        .await
+        .unwrap();
+
+    let retired = store
+        .retire_packs_guarded(
+            &tenant,
+            "repo-1",
+            &[p1.pack_sha.clone(), p2.pack_sha.clone()],
+            Some(&merged),
+            Some(&lease_a),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retired, 2);
+
+    // Release lease_a; replica-b acquires with token 2; stale lease_a fails LeaseLost.
+    store.release_repo_lease(&lease_a).await.unwrap();
+    let lease_b = store
+        .acquire_repo_lease(
+            &tenant,
+            "repos.compact",
+            "repo-1",
+            "replica-b",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .expect("replica-b acquires after release");
+    assert_eq!(lease_b.token, 2);
+
+    let stale = store
+        .retire_packs_guarded(
+            &tenant,
+            "repo-1",
+            std::slice::from_ref(&merged.pack_sha),
+            None,
+            Some(&lease_a),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(stale, Error::LeaseLost(_)), "got {stale:?}");
+    assert_eq!(
+        store
+            .list_live_packs(&tenant, "repo-1")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    store.release_repo_lease(&lease_b).await.unwrap();
+}
+
+#[tokio::test]
+async fn retention_unused_repo_deletion_and_quota_reconciliation() {
+    let Some(db) = test_db(false).await else {
+        return;
+    };
+    let store = RepositoryStore::new(db.app.clone());
+    let tenant = tid("trepomaint001");
+    let (_owned, epoch) = claim_tenant_epoch(&db, &tenant, "srv-1").await;
+
+    store
+        .ensure_repository(&tenant, &sample_repo("repo-1", "hub-1"), None)
+        .await
+        .unwrap();
+    let p_live = NewRepositoryPack {
+        pack_sha: "aa".repeat(20),
+        bytes: 500,
+        objects: 5,
+        generation: 0,
+    };
+    let p_ret = NewRepositoryPack {
+        pack_sha: "bb".repeat(20),
+        bytes: 300,
+        objects: 3,
+        generation: 0,
+    };
+    store
+        .insert_pack(&tenant, "repo-1", &p_live, None)
+        .await
+        .unwrap();
+    store
+        .insert_pack(&tenant, "repo-1", &p_ret, None)
+        .await
+        .unwrap();
+    store
+        .retire_packs(
+            &tenant,
+            "repo-1",
+            std::slice::from_ref(&p_ret.pack_sha),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Recently retired pack is not expired for a 7-day window, but is expired for 0s.
+    assert!(store
+        .list_expired_retired_packs(&tenant, Duration::from_secs(7 * 86_400), 100)
+        .await
+        .unwrap()
+        .is_empty());
+    let expired = store
+        .list_expired_retired_packs(&tenant, Duration::ZERO, 100)
+        .await
+        .unwrap();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].pack_sha, p_ret.pack_sha);
+
+    // Deleting a live pack row is refused (returns false); retired pack row deletes.
+    assert!(!store
+        .delete_retired_pack_row(&tenant, "repo-1", &p_live.pack_sha)
+        .await
+        .unwrap());
+    assert!(store
+        .delete_retired_pack_row(&tenant, "repo-1", &p_ret.pack_sha)
+        .await
+        .unwrap());
+
+    // Simulate bytes_stored drift and verify reconcile_quota_counters repairs it.
+    sqlx::query(
+        "UPDATE repository SET bytes_stored = 999999 WHERE tenant_id = $1 AND repo_id = 'repo-1'",
+    )
+    .bind(tenant.as_str())
+    .execute(&db.admin)
+    .await
+    .unwrap();
+    let repaired = store.reconcile_quota_counters(&tenant).await.unwrap();
+    assert_eq!(repaired, 1);
+    assert_eq!(
+        store
+            .get_repository(&tenant, "repo-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes_stored,
+        500
+    );
+
+    // Unused repository tracking: with a workspace ref, unused_since stays None.
+    store
+        .update_refs(
+            &tenant,
+            "repo-1",
+            epoch,
+            &[
+                RefUpdate {
+                    name: "refs/heads/main".to_owned(),
+                    expected: RefExpectation::Absent,
+                    new_target: Some("1".repeat(40)),
+                },
+                RefUpdate {
+                    name: "refs/intent/ws/w1/home/head".to_owned(),
+                    expected: RefExpectation::Absent,
+                    new_target: Some("1".repeat(40)),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(store
+        .refresh_unused_status(&tenant, "repo-1")
+        .await
+        .unwrap()
+        .is_none());
+
+    // Delete workspace refs -> refresh_unused_status stamps unused_since.
+    store
+        .delete_refs_by_prefix(&tenant, "repo-1", "refs/intent/ws/w1/", Some(epoch))
+        .await
+        .unwrap();
+    let stamped = store
+        .refresh_unused_status(&tenant, "repo-1")
+        .await
+        .unwrap();
+    assert!(stamped.is_some());
+
+    // Not eligible for 30d window yet, eligible for 0s window.
+    assert!(store
+        .list_unused_repositories(&tenant, Duration::from_secs(30 * 86_400))
+        .await
+        .unwrap()
+        .is_empty());
+    let due = store
+        .list_unused_repositories(&tenant, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].repo_id, "repo-1");
+
+    // Mark deleting and remove row.
+    assert!(store
+        .mark_repository_deleting(&tenant, "repo-1")
+        .await
+        .unwrap());
+    assert!(store
+        .delete_repository_row(&tenant, "repo-1")
+        .await
+        .unwrap());
+    assert!(store
+        .get_repository(&tenant, "repo-1")
+        .await
+        .unwrap()
+        .is_none());
+}

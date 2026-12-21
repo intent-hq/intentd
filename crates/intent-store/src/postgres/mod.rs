@@ -137,9 +137,9 @@ pub use provision::{provision_tenant, PROVISIONER_GRANTS};
 mod repo_store;
 pub use repo_store::{
     CommitPushOutcome, CreateRepoWithStateOutcome, EnsureRepository, EnsureRepositoryOutcome,
-    InsertPackOutcome, NewRepositoryPack, RefConflict, RefExpectation, RefUpdate, RefUpdateOutcome,
-    RepositoryPackRecord, RepositoryQuotaUsage, RepositoryRecord, RepositoryRefRecord,
-    RepositoryState, RepositoryStore, REPOSITORY_SERVICE_GRANTS,
+    InsertPackOutcome, NewRepositoryPack, PlacedTenant, RefConflict, RefExpectation, RefUpdate,
+    RefUpdateOutcome, RepoLease, RepositoryPackRecord, RepositoryQuotaUsage, RepositoryRecord,
+    RepositoryRefRecord, RepositoryState, RepositoryStore, REPOSITORY_SERVICE_GRANTS,
 };
 mod tenant_placement;
 pub use tenant_placement::{
