@@ -259,6 +259,7 @@ fn spawn_test_sitter(paths: &SitterPaths, hup_log: &Path) -> GuardedChild {
         target.daemon_binary("0.1.0"),
         r#"#!/bin/sh
 touch "$FAKE_DAEMON_LOG"
+# // timing-guard: keep the fake daemon alive for restart signals with a bounded lifetime
 exec sleep 30
 "#,
     )
@@ -280,6 +281,7 @@ exec sleep 30
             "sitter did not start: {:?}",
             fs::read_to_string(hup_log)
         );
+        // timing-guard: poll the startup marker until the deadline without busy waiting
         thread::sleep(Duration::from_millis(20));
     }
     fs::copy(&target.pid_path, &paths.pid_path).unwrap();
