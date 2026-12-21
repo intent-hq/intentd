@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.525] - 2026-12-21
+
+### 🔧 Refactor
+
+- Add RepositoryHost port and hub entry-point golden ([#4649](https://github.com/intent-hq/intentd/pull/4649))
+
+
 ## [0.11.524] - 2026-12-21
 
 ### 🚀 Features
