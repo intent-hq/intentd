@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use intent_core::execution::HostExecutionContext;
+use intent_core::terminal_targets::TerminalTargetRequest;
 use intent_core::{
     AgentId, BoxFuture, BrowserTab, BrowserTabInput, ClientId, Error, HookId, Result,
     ReverseDispatchError, ReverseTarget, ScriptCreateParams, WorkspaceApi, WorkspaceId,
@@ -964,62 +965,50 @@ impl RuntimePort for RuntimeFeature {
         command: Option<String>,
         env: Option<std::collections::BTreeMap<String, String>>,
     ) -> BoxFuture<'a, Result<serde_json::Value>> {
-        let pty = svc.pty();
-        let bus = svc.feature_event_bus().cloned();
-        let store = svc.store().clone();
-        let settings = svc.settings_registry();
+        terminal_create_in(svc, workspace_id, (cols, rows), cwd, command, env, None)
+    }
+
+    fn terminal_create_at<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: WorkspaceId,
+        cols: u16,
+        rows: u16,
+        cwd: Option<String>,
+        command: Option<String>,
+        env: Option<std::collections::BTreeMap<String, String>>,
+        target: intent_core::terminal_targets::TerminalTargetRequest,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        terminal_create_in(
+            svc,
+            workspace_id,
+            (cols, rows),
+            cwd,
+            command,
+            env,
+            Some(target),
+        )
+    }
+
+    fn terminal_targets<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: WorkspaceId,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
         Box::pin(async move {
-            // Workspace terminals use the host owner's execution setup.
-            svc.require_workspace_manager(&workspace_id, "terminal.create")
+            svc.require_workspace_manager(&workspace_id, "terminal.targets")
                 .await?;
-            // Management admission also permits deletion retries for missing
-            // workspaces; a member must not spawn an unmanageable terminal there.
             svc.require_member(&workspace_id).await?;
-            // A home terminal's machine is dialed first, so the fence below
-            // never waits on a dial.
-            svc.feature_remote_launch_port()
-                .connect_home(svc, &workspace_id)
-                .await?;
-            // Held from the retired check through the spawn: retire flips
-            // the row and sweeps the workspace's PTYs under the same fence,
-            // so a create admitted before the flip finishes spawning before
-            // the sweep lists terminals, and one after it is refused.
-            let _archive = svc.feature_archive_fence().acquire(&workspace_id).await?;
-            svc.refuse_if_retired(&workspace_id).await?;
-            // On an orchestrator a workspace with a home runs its terminals
-            // there (nodeProtocol 19).
-            if let Some(terminal) = terminal_ops::create_on_home(
-                svc,
-                svc.feature_terminal_tasks(),
-                &pty,
-                bus.clone(),
-                &workspace_id,
-                (cols, rows),
-                cwd.as_deref(),
-                command.as_deref(),
-                env.as_ref(),
-            )
-            .await?
-            {
-                return Ok(terminal);
+            if !svc.workspace_homes() {
+                return Err(Error::InvalidParams(
+                    "terminal.targets needs an orchestrator with workspace homes".into(),
+                ));
             }
-            // No machine home: the terminal would run on this host, which a
-            // cloud tenant never does.
-            svc.require_head_execution("terminal.create")?;
-            terminal_ops::create_owned(
-                svc.feature_terminal_tasks(),
-                pty,
-                bus,
-                Some(store),
-                settings,
-                workspace_id,
-                cols,
-                rows,
-                cwd,
-                command,
-                env,
-            )
-            .await
+            let targets = svc
+                .feature_remote_launch_port()
+                .terminal_targets(svc, &workspace_id)
+                .await?;
+            Ok(serde_json::json!({ "targets": targets }))
         })
     }
 
@@ -2083,6 +2072,95 @@ impl RuntimePort for RuntimeFeature {
             Some(intent_services::agent_terminal_scope(agent_id)),
         ))
     }
+}
+
+/// `terminal.create`, with an optional `target` (nodes.md "Terminal
+/// targets"). A target off the home never runs here.
+fn terminal_create_in(
+    svc: &Services,
+    workspace_id: WorkspaceId,
+    (cols, rows): (u16, u16),
+    cwd: Option<String>,
+    command: Option<String>,
+    env: Option<std::collections::BTreeMap<String, String>>,
+    target: Option<TerminalTargetRequest>,
+) -> BoxFuture<'_, Result<serde_json::Value>> {
+    let pty = svc.pty();
+    let bus = svc.feature_event_bus().cloned();
+    let store = svc.store().clone();
+    let settings = svc.settings_registry();
+    Box::pin(async move {
+        // Workspace terminals use the host owner's execution setup.
+        svc.require_workspace_manager(&workspace_id, "terminal.create")
+            .await?;
+        // Management admission also permits deletion retries for missing
+        // workspaces; a member must not spawn an unmanageable terminal there.
+        svc.require_member(&workspace_id).await?;
+        // The terminal's machine is dialed first, so the fence below never
+        // waits on a dial.
+        let off_home = target
+            .as_ref()
+            .is_some_and(|target| *target != TerminalTargetRequest::Home);
+        if off_home && !svc.workspace_homes() {
+            return Err(Error::InvalidParams(
+                "terminal.create target needs an orchestrator with workspace homes".into(),
+            ));
+        }
+        let port = svc.feature_remote_launch_port();
+        match target.as_ref().filter(|_| off_home) {
+            Some(target) => {
+                port.connect_terminal_target(svc, &workspace_id, target)
+                    .await?;
+            }
+            None => port.connect_home(svc, &workspace_id).await?,
+        }
+        // Held from the retired check through the spawn: retire flips
+        // the row and sweeps the workspace's PTYs under the same fence,
+        // so a create admitted before the flip finishes spawning before
+        // the sweep lists terminals, and one after it is refused.
+        let _archive = svc.feature_archive_fence().acquire(&workspace_id).await?;
+        svc.refuse_if_retired(&workspace_id).await?;
+        // On an orchestrator a workspace with a home runs its terminals
+        // there (nodeProtocol 19).
+        if let Some(terminal) = terminal_ops::create_on_home(
+            svc,
+            svc.feature_terminal_tasks(),
+            &pty,
+            bus.clone(),
+            &workspace_id,
+            (cols, rows),
+            cwd.as_deref(),
+            command.as_deref(),
+            env.as_ref(),
+            target.as_ref(),
+        )
+        .await?
+        {
+            return Ok(terminal);
+        }
+        if off_home {
+            return Err(Error::InvalidParams(
+                "terminal.create target needs a workspace home on a machine".into(),
+            ));
+        }
+        // No machine home: the terminal would run on this host, which a
+        // cloud tenant never does.
+        svc.require_head_execution("terminal.create")?;
+        terminal_ops::create_owned(
+            svc.feature_terminal_tasks(),
+            pty,
+            bus,
+            Some(store),
+            settings,
+            workspace_id,
+            cols,
+            rows,
+            cwd,
+            command,
+            env,
+        )
+        .await
+    })
 }
 
 impl ScriptsClosing for script_ops::WorkspaceClosing {

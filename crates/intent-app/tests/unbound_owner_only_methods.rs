@@ -609,6 +609,7 @@ fn minimal_params(f: &Fixture) -> Vec<(&'static str, Value)> {
             json!({ "workspaceId": ws, "terminalId": "t1" }),
         ),
         ("terminal.resize", term.clone()),
+        ("terminal.targets", json!({ "workspaceId": ws })),
         ("terminal.write", json!({ "terminalId": "t1", "data": "" })),
         ("unsloth.status", json!({})),
         ("unsloth.stop", json!({})),

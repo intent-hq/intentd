@@ -99,7 +99,7 @@ fn the_daemon_to_daemon_link_speaks_protocols_7_to_16() {
     // delegated node invites, 26 agent background workers, 27 steering a
     // running turn, 28 resending a steer whose answer was lost; a
     // protocol-7 peer still binds and runs agents.
-    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 28 });
+    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 29 });
     assert_eq!(STEERING_PROTOCOL, 27);
     assert_eq!(STEER_RESEND_PROTOCOL, 28);
     assert_eq!(SETUP_RETRY_PROTOCOL, 22);
@@ -866,7 +866,9 @@ fn sample_frame(variant: LinkFrameVariant, agent_id: &AgentId, request_id: LinkI
         LinkFrameVariant::PtyOpen => LinkFrame::PtyOpen(PtyOpen {
             terminal_id: "t1".into(),
             workspace_id: WorkspaceId::from("ws-1"),
-            home_id: HomeId::from("home-1"),
+            home_id: Some(HomeId::from("home-1")),
+            agent_id: None,
+            machine: false,
             mode: PtyMode::Terminal,
             cwd: Some("src".into()),
             command: None,
@@ -1331,7 +1333,9 @@ fn pty_frame_wire_shapes() {
     let open = serde_json::to_value(LinkFrame::PtyOpen(PtyOpen {
         terminal_id: "t1".into(),
         workspace_id: WorkspaceId::from("ws-1"),
-        home_id: HomeId::from("home-1"),
+        home_id: Some(HomeId::from("home-1")),
+        agent_id: None,
+        machine: false,
         mode: PtyMode::Exec,
         cwd: None,
         command: Some("ls".into()),

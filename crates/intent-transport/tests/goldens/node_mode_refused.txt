@@ -499,6 +499,7 @@ terminal.kill
 terminal.list
 terminal.readOutput
 terminal.resize
+terminal.targets
 terminal.write
 unsloth.status
 unsloth.stop

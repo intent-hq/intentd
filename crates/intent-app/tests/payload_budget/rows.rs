@@ -214,6 +214,11 @@ pub const CANNOT_EXERCISE: &[(&str, &str, &str)] = &[
         "Answered from the SystemControl of the intentd composition root, which intent-app cannot build. Fixed status fields.",
     ),
     (
+        "terminal.targets",
+        "-32602",
+        "Orchestrator-only (nodes.md Terminal targets): the fixture daemon has no workspace homes, so it is refused. One row per machine and live remote agent of the workspace, each of fixed fields.",
+    ),
+    (
         "workspace.repositoryContext",
         "-32602",
         "Needs a repository lifetime from the native repository-authority wiring the test services lack. One context record.",

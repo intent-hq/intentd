@@ -442,6 +442,7 @@ terminal.kill deadline=60s on-client-gone=finish
 terminal.list deadline=60s on-client-gone=drop
 terminal.readOutput deadline=60s on-client-gone=drop
 terminal.resize deadline=60s on-client-gone=finish
+terminal.targets deadline=60s on-client-gone=drop
 terminal.write deadline=60s on-client-gone=finish
 unsloth.status deadline=60s on-client-gone=drop
 unsloth.stop deadline=60s on-client-gone=finish

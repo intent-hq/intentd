@@ -525,6 +525,7 @@ terminal.kill served
 terminal.list served
 terminal.readOutput served
 terminal.resize served
+terminal.targets served
 terminal.write served
 unsloth.status served
 unsloth.stop served

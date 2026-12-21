@@ -528,6 +528,7 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("terminal.list", ReadOnly),
     ("terminal.readOutput", ReadOnly),
     ("terminal.resize", OwnerOnly),
+    ("terminal.targets", ReadOnly),
     ("terminal.write", OwnerOnly),
     ("unsloth.status", ReadOnly),
     ("unsloth.stop", OwnerOnly),

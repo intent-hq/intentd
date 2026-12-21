@@ -6651,9 +6651,21 @@ async fn terminal_methods(
             let cwd = opt_str(params, "cwd");
             let command = opt_str(params, "command");
             let env = opt_string_map(params, "env");
-            api.terminal_create(ws, cols, rows, cwd, command, env)
-                .await
-                .map_err(domain_to_rpc)
+            match params.get("target").filter(|target| !target.is_null()) {
+                Some(target) => {
+                    let target = serde_json::from_value::<
+                        intent_core::terminal_targets::TerminalTargetRequest,
+                    >(target.clone())
+                    .map_err(|error| rpc(INVALID_PARAMS, format!("invalid target: {error}")))?;
+                    api.terminal_create_at(ws, cols, rows, cwd, command, env, target)
+                        .await
+                        .map_err(domain_to_rpc)
+                }
+                None => api
+                    .terminal_create(ws, cols, rows, cwd, command, env)
+                    .await
+                    .map_err(domain_to_rpc),
+            }
         }
         "terminal.write" => {
             let terminal_id = require_str_param(params, "terminalId")?;
@@ -6684,6 +6696,10 @@ async fn terminal_methods(
         "terminal.list" => {
             let ws = require_ws_note(params)?;
             api.terminal_list(ws).await.map_err(domain_to_rpc)
+        }
+        "terminal.targets" => {
+            let ws = require_ws_note(params)?;
+            api.terminal_targets(ws).await.map_err(domain_to_rpc)
         }
         "terminal.readOutput" => {
             let ws = require_ws_note(params)?;

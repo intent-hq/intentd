@@ -16,7 +16,7 @@ use intent_core::node_link::{
     LinkFrame, PtyAck, PtyEnvVar, PtyExited, PtyInput, PtyKill, PtyMode, PtyOpen, PtyOutput,
     PtyResize, PtyStream,
 };
-use intent_core::{Error, ExitReason, HomeId, Result, WorkspaceId};
+use intent_core::{AgentId, Error, ExitReason, HomeId, Result, WorkspaceId};
 use intent_node_link::NodeLink;
 use intent_pty::home::{HomeExec, HomeExecControl, HomeExecEvent, HomeExecOpen, HomeTerminalOpen};
 use intent_pty::{PtyHost, PtyId, PtySize, RemotePty, RemoteSpec};
@@ -26,6 +26,60 @@ use crate::connector::Shared;
 
 /// `error.data.code` of a home terminal the home's machine cannot run now.
 pub const HOME_UNAVAILABLE: &str = "home-unavailable";
+
+/// `error.data.code` of a terminal on another target whose machine cannot
+/// run it now (nodes.md "Terminal targets").
+pub const TERMINAL_TARGET_UNAVAILABLE: &str = "terminal-target-unavailable";
+
+/// Where a terminal runs on a linked machine (nodes.md "Terminal targets").
+#[derive(Debug, Clone)]
+pub enum TerminalPlace {
+    /// The workspace's home checkout.
+    Home(Box<intent_core::WorkspaceHome>),
+    /// A remote agent's checkout; `name` is the machine's.
+    Agent { agent_id: AgentId, name: String },
+    /// The machine user's home directory; `name` is the machine's.
+    Machine { name: String },
+}
+
+impl TerminalPlace {
+    fn name(&self) -> &str {
+        match self {
+            Self::Home(home) => &home.name,
+            Self::Agent { name, .. } | Self::Machine { name } => name,
+        }
+    }
+
+    fn home_id(&self) -> Option<HomeId> {
+        match self {
+            Self::Home(home) => Some(home.home_id.clone()),
+            _ => None,
+        }
+    }
+
+    fn unavailable(&self, detail: &str) -> Error {
+        match self {
+            Self::Home(home) => home_unavailable(home, detail),
+            _ => target_unavailable(self.name(), "offline", detail),
+        }
+    }
+}
+
+/// `terminal-target-unavailable` for the machine `name`; `detail` is logged.
+#[must_use]
+pub fn target_unavailable(name: &str, reason: &str, detail: &str) -> Error {
+    tracing::info!(machine = %name, %reason, %detail, "terminal target unavailable");
+    Error::remote_machine(
+        false,
+        format!("{name} is not available for a terminal."),
+        serde_json::json!({
+            "code": TERMINAL_TARGET_UNAVAILABLE,
+            "reason": reason,
+            "name": name,
+            "retryable": true,
+        }),
+    )
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
@@ -57,8 +111,9 @@ struct Term {
     killed: bool,
     /// The home's name, for a start failure shown in the terminal.
     home_name: String,
-    /// The home generation it runs on: a move ends it.
-    home_id: HomeId,
+    /// The home generation it runs on: a move ends it. `None` for a
+    /// terminal on another target.
+    home_id: Option<HomeId>,
 }
 
 /// Where a home terminal's output and end go.
@@ -109,10 +164,7 @@ impl Term {
 
     /// The process is lost with the machine's link.
     fn lost(self) {
-        let error = format!(
-            "{HOME_UNAVAILABLE}: the workspace's home {} is not reachable",
-            self.home_name
-        );
+        let error = format!("{HOME_UNAVAILABLE}: {} is not reachable", self.home_name);
         match &self.sink {
             Sink::Pty { .. } => self.end(None, None, None),
             Sink::Exec(_) => self.end(None, Some(&error), None),
@@ -210,7 +262,7 @@ impl HomeTerminals {
             let ids: Vec<String> = state
                 .terms
                 .iter()
-                .filter(|(_, term)| &term.home_id == home_id)
+                .filter(|(_, term)| term.home_id.as_ref() == Some(home_id))
                 .map(|(terminal_id, _)| terminal_id.clone())
                 .collect();
             ids.into_iter()
@@ -319,7 +371,7 @@ struct LinkPty {
     terminal_id: OnceLock<String>,
     size: Arc<Mutex<PtySize>>,
     frames: mpsc::UnboundedSender<LinkFrame>,
-    home: Box<intent_core::WorkspaceHome>,
+    place: Box<TerminalPlace>,
 }
 
 impl LinkPty {
@@ -336,10 +388,9 @@ impl LinkPty {
             .upgrade()
             .is_some_and(|shared| shared.current_link().is_some());
         if !linked {
-            return Err(std::io::Error::other(home_unavailable(
-                &self.home,
-                "its machine is not connected",
-            )));
+            return Err(std::io::Error::other(
+                self.place.unavailable("its machine is not connected"),
+            ));
         }
         self.frames
             .send(frame)
@@ -491,6 +542,28 @@ pub fn open_on(
     pty: &Arc<PtyHost>,
     open: HomeTerminalOpen,
 ) -> Result<PtyId> {
+    open_at(
+        shared,
+        &TerminalPlace::Home(Box::new(home.clone())),
+        workspace_id,
+        pty,
+        open,
+    )
+}
+
+/// Start a terminal at `place` on the machine `shared` is linked to, as a
+/// remote PTY in `pty`. Only a home takes `exec` mode.
+///
+/// # Errors
+///
+/// When the PTY cannot be spawned.
+pub fn open_at(
+    shared: &Shared,
+    place: &TerminalPlace,
+    workspace_id: &WorkspaceId,
+    pty: &Arc<PtyHost>,
+    open: HomeTerminalOpen,
+) -> Result<PtyId> {
     let size = PtySize {
         rows: open.rows,
         cols: open.cols,
@@ -502,12 +575,13 @@ pub fn open_on(
         terminal_id: OnceLock::new(),
         size: size_slot.clone(),
         frames: frames.clone(),
-        home: Box::new(home.clone()),
+        place: Box::new(place.clone()),
     });
     let mut spec = RemoteSpec::new(workspace_id.as_str());
     spec.size = size;
     spec.listed = open.mode == PtyMode::Terminal;
     spec.cwd.clone_from(&open.display_cwd);
+    spec.target.clone_from(&open.target);
     let id = pty.spawn_remote(spec, io.clone())?;
     let terminal_id = id.to_string();
     let _ = io.terminal_id.set(terminal_id.clone());
@@ -519,13 +593,20 @@ pub fn open_on(
         received: None,
         size: size_slot,
         killed: false,
-        home_name: home.name.clone(),
-        home_id: home.home_id.clone(),
+        home_name: place.name().to_owned(),
+        home_id: place.home_id(),
+    };
+    let (agent_id, machine) = match place {
+        TerminalPlace::Agent { agent_id, .. } => (Some(agent_id.clone()), false),
+        TerminalPlace::Machine { .. } => (None, true),
+        TerminalPlace::Home(_) => (None, false),
     };
     let frame = PtyOpen {
         terminal_id,
         workspace_id: workspace_id.clone(),
-        home_id: home.home_id.clone(),
+        home_id: place.home_id(),
+        agent_id,
+        machine,
         mode: open.mode,
         cwd: open.cwd,
         command: open.command,
@@ -555,7 +636,7 @@ pub fn open_exec_on(
         terminal_id: OnceLock::from(terminal_id.clone()),
         size: size_slot.clone(),
         frames: frames.clone(),
-        home: Box::new(home.clone()),
+        place: Box::new(TerminalPlace::Home(Box::new(home.clone()))),
     });
     let (events, received) = mpsc::unbounded_channel();
     let term = Term {
@@ -564,12 +645,14 @@ pub fn open_exec_on(
         size: size_slot,
         killed: false,
         home_name: home.name.clone(),
-        home_id: home.home_id.clone(),
+        home_id: Some(home.home_id.clone()),
     };
     let frame = PtyOpen {
         terminal_id,
         workspace_id: workspace_id.clone(),
-        home_id: home.home_id.clone(),
+        home_id: Some(home.home_id.clone()),
+        agent_id: None,
+        machine: false,
         mode: PtyMode::Exec,
         cwd: open.cwd,
         command: Some(open.command),
@@ -596,7 +679,7 @@ mod tests {
             size: Arc::new(Mutex::new(PtySize::default())),
             killed: false,
             home_name: "Machine A".into(),
-            home_id: HomeId::from("home-1"),
+            home_id: Some(HomeId::from("home-1")),
         };
         (term, received)
     }

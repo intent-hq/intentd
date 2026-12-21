@@ -70,6 +70,7 @@ mod secrets;
 mod setup_retry;
 mod steer;
 mod sub_agents;
+mod terminal_targets;
 mod transfer_import;
 mod update_required;
 mod warm_checkout;

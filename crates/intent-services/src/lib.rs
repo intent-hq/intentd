@@ -24277,6 +24277,18 @@ impl WorkspaceApi for Services {
                 command: Option<String>,
                 env: Option<std::collections::BTreeMap<String, String>>,
             ) -> BoxFuture<'_, Result<serde_json::Value>> => terminal_create;
+            fn terminal_create_at(
+                &self,
+                workspace_id: WorkspaceId,
+                cols: u16,
+                rows: u16,
+                cwd: Option<String>,
+                command: Option<String>,
+                env: Option<std::collections::BTreeMap<String, String>>,
+                target: intent_core::terminal_targets::TerminalTargetRequest,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => terminal_create_at;
+            fn terminal_targets(&self, workspace_id: WorkspaceId)
+                -> BoxFuture<'_, Result<serde_json::Value>> => terminal_targets;
             fn terminal_write(
                 &self,
                 terminal_id: String,

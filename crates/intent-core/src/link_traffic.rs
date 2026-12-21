@@ -990,7 +990,9 @@ fn light_frame(frame: &LinkFrame) -> Value {
         LinkFrame::PtyOpen(open) => json!({
             "type": "ptyOpen",
             "terminalId": field(&open.terminal_id),
-            "homeId": field(open.home_id.as_str()),
+            "homeId": open.home_id.as_ref().map(|id| field(id.as_str())),
+            "agentId": open.agent_id.as_ref().map(|id| field(id.as_str())),
+            "machine": open.machine,
             "mode": open.mode,
         }),
         LinkFrame::PtyInput(input) => json!({

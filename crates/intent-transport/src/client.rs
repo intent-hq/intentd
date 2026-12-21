@@ -278,6 +278,9 @@ pub(crate) fn with_runtime_capabilities(
             // (`Services::workspace_homes`).
             if daemon_mode == intent_core::settings_file::DaemonMode::Orchestrator {
                 capabilities["workspaceHomes"] = json!(1);
+                // Terminals on other machines and sandboxes (nodes.md
+                // "Terminal targets").
+                capabilities["terminalTargets"] = json!(1);
             }
         }
         value.to_string()

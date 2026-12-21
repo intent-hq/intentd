@@ -1972,6 +1972,10 @@ const READ_ONLY_UNRUN: &[(&str, &str)] = &[
         "a feature service the test Services does not wire (internal error)",
     ),
     ("terminal.readOutput", "needs a terminal (PTY)"),
+    (
+        "terminal.targets",
+        "needs the remote-machine feature, which the test Services does not wire",
+    ),
     ("workspace.export.read", "needs a workspace export"),
     (
         "workspace.transfer.plan",

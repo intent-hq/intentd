@@ -74,6 +74,7 @@ pub mod review_monitor;
 pub mod script_lists;
 pub mod script_monitor;
 pub mod script_output;
+pub mod terminal_targets;
 pub use script_monitor::{ScriptMonitor, ScriptMonitorTrigger};
 pub mod gitlab_child_git;
 pub mod repository_checkout;

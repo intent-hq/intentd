@@ -520,6 +520,7 @@ terminal.kill guest=refused member=allowed chat=none
 terminal.list guest=refused member=allowed chat=none
 terminal.readOutput guest=refused member=allowed chat=none
 terminal.resize guest=refused member=allowed chat=none
+terminal.targets guest=refused member=allowed chat=none
 terminal.write guest=refused member=allowed chat=none
 unsloth.status guest=refused member=refused chat=none
 unsloth.stop guest=refused member=refused chat=none
