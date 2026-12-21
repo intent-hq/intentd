@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.519] - 2026-12-21
+
+### 🚀 Features
+
+- *(store)* Host_member.role and mirrored cloud members ([#4620](https://github.com/intent-hq/intentd/pull/4620))
+
+### 🐛 Bug Fixes
+
+- *(executor)* Stop a slow launch or home stop from freezing the link ([#4615](https://github.com/intent-hq/intentd/pull/4615))
+
+
 ## [0.11.518] - 2026-12-20
 
 ### 🐛 Bug Fixes
