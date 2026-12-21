@@ -3530,7 +3530,7 @@ mod tests {
         assert_eq!(
             svc.unregistered_feature_ports(),
             ["transfer", "runtime", "remote_launch"],
-            "Services::new registers only the in-crate agent-wake feature"
+            "Services::new registers only the in-crate agent-wake and repository-host features"
         );
         assert!(matches!(
             svc.ensure_feature_ports_registered(),

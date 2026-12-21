@@ -42462,8 +42462,9 @@ impl Services {
             let wt = worktree.to_path_buf();
             let branch_owned = branch.to_string();
             let push_token = token.clone();
+            let repo_host = self.repository_host();
             if let Err(e) = run_git_blocking("accept-changes.merge.pushBranch", move || {
-                intent_git::push::push_refspec(
+                repo_host.push_refspec_to_forge(
                     &wt,
                     "origin",
                     "HEAD",
@@ -42554,8 +42555,9 @@ impl Services {
                 let wt = worktree.to_path_buf();
                 let branch_owned = branch.to_string();
                 let push_token = token.clone();
+                let repo_host = self.repository_host();
                 if run_git_blocking("accept-changes.merge.pushAfterRebase", move || {
-                    intent_git::push::push_refspec(
+                    repo_host.push_refspec_to_forge(
                         &wt,
                         "origin",
                         "HEAD",
@@ -42699,9 +42701,10 @@ impl Services {
         let trunk_owned = trunk.to_string();
         let sha_owned = sha.to_string();
         let token_owned = token.map(str::to_owned);
+        let repo_host = self.repository_host();
         run_git_blocking("accept-changes.advanceTrunk", move || {
             if has_remote_trunk {
-                intent_git::push::push_refspec(
+                repo_host.push_refspec_to_forge(
                     &wt,
                     "origin",
                     &sha_owned,

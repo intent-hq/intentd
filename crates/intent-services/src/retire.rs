@@ -980,7 +980,7 @@ impl Services {
                 let repo_host = self.repository_host();
                 intent_git::repo_cache::with_cache_lock_blocking(&cache.clone(), move || {
                     let base = intent_git::branches::repo_default_branch(&cache)?;
-                    let origin = intent_git::remote::origin_url(&cache)?.ok_or_else(|| {
+                    let origin = repo_host.remote_url(&cache, "origin")?.ok_or_else(|| {
                         Error::InvalidInput(format!(
                             "workspace {name} cannot be revived: the repository cache has no origin"
                         ))

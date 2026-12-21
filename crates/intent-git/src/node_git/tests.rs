@@ -2151,4 +2151,27 @@ fn receive_ref_policy_matches_update_hook_rules() {
     assert!(orphaned
         .check_update("refs/intent/ws/ws-1/home/head", &zero, &sha_a)
         .is_err());
+
+    // Bare "refs/intent/ws/" prefix (no workspace segment) and empty orphaned_at are refused.
+    let bare_prefix = ReceiveRefPolicy {
+        prefix: "refs/intent/ws/".to_owned(),
+        allow: ReceiveRefAllow::Standard,
+        pin_rewritten: false,
+        max_receive_bytes: MAX_RECEIVE_BYTES,
+    };
+    assert_eq!(
+        bare_prefix.check_update("refs/intent/ws/head", &zero, &sha_a),
+        Err("no session prefix")
+    );
+    let empty_orphaned = ReceiveRefPolicy {
+        prefix: "refs/intent/ws/ws-1/home/".to_owned(),
+        allow: ReceiveRefAllow::Orphaned {
+            orphaned_at: String::new(),
+        },
+        pin_rewritten: false,
+        max_receive_bytes: MAX_RECEIVE_BYTES,
+    };
+    assert!(empty_orphaned
+        .check_update("refs/intent/ws/ws-1/home/orphaned//head", &zero, &sha_a)
+        .is_err());
 }

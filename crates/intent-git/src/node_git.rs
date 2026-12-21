@@ -490,14 +490,18 @@ impl ReceiveRefPolicy {
         old_oid: &str,
         new_oid: &str,
     ) -> std::result::Result<(), &'static str> {
-        if !self.prefix.starts_with("refs/intent/ws/") || !self.prefix.ends_with('/') {
+        if self
+            .prefix
+            .strip_prefix("refs/intent/ws/")
+            .is_none_or(|rest| !rest.ends_with('/'))
+        {
             return Err("no session prefix");
         }
         let Some(name) = ref_name.strip_prefix(&self.prefix) else {
             return Err("not this session's ref");
         };
         match &self.allow {
-            ReceiveRefAllow::Orphaned { orphaned_at } => {
+            ReceiveRefAllow::Orphaned { orphaned_at } if !orphaned_at.is_empty() => {
                 let head = format!("orphaned/{orphaned_at}/head");
                 let wip = format!("orphaned/{orphaned_at}/wip");
                 if name != head && name != wip {
@@ -508,6 +512,7 @@ impl ReceiveRefPolicy {
                 }
                 Ok(())
             }
+            ReceiveRefAllow::Orphaned { .. } => Err("only the home's orphaned refs may be pushed"),
             ReceiveRefAllow::Standard | ReceiveRefAllow::PinsOnly => match name {
                 "head" | "wip" => {
                     if matches!(self.allow, ReceiveRefAllow::PinsOnly) {

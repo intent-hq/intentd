@@ -3,23 +3,31 @@
 //! method(s) it routes through (or an explicit reason when a site does not fit
 //! the port cleanly).
 //!
-//! The lint fails on:
-//! 1. An unlisted file outside `intent-git` / `repository_host.rs` /
-//!    `plugins/ops.rs` (A3e) that calls a hub/mirror primitive directly or
-//!    touches `RepositoryHost`.
-//! 2. A stale entry in [`ENTRY_POINTS`] whose file or function no longer
+//! The lint enforces at **function granularity** using the shared token reader
+//! (`intentd_test_support::source_lint::tokenize`, ignoring comments, strings,
+//! and test code) and fails on:
+//! 1. Any unlisted file or unlisted function outside `intent-git` /
+//!    `repository_host.rs` / `plugins/ops.rs` (A3e) that calls a hub/mirror
+//!    primitive directly or calls a `RepositoryHost` port method.
+//! 2. A direct hub/mirror primitive call inside a `Route::Port` function
+//!    (bypassing the port).
+//! 3. A stale entry in [`ENTRY_POINTS`] whose file or function no longer
 //!    exists, or an unsorted table.
-//! 3. A `Route::Port` entry whose function body stops calling any of its
+//! 4. A `Route::Port` entry whose function body stops calling any of its
 //!    listed port methods.
 //!
 //! Limit: a call hidden behind a helper in another file is observed where the
 //! helper lives.
 
-use intentd_test_support::source_lint::{test_code_files, tokenize, workspace_root, TestCodeText};
+use std::ops::Range;
+
+use intentd_test_support::source_lint::{
+    matching_close, test_code_files, tokenize, workspace_root, TestCodeText, Token,
+};
 
 /// Direct hub-repository / mirror-worktree primitives that must only be called
-/// from [`crates/intent-services/src/repository_host.rs`] (or listed with a
-/// reason in [`ENTRY_POINTS`]).
+/// from `crates/intent-services/src/repository_host.rs` (or a `Route::Reason`
+/// fallback/bridge in [`ENTRY_POINTS`]).
 const HUB_PRIMITIVES: &[&str] = &[
     "delete_workspace_refs",
     "ensure_cached_repo",
@@ -60,11 +68,24 @@ const PORT_CALLS: &[&str] = &[
     "upload_pack_session",
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HitKind {
+    Primitive,
+    Port,
+}
+
+#[derive(Clone, Copy)]
+struct Hit {
+    kind: HitKind,
+    symbol: &'static str,
+    offset: usize,
+}
+
 enum Route {
     /// Function body must call every listed `RepositoryHost` / `Inbound`
-    /// port method.
+    /// port method (and must not call direct `HUB_PRIMITIVES` directly).
     Port(&'static [&'static str]),
-    /// Site that does not fit the port cleanly (fallback, test-only, or
+    /// Site that does not fit the port cleanly (fallback, bridge default, or
     /// deferred to a later step such as R7b/R11), with the reason.
     Reason(&'static str),
 }
@@ -77,12 +98,14 @@ struct EntryPoint {
 
 const LIB: &str = "crates/intent-services/src/lib.rs";
 const NODE_GIT: &str = "crates/intent-node-connections/src/git.rs";
+const NODE_INBOUND: &str = "crates/intent-node-connections/src/inbound.rs";
 const LINK_CHECKOUT: &str = "crates/intent-node-connections/src/link/checkout.rs";
+const REMOTE_INBOUND: &str = "crates/intent-svc-remote/src/inbound.rs";
 
 /// Golden table of every §12 hub and mirror entry point, sorted by
 /// `(file, function)`.
 const ENTRY_POINTS: &[EntryPoint] = &[
-    // §12 #2 / #3 / #4 / #5 / #11 — node-connections git sessions & inbound bridge
+    // §12 #2 / #3 / #4 / #5 / #11 — node-connections git sessions
     EntryPoint {
         file: NODE_GIT,
         function: "create_home_push_sink",
@@ -91,7 +114,9 @@ const ENTRY_POINTS: &[EntryPoint] = &[
     EntryPoint {
         file: NODE_GIT,
         function: "forge",
-        route: Route::Port(&["forge_fetch"]),
+        route: Route::Reason(
+            "routes forge refresh through Inbound::forge_fetch -> RepositoryHost::forge_fetch; checks forge::has_refs for offline fallback",
+        ),
     },
     EntryPoint {
         file: NODE_GIT,
@@ -100,8 +125,17 @@ const ENTRY_POINTS: &[EntryPoint] = &[
     },
     EntryPoint {
         file: NODE_GIT,
+        function: "forge_refresh",
+        route: Route::Reason(
+            "standalone connector fallback when Inbound is absent; production calls route through Inbound::forge_fetch",
+        ),
+    },
+    EntryPoint {
+        file: NODE_GIT,
         function: "forge_upload_pack_command",
-        route: Route::Port(&["forge_upload_pack_command"]),
+        route: Route::Reason(
+            "forwards to Inbound::forge_upload_pack_command -> RepositoryHost; local fallback when Inbound is absent",
+        ),
     },
     EntryPoint {
         file: NODE_GIT,
@@ -132,7 +166,9 @@ const ENTRY_POINTS: &[EntryPoint] = &[
     EntryPoint {
         file: NODE_GIT,
         function: "receive_pack_command",
-        route: Route::Port(&["receive_pack_command"]),
+        route: Route::Reason(
+            "forwards to Inbound::receive_pack_command -> RepositoryHost; local fallback when Inbound is absent",
+        ),
     },
     EntryPoint {
         file: NODE_GIT,
@@ -152,23 +188,58 @@ const ENTRY_POINTS: &[EntryPoint] = &[
     EntryPoint {
         file: NODE_GIT,
         function: "upload_pack_command",
-        route: Route::Port(&["upload_pack_command"]),
+        route: Route::Reason(
+            "forwards to Inbound::upload_pack_command -> RepositoryHost; local fallback when Inbound is absent",
+        ),
     },
-    // §12 bridge trait in intent-node-connections
+    // §12 bridge trait defaults in intent-node-connections
     EntryPoint {
-        file: "crates/intent-node-connections/src/inbound.rs",
+        file: NODE_INBOUND,
         function: "create_home_push_sink",
         route: Route::Reason(
-            "Inbound bridge trait default for standalone connector tests; intent-svc-remote forwards to RepositoryHost",
+            "NodeInbound bridge default for standalone connector tests; intent-svc-remote forwards to RepositoryHost",
+        ),
+    },
+    EntryPoint {
+        file: NODE_INBOUND,
+        function: "follow_mirror",
+        route: Route::Reason(
+            "NodeInbound bridge default for standalone connector tests; intent-svc-remote forwards to RepositoryHost",
+        ),
+    },
+    EntryPoint {
+        file: NODE_INBOUND,
+        function: "forge_fetch",
+        route: Route::Reason(
+            "NodeInbound bridge default for standalone connector tests; intent-svc-remote forwards to RepositoryHost",
+        ),
+    },
+    EntryPoint {
+        file: NODE_INBOUND,
+        function: "forge_upload_pack_command",
+        route: Route::Reason(
+            "NodeInbound bridge default for standalone connector tests; intent-svc-remote forwards to RepositoryHost",
+        ),
+    },
+    EntryPoint {
+        file: NODE_INBOUND,
+        function: "receive_pack_command",
+        route: Route::Reason(
+            "NodeInbound bridge default for standalone connector tests; intent-svc-remote forwards to RepositoryHost",
+        ),
+    },
+    EntryPoint {
+        file: NODE_INBOUND,
+        function: "upload_pack_command",
+        route: Route::Reason(
+            "NodeInbound bridge default for standalone connector tests; intent-svc-remote forwards to RepositoryHost",
         ),
     },
     // §12 #4 / #5 — home head pinning & mirror follow
     EntryPoint {
         file: LINK_CHECKOUT,
         function: "pin_home_head",
-        route: Route::Reason(
-            "uses &dyn GitStorage supplied by RepositoryHost::git_storage",
-        ),
+        route: Route::Reason("uses &dyn GitStorage supplied by RepositoryHost::git_storage"),
     },
     EntryPoint {
         file: LINK_CHECKOUT,
@@ -177,7 +248,21 @@ const ENTRY_POINTS: &[EntryPoint] = &[
             "uses &dyn GitStorage and the follow_mirror callback supplied by RepositoryHost",
         ),
     },
-    // §12 #2 — node-link pack session dispatcher
+    // §12 #2 — node-link pack session dispatcher & NodeGitAccess defaults
+    EntryPoint {
+        file: "crates/intent-node-link/src/git_session.rs",
+        function: "forge_upload_pack_command",
+        route: Route::Reason(
+            "NodeGitAccess default for standalone link tests; HeadGitAccess forwards to RepositoryHost",
+        ),
+    },
+    EntryPoint {
+        file: "crates/intent-node-link/src/git_session.rs",
+        function: "receive_pack_command",
+        route: Route::Reason(
+            "NodeGitAccess default for standalone link tests; HeadGitAccess forwards to RepositoryHost",
+        ),
+    },
     EntryPoint {
         file: "crates/intent-node-link/src/git_session.rs",
         function: "run_service",
@@ -186,6 +271,13 @@ const ENTRY_POINTS: &[EntryPoint] = &[
             "receive_pack_command",
             "upload_pack_command",
         ]),
+    },
+    EntryPoint {
+        file: "crates/intent-node-link/src/git_session.rs",
+        function: "upload_pack_command",
+        route: Route::Reason(
+            "NodeGitAccess default for standalone link tests; HeadGitAccess forwards to RepositoryHost",
+        ),
     },
     // §12 #1 — standalone CoW / direct checkout provisioning
     EntryPoint {
@@ -196,7 +288,7 @@ const ENTRY_POINTS: &[EntryPoint] = &[
             "provision_standalone_direct_checkout",
         ]),
     },
-    // §12 #9 — git metadata watcher & status cache
+    // §12 #9 — git metadata watcher
     EntryPoint {
         file: "crates/intent-services/src/events/git_metadata_watcher.rs",
         function: "start",
@@ -234,6 +326,11 @@ const ENTRY_POINTS: &[EntryPoint] = &[
     // §12 #7 — accept-changes.*
     EntryPoint {
         file: LIB,
+        function: "ac_advance_trunk",
+        route: Route::Port(&["push_refspec_to_forge"]),
+    },
+    EntryPoint {
+        file: LIB,
         function: "ac_commit",
         route: Route::Reason(
             "local checkout mutation; moves to home calls for cloud tenants in R7b",
@@ -247,16 +344,12 @@ const ENTRY_POINTS: &[EntryPoint] = &[
     EntryPoint {
         file: LIB,
         function: "ac_get_status",
-        route: Route::Reason(
-            "reads local mirror status; moves to GitHub API / home in R7b",
-        ),
+        route: Route::Reason("reads local mirror status; moves to GitHub API / home in R7b"),
     },
     EntryPoint {
         file: LIB,
         function: "ac_merge",
-        route: Route::Reason(
-            "local checkout mutation; moves to home calls for cloud tenants in R7b",
-        ),
+        route: Route::Port(&["push_refspec_to_forge"]),
     },
     EntryPoint {
         file: LIB,
@@ -356,7 +449,7 @@ const ENTRY_POINTS: &[EntryPoint] = &[
     EntryPoint {
         file: "crates/intent-services/src/retire.rs",
         function: "provision_standalone_revive",
-        route: Route::Port(&["provision_direct_checkout"]),
+        route: Route::Port(&["provision_direct_checkout", "remote_url"]),
     },
     EntryPoint {
         file: "crates/intent-services/src/retire.rs",
@@ -368,21 +461,60 @@ const ENTRY_POINTS: &[EntryPoint] = &[
         function: "revive_retired_checkout",
         route: Route::Port(&["provision_worktree"]),
     },
-    // §12 #4 — GitStorage users in intent-svc-remote
+    // §12 #4 — GitStorage users & NodeInbound bridge in intent-svc-remote
     EntryPoint {
         file: "crates/intent-svc-remote/src/homes.rs",
         function: "home_restore",
-        route: Route::Reason("reads/writes refs through crate::git_storage -> RepositoryHost::git_storage"),
+        route: Route::Reason(
+            "reads/writes refs through crate::git_storage -> RepositoryHost::git_storage",
+        ),
     },
     EntryPoint {
-        file: "crates/intent-svc-remote/src/inbound.rs",
+        file: REMOTE_INBOUND,
+        function: "create_home_push_sink",
+        route: Route::Port(&["create_home_push_sink"]),
+    },
+    EntryPoint {
+        file: REMOTE_INBOUND,
+        function: "follow_mirror",
+        route: Route::Port(&["follow_mirror"]),
+    },
+    EntryPoint {
+        file: REMOTE_INBOUND,
+        function: "forge_fetch",
+        route: Route::Port(&["forge_fetch"]),
+    },
+    EntryPoint {
+        file: REMOTE_INBOUND,
+        function: "forge_upload_pack_command",
+        route: Route::Port(&["forge_upload_pack_session"]),
+    },
+    EntryPoint {
+        file: REMOTE_INBOUND,
         function: "git_storage",
         route: Route::Port(&["git_storage"]),
     },
     EntryPoint {
+        file: REMOTE_INBOUND,
+        function: "receive_pack_command",
+        route: Route::Port(&["receive_pack_session"]),
+    },
+    EntryPoint {
+        file: REMOTE_INBOUND,
+        function: "remote_url",
+        route: Route::Port(&["remote_url"]),
+    },
+    EntryPoint {
+        file: REMOTE_INBOUND,
+        function: "upload_pack_command",
+        route: Route::Port(&["upload_pack_session"]),
+    },
+    EntryPoint {
         file: "crates/intent-svc-remote/src/launch.rs",
         function: "write_module_base_ref",
-        route: Route::Reason("reads/writes refs through crate::git_storage -> RepositoryHost::git_storage"),
+        route: Route::Reason(
+            "reads/writes refs through crate::git_storage -> RepositoryHost::git_storage",
+        ),
     },
     EntryPoint {
         file: "crates/intent-svc-remote/src/lib.rs",
@@ -397,123 +529,197 @@ const ENTRY_POINTS: &[EntryPoint] = &[
     },
 ];
 
-/// Extract the body of `fn <name>` from `src`, from its signature to its
-/// matching closing brace.
-fn fn_body<'a>(src: &'a str, name: &str) -> Option<&'a str> {
-    let start = src
-        .find(&format!("fn {name}("))
-        .or_else(|| src.find(&format!("fn {name}<")))?;
-    let open = start + src[start..].find('{')?;
-    let mut depth = 0usize;
-    for (offset, ch) in src[open..].char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&src[start..=open + offset]);
+/// Locate the token index range `(body_start_tok..=body_end_tok)` and char
+/// range `(body_start_char..=body_end_char)` of every non-test `fn <name>`
+/// definition in `tokens`.
+fn fn_spans(
+    tokens: &[Token],
+    text: &TestCodeText,
+    name: &str,
+) -> Vec<(Range<usize>, Range<usize>)> {
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i + 2 < tokens.len() {
+        if tokens[i].is("fn")
+            && tokens[i + 1].is(name)
+            && !text.in_test(tokens[i].start)
+            && (tokens[i + 2].is("(") || tokens[i + 2].is("<"))
+        {
+            // Advance past parameter list and return type to the opening `{`
+            // (stopping at `;` for trait declarations without a body).
+            let mut j = i + 2;
+            while j < tokens.len() {
+                if tokens[j].is(";") {
+                    break;
                 }
+                if tokens[j].is("{") {
+                    if let Some(close) = matching_close(tokens, j) {
+                        spans.push((j..close + 1, tokens[j].start..tokens[close].end));
+                        i = close;
+                    }
+                    break;
+                }
+                j += 1;
             }
-            _ => {}
         }
+        i += 1;
     }
-    None
+    spans
 }
 
 /// Find hub/mirror primitive calls or `RepositoryHost` port calls in non-test
-/// code of `src`.
-fn hub_hits(src: &str, whole: bool) -> Vec<&'static str> {
+/// code of `src`, with their char offset and classification.
+fn hub_hits_in(tokens: &[Token], text: &TestCodeText) -> Vec<Hit> {
+    let mut hits = Vec::new();
+
+    for (idx, pair) in tokens.windows(2).enumerate() {
+        let [a, b] = pair else { continue };
+        if text.in_test(a.start) || !b.is("(") {
+            continue;
+        }
+        let preceded_by_dot = idx > 0 && tokens[idx - 1].is(".");
+        if preceded_by_dot {
+            if let Some(&port) = PORT_CALLS.iter().find(|p| a.is(p)) {
+                hits.push(Hit {
+                    kind: HitKind::Port,
+                    symbol: port,
+                    offset: a.start,
+                });
+            }
+        } else if let Some(&prim) = HUB_PRIMITIVES.iter().find(|p| a.is(p)) {
+            // Skip `fn <prim>(` definitions themselves.
+            let is_fn_def = idx > 0 && tokens[idx - 1].is("fn");
+            if !is_fn_def {
+                hits.push(Hit {
+                    kind: HitKind::Primitive,
+                    symbol: prim,
+                    offset: a.start,
+                });
+            }
+        }
+    }
+
+    // Qualified `push::push(` (avoids matching `Vec::push`), `forge::refresh(`,
+    // `forge::seed_from_origin(`, `forge::has_refs(`, and `Repository::init_bare(`.
+    for w in tokens.windows(4) {
+        let [a, b, c, d] = w else { continue };
+        if text.in_test(a.start) || !b.is("::") || !d.is("(") {
+            continue;
+        }
+        let sym = if a.is("push") && c.is("push") {
+            Some("push::push")
+        } else if a.is("forge") && c.is("refresh") {
+            Some("forge::refresh")
+        } else if a.is("forge") && c.is("seed_from_origin") {
+            Some("forge::seed_from_origin")
+        } else if a.is("forge") && c.is("has_refs") {
+            Some("forge::has_refs")
+        } else if a.is("Repository") && c.is("init_bare") {
+            Some("Repository::init_bare")
+        } else {
+            None
+        };
+        if let Some(symbol) = sym {
+            hits.push(Hit {
+                kind: HitKind::Primitive,
+                symbol,
+                offset: a.start,
+            });
+        }
+    }
+
+    hits
+}
+
+fn verify_file(rel: &str, src: &str, whole: bool, entries: &[&EntryPoint]) -> Vec<String> {
     if whole {
         return Vec::new();
     }
     let text = TestCodeText::new(src, false);
     let tokens = tokenize(&text.chars);
-    let mut hits: Vec<&'static str> = Vec::new();
+    let hits = hub_hits_in(&tokens, &text);
+    let mut problems = Vec::new();
 
-    for pair in tokens.windows(2) {
-        let [a, b] = pair else { continue };
-        if text.in_test(a.start) {
+    // Resolve each listed entry point's token & char spans and verify its route.
+    let mut listed_spans: Vec<(&EntryPoint, Range<usize>)> = Vec::new();
+    for entry in entries {
+        let spans = fn_spans(&tokens, &text, entry.function);
+        if spans.is_empty() {
+            problems.push(format!("{rel}: no fn {}", entry.function));
             continue;
         }
-        if b.is("(") {
-            if let Some(&prim) = HUB_PRIMITIVES.iter().find(|p| a.is(p)) {
-                if !hits.contains(&prim) {
-                    hits.push(prim);
+        match entry.route {
+            Route::Port(methods) => {
+                if methods.is_empty() {
+                    problems.push(format!(
+                        "{rel}: fn {} has empty Route::Port",
+                        entry.function
+                    ));
+                }
+                for method in methods {
+                    let called = spans.iter().any(|(tok_range, _)| {
+                        tokens[tok_range.clone()].windows(3).any(|w| {
+                            let [dot, ident, paren] = w else {
+                                return false;
+                            };
+                            dot.is(".")
+                                && ident.is(method)
+                                && paren.is("(")
+                                && !text.in_test(ident.start)
+                        })
+                    });
+                    if !called {
+                        problems.push(format!(
+                            "{rel}: fn {} no longer calls RepositoryHost method `{method}`",
+                            entry.function
+                        ));
+                    }
                 }
             }
-            if let Some(&port) = PORT_CALLS.iter().find(|p| a.is(p)) {
-                if !hits.contains(&port) {
-                    hits.push(port);
-                }
-            }
-        }
-    }
-
-    // Qualified `intent_git::push::push(` (avoid matching `Vec::push`).
-    for w in tokens.windows(4) {
-        let [a, b, c, d] = w else { continue };
-        if text.in_test(a.start) {
-            continue;
-        }
-        if a.is("push") && b.is("::") && c.is("push") && d.is("(") && !hits.contains(&"push::push")
-        {
-            hits.push("push::push");
-        }
-    }
-
-    // `Repository::init_bare(` (home-push sink creation).
-    for w in tokens.windows(4) {
-        let [a, b, c, d] = w else { continue };
-        if text.in_test(a.start) {
-            continue;
-        }
-        if a.is("Repository")
-            && b.is("::")
-            && c.is("init_bare")
-            && d.is("(")
-            && !hits.contains(&"Repository::init_bare")
-        {
-            hits.push("Repository::init_bare");
-        }
-    }
-
-    hits.sort_unstable();
-    hits
-}
-
-fn verify_entry_point(src: &str, entry: &EntryPoint) -> Result<(), String> {
-    let body = fn_body(src, entry.function)
-        .ok_or_else(|| format!("{}: no fn {}", entry.file, entry.function))?;
-    match entry.route {
-        Route::Port(methods) => {
-            if methods.is_empty() {
-                return Err(format!(
-                    "{}: fn {} has empty Route::Port",
-                    entry.file, entry.function
-                ));
-            }
-            for method in methods {
-                let needle = format!(".{method}(");
-                if !body.contains(&needle) {
-                    return Err(format!(
-                        "{}: fn {} no longer calls RepositoryHost method `{method}`",
-                        entry.file, entry.function
+            Route::Reason(why) => {
+                if why.trim().is_empty() {
+                    problems.push(format!(
+                        "{rel}: fn {} needs a non-empty reason",
+                        entry.function
                     ));
                 }
             }
-            Ok(())
         }
-        Route::Reason(why) => {
-            if why.trim().is_empty() {
-                Err(format!(
-                    "{}: fn {} needs a non-empty reason",
-                    entry.file, entry.function
-                ))
-            } else {
-                Ok(())
-            }
+        for (_, char_range) in spans {
+            listed_spans.push((entry, char_range));
         }
     }
+
+    // Every hit in this file must fall inside a listed entry point's body, and
+    // direct hub primitives are forbidden inside Route::Port functions.
+    for hit in hits {
+        let owner = listed_spans
+            .iter()
+            .find(|(_, range)| range.contains(&hit.offset))
+            .map(|(entry, _)| *entry);
+        match owner {
+            None => {
+                let line = src[..hit.offset].bytes().filter(|&b| b == b'\n').count() + 1;
+                problems.push(format!(
+                    "{rel}:{line}: unlisted hub/mirror operation `{}` — route through \
+                     RepositoryHost and add its function to ENTRY_POINTS",
+                    hit.symbol
+                ));
+            }
+            Some(entry)
+                if hit.kind == HitKind::Primitive && matches!(entry.route, Route::Port(_)) =>
+            {
+                let line = src[..hit.offset].bytes().filter(|&b| b == b'\n').count() + 1;
+                problems.push(format!(
+                    "{rel}:{line}: fn {} is Route::Port but calls hub primitive `{}` directly",
+                    entry.function, hit.symbol
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+
+    problems
 }
 
 fn is_excluded(rel: &str) -> bool {
@@ -531,36 +737,26 @@ fn is_excluded(rel: &str) -> bool {
 fn every_hub_entry_point_is_listed_and_routes_through_repository_host() {
     let root = workspace_root();
     let mut problems = Vec::new();
+    let mut seen_files = std::collections::HashSet::new();
 
-    // 1. Every file with hub/mirror primitives or RepositoryHost calls must be listed.
     for file in test_code_files(&root) {
         if is_excluded(&file.rel) {
             continue;
         }
-        let hits = hub_hits(&file.src, file.whole);
-        if !hits.is_empty() && !ENTRY_POINTS.iter().any(|e| e.file == file.rel) {
-            problems.push(format!(
-                "{} touches hub/mirror operations ({}) and is not in ENTRY_POINTS: \
-                 route it through RepositoryHost and add it to the golden",
-                file.rel,
-                hits.join(", ")
-            ));
-        }
+        seen_files.insert(file.rel.clone());
+        let entries: Vec<&EntryPoint> =
+            ENTRY_POINTS.iter().filter(|e| e.file == file.rel).collect();
+        problems.extend(verify_file(&file.rel, &file.src, file.whole, &entries));
     }
 
-    // 2. Every listed entry point must exist and still call its port method(s).
+    // Catch ENTRY_POINTS rows naming a missing/deleted file.
     for entry in ENTRY_POINTS {
-        match std::fs::read_to_string(root.join(entry.file)) {
-            Ok(src) => {
-                if let Err(err) = verify_entry_point(&src, entry) {
-                    problems.push(err);
-                }
-            }
-            Err(err) => problems.push(format!("read {}: {err}", entry.file)),
+        if !seen_files.contains(entry.file) {
+            problems.push(format!("{}: listed file not found", entry.file));
         }
     }
 
-    // 3. ENTRY_POINTS must stay sorted by (file, function).
+    // ENTRY_POINTS must stay sorted by (file, function).
     let keys: Vec<(&str, &str)> = ENTRY_POINTS.iter().map(|e| (e.file, e.function)).collect();
     let mut sorted = keys.clone();
     sorted.sort_unstable();
@@ -574,58 +770,74 @@ fn every_hub_entry_point_is_listed_and_routes_through_repository_host() {
 
 #[test]
 fn detector_fails_on_planted_unlisted_hub_site() {
-    assert!(!hub_hits(
+    let cases = [
         "fn f() { intent_git::worktree::provision_worktree(a, b); }",
-        false
-    )
-    .is_empty());
-    assert!(!hub_hits(
         "fn f() { intent_git::push::push(w, \"origin\", b, false, None); }",
-        false
-    )
-    .is_empty());
-    assert!(!hub_hits(
+        "fn f() { intent_git::push::push_refspec(w, \"origin\", \"HEAD\", b, false, None); }",
         "fn f() { intent_git::node_git::delete_workspace_refs(r, id); }",
-        false
-    )
-    .is_empty());
-    assert!(!hub_hits(
         "fn f() { intent_git::worktree::remove_index_lock(w); }",
-        false
-    )
-    .is_empty());
-    assert!(!hub_hits(
         "fn f() { intent_git::node_git::service_command(s, r, rem); }",
-        false
-    )
-    .is_empty());
-    assert!(!hub_hits("fn f() { git2::Repository::init_bare(p); }", false).is_empty());
-    assert!(!hub_hits(
+        "fn f() { forge::refresh(r, u, None); }",
+        "fn f() { git2::Repository::init_bare(p); }",
         "fn f() { svc.repository_host().push_to_forge(w, r, b, false, None); }",
-        false
-    )
-    .is_empty());
+    ];
+    for src in cases {
+        let problems = verify_file("crates/example/src/planted.rs", src, false, &[]);
+        assert!(!problems.is_empty(), "expected violation for: {src}");
+    }
 
-    // Normal Vec::push is not a hub site.
-    assert!(hub_hits("fn f(v: &mut Vec<u8>) { v.push(1); }", false).is_empty());
-
-    // Test-only code is ignored.
-    assert!(hub_hits(
-        "#[cfg(test)] mod t { fn f() { intent_git::worktree::provision_worktree(a, b); } }",
-        false
+    // Normal Vec::push and test-only code are not hub sites.
+    assert!(verify_file(
+        "crates/example/src/clean.rs",
+        "fn f(v: &mut Vec<u8>) { v.push(1); } #[cfg(test)] mod t { fn g() { intent_git::worktree::provision_worktree(a, b); } }",
+        false,
+        &[],
     )
     .is_empty());
 }
 
 #[test]
-fn port_check_fails_when_listed_site_stops_calling_port() {
-    let entry = EntryPoint {
+fn detector_catches_unlisted_fn_inside_a_listed_file_and_comment_spoofing() {
+    let listed = EntryPoint {
         file: "crates/example/src/lib.rs",
         function: "git_remove_lock_file",
         route: Route::Port(&["remove_lock_file"]),
     };
-    let routed = "fn git_remove_lock_file() { self.repository_host().remove_lock_file(w); }";
-    let bypassed = "fn git_remove_lock_file() { intent_git::worktree::remove_index_lock(w); }";
-    assert!(verify_entry_point(routed, &entry).is_ok());
-    assert!(verify_entry_point(bypassed, &entry).is_err());
+
+    // Unlisted sibling function calling a hub primitive in a listed file MUST fail.
+    let sibling_bypass = r#"
+        fn git_remove_lock_file() { self.repository_host().remove_lock_file(w); }
+        fn sneaky_helper() { intent_git::push::push_refspec(w, "origin", "HEAD", b, false, None); }
+    "#;
+    let problems = verify_file(
+        "crates/example/src/lib.rs",
+        sibling_bypass,
+        false,
+        &[&listed],
+    );
+    assert!(
+        problems.iter().any(|p| p.contains("push_refspec")),
+        "expected unlisted sibling violation, got: {problems:?}"
+    );
+
+    // Comment spoofing `.remove_lock_file(` MUST fail.
+    let spoofed = "fn git_remove_lock_file() { /* .remove_lock_file( */ }";
+    let problems = verify_file("crates/example/src/lib.rs", spoofed, false, &[&listed]);
+    assert!(
+        problems.iter().any(|p| p.contains("no longer calls")),
+        "expected comment-spoofed port check to fail, got: {problems:?}"
+    );
+
+    // Direct primitive call inside a Route::Port function MUST fail even if it also calls the port.
+    let direct_and_port = "fn git_remove_lock_file() { self.repository_host().remove_lock_file(w); intent_git::worktree::remove_index_lock(w); }";
+    let problems = verify_file(
+        "crates/example/src/lib.rs",
+        direct_and_port,
+        false,
+        &[&listed],
+    );
+    assert!(
+        problems.iter().any(|p| p.contains("calls hub primitive")),
+        "expected direct primitive inside Route::Port to fail, got: {problems:?}"
+    );
 }
