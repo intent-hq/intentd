@@ -678,7 +678,9 @@ impl AccountService {
         Ok(self.tenant_view(tenant_id, &access, TenantRole::Admin))
     }
 
-    /// Suspends a tenant (org owner or admin): no new tokens.
+    /// Suspends a tenant (org owner or admin): no new tokens, every open
+    /// connection revoked, and its placement marked for the provisioner,
+    /// which moves it to `suspended` so servers stop serving it.
     ///
     /// # Errors
     /// [`AccountError::Forbidden`]; the bearer errors.
@@ -690,8 +692,8 @@ impl AccountService {
             .filter(|a| a.org_role.is_some_and(OrgRole::manages))
             .ok_or(AccountError::Forbidden)?;
         sqlx::query(
-            "UPDATE tenant SET status = 'suspended', member_generation = member_generation + 1 \
-             WHERE id = $1",
+            "UPDATE tenant SET status = 'suspended', member_generation = member_generation + 1, \
+             placement_pending = true WHERE id = $1",
         )
         .bind(tenant_id)
         .execute(&mut *tx)
@@ -703,6 +705,9 @@ impl AccountService {
         revocations::record(&mut tx, self.clock(), scope, "tenant-suspended").await?;
         tx.commit().await?;
         self.outbox_written_now();
+        // The provisioner moves its placement row to `suspended`, so its
+        // holder closes and unmounts it.
+        self.tenant_created_now();
         Ok(())
     }
 

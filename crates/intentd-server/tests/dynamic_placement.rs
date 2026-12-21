@@ -22,7 +22,7 @@ use intent_store::postgres::{
     self, add_tenant_placement, set_tenant_placement_status, PgPool, PlacementKind,
     PlacementStatus, TenantId,
 };
-use intentd_server::placement::{MAX_TENANTS_ENV, PLACEMENT_ENV, REBALANCE_ENV};
+use intentd_server::placement::{MAX_TENANTS_ENV, PLACEMENT_ENV, PLACEMENT_TICK, REBALANCE_ENV};
 use intentd_server::{CLAIM_WAIT_ENV, HANDOFF_ENV, REPLICA_ENV, REQUEST_WRITES_ENV};
 use intentd_test_support::GuardedChild;
 
@@ -568,6 +568,88 @@ async fn a_suspended_tenant_is_closed_and_unmounted() {
     assert!(!holders(&pool).await.contains_key(&suspended));
     sigterm(&a);
     assert_eq!(exit_code(&mut a).await, Some(0));
+}
+
+/// Suspending a tenant's row (what the account API's provisioner does when
+/// a tenant is suspended) releases it within about one placement tick, and
+/// no server claims it while it is suspended, not even one with room.
+/// Resuming it makes it claimable again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_suspended_tenant_stays_unclaimed_until_it_is_resumed() {
+    let Some((url, pool)) = fresh_db().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = start(&url, &format!("a-{}", run_id()), dir.path(), 10, &[]);
+    until("a registers", &[&a], wait(), || {
+        registered(&pool, &a.instance)
+    })
+    .await;
+    let tenant = format!("paused-{}", run_id());
+    add(&pool, std::slice::from_ref(&tenant)).await;
+    until("a holds the tenant", &[&a], wait(), || async {
+        holders(&pool).await.get(&tenant) == Some(&a.instance)
+    })
+    .await;
+    let mut b = start(&url, &format!("b-{}", run_id()), dir.path(), 10, &[]);
+    until("b registers", &[&a, &b], wait(), || {
+        registered(&pool, &b.instance)
+    })
+    .await;
+
+    assert!(
+        set_tenant_placement_status(&pool, &tid(&tenant), PlacementStatus::Suspended)
+            .await
+            .unwrap()
+    );
+    // One tick to notice, then the close and the lease release.
+    let within = intentd_test_support::test_timeout(PLACEMENT_TICK + Duration::from_secs(5));
+    until(
+        "the suspended tenant is released",
+        &[&a, &b],
+        within,
+        || async { !holders(&pool).await.contains_key(&tenant) },
+    )
+    .await;
+    // timing-guard: several ticks of both servers pass with it unclaimed
+    tokio::time::sleep(PLACEMENT_TICK * 3).await;
+    assert!(
+        !holders(&pool).await.contains_key(&tenant),
+        "a server claimed a suspended tenant"
+    );
+
+    assert!(
+        set_tenant_placement_status(&pool, &tid(&tenant), PlacementStatus::Active)
+            .await
+            .unwrap()
+    );
+    until(
+        "the resumed tenant is served again",
+        &[&a, &b],
+        wait(),
+        || async {
+            let mounts = |s: &Server| {
+                log_of(s)
+                    .lines()
+                    .filter(|l| l.contains("placement: serving tenant") && l.contains(&tenant))
+                    .count()
+            };
+            holders(&pool).await.contains_key(&tenant) && mounts(&a) + mounts(&b) == 2
+        },
+    )
+    .await;
+    let all = audit(&[&a, &b]);
+    let served = all.get(&tenant).expect("the tenant's serving intervals");
+    assert_eq!(
+        served.len(),
+        2,
+        "served, released, served again: {served:?}"
+    );
+    assert!(served[0].to.is_some() && served[1].to.is_none());
+    sigterm(&a);
+    sigterm(&b);
+    assert_eq!(exit_code(&mut a).await, Some(0));
+    assert_eq!(exit_code(&mut b).await, Some(0));
 }
 
 /// The placement row's kind decides how the tenant is served: a `cloud`
