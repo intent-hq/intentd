@@ -3338,6 +3338,10 @@ jobs:
       # `postgres` feature.
       - name: Repo engine Postgres tests
         run: cargo nextest run -p intent-repo-engine --features postgres
+      # The repository service binary and its Postgres e2e test build only with
+      # its `postgres` feature.
+      - name: Repos service Postgres tests
+        run: cargo nextest run -p intentd-repos --features postgres
       - name: Save prebuilt Cargo dependencies
         shell: bash
         env:
@@ -3503,6 +3507,8 @@ jobs:
         run: ./scripts/ci-lld-retry.sh cargo clippy -p intent-accounts --features postgres --all-targets --no-deps -- -D warnings
       - name: Clippy (repo engine, postgres feature)
         run: ./scripts/ci-lld-retry.sh cargo clippy -p intent-repo-engine --features postgres --all-targets --no-deps -- -D warnings
+      - name: Clippy (repos service, postgres feature)
+        run: ./scripts/ci-lld-retry.sh cargo clippy -p intentd-repos --features postgres --all-targets --no-deps -- -D warnings
       - name: Save prebuilt Cargo dependencies
         shell: bash
         env:

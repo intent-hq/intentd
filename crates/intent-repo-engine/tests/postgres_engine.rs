@@ -186,15 +186,25 @@ async fn repo_engine_round_trip_against_real_postgres() {
                     String::from_utf8_lossy(&out.stderr)
                 )
             })
-            .expect("receive_pack server task panicked");
-            out.status.success()
+            .expect("receive_pack server task panicked")
+            .expect("receive_pack server returned error");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
         }
     };
 
     // Stale epoch is fenced by Postgres.
-    assert!(!push_via_engine(format!("{c1}:{head_ref}"), epoch - 1).await);
+    let (stale_ok, stale_stderr) = push_via_engine(format!("{c1}:{head_ref}"), epoch - 1).await;
+    assert!(!stale_ok, "expected stale epoch push to be rejected");
+    assert!(
+        stale_stderr.contains("fenced"),
+        "expected fenced rejection in stderr, got: {stale_stderr}"
+    );
     // Current epoch succeeds.
-    assert!(push_via_engine(format!("{c1}:{head_ref}"), epoch).await);
+    let (ok, stderr) = push_via_engine(format!("{c1}:{head_ref}"), epoch).await;
+    assert!(ok, "expected current epoch push to succeed: {stderr}");
 
     // Push to forge with matching expected head succeeds.
     let pushed = engine
