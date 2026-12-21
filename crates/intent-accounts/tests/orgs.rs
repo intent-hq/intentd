@@ -526,6 +526,116 @@ async fn tenants_mint_only_while_active() {
     assert!(!h.service.mark_tenant_provisioned(&tenant.id).await.unwrap());
 }
 
+/// The tenant's status and whether its placement is marked for the
+/// provisioner.
+async fn tenant_state(h: &Harness, tenant: &str) -> (String, bool) {
+    let row: (String, bool) =
+        sqlx::query_as("SELECT status, placement_pending FROM tenant WHERE id = $1")
+            .bind(tenant)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    row
+}
+
+/// Clears the placement mark, as the provisioner does once it has synced.
+async fn clear_placement_mark(h: &Harness, tenant: &str) {
+    sqlx::query("UPDATE tenant SET placement_pending = false WHERE id = $1")
+        .bind(tenant)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+}
+
+/// Resuming a suspended tenant (org owner or admin, as suspending) opens it
+/// again: tokens mint, and its placement is marked for the provisioner,
+/// which moves it back to `active`. Resuming an open tenant changes
+/// nothing; a deleted tenant is refused with its own error.
+#[tokio::test]
+async fn resuming_a_suspended_tenant_opens_it_again() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let p = people(&h).await;
+    let (_, tenant) = org_with_tenant(&h, &p).await;
+    h.service
+        .suspend_tenant(&p.admin.access_token, &tenant)
+        .await
+        .unwrap();
+    clear_placement_mark(&h, &tenant).await;
+    let suspended_generation = tenant_generation(&h, &tenant).await;
+
+    // A tenant member who is not an org owner or admin, an outsider, and an
+    // unknown id all get the same answer.
+    for caller in [&p.member, &p.outsider] {
+        assert_eq!(
+            h.service.resume_tenant(&caller.access_token, &tenant).await,
+            Err(AccountError::Forbidden)
+        );
+    }
+    assert_eq!(
+        h.service
+            .resume_tenant(&p.owner.access_token, "tnosuchtenant")
+            .await,
+        Err(AccountError::Forbidden)
+    );
+    assert_eq!(
+        tenant_state(&h, &tenant).await,
+        ("suspended".to_owned(), false)
+    );
+
+    h.service
+        .resume_tenant(&p.admin.access_token, &tenant)
+        .await
+        .unwrap();
+    assert_eq!(tenant_state(&h, &tenant).await, ("active".to_owned(), true));
+    // Who may open it changed, so servers re-read the member list.
+    assert!(tenant_generation(&h, &tenant).await > suspended_generation);
+    h.service
+        .mint_tenant_token(&p.owner.access_token, &tenant)
+        .await
+        .unwrap();
+
+    // Resuming an open tenant succeeds and writes nothing.
+    clear_placement_mark(&h, &tenant).await;
+    let open_generation = tenant_generation(&h, &tenant).await;
+    h.service
+        .resume_tenant(&p.owner.access_token, &tenant)
+        .await
+        .unwrap();
+    assert_eq!(
+        tenant_state(&h, &tenant).await,
+        ("active".to_owned(), false)
+    );
+    assert_eq!(tenant_generation(&h, &tenant).await, open_generation);
+
+    // Deleted is final (no account path writes it yet). Its org's owners
+    // and admins learn why; anyone else still gets `forbidden`.
+    sqlx::query("UPDATE tenant SET status = 'deleted' WHERE id = $1")
+        .bind(&tenant)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    for manager in [&p.owner, &p.admin] {
+        assert_eq!(
+            h.service
+                .resume_tenant(&manager.access_token, &tenant)
+                .await,
+            Err(AccountError::TenantDeleted)
+        );
+    }
+    for caller in [&p.member, &p.outsider] {
+        assert_eq!(
+            h.service.resume_tenant(&caller.access_token, &tenant).await,
+            Err(AccountError::Forbidden)
+        );
+    }
+    assert_eq!(
+        tenant_state(&h, &tenant).await,
+        ("deleted".to_owned(), false)
+    );
+}
+
 #[tokio::test]
 async fn disabled_user_cannot_mint() {
     let Some(h) = Harness::new().await else {

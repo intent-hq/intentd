@@ -723,6 +723,215 @@ async fn the_store_provisioner_suspends_the_placement() {
     );
 }
 
+/// Resuming a suspended tenant marks its placement for the provisioner,
+/// which moves it back to `active` once and queues the provisioned nudge in
+/// the same transaction, so a server claims it without waiting for a tick.
+#[tokio::test]
+async fn a_resume_is_synced_to_the_placement_and_nudges_the_servers() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let (owner, tenant) = new_tenant(&h).await;
+    let fake = Fake::default();
+    h.service
+        .provision_pending(&fake, &options(), &[], &[])
+        .await
+        .unwrap();
+    assert_eq!(nudges(&h, &tenant).await, 1);
+    h.service.suspend_tenant(&owner, &tenant).await.unwrap();
+    h.service
+        .sync_placements(&fake, &options(), &[], &[])
+        .await
+        .unwrap();
+    assert_eq!(nudges(&h, &tenant).await, 1, "a suspension nudges no one");
+
+    h.service.resume_tenant(&owner, &tenant).await.unwrap();
+    assert_eq!(status(&h, &tenant).await, "active");
+    assert!(placement_pending(&h, &tenant).await);
+    let pass = h
+        .service
+        .sync_placements(&fake, &options(), &[], &[])
+        .await
+        .unwrap();
+    assert_eq!((pass.synced, pass.failed), (vec![tenant.clone()], vec![]));
+    assert!(!placement_pending(&h, &tenant).await);
+    assert_eq!(
+        fake.synced(),
+        [
+            (tenant.clone(), PlacementTarget::Suspended),
+            (tenant.clone(), PlacementTarget::Active)
+        ]
+    );
+    assert_eq!(nudges(&h, &tenant).await, 2);
+
+    let idle = h
+        .service
+        .sync_placements(&fake, &options(), &[], &[])
+        .await
+        .unwrap();
+    assert!(idle.synced.is_empty() && idle.failed.is_empty());
+    assert_eq!(nudges(&h, &tenant).await, 2);
+}
+
+/// A tenant suspended before it was ever seeded goes back to
+/// `provisioning` when resumed, not straight to `active`: it has no writer
+/// row, so a token for it would reach nothing. The provisioner seeds it,
+/// and its placement (left suspended by the suspension) moves to `active`.
+#[tokio::test]
+async fn resuming_a_tenant_suspended_before_its_seed_provisions_it() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let (owner, tenant) = new_tenant(&h).await;
+    h.service.suspend_tenant(&owner, &tenant).await.unwrap();
+    let fake = Fake::default();
+    h.service
+        .sync_placements(&fake, &options(), &[], &[])
+        .await
+        .unwrap();
+
+    h.service.resume_tenant(&owner, &tenant).await.unwrap();
+    assert_eq!(status(&h, &tenant).await, "provisioning");
+    assert!(placement_pending(&h, &tenant).await);
+    assert_eq!(
+        h.service.mint_tenant_token(&owner, &tenant).await,
+        Err(intent_accounts::AccountError::TenantUnavailable)
+    );
+    let seeded = h
+        .service
+        .provision_pending(&fake, &options(), &[], &[])
+        .await
+        .unwrap();
+    assert_eq!(seeded.provisioned, std::slice::from_ref(&tenant));
+    assert_eq!(status(&h, &tenant).await, "active");
+    let pass = h
+        .service
+        .sync_placements(&fake, &options(), &[], &[])
+        .await
+        .unwrap();
+    assert_eq!(pass.synced, std::slice::from_ref(&tenant));
+    assert_eq!(
+        fake.synced().last(),
+        Some(&(tenant.clone(), PlacementTarget::Active))
+    );
+    h.service.mint_tenant_token(&owner, &tenant).await.unwrap();
+}
+
+/// The running provisioner syncs a resume without waiting for its idle
+/// poll: the resume wakes it.
+#[tokio::test]
+async fn resuming_a_tenant_wakes_the_provisioner() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let (owner, tenant) = new_tenant(&h).await;
+    let fake = Arc::new(Fake::default());
+    let runner = tokio::spawn(run_provisioner(
+        Arc::clone(&h.service),
+        Arc::clone(&fake) as Arc<dyn TenantProvisioner>,
+        options(),
+    ));
+    wait_active(&h, &tenant).await;
+    h.service.suspend_tenant(&owner, &tenant).await.unwrap();
+    let synced = |n: usize| {
+        let fake = Arc::clone(&fake);
+        async move {
+            tokio::time::timeout(
+                intentd_test_support::test_timeout(Duration::from_secs(10)),
+                async {
+                    while fake.synced().len() < n {
+                        // timing-guard: polls the fake until the provisioner syncs.
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                },
+            )
+            .await
+            .expect("the provisioner never synced the placement");
+        }
+    };
+    synced(1).await;
+    h.service.resume_tenant(&owner, &tenant).await.unwrap();
+    synced(2).await;
+    runner.abort();
+    assert_eq!(
+        fake.synced(),
+        [
+            (tenant.clone(), PlacementTarget::Suspended),
+            (tenant, PlacementTarget::Active)
+        ]
+    );
+}
+
+/// Through the real tenant database: suspend, then resume, moves the
+/// placement row to `suspended` and back to `active`, the write that makes
+/// a dynamic server serve it again (intentd-server's
+/// `a_suspended_tenant_stays_unclaimed_until_it_is_resumed`). A tenant
+/// suspended before its seed ends up seeded, with an active row.
+#[tokio::test]
+async fn the_store_provisioner_resumes_the_placement() {
+    use intent_store::postgres::PlacementStatus::{Active, Suspended};
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let Some(tenant_db) = common::tenant_db().await else {
+        return;
+    };
+    let store = StoreProvisioner::new(tenant_db.clone());
+    let placement = |tenant: String| {
+        let tenant_db = tenant_db.clone();
+        async move {
+            let id = intent_store::postgres::TenantId::new(&tenant).unwrap();
+            intent_store::postgres::tenant_placement(&tenant_db, &id)
+                .await
+                .unwrap()
+                .map(|row| row.status)
+        }
+    };
+    let sync = || async {
+        h.service
+            .sync_placements(&store, &options(), &[], &[])
+            .await
+            .unwrap()
+    };
+
+    let (owner, tenant) = new_tenant(&h).await;
+    h.service
+        .provision_pending(&store, &options(), &[], &[])
+        .await
+        .unwrap();
+    h.service.suspend_tenant(&owner, &tenant).await.unwrap();
+    sync().await;
+    assert_eq!(placement(tenant.clone()).await, Some(Suspended));
+    h.service.resume_tenant(&owner, &tenant).await.unwrap();
+    assert_eq!(sync().await.synced, std::slice::from_ref(&tenant));
+    assert_eq!(placement(tenant.clone()).await, Some(Active));
+
+    // Suspended before its seed: the suspension left a suspended row. The
+    // sync runs before the seed here (the loop's order), moves that row to
+    // active, and the seed then adds the writer row.
+    let (owner2, unseeded) = new_tenant(&h).await;
+    h.service.suspend_tenant(&owner2, &unseeded).await.unwrap();
+    sync().await;
+    assert_eq!(placement(unseeded.clone()).await, Some(Suspended));
+    h.service.resume_tenant(&owner2, &unseeded).await.unwrap();
+    assert_eq!(sync().await.synced, std::slice::from_ref(&unseeded));
+    assert_eq!(placement(unseeded.clone()).await, Some(Active));
+    let seeded = h
+        .service
+        .provision_pending(&store, &options(), &[], &[])
+        .await
+        .unwrap();
+    assert_eq!(seeded.provisioned, std::slice::from_ref(&unseeded));
+    let writers: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tenant_writer WHERE tenant_id = $1")
+            .bind(&unseeded)
+            .fetch_one(&tenant_db)
+            .await
+            .unwrap();
+    assert_eq!(writers, 1);
+    assert_eq!(placement(unseeded).await, Some(Active));
+}
+
 /// A status change that arrives while the placement is being written waits
 /// for the write, then marks the tenant again, so the next pass syncs it.
 #[tokio::test]

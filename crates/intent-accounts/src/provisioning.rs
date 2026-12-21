@@ -15,11 +15,15 @@
 //! [`ProvisionOptions::seed_timeout`]), and two provisioners never seed the
 //! same tenant at once: the second skips it.
 //!
-//! The same loop carries a suspension to the tenant database
-//! ([`AccountService::sync_placements`]). Suspending a tenant sets its
-//! `placement_pending` mark in the suspending transaction; the loop moves
-//! the tenant's `tenant_placement` row to `suspended` (so its holder closes
-//! and unmounts it, and no server claims it), then clears the mark. The two
+//! The same loop carries a suspension or a resume to the tenant database
+//! ([`AccountService::sync_placements`]). Suspending or resuming a tenant
+//! sets its `placement_pending` mark in the same transaction; the loop
+//! moves the tenant's `tenant_placement` row to `suspended` (so its holder
+//! closes and unmounts it, and no server claims it) or back to `active`
+//! (and queues a [`TENANT_PROVISIONED_SUBJECT`] nudge, so a server claims
+//! it at once), then clears the mark. A tenant resumed before it was ever
+//! seeded is back in `provisioning`: its row goes to `active` and the seed
+//! adds its writer row, in either order. The two
 //! databases cannot share a transaction, so a sync that fails stays marked
 //! and is retried; one that succeeded before a crash runs again harmlessly.
 //! The account row is held through the write, so a status change that
@@ -363,10 +367,12 @@ impl AccountService {
             return Ok(Outcome::Skipped);
         };
         let target = match status.as_str() {
-            "active" => Some(PlacementTarget::Active),
+            // Provisioning: resumed before its first seed. An active row
+            // ahead of the writer row is the state every seed passes
+            // through, and the seed adds the writer row.
+            "active" | "provisioning" => Some(PlacementTarget::Active),
             "suspended" => Some(PlacementTarget::Suspended),
-            // Deleted: no account path writes it yet. (Only a suspension
-            // marks a tenant, so it is never still provisioning here.)
+            // Deleted: no account path writes it yet.
             _ => None,
         };
         if let Some(target) = target {
@@ -391,7 +397,17 @@ impl AccountService {
             .bind(tenant)
             .execute(&mut *tx)
             .await?;
+        // A resumed tenant is claimable again: nudge the servers so one
+        // claims it now rather than on its next tick. (One still
+        // provisioning is nudged when its seed marks it active.)
+        let nudge = status == "active";
+        if nudge {
+            queue_provisioned_nudge(&mut tx, tenant, self.now()).await?;
+        }
         tx.commit().await?;
+        if nudge {
+            self.outbox_written_now();
+        }
         Ok(Outcome::Done)
     }
 
@@ -470,14 +486,25 @@ async fn activate(
     .rows_affected()
         == 1;
     if moved {
-        sqlx::query("INSERT INTO outbox (subject, payload, created_at) VALUES ($1, $2, $3)")
-            .bind(TENANT_PROVISIONED_SUBJECT)
-            .bind(serde_json::json!({ "tenant": tenant_id }))
-            .bind(now)
-            .execute(&mut **tx)
-            .await?;
+        queue_provisioned_nudge(tx, tenant_id, now).await?;
     }
     Ok(moved)
+}
+
+/// Queues one [`TENANT_PROVISIONED_SUBJECT`] nudge for `tenant_id` on the
+/// outbox, in `tx`.
+async fn queue_provisioned_nudge(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    sqlx::query("INSERT INTO outbox (subject, payload, created_at) VALUES ($1, $2, $3)")
+        .bind(TENANT_PROVISIONED_SUBJECT)
+        .bind(serde_json::json!({ "tenant": tenant_id }))
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 /// When a failed tenant is next tried, and the wait after that.
@@ -486,9 +513,9 @@ struct Retry {
     backoff: Duration,
 }
 
-/// Provisions new tenants and syncs suspended tenants' placements until the
-/// task is dropped: a pass whenever a tenant is created or suspended on this
-/// replica, when a failed tenant is due again, and at least every
+/// Provisions new tenants and syncs suspended and resumed tenants'
+/// placements until the task is dropped: a pass whenever a tenant is
+/// created, suspended or resumed on this replica, when a failed tenant is due again, and at least every
 /// [`ProvisionOptions::idle_poll`]. Each tenant whose seed or placement sync
 /// fails backs off on its own, from [`ProvisionOptions::first_retry`]
 /// doubling up to a minute; a marked tenant another transaction held is

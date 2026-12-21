@@ -260,7 +260,7 @@ async fn serve(pool: sqlx::PgPool, settings: ServeSettings) -> Result<(), String
     } else {
         tracing::warn!(
             "{TENANT_DATABASE_URL_ENV} is unset: new tenants stay provisioning (no tokens) \
-             until a provisioner seeds them, and suspended tenants stay served"
+             until a provisioner seeds them, suspended tenants stay served and resumed ones unserved"
         );
         None
     };

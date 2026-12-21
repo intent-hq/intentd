@@ -711,6 +711,60 @@ impl AccountService {
         Ok(())
     }
 
+    /// Resumes a suspended tenant (org owner or admin, as suspending): its
+    /// members can mint tokens again, and its placement is marked for the
+    /// provisioner, which moves it back to `active` and nudges the servers.
+    /// A tenant suspended before it was ever seeded goes back to
+    /// `provisioning` instead, so the provisioner seeds it before anyone
+    /// gets a token. An `active` or `provisioning` tenant is left as it is.
+    /// Tokens the suspension revoked stay revoked.
+    ///
+    /// # Errors
+    /// [`AccountError::Forbidden`]; [`AccountError::TenantDeleted`] for a
+    /// deleted tenant, to its org's owners and admins only; the bearer
+    /// errors.
+    pub async fn resume_tenant(&self, access_token: &str, tenant_id: &str) -> Result<()> {
+        let session = self.authenticate(access_token).await?;
+        let mut tx = self.pool().begin().await?;
+        // As `tenant_access` (the tenant row, then the caller's org role),
+        // but a deleted tenant too, so its managers learn why it is refused.
+        let row: Option<(String, String, bool)> = sqlx::query_as(
+            "SELECT org_id, status, provisioned_at IS NOT NULL FROM tenant \
+             WHERE id = $1 FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((org_id, status, seeded)) = row else {
+            return Err(AccountError::Forbidden);
+        };
+        if !org_role(&mut tx, &org_id, &session.user_id)
+            .await?
+            .is_some_and(OrgRole::manages)
+        {
+            return Err(AccountError::Forbidden);
+        }
+        match TenantStatus::parse(&status)? {
+            TenantStatus::Deleted => return Err(AccountError::TenantDeleted),
+            TenantStatus::Active | TenantStatus::Provisioning => return Ok(()),
+            TenantStatus::Suspended => {}
+        }
+        let next = if seeded { "active" } else { "provisioning" };
+        sqlx::query(
+            "UPDATE tenant SET status = $2, member_generation = member_generation + 1, \
+             placement_pending = true WHERE id = $1",
+        )
+        .bind(tenant_id)
+        .bind(next)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        // The provisioner moves its placement row back to `active` (and
+        // seeds it first when it never was), so a server claims it.
+        self.tenant_created_now();
+        Ok(())
+    }
+
     /// Who can open the tenant, for any of them.
     ///
     /// # Errors
