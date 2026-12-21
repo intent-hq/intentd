@@ -48,6 +48,10 @@
 //!   every tenant of their org; other org members open only the tenants
 //!   they are members of. `POST /v1/tenants/{id}/token` mints a 24-hour
 //!   tenant access token carrying the caller's current role.
+//! - **Invites** ([`invites`]): an org owner or admin makes a one-time
+//!   code (stored hashed, 7 days by default) that adds whoever accepts it
+//!   to the org with an `admin` or `member` role and, for a member, to
+//!   listed tenants of the org.
 //!
 //! [`http`] serves the service as the account API, and the
 //! `intentd-accounts` binary runs it ([`env`] reads its settings).
@@ -69,6 +73,8 @@ pub mod http;
 #[cfg(feature = "postgres")]
 pub mod internal;
 #[cfg(feature = "postgres")]
+pub mod invites;
+#[cfg(feature = "postgres")]
 pub mod keys;
 #[cfg(feature = "postgres")]
 pub mod orgs;
@@ -83,6 +89,8 @@ mod store;
 
 pub use config::{AccountsConfig, Clock, ConnLimits, KeyPolicy, ManualClock, SystemClock};
 pub use error::{AccountError, Result};
+#[cfg(feature = "postgres")]
+pub use invites::{AcceptedInvite, CreatedInvite, InviteTenant, InviteView, NewInvite};
 #[cfg(feature = "postgres")]
 pub use orgs::{
     OrgMemberView, OrgRole, OrgView, TenantMemberView, TenantStatus, TenantToken, TenantView,
