@@ -137,7 +137,8 @@ pub use provision::{provision_tenant, PROVISIONER_GRANTS};
 mod tenant_placement;
 pub use tenant_placement::{
     add_tenant_placement, clear_holder_hint, record_holder_hints, set_tenant_placement_status,
-    tenant_placement, tenant_placements, PlacementKind, PlacementStatus, TenantPlacement,
+    suspend_tenant_placement, tenant_placement, tenant_placements, PlacementKind, PlacementStatus,
+    TenantPlacement,
 };
 mod settings;
 mod storage;

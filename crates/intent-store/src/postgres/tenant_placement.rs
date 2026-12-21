@@ -110,7 +110,10 @@ pub struct TenantPlacement {
 const ADD_SQL: &str = "INSERT INTO tenant_placement (tenant, kind) VALUES ($1, $2) \
     ON CONFLICT (tenant) DO NOTHING";
 
-const SET_STATUS_SQL: &str = "UPDATE tenant_placement SET status = $2 WHERE tenant = $1";
+// A deleted row is final (the schema's status guard refuses reopening it),
+// so the update leaves it out instead of failing.
+const SET_STATUS_SQL: &str = "UPDATE tenant_placement SET status = $2 \
+    WHERE tenant = $1 AND status <> 'deleted'";
 
 const LIST_SQL: &str = "SELECT tenant, kind, status, holder_hint, \
         (extract(epoch FROM clock_timestamp() - hint_at) * 1000)::bigint \
@@ -161,7 +164,10 @@ pub async fn add_tenant_placement(
     Ok(added > 0)
 }
 
-/// Move `tenant`'s row to `status`. Returns `false` when it has no row.
+/// Move `tenant`'s row to `status`: between active and suspended, or to
+/// deleted. Returns `false` when it has no row or the row is deleted
+/// (deleted is final). The account API's provisioner role may call it
+/// ([`PROVISIONER_GRANTS`](super::PROVISIONER_GRANTS)).
 ///
 /// # Errors
 /// `Error::Internal` on database error.
@@ -178,6 +184,28 @@ pub async fn set_tenant_placement_status(
         .map_err(db)?
         .rows_affected();
     Ok(moved > 0)
+}
+
+// Adds the row suspended, or suspends it (a deleted row stays deleted).
+const SUSPEND_SQL: &str = "INSERT INTO tenant_placement (tenant, kind, status) \
+    VALUES ($1, 'cloud', 'suspended') ON CONFLICT (tenant) DO UPDATE \
+    SET status = 'suspended' WHERE tenant_placement.status <> 'deleted'";
+
+/// Suspends cloud tenant `tenant`'s placement in one statement, adding it as
+/// a suspended row when it has none, so a provision that lands later (a seed
+/// that timed out in the account API but still committed) keeps it
+/// suspended instead of adding an active row a server would claim. A
+/// deleted row stays deleted. Idempotent.
+///
+/// # Errors
+/// `Error::Internal` on database error.
+pub async fn suspend_tenant_placement(pool: &PgPool, tenant: &TenantId) -> Result<()> {
+    sqlx::query(SUSPEND_SQL)
+        .bind(tenant.as_str())
+        .execute(pool)
+        .await
+        .map_err(db)?;
+    Ok(())
 }
 
 /// Every row, ordered by tenant.

@@ -130,6 +130,57 @@ async fn suspend_and_delete_move_the_status_of_an_existing_row_only() {
     );
 }
 
+/// A suspended tenant can be resumed; a deleted one stays deleted, whoever
+/// writes the row (the schema's status guard).
+#[tokio::test]
+async fn a_suspended_placement_resumes_and_a_deleted_one_is_final() {
+    let Some(db) = test_db(false).await else {
+        return;
+    };
+    add_tenant_placement(&db.app, &tid("t-a"), PlacementKind::Cloud)
+        .await
+        .unwrap();
+    for status in [PlacementStatus::Suspended, PlacementStatus::Active] {
+        assert!(set_tenant_placement_status(&db.app, &tid("t-a"), status)
+            .await
+            .unwrap());
+        let a = tenant_placement(&db.app, &tid("t-a"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.status, status);
+    }
+    assert!(
+        set_tenant_placement_status(&db.app, &tid("t-a"), PlacementStatus::Deleted)
+            .await
+            .unwrap()
+    );
+    for status in [
+        PlacementStatus::Active,
+        PlacementStatus::Suspended,
+        PlacementStatus::Deleted,
+    ] {
+        assert!(
+            !set_tenant_placement_status(&db.app, &tid("t-a"), status)
+                .await
+                .unwrap(),
+            "a deleted placement moved to {status:?}"
+        );
+    }
+    for reopen in ["active", "suspended"] {
+        let refused = sqlx::query("UPDATE tenant_placement SET status = $1 WHERE tenant = 't-a'")
+            .bind(reopen)
+            .execute(&db.admin)
+            .await;
+        assert!(refused.is_err(), "a deleted placement was set {reopen}");
+    }
+    let a = tenant_placement(&db.app, &tid("t-a"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(a.status, PlacementStatus::Deleted);
+}
+
 #[tokio::test]
 async fn only_live_dynamic_processes_are_placement_candidates() {
     let Some(db) = test_db(false).await else {

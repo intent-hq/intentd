@@ -1935,6 +1935,22 @@ CREATE TABLE IF NOT EXISTS tenant_placement (
     CHECK (status IN ('active', 'suspended', 'deleted'))
 );
 
+-- A placement's status moves between 'active' and 'suspended' and on to
+-- 'deleted', which is final. The account API's provisioner role may update
+-- only this column (PROVISIONER_GRANTS), so this guard is what keeps it from
+-- reopening a deleted tenant. It reads no table.
+CREATE OR REPLACE FUNCTION trg_tenant_placement_status_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF old.status = 'deleted' AND new.status <> 'deleted' THEN
+        RAISE EXCEPTION 'tenant_placement %: a deleted tenant stays deleted', old.tenant
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END
+$$;
+CREATE OR REPLACE TRIGGER tenant_placement_status_guard BEFORE UPDATE OF status ON tenant_placement
+    FOR EACH ROW EXECUTE FUNCTION trg_tenant_placement_status_guard();
+
 -- Postgres only: the tenant writer lock as a row lock. Every Postgres
 -- writer transaction locks its tenant's row here (`SELECT ... FOR UPDATE`)
 -- before it reads or writes anything else. A transaction advisory lock
