@@ -991,7 +991,11 @@ impl RepositoryStore {
     /// `Error::NotOwner` on a failed tenant-lease fence, `Error::StoreBusy` on
     /// pool checkout timeout, or `Error::Internal`.
     pub async fn verify_lease(&self, tenant: &TenantId, tenant_lease_epoch: i64) -> Result<()> {
-        let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .await
+            .map_err(|e| self.pool_err(e))?;
         check_tenant_lease_epoch(&mut tx, tenant.as_str(), tenant_lease_epoch).await?;
         tx.commit().await.map_err(db)?;
         Ok(())

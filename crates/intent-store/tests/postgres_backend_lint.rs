@@ -295,10 +295,41 @@ const UNLOCKED_TABLE_WRITES: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "repo_store.rs",
-        "update_refs",
+        "apply_ref_updates_in_tx",
         "repository_ref",
         "intentd-repos uses a narrow DB role without tenant_writer access; ref updates are \
          guarded by per-ref CAS expectations and the tenant lease epoch fence in one transaction",
+    ),
+    (
+        "repo_store.rs",
+        "commit_push",
+        "repository_pack",
+        "intentd-repos inserts packs and CAS ref updates in one fenced transaction under quota_lock",
+    ),
+    (
+        "repo_store.rs",
+        "commit_push",
+        "repository",
+        "intentd-repos recomputes repository.bytes_stored under the tenant's quota_lock row",
+    ),
+    (
+        "repo_store.rs",
+        "create_repository_with_initial_state",
+        "repository",
+        "intentd-repos publishes repository, initial packs, and initial refs in one fenced \
+         transaction under quota_lock",
+    ),
+    (
+        "repo_store.rs",
+        "create_repository_with_initial_state",
+        "repository_pack",
+        "intentd-repos inserts initial packs inside the atomic fenced repository creation transaction",
+    ),
+    (
+        "repo_store.rs",
+        "create_repository_with_initial_state",
+        "repository_ref",
+        "intentd-repos inserts initial refs inside the atomic fenced repository creation transaction",
     ),
     (
         "repo_store.rs",
@@ -368,6 +399,16 @@ const MULTI_READ_ALLOWED: &[(&str, &str, &str)] = &[
         "repo_store.rs",
         "delete_refs_by_prefix",
         "not a read: ref prefix delete transaction with optional tenant-lease epoch fence",
+    ),
+    (
+        "repo_store.rs",
+        "commit_push",
+        "not a read: atomic pack + CAS ref update transaction with tenant-lease epoch fence",
+    ),
+    (
+        "repo_store.rs",
+        "create_repository_with_initial_state",
+        "not a read: atomic repository, pack, and initial ref creation transaction with tenant-lease epoch fence",
     ),
 ];
 
