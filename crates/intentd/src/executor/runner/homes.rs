@@ -63,15 +63,140 @@ pub(super) const HOME_WAIT: Duration = Duration::from_secs(6 * 60);
 /// One lock per home, held by its open, reopen, push, stop or purge: work on
 /// one home never waits on another's. A single runner-wide lock let a stalled
 /// fresh checkout hold every launch (intent1, 2026-12-20).
+///
+/// Each lock knows the operation holding it and those waiting, for the
+/// runner's waits in `system.status` (the intent1 hang took hours of log
+/// reading to attribute).
 #[derive(Default)]
-pub(super) struct HomeLocks(Mutex<HashMap<HomeId, Arc<tokio::sync::Mutex<()>>>>);
+pub(super) struct HomeLocks(Mutex<HashMap<HomeId, Arc<HomeLock>>>);
+
+#[derive(Default)]
+pub(super) struct HomeLock {
+    mutex: Arc<tokio::sync::Mutex<()>>,
+    holder: Mutex<Option<(&'static str, Instant)>>,
+    waiters: Mutex<HashMap<u64, (&'static str, Instant)>>,
+}
+
+/// A held home lock; clears its holder when dropped.
+pub(super) struct HomeGuard {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    lock: Arc<HomeLock>,
+}
+
+impl HomeGuard {
+    /// Name what the holder now does with the lock.
+    pub(super) fn relabel(&self, op: &'static str) {
+        if let Some((held, _)) = lock(&self.lock.holder).as_mut() {
+            *held = op;
+        }
+    }
+}
+
+impl Drop for HomeGuard {
+    fn drop(&mut self) {
+        lock(&self.lock.holder).take();
+    }
+}
+
+/// A listed waiter of a [`HomeLock`], unlisted when dropped (also when the
+/// wait is cancelled or times out).
+struct Waiting<'a> {
+    id: u64,
+    lock: &'a HomeLock,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        lock(&self.lock.waiters).remove(&self.id);
+    }
+}
+
+static NEXT_WAITER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl HomeLock {
+    fn held(
+        self: &Arc<Self>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        op: &'static str,
+    ) -> HomeGuard {
+        *lock(&self.holder) = Some((op, Instant::now()));
+        HomeGuard {
+            _guard: guard,
+            lock: self.clone(),
+        }
+    }
+
+    fn state(&self) -> intent_transport::LockWait {
+        let holder = (*lock(&self.holder)).map(|(op, since)| intent_transport::LockHolder {
+            op: op.to_owned(),
+            held_ms: millis(since.elapsed()),
+        });
+        let mut waiters: Vec<(&'static str, Instant)> =
+            lock(&self.waiters).values().copied().collect();
+        waiters.sort_by_key(|(_, since)| *since);
+        intent_transport::LockWait {
+            holder,
+            waiters: waiters
+                .into_iter()
+                .map(|(op, since)| intent_transport::LockWaiter {
+                    op: op.to_owned(),
+                    waited_ms: millis(since.elapsed()),
+                })
+                .collect(),
+        }
+    }
+}
+
+pub(super) fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
 
 impl HomeLocks {
-    pub(super) fn of(&self, home_id: &HomeId) -> Arc<tokio::sync::Mutex<()>> {
+    fn of(&self, home_id: &HomeId) -> Arc<HomeLock> {
         let mut locks = lock(&self.0);
         // An entry only the map holds is neither held nor awaited.
         locks.retain(|_, held| Arc::strong_count(held) > 1);
         locks.entry(home_id.clone()).or_default().clone()
+    }
+
+    /// Take `home_id`'s lock for `op` now, if no other operation holds it.
+    pub(super) fn try_lock(&self, home_id: &HomeId, op: &'static str) -> Option<HomeGuard> {
+        let home = self.of(home_id);
+        let guard = home.mutex.clone().try_lock_owned().ok()?;
+        Some(home.held(guard, op))
+    }
+
+    /// Take `home_id`'s lock for `op`, listed as a waiter until then.
+    pub(super) async fn lock(&self, home_id: &HomeId, op: &'static str) -> HomeGuard {
+        let home = self.of(home_id);
+        if let Ok(guard) = home.mutex.clone().try_lock_owned() {
+            return home.held(guard, op);
+        }
+        let id = NEXT_WAITER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        lock(&home.waiters).insert(id, (op, Instant::now()));
+        let waiting = Waiting { id, lock: &home };
+        let guard = home.mutex.clone().lock_owned().await;
+        drop(waiting);
+        home.held(guard, op)
+    }
+
+    /// The locks held or awaited now, by home.
+    pub(super) fn snapshot(&self, kind: &str) -> Vec<intent_transport::HomeLockWait> {
+        let locks: Vec<(HomeId, Arc<HomeLock>)> = lock(&self.0)
+            .iter()
+            .map(|(home_id, home)| (home_id.clone(), home.clone()))
+            .collect();
+        let mut waits: Vec<_> = locks
+            .into_iter()
+            .map(|(home_id, home)| intent_transport::HomeLockWait {
+                home_id: home_id.to_string(),
+                lock: kind.to_owned(),
+                state: home.state(),
+            })
+            .filter(|wait| wait.state.holder.is_some() || !wait.state.waiters.is_empty())
+            .collect();
+        waits.sort_by(|a, b| a.home_id.cmp(&b.home_id));
+        waits
     }
 }
 
@@ -156,15 +281,16 @@ impl Runner {
         }
     }
 
-    /// Take `home_id`'s lock, waiting at most the home wait.
-    async fn lock_home(&self, home_id: &HomeId) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        let held = self.inner.home_opens.of(home_id);
-        if let Ok(guard) = held.clone().try_lock_owned() {
+    /// Take `home_id`'s lock for `op`, waiting at most the home wait.
+    async fn lock_home(&self, home_id: &HomeId, op: &'static str) -> Option<HomeGuard> {
+        if let Some(guard) = self.inner.home_opens.try_lock(home_id, op) {
             return Some(guard);
         }
         let wait = *lock(&self.inner.home_wait);
-        tracing::info!(home = %home_id, "node: waiting for another open, push, stop or purge of the home");
-        let guard = tokio::time::timeout(wait, held.lock_owned()).await.ok();
+        tracing::info!(home = %home_id, op, "node: waiting for another open, push, stop or purge of the home");
+        let guard = tokio::time::timeout(wait, self.inner.home_opens.lock(home_id, op))
+            .await
+            .ok();
         if guard.is_none() {
             tracing::warn!(home = %home_id, wait_s = wait.as_secs(), "node: gave up waiting for the home's lock");
         }
@@ -182,7 +308,7 @@ impl Runner {
     async fn resume_leased_home(&self, home: &HomeRef) -> anyhow::Result<()> {
         // Under the home's lock, so a `homeOpen` resent after the restart
         // and this reopen never both open it.
-        let Some(_opening) = self.lock_home(&home.home_id).await else {
+        let Some(_opening) = self.lock_home(&home.home_id, "reopen").await else {
             anyhow::bail!(
                 "another open, push, stop or purge of home {} did not end within {} s",
                 home.home_id,
@@ -282,11 +408,9 @@ impl Runner {
             OpenState::Closed => {}
         }
         let in_flight = InFlightGuard::enter(&self.inner.home_ops_in_flight);
-        let Ok(opening) = tokio::time::timeout_at(
-            deadline,
-            self.inner.home_opens.of(&home.home_id).lock_owned(),
-        )
-        .await
+        let Ok(opening) =
+            tokio::time::timeout_at(deadline, self.inner.home_opens.lock(&home.home_id, "open"))
+                .await
         else {
             tracing::warn!(home = %home.home_id, "node: a home open gave up waiting for another operation on the home");
             return timed_out();
@@ -347,6 +471,7 @@ impl Runner {
                 // keeping it without its submodules or setup. The reply does
                 // not wait for it; the next open does (it holds the lock).
                 if !existed {
+                    opening.relabel("removePartialCheckout");
                     let checkouts = self.inner.checkouts.clone();
                     let home_id = home.home_id.clone();
                     // caller-binding: allow — node-local removal of a partial home checkout
@@ -420,7 +545,7 @@ impl Runner {
             // tombstone.
             let Ok(_opening) = tokio::time::timeout(
                 PUSH_TIMEOUT,
-                self.inner.home_opens.of(&frame.home_id).lock_owned(),
+                self.inner.home_opens.lock(&frame.home_id, "push"),
             )
             .await
             else {
@@ -521,12 +646,11 @@ impl Runner {
         // One stop of this home at a time (a resend joins the queue and then
         // finds the checkout gone); stops of other homes are not held up.
         let _in_flight = InFlightGuard::enter(&self.inner.home_ops_in_flight);
-        let stopping = self.inner.home_stops.of(&home.home_id);
-        let _stopping = if let Ok(guard) = stopping.clone().try_lock_owned() {
+        let _stopping = if let Some(guard) = self.inner.home_stops.try_lock(&home.home_id, "stop") {
             guard
         } else {
             tracing::info!(home = %home.home_id, stop = %frame.stop_id, "node: home stop waits for another stop of the home");
-            stopping.lock_owned().await
+            self.inner.home_stops.lock(&home.home_id, "stop").await
         };
         let recorded = self
             .inner
@@ -547,7 +671,7 @@ impl Runner {
         // pushes `home/head` or `home/wip` on its own again. An open that
         // holds the home past the home wait gets no ack: the backend resends.
         let opened = {
-            let Some(_opening) = self.lock_home(&home.home_id).await else {
+            let Some(_opening) = self.lock_home(&home.home_id, "stop").await else {
                 tracing::warn!(home = %home.home_id, stop = %frame.stop_id, "node: home stop not acknowledged: another operation on the home did not end");
                 return None;
             };
@@ -689,18 +813,21 @@ impl Runner {
     /// after an idle purge and this resuming agent has not yet been notified.
     pub(super) async fn home_checkout_for(
         &self,
-        agent_id: &intent_core::AgentId,
+        agent: &super::Agent,
         home: &HomeRef,
-        resuming: bool,
     ) -> anyhow::Result<(crate::executor::checkout::Prepared, Option<(String, bool)>)> {
+        let agent_id = &agent.id;
+        let resuming = agent.resuming;
         if self.leased_unopened(home) {
             tracing::info!(agent = %agent_id, home = %home.home_id, "node: agent start reopens its leased home");
+            agent.launch.enter(super::waits::LaunchStage::HomeLock);
             self.resume_leased_home(home).await?;
         }
         let opened = self
             .leased_home(&home.workspace_id, &home.home_id)
             .ok_or_else(|| anyhow::anyhow!("this machine holds no home {}", home.home_id))?;
         self.touch_home_activity(&home.home_id, true);
+        agent.launch.enter(super::waits::LaunchStage::HomeSetup);
         self.wait_home_setup(agent_id, &opened).await?;
         let home_purge = if resuming {
             self.inner
@@ -822,12 +949,12 @@ impl Runner {
             }
             // A purge is never urgent: a home with a stop, open, push or
             // purge under way is skipped, so a stalled one holds up nothing.
-            let Ok(_stopping) = self.inner.home_stops.of(&home_id).try_lock_owned() else {
+            let Some(_stopping) = self.inner.home_stops.try_lock(&home_id, "purge") else {
                 tracing::info!(home = %home_id, "node: idle purge skips a home with a stop under way");
                 continue;
             };
             let (opened, worktree, home_ref) = {
-                let Ok(_opening) = self.inner.home_opens.of(&home_id).try_lock_owned() else {
+                let Some(_opening) = self.inner.home_opens.try_lock(&home_id, "purge") else {
                     tracing::info!(home = %home_id, "node: idle purge skips a home with an operation under way");
                     continue;
                 };
@@ -890,7 +1017,7 @@ impl Runner {
             // forgetting hidden records, and deleting the checkout on disk so
             // no concurrent `home_open` or `resume_leased_homes` can reopen
             // the home before its worktree is purged.
-            let Ok(_opening) = self.inner.home_opens.of(&home_id).try_lock_owned() else {
+            let Some(_opening) = self.inner.home_opens.try_lock(&home_id, "purge") else {
                 tracing::info!(home = %home_id, "node: idle purge skips a home with an operation under way");
                 continue;
             };

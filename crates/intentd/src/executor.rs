@@ -716,6 +716,20 @@ impl ExecutorService {
             })
     }
 
+    /// What each backend's runner waits on now (`system.status.runnerWaits`).
+    pub(crate) fn runner_waits(&self) -> Vec<intent_transport::RunnerWaits> {
+        let runners: Vec<(String, Runner)> = lock(&self.backends)
+            .values()
+            .map(|backend| (backend.owner.backend_name.clone(), backend.runner.clone()))
+            .collect();
+        let mut waits: Vec<_> = runners
+            .iter()
+            .map(|(name, runner)| runner.waits(name))
+            .collect();
+        waits.sort_by(|a, b| a.backend.cmp(&b.backend));
+        waits
+    }
+
     /// How many backends hold an open inbound link to this machine now.
     pub(crate) fn linked_backends(&self) -> usize {
         lock(&self.backends)
@@ -1301,6 +1315,12 @@ impl ExecutorSlot {
             .get()
             .map(|service| service.work())
             .unwrap_or_default()
+    }
+
+    /// [`ExecutorService::runner_waits`]; `None` before the service is
+    /// installed.
+    pub(crate) fn runner_waits(&self) -> Option<Vec<intent_transport::RunnerWaits>> {
+        self.0.get().map(|service| service.runner_waits())
     }
 
     /// [`ExecutorService::linked_backends`]; none before the service is

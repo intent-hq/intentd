@@ -1847,3 +1847,47 @@ fn delete_agent_work_refs_drops_head_wip_unapplied_and_keeps_base() {
         Some(head)
     );
 }
+
+/// The caches' lock names its holder and its waiters for a live runner's
+/// status, and forgets a waiter whose wait was cancelled.
+#[tokio::test]
+async fn the_cache_lock_status_names_its_holder_and_waiters() {
+    let lock = SerialLock::default();
+    assert_eq!(lock.status(), LockStatus::default());
+
+    let held = lock.lock("checkout").await;
+    let seed = lock.lock("seed");
+    tokio::pin!(seed);
+    tokio::select! {
+        biased;
+        _ = &mut seed => panic!("the seed waits behind the checkout"),
+        () = tokio::task::yield_now() => {}
+    }
+    {
+        let prune = lock.lock("prune");
+        tokio::pin!(prune);
+        tokio::select! {
+            biased;
+            _ = &mut prune => panic!("the prune waits behind the checkout"),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+
+    let status = lock.status();
+    assert_eq!(status.holder.map(|(op, _)| op), Some("checkout"));
+    let waiters: Vec<_> = status.waiters.iter().map(|(op, _)| *op).collect();
+    assert_eq!(waiters, ["seed"], "the cancelled prune is not listed");
+
+    drop(held);
+    let seeding = tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
+        seed,
+    )
+    .await
+    .expect("the seed takes the lock once the checkout ends");
+    let status = lock.status();
+    assert_eq!(status.holder.map(|(op, _)| op), Some("seed"));
+    assert!(status.waiters.is_empty());
+    drop(seeding);
+    assert_eq!(lock.status(), LockStatus::default());
+}

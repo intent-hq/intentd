@@ -185,6 +185,80 @@ pub struct SystemStatus {
     /// when the cgroup box is not active, and the box's limit, usage and OOM
     /// kills. Presence-detected on the wire; administrator-only.
     pub workload_containment: Option<intent_core::workload::ContainmentStatus>,
+    /// What each backend's runner on this machine waits on now: pending
+    /// launches, home locks and the checkout caches' lock. `None` on a
+    /// daemon that runs no agents for backends; presence-detected on the
+    /// wire, administrator-only.
+    pub runner_waits: Option<Vec<RunnerWaits>>,
+}
+
+/// `system.status.runnerWaits[]`: what one backend's runner waits on now.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnerWaits {
+    /// The backend the runner runs agents for.
+    pub backend: String,
+    /// Launches not started yet, longest waiting first.
+    pub launches: Vec<LaunchWait>,
+    /// Home locks held or awaited.
+    pub home_locks: Vec<HomeLockWait>,
+    /// The checkout caches' lock, while held or awaited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_lock: Option<LockWait>,
+}
+
+/// One launch that has not started its agent yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchWait {
+    pub agent_id: String,
+    pub workspace_id: String,
+    /// `checkoutRemoval`, `reclaim`, `homeLock`, `homeSetup`, `checkout` or
+    /// `provider`.
+    pub stage: String,
+    /// The home the launch works in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_id: Option<String>,
+    /// Since the launch arrived.
+    pub waited_ms: u64,
+    /// Since it entered `stage`.
+    pub stage_ms: u64,
+}
+
+/// One home's lock, held or awaited.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeLockWait {
+    pub home_id: String,
+    /// `home` (open, reopen, push, stop, purge) or `stop` (one stop at a
+    /// time).
+    pub lock: String,
+    #[serde(flatten)]
+    pub state: LockWait,
+}
+
+/// Who holds a lock and who waits for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LockWait {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder: Option<LockHolder>,
+    /// Longest waiting first.
+    pub waiters: Vec<LockWaiter>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LockHolder {
+    pub op: String,
+    pub held_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LockWaiter {
+    pub op: String,
+    pub waited_ms: u64,
 }
 
 /// Host 1-, 5-, and 15-minute load averages (`system.status.loadAverage`).
@@ -628,6 +702,9 @@ pub(crate) fn status_json(status: &SystemStatus, is_local: bool) -> Value {
             "remoteLinks".into(),
             json!({ "backends": links.backends, "machines": links.machines }),
         );
+    }
+    if let Some(waits) = &status.runner_waits {
+        obj.insert("runnerWaits".into(), json!(waits));
     }
     v
 }

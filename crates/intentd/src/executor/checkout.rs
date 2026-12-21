@@ -104,6 +104,12 @@ pub(super) trait Checkouts: Send + Sync {
     /// for the repository `repo_key`, created empty.
     fn main_checkout(&self, repo_key: &str) -> anyhow::Result<PathBuf>;
 
+    /// Who holds the checkout caches' lock and who waits for it, for the
+    /// runner's waits; `None` without caches.
+    fn lock_status(&self) -> Option<node_git::LockStatus> {
+        None
+    }
+
     /// The agent's existing checkout on this machine, if it has one (it
     /// stays after the agent's process stops). Saved scripts run in it.
     fn existing(&self, agent_id: &AgentId) -> Option<PathBuf>;
@@ -397,6 +403,10 @@ impl GitCheckouts {
 }
 
 impl Checkouts for GitCheckouts {
+    fn lock_status(&self) -> Option<node_git::LockStatus> {
+        Some(self.cache.lock_status())
+    }
+
     fn provider_session(&self, agent_id: &AgentId) -> Option<ProviderSession> {
         self.storage.provider_session(agent_id)
     }

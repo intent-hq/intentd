@@ -545,6 +545,7 @@ const STEPS: &[(&str, Step)] = &[
     ("server.install_executor_links", Refused("an orchestrator is never a machine: it runs no backend's agents")),
     ("slot.agent_roots", Refused("an orchestrator is never a machine: it runs no backend's agents")),
     ("slot.linked_backends", Refused("an orchestrator is never a machine: it runs no backend's agents")),
+    ("slot.runner_waits", Refused("an orchestrator is never a machine: it runs no backend's agents")),
     ("slot.work", Refused("an orchestrator is never a machine: it runs no backend's agents")),
     ("service.shutdown", Refused("an orchestrator is never a machine: it runs no backend's agents")),
     ("intent_transport::MachineRoutesResolver::new", Refused("an orchestrator is never a machine (`executor.mint` is refused)")),

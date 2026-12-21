@@ -229,6 +229,7 @@ impl FixtureMetadata {
             idle_update_check: intent_transport::IdleUpdateCheckStatus::default(),
             remote_links: None,
             workload_containment: None,
+            runner_waits: None,
         }
     }
     fn unsupported(&self) {

@@ -1772,6 +1772,117 @@ async fn node_runner_launch_into_a_home_held_past_the_wait_exits_with_a_checkout
     assert_eq!(reply.outcome, HomeOpenOutcome::Ready, "{reply:?}");
 }
 
+/// The runner's waits name what a launch waits behind: the intent1 hang
+/// (2026-12-20) held launches about 15 minutes behind a home lock, and only
+/// hours of log reading found the operation holding it.
+#[tokio::test]
+async fn node_runner_waits_name_the_home_lock_holder_and_the_waiting_launch() {
+    use intent_core::node_link::{CheckoutOf, HomeOpenOutcome};
+    let Some(h) = harness(2, &[]) else { return };
+    let home_a = leased_unopened_home(&h, "home-a").await;
+
+    let pause = intentd_test_support::PausePoint::new("home-a open");
+    *h.checkouts.hold_prepare_home.lock().unwrap() = Some((home_a.home_id.clone(), pause.clone()));
+    let runner = h.runner.clone();
+    let mut open_a =
+        tokio::spawn(async move { runner.home_open(home_open_frame("ws-1", "home-a")).await });
+    pause.reached(&mut open_a).await;
+
+    let mut cmd = launch("a1");
+    cmd.checkout_of = Some(CheckoutOf::Home(home_a));
+    h.runner.launch(cmd).await;
+    let waits = wait_for_waits(&h.runner, "a1 waiting for home-a's lock", |waits| {
+        waits
+            .home_locks
+            .iter()
+            .any(|lock| lock.home_id == "home-a" && !lock.state.waiters.is_empty())
+    })
+    .await;
+    assert_eq!(waits.backend, "backend");
+    let [launch] = waits.launches.as_slice() else {
+        panic!("one launch waits: {waits:?}");
+    };
+    assert_eq!(
+        (
+            launch.agent_id.as_str(),
+            launch.stage.as_str(),
+            launch.home_id.as_deref()
+        ),
+        ("a1", "homeLock", Some("home-a")),
+        "{waits:?}"
+    );
+    let [lock] = waits.home_locks.as_slice() else {
+        panic!("one home lock is held: {waits:?}");
+    };
+    assert_eq!(lock.lock, "home");
+    assert_eq!(
+        lock.state.holder.as_ref().map(|holder| holder.op.as_str()),
+        Some("open"),
+        "{waits:?}"
+    );
+    let waiters: Vec<&str> = lock.state.waiters.iter().map(|w| w.op.as_str()).collect();
+    assert_eq!(waiters, ["reopen"], "{waits:?}");
+    let json = serde_json::to_value(&waits).unwrap();
+    assert_eq!(json["homeLocks"][0]["holder"]["op"], "open", "{json}");
+    assert_eq!(json["homeLocks"][0]["waiters"][0]["op"], "reopen", "{json}");
+    assert_eq!(json["launches"][0]["stage"], "homeLock", "{json}");
+
+    pause.release();
+    let reply = tokio::time::timeout(wait(), open_a)
+        .await
+        .expect("home-a's open ended once released")
+        .unwrap();
+    assert_eq!(reply.outcome, HomeOpenOutcome::Ready, "{reply:?}");
+    wait_for(&h.runner, "a1 started", started("a1")).await;
+    wait_for_waits(&h.runner, "nothing in flight", |waits| {
+        waits.launches.is_empty() && waits.home_locks.is_empty()
+    })
+    .await;
+}
+
+/// A launch that moves from one pending wait to the next (a checkout
+/// removal, then a reclaim) keeps its arrival for `waitedMs`, while
+/// `stageMs` counts only the current wait.
+#[tokio::test]
+async fn node_runner_waits_count_a_pending_stage_from_its_own_start() {
+    let Some(h) = harness(2, &[]) else { return };
+    let arrived = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(300))
+        .expect("the clock is past five minutes");
+    let _reclaim = h.runner.inner.pending_launches.enter(
+        &AgentId::from("a1"),
+        &WorkspaceId::from("ws-1"),
+        super::waits::LaunchStage::Reclaim,
+        arrived,
+    );
+    let waits = h.runner.waits("backend");
+    let [launch] = waits.launches.as_slice() else {
+        panic!("one launch waits: {waits:?}");
+    };
+    assert_eq!(launch.stage, "reclaim");
+    assert!(launch.waited_ms >= 300_000, "{launch:?}");
+    assert!(launch.stage_ms < launch.waited_ms, "{launch:?}");
+}
+
+async fn wait_for_waits(
+    runner: &Runner,
+    what: &str,
+    want: impl Fn(&intent_transport::RunnerWaits) -> bool,
+) -> intent_transport::RunnerWaits {
+    let deadline = tokio::time::Instant::now() + wait();
+    loop {
+        let waits = runner.waits("backend");
+        if want(&waits) {
+            return waits;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}; waits stuck at {waits:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A launch whose agent's checkout stays under removal past the wait exits
 /// with a journaled checkout failure instead of waiting without end.
 #[tokio::test]
@@ -6839,7 +6950,7 @@ async fn work_counts_home_open_setup_calls_pushes_and_stops() {
     let setup_release = gate_dir.path().join("home-setup-release");
 
     // 1. Holding the home's lock keeps `home_open` in flight before `insert_home`.
-    let hold_open = h.runner.inner.home_opens.of(&home_id).lock_owned().await;
+    let hold_open = h.runner.inner.home_opens.lock(&home_id, "test").await;
     let runner_for_open = h.runner.clone();
     let open_frame = HomeOpen {
         request_id: LinkId::new_v4(),
@@ -6929,7 +7040,7 @@ async fn work_counts_home_open_setup_calls_pushes_and_stops() {
     .await;
 
     // 5. In-flight `home_stop` counts in `work().homes`.
-    let hold_stop = h.runner.inner.home_stops.of(&home_id).lock_owned().await;
+    let hold_stop = h.runner.inner.home_stops.lock(&home_id, "test").await;
     let runner_for_stop = h.runner.clone();
     let stop_frame = HomeStop {
         stop_id: "stop-1".into(),
