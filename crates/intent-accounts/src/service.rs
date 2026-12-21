@@ -763,12 +763,19 @@ impl AccountService {
     pub async fn disable_user(&self, user_id: &str) -> Result<()> {
         let now = self.now();
         let mut tx = self.pool.begin().await?;
-        // Tenant rows before the user row, as a mint takes them; the bump
-        // tells servers their member lists changed.
-        crate::orgs::bump_user_tenants(&mut tx, user_id).await?;
-        if !store::disable_user(&mut tx, user_id, now).await? {
+        // The user row first, as a mint and an invite accept take it, and
+        // only then the tenants of the orgs the user is in: a membership
+        // that commits before this lock is in the bump, and one after it
+        // sees the user disabled. The bump tells servers their member lists
+        // changed.
+        if store::user_disabled(&mut tx, user_id, UserLock::Update)
+            .await?
+            .is_none()
+        {
             return Err(AccountError::InvalidRequest(format!("no user {user_id}")));
         }
+        crate::orgs::bump_user_tenants(&mut tx, user_id).await?;
+        store::disable_user(&mut tx, user_id, now).await?;
         store::revoke_user_sessions(&mut tx, user_id, "account-disabled", now).await?;
         let scope = revocations::Scope {
             user: Some(user_id),

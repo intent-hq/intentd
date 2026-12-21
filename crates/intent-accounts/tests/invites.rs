@@ -771,3 +771,88 @@ async fn concurrent_creates_never_pass_the_pending_limit() {
     .unwrap();
     assert_eq!(pending, MAX_PENDING_INVITES);
 }
+
+#[tokio::test]
+async fn a_disable_racing_an_accept_still_moves_the_new_org_s_generation() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let p = people(&h).await;
+    let (org, main, _) = org(&h, &p).await;
+    let code = invite(
+        &h,
+        &p.owner,
+        &org,
+        OrgRole::Member,
+        &[(&main, TenantRole::Member)],
+    )
+    .await;
+    let before = tenant_generation(&h, &main).await;
+    // Hold the joiner's user row shared: a disable that bumps its tenants
+    // before taking the user row bumps the orgs the joiner is in now (none)
+    // and then waits here, while the accept (which only shares the row)
+    // joins and commits.
+    let mut blocker = h.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM account_user WHERE id = $1 FOR SHARE")
+        .bind(&p.joiner.user.id)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let service = h.service.clone();
+    let user = p.joiner.user.id.clone();
+    let disable = tokio::spawn(async move { service.disable_user(&user).await });
+    wait_for_lock_waiters(&h.pool, 1).await;
+    let service = h.service.clone();
+    let token = p.joiner.access_token.clone();
+    let accept = tokio::spawn(async move { service.accept_invite(&token, &code).await });
+    // Either the accept joins now, or (under a user-first disable) it is
+    // queued behind the disable; give it the chance to finish first.
+    let accepted = tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(2)),
+        async {
+            loop {
+                if accept.is_finished() {
+                    return;
+                }
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                )
+                .fetch_one(&h.pool)
+                .await
+                .unwrap();
+                if waiting >= 2 {
+                    return;
+                }
+                // timing-guard: polls until the accept finishes or blocks.
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await;
+    assert!(accepted.is_ok(), "the accept neither finished nor blocked");
+    blocker.rollback().await.unwrap();
+    disable.await.unwrap().unwrap();
+    let accepted = accept.await.unwrap();
+    let after = tenant_generation(&h, &main).await;
+    match accepted {
+        // Joined before the disable finished: servers that read the member
+        // list with the joiner in it must see a newer generation.
+        Ok(_) => assert_eq!(
+            after,
+            before + 2,
+            "the disable left {main} at the accept's generation"
+        ),
+        Err(error) => {
+            assert_eq!(error, AccountError::AccountDisabled);
+            assert_eq!(after, before);
+        }
+    }
+    let members = h
+        .service
+        .internal_tenant_members(&main)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(members.members.iter().all(|m| m.user != p.joiner.user.id));
+}

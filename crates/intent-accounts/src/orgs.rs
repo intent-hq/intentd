@@ -209,7 +209,8 @@ pub(crate) async fn org_role(
 }
 
 // Lock order, in every transaction that takes more than one of these:
-// the org row, then tenant rows (by id), then `org_member` rows, then
+// the user's `account_user` row (a mint, an invite accept, a disable),
+// then the org row, then tenant rows (by id), then `org_member` rows, then
 // `tenant_member` rows. A path may skip a level but never go back up one;
 // in any other order a membership change and a mint or tenant change can
 // deadlock. `org_invite` rows are written only while the org row is held
@@ -259,8 +260,8 @@ pub(crate) async fn bump_org_tenants(conn: &mut PgConnection, org_id: &str) -> R
 
 /// Bumps the generation of every tenant of every org `user_id` belongs to
 /// (a superset of the tenants they can open), locking the rows in id order.
-/// A mint locks the tenant row before it reads the user, so a caller that
-/// changes the user runs this first.
+/// The caller holds the user row already: a mint and an invite accept
+/// share-lock it before any tenant row, so the user row comes first.
 pub(crate) async fn bump_user_tenants(conn: &mut PgConnection, user_id: &str) -> Result<()> {
     sqlx::query(
         "WITH locked AS (SELECT t.id FROM tenant t \
