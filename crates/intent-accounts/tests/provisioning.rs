@@ -601,7 +601,7 @@ async fn a_tenant_suspended_while_provisioning_is_synced() {
     h.service.suspend_tenant(&owner, &tenant).await.unwrap();
     let fake = Fake::default();
     let pass = h.service.sync_placements(&fake, &options()).await.unwrap();
-    assert_eq!(pass.synced, [tenant.clone()]);
+    assert_eq!(pass.synced, std::slice::from_ref(&tenant));
     assert_eq!(fake.synced(), [(tenant, PlacementTarget::Suspended)]);
 }
 
