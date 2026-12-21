@@ -603,6 +603,10 @@ fn fake_daemon_graceful_exit_stops_its_parked_child() {
     }
 }
 
+fn read_sitter_pid(path: &Path) -> Option<Pid> {
+    intentd_sitter::supervisor::read_live_pid_for(path, &fs::canonicalize(SITTER_BIN).unwrap())
+}
+
 /// Sitter command wired to a temp data dir, a manifest base URL, and the
 /// fake-daemon log path; stderr goes to `<data_dir>/sitter-stderr.log`.
 fn sitter_command(data_dir: &Path, base_url: &str) -> Command {
@@ -4134,7 +4138,7 @@ fn duplicate_serve_preserves_live_sitter_discovery() {
         "duplicate must not perform a startup update check"
     );
     assert_eq!(
-        intentd_sitter::supervisor::read_live_pid(&paths.pid_path),
+        read_sitter_pid(&paths.pid_path),
         Some(Pid::from_raw(owner.id().cast_signed()))
     );
     send_signal(&owner, "TERM");
@@ -4337,7 +4341,7 @@ struct BackgroundFixture {
 
 impl Drop for BackgroundFixture {
     fn drop(&mut self) {
-        if let Some(pid) = intentd_sitter::supervisor::read_live_pid(&self.paths.pid_path) {
+        if let Some(pid) = read_sitter_pid(&self.paths.pid_path) {
             let _ = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL);
         }
     }
@@ -4502,8 +4506,14 @@ esac
         );
         let out = background_call(dir.path(), &base, &["stop"]);
         assert!(out.status.success(), "{out:?}");
-        assert!(owner.wait_with_timeout(intentd_test_support::test_timeout(Duration::from_secs(1))).unwrap().unwrap().success(),
-            "private stop must prevent restart-on-failure after forced cleanup (starting={starting})");
+        assert!(
+            owner
+                .wait_with_timeout(intentd_test_support::test_timeout(Duration::from_secs(1)))
+                .unwrap()
+                .unwrap()
+                .success(),
+            "private stop must prevent restart-on-failure after forced cleanup (starting={starting})"
+        );
         assert!(
             !alive(daemon_pid),
             "stop must confirm the owned daemon exit"
@@ -4660,7 +4670,12 @@ fn background_start_stop_rejects_control_eof_without_shutdown_receipt() {
     let listener =
         std::os::unix::net::UnixListener::bind(fixture.paths.pid_path.with_extension("stop"))
             .unwrap();
-    fs::write(&fixture.paths.pid_path, std::process::id().to_string()).unwrap();
+    let owner_dir = tempfile::tempdir().unwrap();
+    let owner = background_fixture(owner_dir.path());
+    assert!(background_call(owner_dir.path(), &dead_url(), &["start"])
+        .status
+        .success());
+    fs::copy(&owner.paths.pid_path, &fixture.paths.pid_path).unwrap();
     let (finished, signal) = std::sync::mpsc::channel();
     let server = thread::spawn(move || serve_stop_eof(&listener, &signal));
     let out = background_call(dir.path(), &dead_url(), &["stop"]);
@@ -4721,7 +4736,7 @@ fn background_start_detaches_preserves_options_and_supports_restart_stop() {
         ],
     );
     assert!(out.status.success(), "{out:?}");
-    let supervisor = intentd_sitter::supervisor::read_live_pid(&fixture.paths.pid_path).unwrap();
+    let supervisor = read_sitter_pid(&fixture.paths.pid_path).unwrap();
     assert_eq!(nix::unistd::getsid(Some(supervisor)).unwrap(), supervisor);
     assert_eq!(nix::unistd::getpgid(Some(supervisor)).unwrap(), supervisor);
     let first = fs::read_to_string(dir.path().join("daemon-pid")).unwrap();
@@ -4753,10 +4768,7 @@ fn background_start_detaches_preserves_options_and_supports_restart_stop() {
             .is_some_and(|pid| pid.to_string() != first.trim())
             && dir.path().join("ready").exists()
     });
-    assert_eq!(
-        intentd_sitter::supervisor::read_live_pid(&fixture.paths.pid_path),
-        Some(supervisor)
-    );
+    assert_eq!(read_sitter_pid(&fixture.paths.pid_path), Some(supervisor));
     assert!(background_call(dir.path(), &base, &["stop"])
         .status
         .success());
@@ -5047,9 +5059,7 @@ fn restart_clean_stopped_instance_and_start_with_foreground_owner() {
         pid
     );
     assert_eq!(
-        intentd_sitter::supervisor::read_live_pid(&fixture.paths.pid_path)
-            .unwrap()
-            .as_raw(),
+        read_sitter_pid(&fixture.paths.pid_path).unwrap().as_raw(),
         foreground.id().cast_signed()
     );
     assert!(background_call(dir.path(), &base, &["stop"])
@@ -5131,7 +5141,7 @@ fn supervisor_death_during_startup(ready: bool) {
     );
     caller.signal(Signal::SIGSTOP).unwrap();
     let daemon = Pid::from_raw(daemon.cast_signed());
-    let supervisor = intentd_sitter::supervisor::read_live_pid(&fixture.paths.pid_path).unwrap();
+    let supervisor = read_sitter_pid(&fixture.paths.pid_path).unwrap();
     kill(supervisor, Signal::SIGKILL).unwrap();
     wait_until("orphan adoption", Duration::from_secs(5), || {
         waitid(

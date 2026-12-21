@@ -1,6 +1,8 @@
 [Unit]
 Description=Intent backend daemon (intentd)
 After=network.target
+StartLimitIntervalSec=120
+StartLimitBurst=20
 
 # A systemd user unit does not inherit the graphical session's DISPLAY /
 # WAYLAND_DISPLAY, so the daemon sees this service as headless: the default
@@ -17,6 +19,7 @@ Delegate=memory pids
 ExecStart=/usr/bin/intentd serve
 ExecStop=/usr/bin/intentd stop
 Restart=on-failure
+RestartSec=5
 
 [Install]
 WantedBy=default.target
