@@ -1,5 +1,5 @@
-//! Reduced disk-IO priority for agent children, the IO counterpart of the
-//! CPU nice demotion in [`crate::spawn`].
+//! Reduced disk-IO priority for agent children and background work, the IO
+//! counterpart of the CPU nice demotion in [`crate::priority`].
 //!
 //! An agent process tree (npx → node ACP adapter → provider CLI → its tools)
 //! can saturate the disk with installs, builds, and searches; the daemon that
@@ -26,7 +26,8 @@
 //! the syscall results (logging is not async-signal-safe there), and on Linux
 //! [`io_priority_shortfall`] reports it from the parent once the child is up.
 
-/// Env var choosing the IO priority ACP agent children start at:
+/// Env var choosing the IO priority agent children and background work
+/// (scripts, `host.exec`) start at:
 /// `low`, `idle`, or `off` (leave IO priority untouched); unset means
 /// [`DEFAULT_AGENT_IO_PRIORITY`].
 pub const AGENT_IO_PRIORITY_ENV: &str = "INTENTD_AGENT_IO_PRIORITY";
@@ -75,20 +76,15 @@ fn agent_io_priority_from(raw: Option<&str>) -> AgentIoPriority {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return DEFAULT_AGENT_IO_PRIORITY;
     };
-    match raw.to_ascii_lowercase().as_str() {
-        "off" => AgentIoPriority::Off,
-        "low" => AgentIoPriority::Low,
-        "idle" => AgentIoPriority::Idle,
-        _ => {
-            tracing::warn!(
-                env = AGENT_IO_PRIORITY_ENV,
-                value = raw,
-                default = ?DEFAULT_AGENT_IO_PRIORITY,
-                "unrecognised agent IO priority (expected low, idle, or off); using the default"
-            );
-            DEFAULT_AGENT_IO_PRIORITY
-        }
-    }
+    AgentIoPriority::parse(raw).unwrap_or_else(|| {
+        tracing::warn!(
+            env = AGENT_IO_PRIORITY_ENV,
+            value = raw,
+            default = ?DEFAULT_AGENT_IO_PRIORITY,
+            "unrecognised agent IO priority (expected low, idle, or off); using the default"
+        );
+        DEFAULT_AGENT_IO_PRIORITY
+    })
 }
 
 /// Configure `cmd` so the child starts at the reduced IO priority `want`
@@ -106,11 +102,7 @@ pub fn apply_reduced_io_priority(cmd: &mut std::process::Command, want: AgentIoP
         // no heap state, so they are safe to call between fork and exec.
         unsafe {
             cmd.pre_exec(move || {
-                if let Ok(inherited) = linux::get_effective(0) {
-                    if let Some(target) = linux::target(inherited, want) {
-                        let _ = linux::set(0, target);
-                    }
-                }
+                lower_io_priority(0, want);
                 Ok(())
             });
         }
@@ -123,23 +115,75 @@ pub fn apply_reduced_io_priority(cmd: &mut std::process::Command, want: AgentIoP
         // to call between fork and exec.
         unsafe {
             cmd.pre_exec(move || {
-                let inherited =
-                    macos::getiopolicy_np(macos::IOPOL_TYPE_DISK, macos::IOPOL_SCOPE_PROCESS);
-                if inherited >= 0 {
-                    if let Some(target) = macos::target(inherited, want) {
-                        let _ = macos::setiopolicy_np(
-                            macos::IOPOL_TYPE_DISK,
-                            macos::IOPOL_SCOPE_PROCESS,
-                            target,
-                        );
-                    }
-                }
+                lower_own_io_priority(want);
                 Ok(())
             });
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = cmd;
+}
+
+/// Lower process `pid`'s (`0` = the caller's) IO priority to `want`
+/// relative to what it runs at now; never raises it, and ignores errors.
+/// Async-signal-safe (raw syscalls only), so it may run between fork and
+/// exec. Linux only: macOS can set only the calling process's IO policy.
+#[cfg(target_os = "linux")]
+pub fn lower_io_priority(pid: i32, want: AgentIoPriority) {
+    if let Ok(current) = linux::get_effective(pid) {
+        if let Some(target) = linux::target(current, want) {
+            let _ = linux::set(pid, target);
+        }
+    }
+}
+
+/// Lower the calling process's IO priority to `want` relative to what it
+/// runs at now; never raises it, ignores errors, and is a no-op where IO
+/// priority is unsupported. Async-signal-safe (syscalls only).
+pub fn lower_own_io_priority(want: AgentIoPriority) {
+    #[cfg(target_os = "linux")]
+    lower_io_priority(0, want);
+    #[cfg(target_os = "macos")]
+    // SAFETY: thin wrappers over the `iopolicysys` syscall with integer
+    // arguments only.
+    unsafe {
+        let inherited = macos::getiopolicy_np(macos::IOPOL_TYPE_DISK, macos::IOPOL_SCOPE_PROCESS);
+        if inherited >= 0 {
+            if let Some(target) = macos::target(inherited, want) {
+                let _ = macos::setiopolicy_np(
+                    macos::IOPOL_TYPE_DISK,
+                    macos::IOPOL_SCOPE_PROCESS,
+                    target,
+                );
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = want;
+}
+
+/// [`AgentIoPriority`] as a `cgroup-exec` shim argument, and back.
+impl AgentIoPriority {
+    /// The lowercase name [`AGENT_IO_PRIORITY_ENV`] accepts.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Idle => "idle",
+        }
+    }
+
+    /// Parse [`Self::as_str`] (case-insensitive); `None` when unrecognised.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "low" => Some(Self::Low),
+            "idle" => Some(Self::Idle),
+            _ => None,
+        }
+    }
 }
 
 /// Why the freshly spawned child `pid` is NOT running at (or below) the IO
@@ -198,39 +242,46 @@ pub fn io_priority_shortfall(pid: u32, want: AgentIoPriority) -> Option<String> 
 
 /// Linux `ioprio_*` plumbing (`include/uapi/linux/ioprio.h`).
 #[cfg(target_os = "linux")]
-pub(crate) mod linux {
+pub mod linux {
     use super::AgentIoPriority;
 
-    pub(crate) const IOPRIO_WHO_PROCESS: libc::c_long = 1;
-    pub(crate) const IOPRIO_CLASS_SHIFT: u32 = 13;
-    pub(crate) const IOPRIO_CLASS_NONE: i32 = 0;
-    pub(crate) const IOPRIO_CLASS_RT: i32 = 1;
-    pub(crate) const IOPRIO_CLASS_BE: i32 = 2;
-    pub(crate) const IOPRIO_CLASS_IDLE: i32 = 3;
+    pub const IOPRIO_WHO_PROCESS: libc::c_long = 1;
+    pub const IOPRIO_CLASS_SHIFT: u32 = 13;
+    pub const IOPRIO_CLASS_NONE: i32 = 0;
+    pub const IOPRIO_CLASS_RT: i32 = 1;
+    pub const IOPRIO_CLASS_BE: i32 = 2;
+    pub const IOPRIO_CLASS_IDLE: i32 = 3;
     /// Least favourable level within the RT/BE classes.
-    pub(crate) const IOPRIO_LEVEL_LOWEST: i32 = 7;
+    pub const IOPRIO_LEVEL_LOWEST: i32 = 7;
     /// `IOPRIO_PRIO_LEVEL`: the low 3 bits. Bits 3..13 carry the kernel 6.5+
     /// hints (e.g. command duration limits), which are not part of the level.
     const IOPRIO_LEVEL_MASK: i32 = 0x7;
     const IOPRIO_CLASS_MASK: i32 = 0x7;
 
     /// Pack a class and level into an ioprio value.
-    pub(crate) const fn value(class: i32, level: i32) -> i32 {
+    #[must_use]
+    pub const fn value(class: i32, level: i32) -> i32 {
         (class << IOPRIO_CLASS_SHIFT) | level
     }
 
-    pub(crate) const fn class(v: i32) -> i32 {
+    #[must_use]
+    pub const fn class(v: i32) -> i32 {
         (v >> IOPRIO_CLASS_SHIFT) & IOPRIO_CLASS_MASK
     }
 
-    pub(crate) const fn level(v: i32) -> i32 {
+    #[must_use]
+    pub const fn level(v: i32) -> i32 {
         v & IOPRIO_LEVEL_MASK
     }
 
     /// The ioprio value of process `pid` (`0` = the calling process), or the
     /// raw `errno`. Only a raw syscall and thread-local `errno` are touched,
     /// so this is safe between fork and exec.
-    pub(crate) fn get(pid: i32) -> Result<i32, i32> {
+    ///
+    /// # Errors
+    ///
+    /// The raw `errno` of a failed syscall.
+    pub fn get(pid: i32) -> Result<i32, i32> {
         // SAFETY: integer-only syscall.
         let got = unsafe {
             libc::syscall(
@@ -252,7 +303,11 @@ pub(crate) mod linux {
     /// which the kernel puts in the idle IO class. Without this a
     /// `SCHED_IDLE` daemon reads as best-effort and its children would be
     /// *raised* to best-effort/7. Async-signal-safe (raw syscalls only).
-    pub(crate) fn get_effective(pid: i32) -> Result<i32, i32> {
+    ///
+    /// # Errors
+    ///
+    /// The raw `errno` of a failed syscall.
+    pub fn get_effective(pid: i32) -> Result<i32, i32> {
         let v = get(pid)?;
         if class(v) != IOPRIO_CLASS_NONE {
             return Ok(v);
@@ -264,7 +319,8 @@ pub(crate) mod linux {
 
     /// [`get_effective`] over an already-read ioprio and scheduler policy
     /// (a negative policy — the read failed — leaves `v` unchanged).
-    pub(crate) const fn effective(v: i32, policy: libc::c_int) -> i32 {
+    #[must_use]
+    pub const fn effective(v: i32, policy: libc::c_int) -> i32 {
         if class(v) == IOPRIO_CLASS_NONE && policy == libc::SCHED_IDLE {
             value(IOPRIO_CLASS_IDLE, 0)
         } else {
@@ -273,7 +329,11 @@ pub(crate) mod linux {
     }
 
     /// Set process `pid`'s (`0` = the caller's) ioprio to `v`.
-    pub(crate) fn set(pid: i32, v: i32) -> Result<(), i32> {
+    ///
+    /// # Errors
+    ///
+    /// The raw `errno` of a failed syscall.
+    pub fn set(pid: i32, v: i32) -> Result<(), i32> {
         // SAFETY: integer-only syscall.
         let rc = unsafe {
             libc::syscall(
@@ -293,7 +353,8 @@ pub(crate) mod linux {
     /// Whether process `pid` has exited (zombie/dead) or is gone, per the
     /// state field of `/proc/<pid>/stat` (the field after the `)` closing
     /// the command name, which may itself contain spaces or parentheses).
-    pub(crate) fn has_exited(pid: i32) -> bool {
+    #[must_use]
+    pub fn has_exited(pid: i32) -> bool {
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
             return true;
         };
@@ -307,7 +368,8 @@ pub(crate) mod linux {
     /// The `NONE` class means "derived from the CPU nice", which the kernel
     /// maps into the best-effort class at a level ≤ 7, so it ranks with
     /// best-effort below level 7 — never above an explicit best-effort 7.
-    pub(crate) fn rank(v: i32) -> i32 {
+    #[must_use]
+    pub fn rank(v: i32) -> i32 {
         match class(v) {
             IOPRIO_CLASS_RT => level(v).clamp(0, IOPRIO_LEVEL_LOWEST),
             IOPRIO_CLASS_NONE => 8 + IOPRIO_LEVEL_LOWEST - 1,
@@ -320,7 +382,8 @@ pub(crate) mod linux {
     /// The ioprio a child inheriting `inherited` should be set to for
     /// `want`, or `None` when it should keep what it inherited (already as
     /// unfavourable as `want`, or `want` is `Off`).
-    pub(crate) fn target(inherited: i32, want: AgentIoPriority) -> Option<i32> {
+    #[must_use]
+    pub fn target(inherited: i32, want: AgentIoPriority) -> Option<i32> {
         let wanted = match want {
             AgentIoPriority::Off => return None,
             AgentIoPriority::Low => value(IOPRIO_CLASS_BE, IOPRIO_LEVEL_LOWEST),
@@ -330,7 +393,8 @@ pub(crate) mod linux {
     }
 
     /// Human-readable `class/level` for logs.
-    pub(crate) fn describe(v: i32) -> String {
+    #[must_use]
+    pub fn describe(v: i32) -> String {
         match class(v) {
             IOPRIO_CLASS_NONE => "none (from nice)".to_string(),
             IOPRIO_CLASS_RT => format!("realtime/{}", level(v)),
@@ -344,27 +408,28 @@ pub(crate) mod linux {
 /// macOS `setiopolicy_np(3)` plumbing (`<sys/resource.h>`); the `libc`
 /// crate does not bind these.
 #[cfg(target_os = "macos")]
-pub(crate) mod macos {
+pub mod macos {
     use super::AgentIoPriority;
     use libc::c_int;
 
-    pub(crate) const IOPOL_TYPE_DISK: c_int = 0;
-    pub(crate) const IOPOL_SCOPE_PROCESS: c_int = 0;
+    pub const IOPOL_TYPE_DISK: c_int = 0;
+    pub const IOPOL_SCOPE_PROCESS: c_int = 0;
     #[cfg(test)]
-    pub(crate) const IOPOL_DEFAULT: c_int = 0;
+    pub const IOPOL_DEFAULT: c_int = 0;
     #[cfg(test)]
-    pub(crate) const IOPOL_IMPORTANT: c_int = 1;
-    pub(crate) const IOPOL_THROTTLE: c_int = 3;
-    pub(crate) const IOPOL_UTILITY: c_int = 4;
-    pub(crate) const IOPOL_STANDARD: c_int = 5;
+    pub const IOPOL_IMPORTANT: c_int = 1;
+    pub const IOPOL_THROTTLE: c_int = 3;
+    pub const IOPOL_UTILITY: c_int = 4;
+    pub const IOPOL_STANDARD: c_int = 5;
 
     extern "C" {
-        pub(crate) fn getiopolicy_np(iotype: c_int, scope: c_int) -> c_int;
-        pub(crate) fn setiopolicy_np(iotype: c_int, scope: c_int, policy: c_int) -> c_int;
+        pub fn getiopolicy_np(iotype: c_int, scope: c_int) -> c_int;
+        pub fn setiopolicy_np(iotype: c_int, scope: c_int, policy: c_int) -> c_int;
     }
 
     /// Total order of how unfavourable policy `p` is (higher = less IO).
-    pub(crate) fn rank(p: c_int) -> i32 {
+    #[must_use]
+    pub fn rank(p: c_int) -> i32 {
         match p {
             IOPOL_STANDARD => 1,
             IOPOL_UTILITY => 2,
@@ -377,7 +442,8 @@ pub(crate) mod macos {
 
     /// The policy a child inheriting `inherited` should be set to for
     /// `want`, or `None` when it should keep what it inherited.
-    pub(crate) fn target(inherited: c_int, want: AgentIoPriority) -> Option<c_int> {
+    #[must_use]
+    pub fn target(inherited: c_int, want: AgentIoPriority) -> Option<c_int> {
         let wanted = match want {
             AgentIoPriority::Off => return None,
             AgentIoPriority::Low => IOPOL_UTILITY,

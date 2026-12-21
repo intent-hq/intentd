@@ -53,6 +53,10 @@ const SITES: &[(&str, Class)] = &[
         Internal("login-shell environment capture"),
     ),
     (
+        "crates/intent-core/src/workload.rs",
+        Internal("the non-Linux priority shim execs a workload that already lowered its priority"),
+    ),
+    (
         "crates/intent-core/src/workload/cgroup.rs",
         Internal("systemctl delegation query"),
     ),

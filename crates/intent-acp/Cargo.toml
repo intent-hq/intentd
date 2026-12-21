@@ -42,9 +42,6 @@ toon-format = { version = "0.7.0", default-features = false }
 libc.workspace = true
 nix = { workspace = true, features = ["signal", "process"] }
 
-[target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
-
 [dev-dependencies]
 intentd-test-support = { path = "../intentd-test-support" }
 tokio = { workspace = true, features = ["test-util"] }

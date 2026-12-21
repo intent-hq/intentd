@@ -247,18 +247,22 @@ pub(super) fn poll_oom_kills() -> Vec<OomKillReport> {
     reports
 }
 
-/// `cgroup-exec [--leaf DIR] [--oom-score-adj N] -- program args…`
+/// `cgroup-exec [--leaf DIR] [--oom-score-adj N] [--nice-increment N] [--io-priority low|idle] -- program args…`
 pub(super) fn run_shim(args: Vec<OsString>) -> std::process::ExitCode {
     let mut leaf: Option<PathBuf> = None;
     let mut score: Option<OsString> = None;
+    let mut nice_increment: Option<OsString> = None;
+    let mut io_priority: Option<OsString> = None;
     let mut rest = args.into_iter();
     loop {
         match rest.next() {
             Some(flag) if flag == "--leaf" => leaf = rest.next().map(PathBuf::from),
             Some(flag) if flag == "--oom-score-adj" => score = rest.next(),
+            Some(flag) if flag == "--nice-increment" => nice_increment = rest.next(),
+            Some(flag) if flag == "--io-priority" => io_priority = rest.next(),
             Some(flag) if flag == "--" => break,
             _ => {
-                eprintln!("intentd cgroup-exec: usage: cgroup-exec [--leaf DIR] [--oom-score-adj N] -- program [args…]");
+                eprintln!("intentd cgroup-exec: usage: cgroup-exec [--leaf DIR] [--oom-score-adj N] [--nice-increment N] [--io-priority low|idle] -- program [args…]");
                 return std::process::ExitCode::from(127);
             }
         }
@@ -282,6 +286,7 @@ pub(super) fn run_shim(args: Vec<OsString>) -> std::process::ExitCode {
     if let Some(score) = score {
         let _ = fs::write("/proc/self/oom_score_adj", score.as_encoded_bytes());
     }
+    super::apply_shim_priority(nice_increment.as_deref(), io_priority.as_deref());
     let error = std::process::Command::new(&program).args(rest).exec();
     eprintln!(
         "intentd cgroup-exec: {}: {error}",
