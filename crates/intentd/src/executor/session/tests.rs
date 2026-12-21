@@ -76,7 +76,6 @@ fn harness() -> Harness {
         mcp_bridge_exe: std::env::current_exe().unwrap(),
         git_socket: None,
         pull_staging: storage.pull_staging_dir(),
-        pty_ids_dir: Some(storage.pty_ids_dir()),
         forge_git: None,
         auth_failed: Arc::new(|_: &str| {}),
     });

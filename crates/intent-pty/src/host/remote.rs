@@ -243,6 +243,10 @@ impl PtyHost {
     ///
     /// Panics if the sessions mutex is poisoned.
     pub fn spawn_remote(&self, spec: RemoteSpec, io: Arc<dyn RemotePty>) -> Result<PtyId> {
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(internal("pty host is shut down"));
+        }
+        let id = self.allocate_id()?;
         let exit: ExitSlot = Arc::default();
         let exit_notify: Arc<tokio::sync::Notify> = Arc::default();
         let (tx, _rx) = broadcast::channel(FANOUT_CAPACITY);
@@ -295,7 +299,6 @@ impl PtyHost {
             #[cfg(all(test, unix))]
             watcher_waits: std::sync::atomic::AtomicUsize::new(0),
         });
-        let id = PtyId(self.next_id.next());
         let mut sessions = self.sessions.lock().unwrap();
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(internal("pty host is shut down"));

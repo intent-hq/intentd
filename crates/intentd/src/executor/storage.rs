@@ -901,12 +901,6 @@ impl Storage {
         })
     }
 
-    /// Where this credential's PTY id floor lives, so a restarted machine
-    /// never reuses a terminal id its backend may still hold.
-    pub(super) fn pty_ids_dir(&self) -> PathBuf {
-        self.root.clone()
-    }
-
     pub(super) fn journal_dir(&self) -> PathBuf {
         self.root.join(JOURNAL)
     }

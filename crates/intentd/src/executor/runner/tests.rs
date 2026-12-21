@@ -178,7 +178,6 @@ fn harness_tuned(
         mcp_bridge_exe: std::env::current_exe().unwrap(),
         git_socket: None,
         pull_staging: storage.pull_staging_dir(),
-        pty_ids_dir: Some(storage.pty_ids_dir()),
         forge_git: None,
         home: Some(dir.path().join("home")),
         auth_failed: {
@@ -529,7 +528,6 @@ async fn a_pump_ending_without_an_exit_record_settles_it_as_lost() {
         mcp_bridge_exe: std::env::current_exe().unwrap(),
         git_socket: None,
         pull_staging: storage.pull_staging_dir(),
-        pty_ids_dir: Some(storage.pty_ids_dir()),
         forge_git: None,
         home: None,
         auth_failed: Arc::new(|_: &str| {}),
@@ -996,7 +994,6 @@ async fn node_runner_warm_npx_start_gets_at_least_npx_initialize_timeout() {
         mcp_bridge_exe: std::env::current_exe().unwrap(),
         git_socket: None,
         pull_staging: storage.pull_staging_dir(),
-        pty_ids_dir: Some(storage.pty_ids_dir()),
         forge_git: None,
         home: Some(dir.path().join("home")),
         auth_failed: Arc::new(|_| {}),
@@ -4895,7 +4892,6 @@ fn quick_action_runner(dir: &std::path::Path) -> Runner {
         mcp_bridge_exe: std::env::current_exe().unwrap(),
         git_socket: None,
         pull_staging: storage.pull_staging_dir(),
-        pty_ids_dir: Some(storage.pty_ids_dir()),
         forge_git: None,
         home: None,
         auth_failed: Arc::new(|_: &str| {}),
@@ -7919,12 +7915,4 @@ async fn turn_end_carries_the_provider_usage_report() {
         ),
         "a turn without a report carries no usage"
     );
-}
-
-#[test]
-fn machine_saves_its_terminal_id_floor() {
-    let h = harness_with(PathBuf::from("node-unused"), 1, &[]);
-    let floor = h.storage.pty_ids_dir().join("pty-id-floor");
-    let saved: u64 = std::fs::read_to_string(&floor).unwrap().parse().unwrap();
-    assert!(saved > 0, "{} holds {saved}", floor.display());
 }

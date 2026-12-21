@@ -570,6 +570,14 @@ impl PtyHost {
         self.next_id.persist_in(data_dir)
     }
 
+    /// The next PTY id, refused when it cannot be saved past a restart.
+    fn allocate_id(&self) -> Result<PtyId> {
+        self.next_id
+            .next()
+            .map(PtyId)
+            .map_err(|err| internal(format!("reserve a pty id: {err}")))
+    }
+
     /// Identity of this host lifetime, shared by terminal lists, snapshots and events.
     #[must_use]
     pub fn daemon_boot_id(&self) -> &str {
@@ -592,6 +600,10 @@ impl PtyHost {
     ///
     /// Panics if a per-session mutex is poisoned (a prior panic while holding the lock).
     pub fn spawn(&self, spec: SpawnSpec) -> Result<PtyId> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(internal("pty host is shut down"));
+        }
+        let id = self.allocate_id()?;
         let pair = openpty_with_retry(spec.size.to_portable())?;
 
         let launch = match &spec.workload {
@@ -730,7 +742,6 @@ impl PtyHost {
         let watcher = std::thread::spawn(move || exit_watch_loop(&watcher_session));
         *session.watcher.lock().unwrap() = Some(watcher);
 
-        let id = PtyId(self.next_id.next());
         // Registration checks the shutdown latch under the same sessions lock
         // that `kill_all` drains: either this insert lands before the drain
         // (the sweep reaps it) or it observes `closed` and self-reaps here —

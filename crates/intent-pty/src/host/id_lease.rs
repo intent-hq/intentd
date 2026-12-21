@@ -4,8 +4,8 @@
 //! `pty-{n}` wire id, so an id reused by a later daemon boot would graft one
 //! session's output onto another's. With a data dir, the allocator leases ids
 //! in blocks: `<data_dir>/pty-id-floor` records the first id no boot has been
-//! promised, and is raised before any id at or past it is handed out. A crash
-//! skips at most the rest of a block; it never reissues an id.
+//! promised, and is durably raised before any id at or past it is handed out.
+//! A crash skips at most the rest of a block; it never reissues an id.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -21,29 +21,38 @@ struct Lease {
 }
 
 #[derive(Default)]
+struct State {
+    next: u64,
+    lease: Option<Lease>,
+}
+
+#[derive(Default)]
 pub(crate) struct IdAllocator {
-    next: AtomicU64,
-    lease: Mutex<Option<Lease>>,
+    state: Mutex<State>,
 }
 
 impl IdAllocator {
-    pub(crate) fn next(&self) -> u64 {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let mut lease = self.lease.lock().unwrap();
-        if let Some(lease) = lease.as_mut().filter(|l| id >= l.until) {
-            let until = (id / ID_LEASE_BLOCK + 1) * ID_LEASE_BLOCK;
-            if let Err(err) = write_floor(&lease.path, until) {
-                tracing::warn!(%err, path = %lease.path.display(), "pty id floor not saved; a restart may reuse ids");
-            }
+    /// The next id. With a lease, refuses rather than hand out an id the
+    /// saved floor does not cover.
+    pub(crate) fn next(&self) -> std::io::Result<u64> {
+        let mut state = self.state.lock().unwrap();
+        let id = state.next;
+        if let Some(lease) = state.lease.as_mut().filter(|l| id >= l.until) {
+            let until = (id / ID_LEASE_BLOCK + 1)
+                .checked_mul(ID_LEASE_BLOCK)
+                .ok_or_else(exhausted)?;
+            write_floor(&lease.path, until)?;
             lease.until = until;
         }
-        id
+        state.next = id.checked_add(1).ok_or_else(exhausted)?;
+        Ok(id)
     }
 
     /// Continue from the floor saved in `data_dir` and keep it ahead of every
     /// id handed out from now on.
     pub(crate) fn persist_in(&self, data_dir: &Path) -> std::io::Result<()> {
         let path = data_dir.join(ID_LEASE_FILE);
+        let mut state = self.state.lock().unwrap();
         let floor = match std::fs::read_to_string(&path) {
             Ok(text) => text.trim().parse::<u64>().map_err(|err| {
                 std::io::Error::new(
@@ -54,19 +63,42 @@ impl IdAllocator {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
             Err(err) => return Err(err),
         };
-        let mut lease = self.lease.lock().unwrap();
-        let start = self.next.fetch_max(floor, Ordering::Relaxed).max(floor);
-        let until = start + ID_LEASE_BLOCK;
+        let start = state.next.max(floor);
+        let until = start.checked_add(ID_LEASE_BLOCK).ok_or_else(exhausted)?;
         write_floor(&path, until)?;
-        *lease = Some(Lease { path, until });
+        state.next = start;
+        state.lease = Some(Lease { path, until });
         Ok(())
     }
 }
 
+fn exhausted() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, "pty ids exhausted")
+}
+
+/// Atomically replace the floor file. The directory sync is best-effort:
+/// some mounts refuse it, and failing there would block every terminal.
 fn write_floor(path: &Path, floor: u64) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut file = std::fs::File::create(&tmp)?;
-    write!(file, "{floor}")?;
-    file.sync_all()?;
-    std::fs::rename(&tmp, path)
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        WRITES.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        write!(file, "{floor}")?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    Ok(())
 }
