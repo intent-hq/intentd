@@ -5,6 +5,10 @@
 //! <https://sqlite.org/wal.html>; intent-hq/intent#8592). The fix ships in the
 //! `SQLite` that libsqlite3-sys 0.37 bundles, so this fails if a dependency
 //! change ever resolves an older bundled copy.
+//!
+//! It must also be built without memory statistics (`SQLITE_DEFAULT_MEMSTATUS=0`,
+//! set in `.cargo/config.toml`): with them, every `SQLite` allocation in the
+//! process takes one global mutex, and parallel connections queue on it.
 
 use intent_store::Store;
 
@@ -58,5 +62,37 @@ async fn store_pools_run_sqlite_with_the_wal_reset_fix() {
             "{name} pool runs SQLite {version}, which predates 3.51.3"
         );
     }
+    store.close().await;
+}
+
+/// `.cargo/config.toml` builds the bundled `SQLite` with
+/// `SQLITE_DEFAULT_MEMSTATUS=0`. With statistics on, every allocation takes one
+/// process-wide mutex: 13 parallel store opens took 13 s each instead of 0.5 s.
+/// Off, the memory counters never move, even after a store migrates and queries.
+#[tokio::test]
+async fn bundled_sqlite_keeps_no_memory_statistics() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("store.db")).await.unwrap();
+    let _: String = sqlx::query_scalar("SELECT sqlite_version()")
+        .fetch_one(store.read_pool())
+        .await
+        .unwrap();
+    let (mut current, mut highwater) = (0_i64, 0_i64);
+    // SAFETY: both pointers are valid for writes; the call only reads counters.
+    let rc = unsafe {
+        libsqlite3_sys::sqlite3_status64(
+            libsqlite3_sys::SQLITE_STATUS_MEMORY_USED,
+            &raw mut current,
+            &raw mut highwater,
+            0,
+        )
+    };
+    assert_eq!(rc, libsqlite3_sys::SQLITE_OK);
+    assert_eq!(
+        (current, highwater),
+        (0, 0),
+        "SQLite counts its memory, so every allocation takes a global mutex: \
+         build it with LIBSQLITE3_FLAGS=SQLITE_DEFAULT_MEMSTATUS=0"
+    );
     store.close().await;
 }

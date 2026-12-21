@@ -35,6 +35,13 @@ whisper-rs-sys = { path = "vendor/whisper-rs-sys" }
 # of bindgen, which needs libclang on every builder. The vendored copy ignores
 # this on x86_64-pc-windows-msvc and uses its checked-in MSVC bindings.
 [env]
+# Bundled SQLite (libsqlite3-sys): no memory statistics. With them on, every
+# SQLite allocation in the process takes one global mutex, so connections
+# that should run in parallel queue on it instead: 13 store opens (their
+# migrations) in one test process took 13 s each instead of 0.5 s, and the
+# daemon's read pool shares the same lock. Nothing reads the statistics
+# (`sqlite3_status`, heap limits); intent-store's sqlite_version test pins this.
+LIBSQLITE3_FLAGS = "SQLITE_DEFAULT_MEMSTATUS=0"
 WHISPER_DONT_GENERATE_BINDINGS = "1"
 GGML_NATIVE = "OFF"
 GGML_SSE42 = "ON"
