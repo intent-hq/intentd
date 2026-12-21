@@ -70,9 +70,9 @@ rcgen = { workspace = true }
 intent-store = { workspace = true, features = ["test-support"] }
 # The link-ownership test drives the leased link ownership directly.
 intent-node-connections = { workspace = true, features = ["test-support"] }
-intent-object-store = { path = "../intent-object-store", version = "0.0.0" }
-intent-repo-engine = { path = "../intent-repo-engine", version = "0.0.0" }
-intentd-repos = { path = "../intentd-repos", version = "0.0.0" }
+intent-object-store = { path = "../intent-object-store" }
+intent-repo-engine = { path = "../intent-repo-engine" }
+intentd-repos = { path = "../intentd-repos" }
 intentd-test-support = { path = "../intentd-test-support", features = ["mtls"] }
 # The startup parity guard (tests/startup_parity.rs) scans intentd's main.rs.
 regex = "1.12"
