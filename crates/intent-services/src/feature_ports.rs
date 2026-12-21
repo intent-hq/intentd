@@ -3302,12 +3302,18 @@ macro_rules! feature_port_registry {
     )*) => {
         /// The registered ports. Cloned with `Services`; every clone shares
         /// the same feature objects (and so the same feature state).
+        /// Boxed behind an `Arc` so `Services` (which sits inline in budgeted
+        /// turn-start futures) stays compact regardless of how many ports are
+        /// registered.
+        #[derive(Clone, Default)]
+        pub(crate) struct FeaturePorts(Arc<FeaturePortsInner>);
+
         #[derive(Clone)]
-        pub(crate) struct FeaturePorts {
+        struct FeaturePortsInner {
             $($name: PortSlot<dyn $port>,)*
         }
 
-        impl Default for FeaturePorts {
+        impl Default for FeaturePortsInner {
             fn default() -> Self {
                 Self {
                     $($name: PortSlot {
@@ -3324,14 +3330,14 @@ macro_rules! feature_port_registry {
 
             $(
                 pub(crate) fn $name(&self) -> &dyn $port {
-                    self.$name.port.as_ref()
+                    self.0.$name.port.as_ref()
                 }
             )*
 
             /// The declared ports no feature registered, in declaration
             /// order.
             pub(crate) fn unregistered(&self) -> Vec<&'static str> {
-                let registered = [$(self.$name.registered),*];
+                let registered = [$(self.0.$name.registered),*];
                 Self::NAMES
                     .iter()
                     .zip(registered)
@@ -3346,7 +3352,7 @@ macro_rules! feature_port_registry {
                 $(#[$setter_doc])*
                 #[must_use]
                 pub fn $setter(mut self, port: Arc<dyn $port>) -> Self {
-                    self.ports.$name = PortSlot {
+                    Arc::make_mut(&mut self.ports.0).$name = PortSlot {
                         port,
                         registered: true,
                     };
@@ -3399,13 +3405,13 @@ impl FeaturePorts {
     /// A shared handle on the agent-wake port, for holders that outlive the
     /// borrow of `Services` (the script manager).
     pub(crate) fn agent_wake_port(&self) -> Arc<dyn AgentWakePort> {
-        Arc::clone(&self.agent_wake.port)
+        Arc::clone(&self.0.agent_wake.port)
     }
 
     /// A shared handle on the repository host port, for blocking tasks and
     /// cross-crate callers.
     pub(crate) fn repository_host_port(&self) -> Arc<dyn RepositoryHost> {
-        Arc::clone(&self.repository_host.port)
+        Arc::clone(&self.0.repository_host.port)
     }
 }
 
