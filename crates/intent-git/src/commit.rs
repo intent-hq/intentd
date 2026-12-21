@@ -179,7 +179,7 @@ pub fn commit_with_trailers(
 ///
 /// # Errors
 ///
-/// Returns `Error::Internal` if a merge is pending (`MERGE_HEAD` present), a path is inside a registered submodule, a pathspec matches no files, or another libgit2 operation fails.
+/// Returns `Error::Internal` if a merge is pending (`MERGE_HEAD` present), a path is inside a registered submodule or a nested repository, a pathspec matches no files, or another libgit2 operation fails.
 pub fn commit_paths_with_trailers(
     worktree_path: &Path,
     message: &str,

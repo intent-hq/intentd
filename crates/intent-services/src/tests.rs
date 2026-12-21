@@ -25290,6 +25290,41 @@ mod file_tracking {
         assert!(!sub_entry.staged, "gitlink must not have been staged");
     }
 
+    /// Attribution-filtered branch: a path the parent still tracks but that now
+    /// lives inside an unregistered nested repository is dropped, so the
+    /// agent's other attributed edit still auto-commits instead of the whole
+    /// batch failing on every turn end.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_drops_nested_repository_attributed_path() {
+        let repo = init_git_repo();
+        std::fs::create_dir_all(repo.dir.join("vendor").join("inner")).unwrap();
+        commit_file(&repo.dir, "vendor/inner/a.txt", "a\n", "track nested file");
+        Repository::init(repo.dir.join("vendor").join("inner")).unwrap();
+        let (_t, svc, ws) = svc_with_repo(&repo).await;
+        std::fs::write(repo.dir.join("vendor").join("inner").join("a.txt"), "b\n").unwrap();
+        std::fs::write(repo.dir.join("seed.txt"), "changed\n").unwrap();
+        for path in ["vendor/inner/a.txt", "seed.txt"] {
+            svc.store()
+                .upsert_tracked_change(&tracked(&ws, path, "unstaged", Some("agent-a")))
+                .await
+                .unwrap();
+        }
+
+        let ok = svc
+            .git_agent_commit(
+                ws,
+                "agent edit".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                None,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.files, vec!["seed.txt".to_string()]);
+    }
+
     /// Explicit `files` branch (monorepo#1714 follow-up): naming a path
     /// strictly inside a registered submodule fails with a clear error naming
     /// the offending path and its containing submodule, advising the caller

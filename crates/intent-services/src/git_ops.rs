@@ -58,13 +58,12 @@ pub fn assert_agent_commit_allowed(auto_commit_enabled: bool, user_requested: bo
 /// Drop submodule-internal entries from the attribution-filtered
 /// `git.agentCommit` commit set (monorepo#1714 follow-up): auto-commit must
 /// never flatten a submodule's gitlink into the superproject, so a path that
-/// lands strictly inside a registered submodule is dropped here — before the
-/// caller's emptiness check — rather than committed. The gitlink path itself
-/// (a pin bump) is never dropped. Detection is delegated to
-/// `intent_git::submodule` (Task 1's helper); this function only does the
-/// filtering + per-submodule drop-count bookkeeping for the caller's debug
-/// log. When the worktree cannot be opened as a repo or has no registered
-/// submodules, `paths` passes through unchanged.
+/// lands strictly inside a registered submodule, or inside an unregistered
+/// nested repository or worktree, is dropped here — before the caller's
+/// emptiness check — rather than committed or left to fail the whole batch.
+/// The gitlink path itself (a pin bump) is never dropped. Returns the kept
+/// paths plus a per-repository drop count for the caller's debug log. When
+/// the worktree cannot be opened as a repo, `paths` passes through unchanged.
 pub(crate) fn drop_submodule_internal_paths(
     worktree: &Path,
     paths: Vec<String>,
@@ -75,17 +74,20 @@ pub(crate) fn drop_submodule_internal_paths(
     let Ok(submodules) = intent_git::submodule::submodule_paths(&repo) else {
         return (paths, Vec::new());
     };
-    if submodules.is_empty() {
-        return (paths, Vec::new());
-    }
+    let workdir = repo
+        .workdir()
+        .map_or_else(|| worktree.to_path_buf(), Path::to_path_buf);
     let ignore_case = intent_git::submodule::ignores_case(&repo);
     let mut dropped: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let kept: Vec<String> = paths
         .into_iter()
         .filter(|p| {
-            match intent_git::submodule::submodule_containing(&submodules, p, ignore_case) {
-                Some(sm) => {
-                    *dropped.entry(sm.to_string()).or_insert(0) += 1;
+            let owner = intent_git::submodule::submodule_containing(&submodules, p, ignore_case)
+                .map(str::to_string)
+                .or_else(|| intent_git::submodule::nested_repository_containing(&workdir, p));
+            match owner {
+                Some(owner) => {
+                    *dropped.entry(owner).or_insert(0) += 1;
                     false
                 }
                 None => true,
