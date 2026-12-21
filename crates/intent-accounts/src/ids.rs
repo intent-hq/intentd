@@ -48,6 +48,15 @@ pub fn new_refresh_token() -> String {
     format!("{REFRESH_TOKEN_PREFIX}{}", random_token(32))
 }
 
+/// Prefix of org invite codes, so a leaked one is recognisable in a scan.
+pub const INVITE_CODE_PREFIX: &str = "iinv_";
+
+/// A new org invite code: [`INVITE_CODE_PREFIX`] and 32 random bytes.
+#[must_use]
+pub fn new_invite_code() -> String {
+    format!("{INVITE_CODE_PREFIX}{}", random_token(32))
+}
+
 /// Lowercase RFC 4648 base32, a DNS-label alphabet.
 const BASE32_LOWER: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 

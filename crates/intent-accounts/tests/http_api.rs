@@ -637,3 +637,225 @@ async fn authed(
     assert_eq!(response.status(), StatusCode::OK, "{path}");
     response.json().await.unwrap()
 }
+
+#[tokio::test]
+async fn org_invites_over_http_match_the_contract() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    h.github.add("gh-bob", profile("1002", "bob@example.com"));
+    h.github.add("gh-cy", profile("1003", "cy@example.com"));
+    let api = api(&h).await;
+    let ada = sign_in(&api, "github", "gh-ada").await["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bob = sign_in(&api, "github", "gh-bob").await["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cy = sign_in(&api, "github", "gh-cy").await["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let org = authed(
+        &api,
+        &ada,
+        reqwest::Method::POST,
+        "v1/orgs".into(),
+        Some(json!({ "name": "Acme" })),
+    )
+    .await;
+    let org_id = org["id"].as_str().unwrap().to_owned();
+    let tenant = authed(
+        &api,
+        &ada,
+        reqwest::Method::POST,
+        "v1/tenants".into(),
+        Some(json!({ "org_id": org_id, "name": "Main" })),
+    )
+    .await;
+    let tenant_id = tenant["id"].as_str().unwrap().to_owned();
+
+    let created = authed(
+        &api,
+        &ada,
+        reqwest::Method::POST,
+        format!("v1/orgs/{org_id}/invites"),
+        Some(json!({
+            "role": "member",
+            "tenants": [{ "tenant_id": tenant_id, "role": "member" }],
+            "expires_in_days": 3,
+        })),
+    )
+    .await;
+    let code = created["code"].as_str().unwrap().to_owned();
+    assert!(code.starts_with("iinv_"), "{created}");
+    let mut fields: Vec<&str> = created["invite"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "created_at",
+            "created_by",
+            "expires_at",
+            "id",
+            "org_id",
+            "role",
+            "tenants"
+        ]
+    );
+    let listed = authed(
+        &api,
+        &ada,
+        reqwest::Method::GET,
+        format!("v1/orgs/{org_id}/invites"),
+        None,
+    )
+    .await;
+    assert_eq!(listed["invites"][0]["id"], created["invite"]["id"]);
+    assert!(!listed.to_string().contains(&code));
+
+    // The code goes in the body; a non-member cannot list.
+    let accepted = authed(
+        &api,
+        &bob,
+        reqwest::Method::POST,
+        "v1/invites/accept".into(),
+        Some(json!({ "code": code })),
+    )
+    .await;
+    assert_eq!(accepted["org"]["id"], org_id.as_str());
+    assert_eq!(accepted["org"]["role"], "member");
+    assert_eq!(accepted["tenants"][0]["id"], tenant_id.as_str());
+    assert_eq!(accepted["tenants"][0]["role"], "member");
+
+    let send = |token: &str, method: reqwest::Method, path: String, body: Option<Value>| {
+        let mut request = api
+            .http
+            .request(method, api.base.join(&path).unwrap())
+            .bearer_auth(token);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        request.send()
+    };
+    let again = send(
+        &cy,
+        reqwest::Method::POST,
+        "v1/invites/accept".into(),
+        Some(json!({ "code": code })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again.status(), StatusCode::BAD_REQUEST);
+    let body: Value = again.json().await.unwrap();
+    assert_eq!(body["error"], "invite_invalid");
+
+    let admin_code = authed(
+        &api,
+        &ada,
+        reqwest::Method::POST,
+        format!("v1/orgs/{org_id}/invites"),
+        Some(json!({ "role": "admin" })),
+    )
+    .await["code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let member_again = send(
+        &bob,
+        reqwest::Method::POST,
+        "v1/invites/accept".into(),
+        Some(json!({ "code": admin_code })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(member_again.status(), StatusCode::CONFLICT);
+    let body: Value = member_again.json().await.unwrap();
+    assert_eq!(body["error"], "already_member");
+    let not_manager = send(
+        &bob,
+        reqwest::Method::GET,
+        format!("v1/orgs/{org_id}/invites"),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(not_manager.status(), StatusCode::FORBIDDEN);
+
+    // Revoke: 204, then 404; the code then fails.
+    let pending = authed(
+        &api,
+        &ada,
+        reqwest::Method::GET,
+        format!("v1/orgs/{org_id}/invites"),
+        None,
+    )
+    .await;
+    let invite_id = pending["invites"][0]["id"].as_str().unwrap().to_owned();
+    for expected in [StatusCode::NO_CONTENT, StatusCode::NOT_FOUND] {
+        let revoked = send(
+            &ada,
+            reqwest::Method::DELETE,
+            format!("v1/orgs/{org_id}/invites/{invite_id}"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(revoked.status(), expected);
+    }
+    let revoked_code = send(
+        &cy,
+        reqwest::Method::POST,
+        "v1/invites/accept".into(),
+        Some(json!({ "code": admin_code })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(revoked_code.status(), StatusCode::BAD_REQUEST);
+
+    // Methods: a code never travels in a URL, and wrong methods are 405.
+    for (method, path, allow) in [
+        (reqwest::Method::GET, "v1/invites/accept".to_owned(), "POST"),
+        (
+            reqwest::Method::PUT,
+            format!("v1/orgs/{org_id}/invites"),
+            "GET, POST",
+        ),
+        (
+            reqwest::Method::GET,
+            format!("v1/orgs/{org_id}/invites/{invite_id}"),
+            "DELETE",
+        ),
+    ] {
+        let wrong = send(&ada, method, path.clone(), None).await.unwrap();
+        assert_eq!(wrong.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+        assert_eq!(wrong.headers()["allow"], allow, "{path}");
+    }
+    let in_url = send(
+        &cy,
+        reqwest::Method::POST,
+        format!("v1/invites/{code}/accept"),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(in_url.status(), StatusCode::NOT_FOUND);
+    // Unknown fields in a create are refused, not ignored.
+    let typo = send(
+        &ada,
+        reqwest::Method::POST,
+        format!("v1/orgs/{org_id}/invites"),
+        Some(json!({ "role": "member", "expires_days": 3 })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(typo.status(), StatusCode::BAD_REQUEST);
+}

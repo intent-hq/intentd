@@ -13,6 +13,10 @@
 //! | `GET /v1/orgs/{org}/members` | bearer (member) | `{members: [{user_id, display_name, avatar_url, role}]}` |
 //! | `PUT /v1/orgs/{org}/members/{user}` | bearer (owner/admin); `{role}` | `204`; changes an existing member's role |
 //! | `DELETE /v1/orgs/{org}/members/{user}` | bearer (owner/admin, or self) | `204` |
+//! | `GET /v1/orgs/{org}/invites` | bearer (owner/admin) | `{invites: [invite]}`: pending ones |
+//! | `POST /v1/orgs/{org}/invites` | bearer (owner/admin); `{role, tenants?, expires_in_days?}` | `{code, invite}`; the code is shown only here |
+//! | `DELETE /v1/orgs/{org}/invites/{invite}` | bearer (owner/admin) | `204`; revokes a pending invite |
+//! | `POST /v1/invites/accept` | bearer; `{code}` | `{org, tenants}`: the org joined and its tenants the caller can open |
 //! | `GET /v1/tenants` | bearer | `{tenants: [tenant]}`, each `{id, org_id, name, status, host, role}` |
 //! | `POST /v1/tenants` | bearer (org owner/admin); `{org_id, name}` | the new tenant (`provisioning`) |
 //! | `PATCH /v1/tenants/{tenant}` | bearer (tenant admin); `{name}` | the tenant |
@@ -64,6 +68,7 @@ use tokio::sync::Semaphore;
 
 use crate::conn_watch::{ConnWatch, Watched};
 use crate::error::AccountError;
+use crate::invites::NewInvite;
 use crate::orgs::OrgRole;
 use crate::service::{AccountService, CallbackParams, Exchange, StartRequest, TokenGrant};
 pub use crate::ConnLimits;
@@ -225,7 +230,7 @@ pub async fn handle(service: &AccountService, request: Request<Incoming>) -> Res
                     .map(|user| ok_json(&user)),
             }
         }
-        (_, ["v1", "orgs" | "tenants", ..]) if allowed_methods(&segments).is_some() => {
+        (_, ["v1", "orgs" | "tenants" | "invites", ..]) if allowed_methods(&segments).is_some() => {
             match &bearer {
                 Some(token) => orgs_route(service, token, &method, &segments, &headers, body).await,
                 None => Err(AccountError::InvalidToken),
@@ -266,9 +271,10 @@ fn allowed_methods(segments: &[&str]) -> Option<&'static str> {
         ["v1", "auth", "token"]
         | ["v1", "session", "refresh" | "logout"]
         | ["v1", "me", "identities", _, "link"]
-        | ["v1", "tenants", _, "token"] => Some("POST"),
-        ["v1", "me", "identities", _] => Some("DELETE"),
-        ["v1", "orgs" | "tenants"] => Some("GET, POST"),
+        | ["v1", "tenants", _, "token"]
+        | ["v1", "invites", "accept"] => Some("POST"),
+        ["v1", "me", "identities", _] | ["v1", "orgs", _, "invites", _] => Some("DELETE"),
+        ["v1", "orgs" | "tenants"] | ["v1", "orgs", _, "invites"] => Some("GET, POST"),
         ["v1", "orgs" | "tenants", _, "members", _] => Some("PUT, DELETE"),
         ["v1", "tenants", _] => Some("PATCH, DELETE"),
         _ => None,
@@ -425,6 +431,11 @@ struct NewTenantBody {
 }
 
 #[derive(Deserialize)]
+struct CodeBody {
+    code: String,
+}
+
+#[derive(Deserialize)]
 struct RoleBody<R> {
     role: R,
 }
@@ -466,6 +477,28 @@ async fn orgs_route(
             .remove_org_member(token, org, user)
             .await
             .map(|()| done()),
+        (&Method::GET, ["v1", "orgs", org, "invites"]) => service
+            .list_invites(token, org)
+            .await
+            .map(|v| ok_json(&json!({ "invites": v }))),
+        (&Method::POST, ["v1", "orgs", org, "invites"]) => {
+            let body: NewInvite = read_json(headers, body).await?;
+            service
+                .create_invite(token, org, body)
+                .await
+                .map(|v| ok_json(&v))
+        }
+        (&Method::DELETE, ["v1", "orgs", org, "invites", invite]) => service
+            .revoke_invite(token, org, invite)
+            .await
+            .map(|()| done()),
+        (&Method::POST, ["v1", "invites", "accept"]) => {
+            let body: CodeBody = read_json(headers, body).await?;
+            service
+                .accept_invite(token, &body.code)
+                .await
+                .map(|v| ok_json(&v))
+        }
         (&Method::GET, ["v1", "tenants"]) => service
             .list_tenants(token)
             .await

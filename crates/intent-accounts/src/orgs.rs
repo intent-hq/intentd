@@ -34,7 +34,7 @@ pub enum OrgRole {
 }
 
 impl OrgRole {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Owner => "owner",
             Self::Admin => "admin",
@@ -42,7 +42,7 @@ impl OrgRole {
         }
     }
 
-    fn parse(text: &str) -> Result<Self> {
+    pub(crate) fn parse(text: &str) -> Result<Self> {
         match text {
             "owner" => Ok(Self::Owner),
             "admin" => Ok(Self::Admin),
@@ -54,19 +54,19 @@ impl OrgRole {
     }
 
     /// Owners and admins administer every tenant of the org.
-    fn manages(self) -> bool {
+    pub(crate) fn manages(self) -> bool {
         matches!(self, Self::Owner | Self::Admin)
     }
 }
 
-fn tenant_role_str(role: TenantRole) -> &'static str {
+pub(crate) fn tenant_role_str(role: TenantRole) -> &'static str {
     match role {
         TenantRole::Admin => "admin",
         TenantRole::Member => "member",
     }
 }
 
-fn parse_tenant_role(text: &str) -> Result<TenantRole> {
+pub(crate) fn parse_tenant_role(text: &str) -> Result<TenantRole> {
     match text {
         "admin" => Ok(TenantRole::Admin),
         "member" => Ok(TenantRole::Member),
@@ -192,7 +192,11 @@ fn clean_name(name: &str) -> Result<String> {
 
 /// The caller's org role, share-locking their membership row so it cannot
 /// change until the transaction ends.
-async fn org_role(conn: &mut PgConnection, org_id: &str, user_id: &str) -> Result<Option<OrgRole>> {
+pub(crate) async fn org_role(
+    conn: &mut PgConnection,
+    org_id: &str,
+    user_id: &str,
+) -> Result<Option<OrgRole>> {
     let role: Option<String> = sqlx::query_scalar(
         "SELECT m.role FROM org_member m JOIN org o ON o.id = m.org_id \
          WHERE m.org_id = $1 AND m.user_id = $2 AND o.status = 'active' FOR SHARE OF m",
@@ -208,12 +212,18 @@ async fn org_role(conn: &mut PgConnection, org_id: &str, user_id: &str) -> Resul
 // the org row, then tenant rows (by id), then `org_member` rows, then
 // `tenant_member` rows. A path may skip a level but never go back up one;
 // in any other order a membership change and a mint or tenant change can
-// deadlock.
+// deadlock. `org_invite` rows are written only while the org row is held
+// exclusively (revoking one holds it shared, which still excludes the
+// others), so they never wait on another membership change.
 
 /// Locks the org row (`FOR UPDATE` for a membership change, `FOR SHARE`
 /// to add a tenant); `Forbidden` for an unknown or deleted org (callers
 /// cannot tell them from orgs they are not in).
-async fn lock_org(conn: &mut PgConnection, org_id: &str, for_update: bool) -> Result<()> {
+pub(crate) async fn lock_org(
+    conn: &mut PgConnection,
+    org_id: &str,
+    for_update: bool,
+) -> Result<()> {
     let lock = if for_update {
         "FOR UPDATE"
     } else {
@@ -230,7 +240,7 @@ async fn lock_org(conn: &mut PgConnection, org_id: &str, for_update: bool) -> Re
 
 /// Locks every tenant row of `org_id`, before an org membership change
 /// reads or writes any membership row.
-async fn lock_org_tenants(conn: &mut PgConnection, org_id: &str) -> Result<()> {
+pub(crate) async fn lock_org_tenants(conn: &mut PgConnection, org_id: &str) -> Result<()> {
     sqlx::query("SELECT id FROM tenant WHERE org_id = $1 ORDER BY id FOR UPDATE")
         .bind(org_id)
         .execute(conn)
@@ -239,7 +249,7 @@ async fn lock_org_tenants(conn: &mut PgConnection, org_id: &str) -> Result<()> {
 }
 
 /// Bumps the generation of every tenant of `org_id`.
-async fn bump_org_tenants(conn: &mut PgConnection, org_id: &str) -> Result<()> {
+pub(crate) async fn bump_org_tenants(conn: &mut PgConnection, org_id: &str) -> Result<()> {
     sqlx::query("UPDATE tenant SET member_generation = member_generation + 1 WHERE org_id = $1")
         .bind(org_id)
         .execute(conn)
@@ -477,6 +487,9 @@ impl AccountService {
             .execute(&mut *tx)
             .await?;
         bump_org_tenants(&mut tx, org_id).await?;
+        if !role.manages() {
+            crate::invites::revoke_made_by(&mut tx, org_id, user_id, self.now()).await?;
+        }
         revocations::record_org_tenants(&mut tx, self.clock(), org_id, user_id, "org-role-changed")
             .await?;
         tx.commit().await?;
@@ -527,6 +540,7 @@ impl AccountService {
             .bind(user_id)
             .execute(&mut *tx)
             .await?;
+        crate::invites::revoke_made_by(&mut tx, org_id, user_id, self.now()).await?;
         revocations::record_org_tenants(
             &mut tx,
             self.clock(),
@@ -594,6 +608,16 @@ impl AccountService {
     pub async fn list_tenants(&self, access_token: &str) -> Result<Vec<TenantView>> {
         let session = self.authenticate(access_token).await?;
         let mut conn = self.pool().acquire().await?;
+        self.user_tenants(&mut conn, &session.user_id, None).await
+    }
+
+    /// The tenants `user_id` can open, of `org_id` only when given.
+    pub(crate) async fn user_tenants(
+        &self,
+        conn: &mut PgConnection,
+        user_id: &str,
+        org_id: Option<&str>,
+    ) -> Result<Vec<TenantView>> {
         sqlx::query(
             "SELECT t.id, t.org_id, t.name, t.status, \
              CASE WHEN m.role IN ('owner', 'admin') THEN 'admin' ELSE tm.role END AS role \
@@ -601,10 +625,12 @@ impl AccountService {
              JOIN org_member m ON m.org_id = t.org_id AND m.user_id = $1 \
              LEFT JOIN tenant_member tm ON tm.tenant_id = t.id AND tm.user_id = $1 \
              WHERE t.status <> 'deleted' AND (m.role IN ('owner', 'admin') OR tm.role IS NOT NULL) \
+             AND ($2::text IS NULL OR t.org_id = $2) \
              ORDER BY t.created_at, t.id",
         )
-        .bind(&session.user_id)
-        .fetch_all(&mut *conn)
+        .bind(user_id)
+        .bind(org_id)
+        .fetch_all(conn)
         .await?
         .iter()
         .map(|r| {

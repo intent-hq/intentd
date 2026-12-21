@@ -54,6 +54,14 @@ pub enum AccountError {
     /// The tenant is not open (still provisioning, or suspended).
     #[error("the tenant is not available")]
     TenantUnavailable,
+    /// The invite code is unknown, already used, expired or revoked, or
+    /// its org is gone. Deliberately one answer for all.
+    #[error("the invite is invalid or expired")]
+    InviteInvalid,
+    /// The caller is already a member of the invite's org; the invite is
+    /// left unused.
+    #[error("already a member of this org")]
+    AlreadyMember,
     /// The provider identity already belongs to another user.
     #[error("this {0} account is linked to another user")]
     IdentityInUse(Provider),
@@ -96,6 +104,8 @@ impl AccountError {
             Self::NotFound => "not_found",
             Self::LastOwner => "last_owner",
             Self::TenantUnavailable => "tenant_unavailable",
+            Self::InviteInvalid => "invite_invalid",
+            Self::AlreadyMember => "already_member",
             Self::Provider(_) => "provider_error",
             Self::Internal(_) => "server_error",
         }
@@ -110,7 +120,8 @@ impl AccountError {
             | Self::RefreshReused
             | Self::AccessDenied
             | Self::LastIdentity
-            | Self::NotLinked(_) => 400,
+            | Self::NotLinked(_)
+            | Self::InviteInvalid => 400,
             Self::InvalidToken => 401,
             Self::AccountDisabled | Self::Forbidden => 403,
             Self::NotFound => 404,
@@ -119,7 +130,8 @@ impl AccountError {
             | Self::IdentityInUse(_)
             | Self::ProviderAlreadyLinked(_)
             | Self::LastOwner
-            | Self::TenantUnavailable => 409,
+            | Self::TenantUnavailable
+            | Self::AlreadyMember => 409,
             Self::Provider(_) => 502,
             Self::Internal(_) => 500,
         }
