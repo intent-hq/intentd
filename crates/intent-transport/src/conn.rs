@@ -2539,20 +2539,24 @@ async fn dispatch_app_frame(
     let api = Arc::clone(api);
     let raw = raw.to_string();
     let is_tcp = crate::context::is_tcp_connection();
-    tokio::spawn(crate::context::with_credential_context(
-        is_tcp,
-        Some(intent_core::Caller::App(app)),
-        None,
-        None,
-        async move {
-            let _request_guard = request_guard;
-            finish_slow_path_rpc(
-                permit,
-                panic_guard::guard_frame(&method, rpc_id, handle_message(api.as_ref(), &raw)),
-                slot,
-            )
-            .await;
-        },
+    let origin = crate::context::current_rpc_origin();
+    tokio::spawn(crate::context::with_rpc_origin(
+        origin,
+        crate::context::with_credential_context(
+            is_tcp,
+            Some(intent_core::Caller::App(app)),
+            None,
+            None,
+            async move {
+                let _request_guard = request_guard;
+                finish_slow_path_rpc(
+                    permit,
+                    panic_guard::guard_frame(&method, rpc_id, handle_message(api.as_ref(), &raw)),
+                    slot,
+                )
+                .await;
+            },
+        ),
     ));
     true
 }
