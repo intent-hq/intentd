@@ -203,7 +203,15 @@ async fn detached_sitter_lifecycle_over_wss() {
                     std::fs::read_to_string(self.0.with_file_name("start.log")).unwrap_or_default()
                 );
             }
-            if let Some(pid) = intentd_sitter::supervisor::read_live_pid(&self.0) {
+            #[cfg(windows)]
+            let owner = intentd_sitter::supervisor::read_live_pid(&self.0);
+            #[cfg(unix)]
+            let owner = intentd_sitter::supervisor::read_live_pid_for(
+                &self.0,
+                &intent_core::canonicalize(std::env::var_os("INTENTD_TEST_SITTER_BIN").unwrap())
+                    .unwrap(),
+            );
+            if let Some(pid) = owner {
                 #[cfg(unix)]
                 let _ = killpg(pid, Signal::SIGKILL);
                 #[cfg(windows)]
@@ -319,7 +327,11 @@ async fn detached_sitter_lifecycle_over_wss() {
     std::fs::write(&paths.pid_path, "4294967294\n").unwrap();
     invoke("restart");
     #[cfg(unix)]
-    let supervisor = intentd_sitter::supervisor::read_live_pid(&paths.pid_path).unwrap();
+    let supervisor = intentd_sitter::supervisor::read_live_pid_for(
+        &paths.pid_path,
+        &intent_core::canonicalize(std::env::var_os("INTENTD_TEST_SITTER_BIN").unwrap()).unwrap(),
+    )
+    .unwrap();
     #[cfg(unix)]
     assert_eq!(nix::unistd::getsid(Some(supervisor)).unwrap(), supervisor);
     let socket = data.join("intentd.sock");

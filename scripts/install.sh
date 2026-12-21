@@ -1014,6 +1014,8 @@ setup_service_linux() {
 [Unit]
 Description=Intent backend daemon (intentd)
 After=network.target
+StartLimitIntervalSec=120
+StartLimitBurst=20
 
 # A systemd user unit does not inherit the graphical session's DISPLAY /
 # WAYLAND_DISPLAY, so the daemon sees this service as headless: the default
@@ -1027,6 +1029,7 @@ Delegate=memory pids
 ExecStart="$exec_path" serve
 ExecStop="$exec_path" stop
 Restart=on-failure
+RestartSec=5
 $env_line
 
 [Install]

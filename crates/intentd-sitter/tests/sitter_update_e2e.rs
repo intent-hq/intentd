@@ -248,21 +248,43 @@ fn probeable_daemon(version: Option<&str>) -> Vec<u8> {
     format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"${{{FAKE_DAEMON_LOG}}}\"\n{answer}").into_bytes()
 }
 
-/// Stand in for a serve-mode sitter: a shell that logs SIGHUP receipt.
-/// Writing its pid to `sitter.pid` is exactly what serve mode does. Guarded,
-/// and it stops by itself once the data dir is gone, so a test that panics
-/// before its `kill_tree()` can never leave it looping.
-fn spawn_fake_sitter(paths: &SitterPaths, hup_log: &Path) -> GuardedChild {
-    let data_dir = paths.pid_path.parent().unwrap();
-    fs::create_dir_all(data_dir).unwrap();
-    let child = GuardedChild::spawn(Command::new("/bin/sh").arg("-c").arg(format!(
-        // timing-guard: the stand-in sitter idles until killed or its data dir is gone
-        "trap 'echo HUP >> \"{}\"' HUP; while [ -d \"{}\" ]; do sleep 0.1; done",
-        hup_log.display(),
-        data_dir.display()
-    )))
+/// Run a real sitter with its own state so its periodic checks cannot
+/// change the update under test. Only the PID and restart log are shared.
+fn spawn_test_sitter(paths: &SitterPaths, hup_log: &Path) -> GuardedChild {
+    let data_dir = paths.pid_path.parent().unwrap().join("signal-target");
+    let target = SitterPaths::from_data_dir(&data_dir);
+    preinstall(&target, "0.1.0");
+    let ready = data_dir.join("ready");
+    fs::write(
+        target.daemon_binary("0.1.0"),
+        r#"#!/bin/sh
+touch "$FAKE_DAEMON_LOG"
+# // timing-guard: keep the fake daemon alive for restart signals with a bounded lifetime
+exec sleep 30
+"#,
+    )
     .unwrap();
-    fs::write(&paths.pid_path, format!("{}\n", child.id())).unwrap();
+    let mut child = GuardedChild::spawn(
+        Command::new(SITTER_BIN)
+            .env_remove(CHANNEL_ENV)
+            .env(DATA_DIR_ENV, &data_dir)
+            .env(MANIFEST_BASE_URL_ENV, dead_url())
+            .env("FAKE_DAEMON_LOG", &ready)
+            .stderr(fs::File::create(hup_log).unwrap())
+            .arg("serve"),
+    )
+    .unwrap();
+    let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
+    while !ready.exists() {
+        assert!(
+            child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "sitter did not start: {:?}",
+            fs::read_to_string(hup_log)
+        );
+        // timing-guard: poll the startup marker until the deadline without busy waiting
+        thread::sleep(Duration::from_millis(20));
+    }
+    fs::copy(&target.pid_path, &paths.pid_path).unwrap();
     child
 }
 
@@ -824,7 +846,7 @@ fn update_signals_running_supervised_sitter_then_waits_for_it() {
     );
 
     let hup_log = dir.path().join("hup.log");
-    let mut fake_sitter = spawn_fake_sitter(&paths, &hup_log);
+    let mut fake_sitter = spawn_test_sitter(&paths, &hup_log);
 
     let output = run_sitter(dir.path(), &base_url, &["update"]);
     assert_eq!(
@@ -858,15 +880,15 @@ fn update_signals_running_supervised_sitter_then_waits_for_it() {
         "the readiness wait must probe `call system.status`"
     );
 
-    // The trap handler appends asynchronously; poll briefly.
+    // The sitter logs the restart request asynchronously; poll briefly.
     let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
     while Instant::now() < deadline
-        && !fs::read_to_string(&hup_log).is_ok_and(|s| s.contains("HUP"))
+        && !fs::read_to_string(&hup_log).is_ok_and(|s| s.contains("restart requested"))
     {
         thread::sleep(Duration::from_millis(50));
     }
     assert!(
-        fs::read_to_string(&hup_log).is_ok_and(|s| s.contains("HUP")),
+        fs::read_to_string(&hup_log).is_ok_and(|s| s.contains("restart requested")),
         "the supervised sitter must receive SIGHUP"
     );
 
@@ -891,7 +913,7 @@ fn update_reports_the_old_daemon_still_answering_past_the_deadline() {
     );
 
     let hup_log = dir.path().join("hup.log");
-    let mut fake_sitter = spawn_fake_sitter(&paths, &hup_log);
+    let mut fake_sitter = spawn_test_sitter(&paths, &hup_log);
 
     let output = run_sitter_with_readiness_timeout(dir.path(), &base_url, 400, &["update"]);
     assert_eq!(
@@ -930,7 +952,7 @@ fn update_reports_a_daemon_that_never_answers() {
     publish_stable(&routes, &base_url, "0.2.0", &probeable_daemon(None));
 
     let hup_log = dir.path().join("hup.log");
-    let mut fake_sitter = spawn_fake_sitter(&paths, &hup_log);
+    let mut fake_sitter = spawn_test_sitter(&paths, &hup_log);
 
     let output = run_sitter_with_readiness_timeout(dir.path(), &base_url, 400, &["update"]);
     assert_eq!(
@@ -965,7 +987,7 @@ fn update_with_channel_override_skips_restart_of_mismatched_service() {
     publish_channel(&routes, &base_url, "beta", "0.2.0", b"beta daemon 0.2.0");
 
     let hup_log = dir.path().join("hup.log");
-    let mut fake_sitter = spawn_fake_sitter(&paths, &hup_log);
+    let mut fake_sitter = spawn_test_sitter(&paths, &hup_log);
 
     let output = run_sitter(
         dir.path(),
@@ -995,7 +1017,7 @@ fn update_with_channel_override_skips_restart_of_mismatched_service() {
     // Give any stray (buggy) SIGHUP a moment to land, then assert none did.
     thread::sleep(Duration::from_millis(300));
     assert!(
-        !fs::read_to_string(&hup_log).is_ok_and(|s| s.contains("HUP")),
+        !fs::read_to_string(&hup_log).is_ok_and(|s| s.contains("restart requested")),
         "the supervised sitter must not receive SIGHUP on a channel mismatch"
     );
 
@@ -1098,7 +1120,7 @@ fi
 "#,
     );
     let hup_log = dir.path().join("hup.log");
-    let mut sitter = spawn_fake_sitter(&paths, &hup_log);
+    let mut sitter = spawn_test_sitter(&paths, &hup_log);
     let output = run_sitter_with_readiness_timeout(dir.path(), &base_url, 2000, &["update"]);
     let _ = sitter.kill_tree();
     assert!(

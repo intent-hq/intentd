@@ -385,16 +385,61 @@ fn random_u64() -> u64 {
     RandomState::new().build_hasher().finish()
 }
 
-/// Read a sitter pidfile and probe the recorded process for liveness.
-/// Returns the pid only when the file holds one and that process is alive;
-/// a missing, unparsable, or stale (dead pid) file is treated as absent.
+// Keep unknown owners distinct from stale records. Discovery must never
+// signal an unverified PID, and startup must preserve inaccessible owners.
+#[cfg(unix)]
+fn sitter_alive(pid: nix::unistd::Pid, executable: &Path) -> io::Result<bool> {
+    match nix::sys::signal::kill(pid, None) {
+        Err(nix::errno::Errno::ESRCH) => return Ok(false),
+        Err(error) => return Err(error.into()),
+        Ok(()) => {}
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let actual = match std::fs::read_link(format!("/proc/{pid}/exe")) {
+            Ok(path) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        // An atomic self-update leaves the old process on an unlinked inode.
+        let mut deleted = executable.as_os_str().to_owned();
+        deleted.push(" (deleted)");
+        Ok(actual == executable || actual.as_os_str() == deleted)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut buffer = [0_u8; 4096];
+        // SAFETY: the writable buffer is valid for the supplied byte count.
+        let size =
+            unsafe { nix::libc::proc_pidpath(pid.as_raw(), buffer.as_mut_ptr().cast(), 4096) };
+        if size <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(executable.as_os_str().as_bytes() == &buffer[..size.cast_unsigned() as usize])
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = executable;
+        Ok(true)
+    }
+}
+
+/// Read the live sitter PID for the current installation.
 #[cfg(unix)]
 #[must_use]
 pub fn read_live_pid(path: &Path) -> Option<nix::unistd::Pid> {
+    read_live_pid_for(path, &crate::self_update::running_exe().ok()?)
+}
+
+/// Read a sitter PID from a separate executable, such as a lifecycle test.
+#[cfg(unix)]
+#[must_use]
+pub fn read_live_pid_for(path: &Path, executable: &Path) -> Option<nix::unistd::Pid> {
     let contents = std::fs::read_to_string(path).ok()?;
     let pid = contents.trim().parse::<i32>().ok().filter(|pid| *pid > 0)?;
     let pid = nix::unistd::Pid::from_raw(pid);
-    nix::sys::signal::kill(pid, None).is_ok().then_some(pid)
+    sitter_alive(pid, executable).ok()?.then_some(pid)
 }
 
 #[cfg(windows)]
@@ -463,11 +508,8 @@ impl PidFile {
                 Err(e) => return Err(e),
             };
             if let Some(pid) = contents.trim().parse::<i32>().ok().filter(|pid| *pid > 0) {
-                // Only ESRCH proves the old owner is gone. In particular EPERM
-                // must not let a duplicate overwrite another user's live record.
-                if nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None)
-                    != Err(nix::errno::Errno::ESRCH)
-                {
+                let executable = crate::self_update::running_exe()?;
+                if sitter_alive(nix::unistd::Pid::from_raw(pid), &executable)? {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
                         format!("another serve sitter owns {} (pid {pid})", path.display()),
@@ -2409,6 +2451,25 @@ mod tests {
         drop(successor);
         assert!(!path.exists());
         assert!(path.with_extension("lock").exists());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn pidfile_reclaims_pid_reused_by_an_unrelated_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sitter.pid");
+        let mut child = intentd_test_support::GuardedChild::spawn(
+            std::process::Command::new("sleep").arg("30"),
+        )
+        .unwrap();
+        std::fs::write(&path, child.id().to_string()).unwrap();
+        let discovered = read_live_pid(&path);
+        let owner = PidFile::create(&path);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(discovered, None);
+        let _guard = owner.unwrap();
+        assert_eq!(read_live_pid(&path), Some(nix::unistd::getpid()));
     }
 
     #[cfg(unix)]
