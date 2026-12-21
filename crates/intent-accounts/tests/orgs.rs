@@ -11,7 +11,7 @@ use std::time::Duration;
 use chrono::TimeDelta;
 use common::{profile, sign_in, wait_for_lock_waiters, Harness};
 use intent_accounts::{AccountError, OrgRole, Provider, TenantStatus, TokenGrant};
-use intent_cloud_auth::{audience_for, TenantRole};
+use intent_cloud_auth::{audience_for, AccessClaims, TenantRole};
 use intentd_test_support::test_timeout;
 
 struct People {
@@ -547,25 +547,66 @@ async fn clear_placement_mark(h: &Harness, tenant: &str) {
         .unwrap();
 }
 
+/// The claims of a tenant token `who` mints now.
+async fn mint_claims(h: &Harness, who: &TokenGrant, tenant: &str) -> AccessClaims {
+    let minted = h
+        .service
+        .mint_tenant_token(&who.access_token, tenant)
+        .await
+        .unwrap();
+    intent_cloud_auth::verify(
+        &minted.access_token,
+        &h.key_set().await,
+        intent_cloud_auth::DEFAULT_ISSUER,
+        &audience_for(tenant),
+        h.clock_now().timestamp(),
+    )
+    .unwrap()
+}
+
+/// Whether a published revocation ends a token with `claims`.
+async fn revoked(h: &Harness, claims: &AccessClaims) -> bool {
+    h.service
+        .revocations_after(0, 1000)
+        .await
+        .unwrap()
+        .iter()
+        .any(|r| r.covers(&claims.sub, &claims.tid, &claims.sid, claims.iat))
+}
+
 /// Resuming a suspended tenant (org owner or admin, as suspending) opens it
 /// again: tokens mint, and its placement is marked for the provisioner,
-/// which moves it back to `active`. Resuming an open tenant changes
-/// nothing; a deleted tenant is refused with its own error.
+/// which moves it back to `active`. Tokens from before the suspension stay
+/// revoked. Resuming an open or provisioning tenant changes nothing; a
+/// deleted tenant is refused with its own error.
 #[tokio::test]
 async fn resuming_a_suspended_tenant_opens_it_again() {
     let Some(h) = Harness::new().await else {
         return;
     };
     let p = people(&h).await;
-    let (_, tenant) = org_with_tenant(&h, &p).await;
+    let (org, tenant) = org_with_tenant(&h, &p).await;
+    // A tenant admin who is only a member of the org: may rename the
+    // tenant, but not suspend or resume it.
+    h.service
+        .set_tenant_member(
+            &p.owner.access_token,
+            &tenant,
+            &p.member.user.id,
+            TenantRole::Admin,
+        )
+        .await
+        .unwrap();
+    let before = mint_claims(&h, &p.owner, &tenant).await;
     h.service
         .suspend_tenant(&p.admin.access_token, &tenant)
         .await
         .unwrap();
+    assert!(revoked(&h, &before).await);
     clear_placement_mark(&h, &tenant).await;
     let suspended_generation = tenant_generation(&h, &tenant).await;
 
-    // A tenant member who is not an org owner or admin, an outsider, and an
+    // A tenant admin who is not an org owner or admin, an outsider, and an
     // unknown id all get the same answer.
     for caller in [&p.member, &p.outsider] {
         assert_eq!(
@@ -591,10 +632,12 @@ async fn resuming_a_suspended_tenant_opens_it_again() {
     assert_eq!(tenant_state(&h, &tenant).await, ("active".to_owned(), true));
     // Who may open it changed, so servers re-read the member list.
     assert!(tenant_generation(&h, &tenant).await > suspended_generation);
-    h.service
-        .mint_tenant_token(&p.owner.access_token, &tenant)
-        .await
-        .unwrap();
+    // The old token stays revoked; one minted after the suspension's
+    // second is not.
+    h.clock.advance(TimeDelta::seconds(2));
+    let after = mint_claims(&h, &p.owner, &tenant).await;
+    assert!(revoked(&h, &before).await);
+    assert!(!revoked(&h, &after).await);
 
     // Resuming an open tenant succeeds and writes nothing.
     clear_placement_mark(&h, &tenant).await;
@@ -608,6 +651,21 @@ async fn resuming_a_suspended_tenant_opens_it_again() {
         ("active".to_owned(), false)
     );
     assert_eq!(tenant_generation(&h, &tenant).await, open_generation);
+
+    // So does resuming one still provisioning: the provisioner opens it.
+    let fresh = h
+        .service
+        .create_tenant(&p.owner.access_token, &org, "Fresh")
+        .await
+        .unwrap();
+    h.service
+        .resume_tenant(&p.owner.access_token, &fresh.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        tenant_state(&h, &fresh.id).await,
+        ("provisioning".to_owned(), false)
+    );
 
     // Deleted is final (no account path writes it yet). Its org's owners
     // and admins learn why; anyone else still gets `forbidden`.

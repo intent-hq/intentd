@@ -804,6 +804,9 @@ async fn resuming_a_tenant_suspended_before_its_seed_provisions_it() {
         .unwrap();
     assert_eq!(seeded.provisioned, std::slice::from_ref(&tenant));
     assert_eq!(status(&h, &tenant).await, "active");
+    // Its placement is still marked (suspended in the tenant database), so
+    // the seed leaves the nudge to the sync.
+    assert_eq!(nudges(&h, &tenant).await, 0);
     let pass = h
         .service
         .sync_placements(&fake, &options(), &[], &[])
@@ -814,6 +817,7 @@ async fn resuming_a_tenant_suspended_before_its_seed_provisions_it() {
         fake.synced().last(),
         Some(&(tenant.clone(), PlacementTarget::Active))
     );
+    assert_eq!(nudges(&h, &tenant).await, 1);
     h.service.mint_tenant_token(&owner, &tenant).await.unwrap();
 }
 
@@ -929,7 +933,26 @@ async fn the_store_provisioner_resumes_the_placement() {
             .await
             .unwrap();
     assert_eq!(writers, 1);
-    assert_eq!(placement(unseeded).await, Some(Active));
+    assert_eq!(placement(unseeded.clone()).await, Some(Active));
+    assert_eq!(nudges(&h, &unseeded).await, 1);
+
+    // The other order: the seed lands first and keeps the suspended row
+    // suspended (no nudge yet); the sync then moves it to active and nudges.
+    let (owner3, late) = new_tenant(&h).await;
+    h.service.suspend_tenant(&owner3, &late).await.unwrap();
+    sync().await;
+    h.service.resume_tenant(&owner3, &late).await.unwrap();
+    let seeded = h
+        .service
+        .provision_pending(&store, &options(), &[], &[])
+        .await
+        .unwrap();
+    assert_eq!(seeded.provisioned, std::slice::from_ref(&late));
+    assert_eq!(placement(late.clone()).await, Some(Suspended));
+    assert_eq!(nudges(&h, &late).await, 0);
+    assert_eq!(sync().await.synced, std::slice::from_ref(&late));
+    assert_eq!(placement(late.clone()).await, Some(Active));
+    assert_eq!(nudges(&h, &late).await, 1);
 }
 
 /// A status change that arrives while the placement is being written waits

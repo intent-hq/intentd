@@ -453,7 +453,8 @@ impl AccountService {
     }
 
     /// Moves a seeded tenant from `provisioning` to `active` and queues its
-    /// [`TENANT_PROVISIONED_SUBJECT`] nudge, in one transaction; `false`
+    /// [`TENANT_PROVISIONED_SUBJECT`] nudge (left to the placement sync when
+    /// the tenant is marked for one), in one transaction; `false`
     /// when it was not `provisioning` (another provisioner finished it, or
     /// it was suspended meanwhile).
     ///
@@ -475,20 +476,22 @@ async fn activate(
     tenant_id: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool> {
-    let moved = sqlx::query(
+    // `placement_pending`: resumed before its first seed, and its placement
+    // not synced yet (the seed kept a suspended row suspended). The sync
+    // that follows moves the row to active and sends the nudge then, so
+    // servers are never woken for a row they cannot claim.
+    let marked: Option<bool> = sqlx::query_scalar(
         "UPDATE tenant SET status = 'active', provisioned_at = $2 \
-         WHERE id = $1 AND status = 'provisioning'",
+         WHERE id = $1 AND status = 'provisioning' RETURNING placement_pending",
     )
     .bind(tenant_id)
     .bind(now)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected()
-        == 1;
-    if moved {
+    .fetch_optional(&mut **tx)
+    .await?;
+    if marked == Some(false) {
         queue_provisioned_nudge(tx, tenant_id, now).await?;
     }
-    Ok(moved)
+    Ok(marked.is_some())
 }
 
 /// Queues one [`TENANT_PROVISIONED_SUBJECT`] nudge for `tenant_id` on the
