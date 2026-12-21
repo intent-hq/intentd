@@ -208,7 +208,7 @@ async fn detached_sitter_lifecycle_over_wss() {
             #[cfg(unix)]
             let owner = intentd_sitter::supervisor::read_live_pid_for(
                 &self.0,
-                &std::fs::canonicalize(std::env::var_os("INTENTD_TEST_SITTER_BIN").unwrap())
+                &intent_core::canonicalize(std::env::var_os("INTENTD_TEST_SITTER_BIN").unwrap())
                     .unwrap(),
             );
             if let Some(pid) = owner {
@@ -329,7 +329,7 @@ async fn detached_sitter_lifecycle_over_wss() {
     #[cfg(unix)]
     let supervisor = intentd_sitter::supervisor::read_live_pid_for(
         &paths.pid_path,
-        &std::fs::canonicalize(std::env::var_os("INTENTD_TEST_SITTER_BIN").unwrap()).unwrap(),
+        &intent_core::canonicalize(std::env::var_os("INTENTD_TEST_SITTER_BIN").unwrap()).unwrap(),
     )
     .unwrap();
     #[cfg(unix)]

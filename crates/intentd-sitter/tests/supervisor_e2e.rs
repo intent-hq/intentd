@@ -604,7 +604,7 @@ fn fake_daemon_graceful_exit_stops_its_parked_child() {
 }
 
 fn read_sitter_pid(path: &Path) -> Option<Pid> {
-    intentd_sitter::supervisor::read_live_pid_for(path, &fs::canonicalize(SITTER_BIN).unwrap())
+    intentd_sitter::supervisor::read_live_pid_for(path, &dunce::canonicalize(SITTER_BIN).unwrap())
 }
 
 /// Sitter command wired to a temp data dir, a manifest base URL, and the
