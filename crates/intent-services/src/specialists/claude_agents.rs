@@ -12,19 +12,31 @@ const MAX_FILE_BYTES: u64 = 1_048_576;
 const MAX_TOTAL_FILE_BYTES: u64 = 32 * MAX_FILE_BYTES;
 const MAX_DIAGNOSTICS: usize = 128;
 
+/// Claude's user agents for a user specialists tier. They are the process's
+/// own (`$CLAUDE_CONFIG_DIR/agents`, else `~/.claude/agents`), so only the
+/// process's own tier reads them: a `.intent/specialists` folder (normally
+/// `~/.intent/specialists`) or the folder `INTENTD_USER_SPECIALISTS_DIR`
+/// names. Any other tier (each intentd-server tenant has its own) gets none,
+/// whatever `CLAUDE_CONFIG_DIR` says.
 pub(crate) fn user_root(intent_root: Option<&Path>) -> Option<PathBuf> {
+    let home = match intent_root {
+        Some(root) => {
+            let relocated = super::user_dir_override_from_env();
+            let home = super::home_for_user_dir(root);
+            let own_tier = relocated.as_deref() == Some(root)
+                || (root.file_name()? == "specialists" && home.is_some());
+            if !own_tier {
+                return None;
+            }
+            home
+        }
+        None => None,
+    };
     #[cfg(not(test))]
     if let Some(root) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(root).join("agents"));
     }
-    let intent_root = intent_root?;
-    // A tier relocated by `INTENTD_USER_SPECIALISTS_DIR` resolves to the real
-    // home inside `home_for_user_dir`; otherwise only `.intent/specialists`.
-    let relocated = super::user_dir_override_from_env();
-    if relocated.as_deref() != Some(intent_root) && intent_root.file_name()? != "specialists" {
-        return None;
-    }
-    super::home_for_user_dir(intent_root).map(|home| home.join(".claude/agents"))
+    home.map(|home| home.join(".claude/agents"))
 }
 
 #[derive(Default)]

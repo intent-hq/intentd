@@ -787,8 +787,9 @@ fn tenant_services(
             .with_hooks_max_per_agent(hooks_max_per_agent)
             // Every tenant keeps its own user specialists: the process
             // default (`~/.intent/specialists`) is one folder for all of
-            // them. Not under `.intent`, so the Claude user-agents fallback
-            // and user skills never read the server's home for a tenant.
+            // them. Not a `.intent/specialists` folder, so the tenant never
+            // reads the pod's Claude user agents (`CLAUDE_CONFIG_DIR` or
+            // `~/.claude/agents`) either.
             .with_specialist_dirs(Some(dir.join(TENANT_SPECIALISTS_DIR)), None)
             .with_secret_store(secrets)
             .with_workspaces_root(dir.join("workspaces"))
@@ -1874,6 +1875,57 @@ mod tests {
             .await;
         assert!(delete.is_err(), "b cannot delete a's: {delete:?}");
         assert_eq!(user_specialists(&a).await, ["probe"], "a's is untouched");
+    }
+
+    /// The pod's own Claude user agents (`$CLAUDE_CONFIG_DIR/agents`, else
+    /// `~/.claude/agents`) are one folder for every tenant, so no tenant
+    /// lists or resolves them: only the process's own user tier reads them.
+    #[tokio::test]
+    async fn no_tenant_sees_the_pods_claude_user_agents() {
+        intent_core::with_caller(
+            intent_core::Caller::Daemon,
+            no_tenant_sees_the_pods_claude_user_agents_body(),
+        )
+        .await;
+    }
+
+    async fn no_tenant_sees_the_pods_claude_user_agents_body() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let config = root.path().join("claude-config");
+        for (dir, id) in [
+            (home.join(".claude/agents"), "home-agent"),
+            (config.join("agents"), "config-agent"),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(format!("{id}.md")),
+                format!("---\nname: {id}\ndescription: the pod's own\n---\n\nPrompt."),
+            )
+            .unwrap();
+        }
+        let shared = root.path().join("process-user-specialists");
+        let _env = EnvVars::set(&[
+            ("HOME", home.as_os_str()),
+            ("CLAUDE_CONFIG_DIR", config.as_os_str()),
+            ("INTENTD_USER_SPECIALISTS_DIR", shared.as_os_str()),
+        ]);
+        let (tenant, _) = tenant(root.path(), "a").await;
+
+        let listed = tenant.specialist_list(None, None).await.unwrap();
+        let ids: Vec<&str> = listed["specialists"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|def| def["id"].as_str())
+            .collect();
+        for id in ["home-agent", "config-agent"] {
+            assert!(!ids.contains(&id), "{id} in {ids:?}");
+            assert!(
+                tenant.specialist_get(id.into(), None, None).await.is_err(),
+                "{id} resolves for a tenant"
+            );
+        }
     }
 
     /// A desktop that connects through the tenant's listeners is reachable
