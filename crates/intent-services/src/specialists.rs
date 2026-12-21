@@ -1376,6 +1376,10 @@ pub(crate) struct SpecialistsService {
     /// [`Self::with_embedded`] keeps it that way (session pins never restore
     /// the shipped bundle behind a startup-pinned replacement).
     base_replaced: bool,
+    /// A cloud tenant sees no skill from the daemon process's user tiers or
+    /// plugin folder ([`crate::skills::for_tenant`]), so such a skill a
+    /// specialist requires is missing for it.
+    tenant: intent_core::TenantKind,
 }
 
 impl SpecialistsService {
@@ -1401,6 +1405,7 @@ impl SpecialistsService {
             // session's pinned bundle via [`Self::with_embedded`] (H2).
             embedded: crate::harness::latest_entry().doctrine.specialists,
             base_replaced: false,
+            tenant: intent_core::TenantKind::SelfHosted,
         }
     }
 
@@ -1418,7 +1423,15 @@ impl SpecialistsService {
             bundled_dir: Some(dir),
             embedded: EMPTY_BUNDLE,
             base_replaced: true,
+            tenant: intent_core::TenantKind::SelfHosted,
         }
+    }
+
+    /// Serve a `tenant` tenant (default self-hosted).
+    #[must_use]
+    pub(crate) fn with_tenant(mut self, tenant: intent_core::TenantKind) -> Self {
+        self.tenant = tenant;
+        self
     }
 
     /// Replace the embedded bundled floor with a pinned version's bundle
@@ -1941,10 +1954,13 @@ impl SpecialistsService {
             return;
         }
         let home = self.user_dir.as_deref().and_then(home_for_user_dir);
-        let available = crate::skills::discover_skills_sync(workspace_path, home)
-            .into_iter()
-            .map(|skill| skill.name)
-            .collect::<std::collections::BTreeSet<_>>();
+        let available = crate::skills::for_tenant(
+            self.tenant,
+            crate::skills::discover_skills_sync(workspace_path, home),
+        )
+        .into_iter()
+        .map(|skill| skill.name)
+        .collect::<std::collections::BTreeSet<_>>();
         for definition in definitions.values_mut() {
             if let Some(required) = definition.get("requiredSkills").and_then(Value::as_array) {
                 let missing = required
@@ -2545,6 +2561,42 @@ mod tests {
     fn auto_generate_role_reminder_empty_is_empty() {
         assert_eq!(auto_generate_role_reminder(""), "");
         assert_eq!(auto_generate_role_reminder("# Only A Header\n"), "");
+    }
+
+    /// A plugin skill in the daemon process's shared plugin folder is
+    /// missing for a cloud tenant's specialist (its skill list has no plugin
+    /// skills) and available to a self-hosted tenant's.
+    #[test]
+    fn a_plugin_skill_is_missing_for_a_cloud_tenant() {
+        let home = crate::test_support::test_tempdir("intentd-specialist-plugin-");
+        let plugin = home.path().join(".intent/plugins/acme");
+        std::fs::create_dir_all(plugin.join("skills/review")).unwrap();
+        std::fs::write(
+            plugin.join(crate::plugins::MANIFEST_FILE),
+            json!({ "$schema": crate::plugins::PLUGIN_SCHEMA, "name": "acme" }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            plugin.join("skills/review/SKILL.md"),
+            "---\nname: review\ndescription: Reviews.\n---\nBody\n",
+        )
+        .unwrap();
+        let user_dir = home.path().join(".intent/specialists");
+        let missing = |tenant: intent_core::TenantKind| {
+            let mut definitions = std::collections::BTreeMap::from([(
+                "reviewer".to_string(),
+                json!({ "requiredSkills": ["acme:review"] }),
+            )]);
+            SpecialistsService::new(Some(user_dir.clone()), Some(user_dir.clone()))
+                .with_tenant(tenant)
+                .annotate_missing_skills(&mut definitions, None);
+            definitions["reviewer"].get("missingSkills").cloned()
+        };
+        assert_eq!(missing(intent_core::TenantKind::SelfHosted), None);
+        assert_eq!(
+            missing(intent_core::TenantKind::Cloud),
+            Some(json!(["acme:review"]))
+        );
     }
 
     /// A temp dir holding seeded `<id>.md` specialist files for hermetic

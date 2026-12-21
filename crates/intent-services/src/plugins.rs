@@ -662,6 +662,22 @@ impl PluginPaths {
         Self::from_env().or_else(|| Self::home().map(|home| Self::new(home.join(".intent"))))
     }
 
+    /// The user plugin folder a `kind` tenant reads: [`Self::user`] for a
+    /// self-hosted tenant, none for a cloud tenant. The folder is the daemon
+    /// process's own, so on a multi-tenant server every tenant would share
+    /// it (monorepo `docs/protocol/methods/plugins.md` "Cloud tenants").
+    pub(crate) fn for_tenant(kind: intent_core::TenantKind) -> Option<Self> {
+        Self::for_tenant_from(kind, Self::user())
+    }
+
+    /// [`Self::for_tenant`] with the user folder given.
+    pub(crate) fn for_tenant_from(
+        kind: intent_core::TenantKind,
+        user: Option<Self>,
+    ) -> Option<Self> {
+        user.filter(|_| !kind.is_cloud())
+    }
+
     pub(crate) fn home() -> Option<PathBuf> {
         std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
@@ -781,12 +797,9 @@ pub(crate) fn list_installed(paths: &PluginPaths) -> Vec<InstalledPlugin> {
         .collect()
 }
 
-/// Enabled, valid user plugins.
-pub(crate) fn enabled_user_plugins() -> Vec<LoadedPlugin> {
-    let Some(paths) = PluginPaths::user() else {
-        return Vec::new();
-    };
-    list_installed(&paths)
+/// Enabled, valid plugins in `paths`.
+pub(crate) fn enabled_plugins(paths: &PluginPaths) -> Vec<LoadedPlugin> {
+    list_installed(paths)
         .into_iter()
         .filter_map(|p| p.enabled_plugin().cloned())
         .collect()

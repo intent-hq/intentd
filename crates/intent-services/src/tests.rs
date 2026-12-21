@@ -17,6 +17,7 @@ use crate::{repository_backfill_probe_count, BackfillCandidate, Services};
 
 mod auto_archive_workspace;
 mod cloud_head_checkout;
+mod cloud_plugins;
 mod cross_workspace_search;
 mod egress_guard;
 mod home_isolation;

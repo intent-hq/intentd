@@ -1667,6 +1667,10 @@ pub enum CloudRefusal {
     /// Runs a process, or reads or writes host paths, on the server host;
     /// a cloud tenant's work runs on a machine.
     HeadExecution,
+    /// Writes state the server process keeps for all of its tenants
+    /// together (the plugin folder, `~/.intent/plugins`), so one tenant's
+    /// change would reach the others.
+    SharedServerState,
 }
 
 impl CloudRefusal {
@@ -1677,6 +1681,7 @@ impl CloudRefusal {
             Self::Membership => "membership",
             Self::Credential => "credential",
             Self::HeadExecution => "head-execution",
+            Self::SharedServerState => "shared-server-state",
         }
     }
 }
@@ -1727,6 +1732,10 @@ pub const CLOUD_TENANT_REFUSED_METHODS: &[(&str, CloudRefusal)] = &[
     ("invite.prove", CloudRefusal::Membership),
     ("pairing.getInfo", CloudRefusal::Credential),
     ("pairing.getSelfInfo", CloudRefusal::Credential),
+    ("plugin.install", CloudRefusal::SharedServerState),
+    ("plugin.toggle", CloudRefusal::SharedServerState),
+    ("plugin.uninstall", CloudRefusal::SharedServerState),
+    ("plugin.update", CloudRefusal::SharedServerState),
     ("principal.revokeSelf", CloudRefusal::Membership),
     ("repo.list", CloudRefusal::HeadExecution),
     ("repo.remove", CloudRefusal::HeadExecution),

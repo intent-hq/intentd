@@ -33,6 +33,10 @@ pub(crate) struct SkillEnvironment {
     /// The MCP servers Intent knows, keyed by their `mcp__<name>__` tool
     /// prefix. `None` when unknown: no skill is hidden for its MCP servers.
     mcp_servers: Option<BTreeMap<String, McpServerState>>,
+    /// The tenant the agent belongs to: a cloud tenant's agents list no
+    /// skill from the daemon process's user tiers or plugin folder
+    /// ([`crate::skills::for_tenant`]).
+    tenant: intent_core::TenantKind,
 }
 
 impl SkillEnvironment {
@@ -53,7 +57,23 @@ impl SkillEnvironment {
             servers.insert(WORKSPACE_MCP_SERVER.to_string(), McpServerState::Enabled);
             servers
         });
-        Self { names, mcp_servers }
+        Self {
+            names,
+            mcp_servers,
+            tenant: intent_core::TenantKind::SelfHosted,
+        }
+    }
+
+    /// For an agent of a `tenant` tenant (default self-hosted).
+    #[must_use]
+    pub(crate) fn with_tenant(mut self, tenant: intent_core::TenantKind) -> Self {
+        self.tenant = tenant;
+        self
+    }
+
+    /// The tenant the agent belongs to.
+    pub(crate) fn tenant(&self) -> intent_core::TenantKind {
+        self.tenant
     }
 
     /// Marks servers the provider loads from its own config as enabled: the
@@ -840,6 +860,7 @@ mod tests {
             allowed_tools: None,
             compatibility: None,
             mcp_servers: Vec::new(),
+            origin: crate::skills::SkillOrigin::User,
         };
         let mut skills: Vec<SkillMetadata> = (0..30)
             .map(|i| skill(&format!("user-{i}"), &format!("user-{i}"), "user"))

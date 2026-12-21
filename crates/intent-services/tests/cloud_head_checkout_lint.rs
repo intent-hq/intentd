@@ -88,6 +88,19 @@ const NATIVE_WARM: Gate = Gate::Fn(
     "warm",
 );
 
+// The plugin folder is the server process's own, shared by every tenant:
+// a cloud tenant changes no plugin, at the method gate and in the service.
+const PLUGIN_INSTALL: Gate = Gate::Text(LIB, "self.refuse_cloud_plugins(\"plugin.install\")?");
+const PLUGIN_UPDATE: Gate = Gate::Text(LIB, "self.refuse_cloud_plugins(\"plugin.update\")?");
+const PLUGIN_INSTALL_METHOD: Gate = Gate::Text(
+    CATALOG,
+    "(\"plugin.install\", CloudRefusal::SharedServerState)",
+);
+const PLUGIN_UPDATE_METHOD: Gate = Gate::Text(
+    CATALOG,
+    "(\"plugin.update\", CloudRefusal::SharedServerState)",
+);
+
 /// The golden list of files that create a repository on disk.
 const SITES: &[(&str, Cloud)] = &[
     (
@@ -118,10 +131,12 @@ const SITES: &[(&str, Cloud)] = &[
     ),
     (
         "crates/intent-services/src/plugins/ops.rs",
-        Cloud::Open(
-            "plugin.install / plugin.update clone a plugin repository on the server \
-             for every tenant; not a workspace checkout",
-        ),
+        Cloud::Gated(&[
+            PLUGIN_INSTALL,
+            PLUGIN_UPDATE,
+            PLUGIN_INSTALL_METHOD,
+            PLUGIN_UPDATE_METHOD,
+        ]),
     ),
     (
         "crates/intent-services/src/repository_admission/native_checkout.rs",

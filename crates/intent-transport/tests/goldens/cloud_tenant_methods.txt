@@ -350,11 +350,11 @@ note.update served
 note.updateMetadata served
 pairing.getInfo refused:credential
 pairing.getSelfInfo refused:credential
-plugin.install served
+plugin.install refused:shared-server-state
 plugin.list served
-plugin.toggle served
-plugin.uninstall served
-plugin.update served
+plugin.toggle refused:shared-server-state
+plugin.uninstall refused:shared-server-state
+plugin.update refused:shared-server-state
 pr.refresh served
 prMonitor.cancel served
 prMonitor.flush served

@@ -2993,6 +2993,24 @@ impl Services {
         Ok(())
     }
 
+    /// Refuse a plugin change for a cloud tenant: the plugin folder is this
+    /// process's own, shared by every tenant it serves, so a cloud tenant
+    /// has no plugins (monorepo `docs/protocol/methods/plugins.md` "Cloud
+    /// tenants"). The transport refuses these methods first
+    /// (`CLOUD_TENANT_REFUSED_METHODS`); this holds behind it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::CloudManaged`] for a cloud tenant.
+    fn refuse_cloud_plugins(&self, what: &str) -> Result<()> {
+        if self.tenant_kind().is_cloud() {
+            return Err(Error::CloudManaged(format!(
+                "{what}: plugins are not available for Intent cloud tenants yet"
+            )));
+        }
+        Ok(())
+    }
+
     /// Serve this tenant as a replica ([`replica`]): another instance holds
     /// its lease. Set by the orchestrator before any listener serves.
     #[must_use]
@@ -3526,13 +3544,15 @@ impl Services {
                 return specialists::SpecialistsService::with_base_replacement(
                     self.specialists_user_dir.clone(),
                     PathBuf::from(dir),
-                );
+                )
+                .with_tenant(self.tenant_kind);
             }
         }
         specialists::SpecialistsService::new(
             self.specialists_user_dir.clone(),
             self.specialists_bundled_dir.clone(),
         )
+        .with_tenant(self.tenant_kind)
     }
 
     fn specialist_list_inner(
@@ -7056,6 +7076,7 @@ impl Services {
             &self.mcp_hub,
             Some(&self.store),
         )
+        .with_tenant(self.tenant_kind)
     }
 
     /// Build an [`McpOauthService`](mcp_oauth::McpOauthService) view over the
@@ -22432,7 +22453,8 @@ impl WorkspaceApi for Services {
 
             // Check if skills changed and emit event if they did
             let (skills, changed) =
-                skills::check_skills_changed(&workspace_path.to_string_lossy()).await;
+                skills::check_skills_changed(&workspace_path.to_string_lossy(), self.tenant_kind())
+                    .await;
             if changed {
                 publish_event(self.event_bus.as_ref(), skills_changed_event(&workspace_id)).await;
             }
@@ -22463,7 +22485,8 @@ impl WorkspaceApi for Services {
             let ws = self.store.get_workspace(&workspace_id).await?;
             let workspace_path = crate::git_ops::worktree_path(&ws).unwrap_or_default();
             let (skills, changed) =
-                skills::check_skills_changed(&workspace_path.to_string_lossy()).await;
+                skills::check_skills_changed(&workspace_path.to_string_lossy(), self.tenant_kind())
+                    .await;
             if changed {
                 publish_event(self.event_bus.as_ref(), skills_changed_event(&workspace_id)).await;
             }
@@ -22603,6 +22626,9 @@ impl WorkspaceApi for Services {
     fn plugin_list(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             Self::require_administrator("plugin.list")?;
+            if self.tenant_kind().is_cloud() {
+                return Ok(serde_json::json!({ "plugins": [] }));
+            }
             plugins::ops::list().await
         })
     }
@@ -22610,6 +22636,7 @@ impl WorkspaceApi for Services {
     fn plugin_install(&self, source: String) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             Self::require_administrator("plugin.install")?;
+            self.refuse_cloud_plugins("plugin.install")?;
             let out = plugins::ops::install(source).await?;
             self.mcp_servers_service().sync_plugin_servers(None).await;
             Ok(out)
@@ -22619,6 +22646,7 @@ impl WorkspaceApi for Services {
     fn plugin_update(&self, name: String) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             Self::require_administrator("plugin.update")?;
+            self.refuse_cloud_plugins("plugin.update")?;
             let out = plugins::ops::update(name.clone()).await?;
             self.mcp_servers_service()
                 .sync_plugin_servers(Some(&name))
@@ -22634,6 +22662,7 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             Self::require_administrator("plugin.uninstall")?;
+            self.refuse_cloud_plugins("plugin.uninstall")?;
             let out = plugins::ops::uninstall(name, keep_data).await?;
             self.mcp_servers_service().sync_plugin_servers(None).await;
             Ok(out)
@@ -22647,6 +22676,7 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             Self::require_administrator("plugin.toggle")?;
+            self.refuse_cloud_plugins("plugin.toggle")?;
             let out = plugins::ops::toggle(name, enabled).await?;
             self.mcp_servers_service().sync_plugin_servers(None).await;
             Ok(out)
@@ -22723,7 +22753,8 @@ impl WorkspaceApi for Services {
                 .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
             if !has_auth {
                 if let Some(name) = server_name.as_deref().filter(|s| !s.is_empty()) {
-                    let saved_url = mcp_servers::config_url(&self.secrets, name).await;
+                    let saved_url =
+                        mcp_servers::config_url(&self.secrets, self.tenant_kind, name).await;
                     if saved_url.is_some_and(|saved| mcp_servers::same_origin(&saved, &url)) {
                         if let Ok(Some(value)) =
                             self.mcp_oauth_service().authorization_header(name).await
