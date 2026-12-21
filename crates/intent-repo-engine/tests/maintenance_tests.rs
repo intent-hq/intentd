@@ -922,6 +922,200 @@ async fn run_push_compaction_soak(total_pushes: usize) -> (usize, usize) {
 }
 
 #[tokio::test]
+async fn geometric_compaction_handles_large_pack_index_exceeding_pipe_buffer() {
+    // Regression test: an index with > 5,000 objects exceeds Linux's 64 KiB
+    // pipe buffer on both stdin (.idx > 140 KiB) and stdout (`git show-index`
+    // output > 260 KiB). Compaction must complete cleanly without deadlocking.
+    let root = tempfile::tempdir().unwrap();
+    let gen_repo = root.path().join("large.git");
+    std::fs::create_dir_all(&gen_repo).unwrap();
+    git(&gen_repo, &["init", "--bare", "--initial-branch=main"]);
+
+    // Build 5,200 distinct blobs in one commit via `git fast-import` so the
+    // resulting `.idx` is > 140 KiB (> 2x Linux pipe buffer).
+    let blob_count = 5_200usize;
+    let mut fi_script = String::with_capacity(blob_count * 64);
+    {
+        use std::fmt::Write as _;
+        let _ = writeln!(fi_script, "commit refs/heads/main");
+        let _ = writeln!(
+            fi_script,
+            "committer Large <large@example.com> 1700000000 +0000"
+        );
+        let _ = writeln!(fi_script, "data 5");
+        let _ = writeln!(fi_script, "large");
+        for i in 0..blob_count {
+            let body = format!("blob-payload-{i}\n");
+            let _ = writeln!(fi_script, "M 100644 inline d{}/f{i}.txt", i / 256);
+            let _ = writeln!(fi_script, "data {}", body.len());
+            fi_script.push_str(&body);
+        }
+    }
+    let mut fi = Command::new("git")
+        .current_dir(&gen_repo)
+        .args(["fast-import", "--quiet"])
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        fi.stdin
+            .take()
+            .unwrap()
+            .write_all(fi_script.as_bytes())
+            .unwrap();
+    }
+    let fi_out = fi.wait_with_output().unwrap();
+    assert!(
+        fi_out.status.success(),
+        "fast-import failed: {}",
+        String::from_utf8_lossy(&fi_out.stderr)
+    );
+    let head_sha = git(&gen_repo, &["rev-parse", "refs/heads/main"]);
+
+    let empty_hooks = root.path().join("empty-hooks");
+    std::fs::create_dir_all(&empty_hooks).unwrap();
+    let collected = collect_packs(&gen_repo, &gen_repo.join("objects"), &empty_hooks, None)
+        .await
+        .unwrap();
+    assert_eq!(collected.len(), 1);
+    let large_pack = &collected[0];
+    let idx_size = std::fs::metadata(&large_pack.idx_path).unwrap().len();
+    assert!(
+        idx_size > 128 * 1024,
+        "expected .idx > 128 KiB to exceed 64 KiB pipe buffer, got {idx_size} bytes"
+    );
+
+    // Also create a second small pack so compaction merges both packs.
+    let small_repo = root.path().join("small.git");
+    std::fs::create_dir_all(&small_repo).unwrap();
+    git(&small_repo, &["init", "--bare", "--initial-branch=main"]);
+    let mut fi2 = Command::new("git")
+        .current_dir(&small_repo)
+        .args(["fast-import", "--quiet"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        fi2.stdin
+            .take()
+            .unwrap()
+            .write_all(
+                b"commit refs/heads/extra\ncommitter Small <s@example.com> 1700000001 +0000\ndata 5\nsmall\nM 100644 inline s.txt\ndata 2\ns\n",
+            )
+            .unwrap();
+    }
+    assert!(fi2.wait().unwrap().success());
+    let small_collected =
+        collect_packs(&small_repo, &small_repo.join("objects"), &empty_hooks, None)
+            .await
+            .unwrap();
+    let small_pack = &small_collected[0];
+
+    let backend: Arc<dyn ObjectStore> = Arc::new(FsObjectStore::new(root.path().join("objects")));
+    let tenant_id = TenantId::new("t-large-idx").unwrap();
+    let tenant = TenantStore::new(backend, tenant_id.clone());
+    let store = Arc::new(InMemoryRefStore::new());
+    store.set_tenant_lease_epoch(&tenant_id, 1);
+
+    let engine = RepoEngine::new(
+        Arc::clone(&store),
+        EngineConfig::new(
+            root.path().join("cache"),
+            PathBuf::from(env!("CARGO_BIN_EXE_intent-repo-pre-receive")),
+        ),
+    )
+    .unwrap();
+
+    store
+        .ensure_repository(
+            &tenant_id,
+            &intent_repo_engine::EnsureRepository {
+                repo_id: "repo-large-idx".into(),
+                provider: "github".into(),
+                host: "github.com".into(),
+                owner: "acme".into(),
+                name: "large-idx".into(),
+                hub_key: "hub-large-idx".into(),
+                remote_url: "https://github.com/acme/large-idx.git".into(),
+                default_branch: Some("main".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    for pack in [large_pack, small_pack] {
+        put_pack(
+            &tenant,
+            "repo-large-idx",
+            &pack.pack_sha,
+            PutBody::from_file(&pack.pack_path),
+            PutBody::from_file(&pack.idx_path),
+        )
+        .await
+        .unwrap();
+        store
+            .insert_pack(
+                &tenant_id,
+                "repo-large-idx",
+                &NewRepositoryPack {
+                    pack_sha: pack.pack_sha.clone(),
+                    bytes: pack.bytes,
+                    objects: pack.objects,
+                    generation: 0,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    let comp_cfg = CompactionConfig {
+        max_live_packs: 1,
+        ..CompactionConfig::default()
+    };
+    let report = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(60)),
+        engine.compact_repository(&tenant, "repo-large-idx", &comp_cfg, None),
+    )
+    .await
+    .expect("compaction with >128 KiB .idx must not deadlock on pipe buffering")
+    .expect("compaction succeeds");
+
+    assert!(report.compacted);
+    let live_after = store
+        .list_live_packs(&tenant_id, "repo-large-idx")
+        .await
+        .unwrap();
+    assert_eq!(live_after.len(), 1);
+    assert!(
+        live_after[0].objects >= i64::try_from(blob_count).expect("blob_count fits i64"),
+        "merged pack must retain all {} blobs (got {} objects)",
+        blob_count,
+        live_after[0].objects
+    );
+
+    // Verify the large commit is readable from the merged pack.
+    let lease = engine
+        .cache()
+        .hydrate(&tenant, "repo-large-idx", &live_after)
+        .await
+        .unwrap();
+    let check_dir = root.path().join("verify-large.git");
+    std::fs::create_dir_all(&check_dir).unwrap();
+    git(&check_dir, &["init", "--bare"]);
+    std::fs::write(
+        check_dir.join("objects/info/alternates"),
+        format!("{}\n", lease.objects_dir().display()),
+    )
+    .unwrap();
+    assert_eq!(git(&check_dir, &["cat-file", "-t", &head_sha]), "commit");
+}
+
+#[tokio::test]
 async fn soak_push_compaction_keeps_packs_at_or_under_32() {
     let (compactions, final_packs) = run_push_compaction_soak(75).await;
     assert!(

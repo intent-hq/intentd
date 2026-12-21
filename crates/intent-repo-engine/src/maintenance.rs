@@ -14,7 +14,6 @@ use std::time::{Duration, SystemTime};
 use intent_object_store::packs::{delete_pack, put_pack};
 use intent_object_store::{ObjectKind, PutBody, TenantStore};
 use time::OffsetDateTime;
-use tokio::io::AsyncWriteExt as _;
 
 use crate::engine::RepoEngine;
 use crate::error::{EngineError, Result};
@@ -257,18 +256,15 @@ pub fn parse_repo_pack_key(key: &str) -> Option<(&str, &str)> {
 }
 
 async fn read_pack_idx_oids(empty_hooks_dir: &Path, idx_path: &Path) -> Result<Vec<String>> {
-    let idx_bytes = tokio::fs::read(idx_path).await?;
+    // Pass the pack index as a file-backed stdin so `git show-index` never
+    // deadlocks against a full stdout pipe on large repositories.
+    let idx_file = tokio::fs::File::open(idx_path).await?.into_std().await;
     let mut cmd = sanitized_git(empty_hooks_dir);
     cmd.arg("show-index")
-        .stdin(Stdio::piped())
+        .stdin(Stdio::from(idx_file))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&idx_bytes).await?;
-        stdin.shutdown().await?;
-    }
-    let out = child.wait_with_output().await?;
+    let out = cmd.output().await?;
     if !out.status.success() {
         return Err(EngineError::GitFailed(
             String::from_utf8_lossy(&out.stderr).trim().to_owned(),
@@ -299,6 +295,17 @@ async fn pack_oids_into_scratch(
     tokio::fs::create_dir_all(&pack_dir).await?;
     let base = pack_dir.join("pack");
 
+    // Feed OIDs via a file-backed stdin so `git pack-objects` cannot deadlock
+    // on pipe buffering even for repositories with hundreds of thousands of objects.
+    let oids_path = scratch_dir.join(".pack-oids.txt");
+    let mut buf = String::with_capacity(oids.len() * 41);
+    for oid in oids {
+        buf.push_str(oid);
+        buf.push('\n');
+    }
+    tokio::fs::write(&oids_path, buf.as_bytes()).await?;
+    let oids_file = tokio::fs::File::open(&oids_path).await?.into_std().await;
+
     let mut cmd = sanitized_git(empty_hooks_dir);
     cmd.arg("-C")
         .arg(scratch_dir)
@@ -309,20 +316,11 @@ async fn pack_oids_into_scratch(
             "--non-empty",
         ])
         .arg(&base)
-        .stdin(Stdio::piped())
+        .stdin(Stdio::from(oids_file))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let mut buf = String::with_capacity(oids.len() * 41);
-        for oid in oids {
-            buf.push_str(oid);
-            buf.push('\n');
-        }
-        stdin.write_all(buf.as_bytes()).await?;
-        stdin.shutdown().await?;
-    }
-    let out = child.wait_with_output().await?;
+    let out = cmd.output().await?;
+    let _ = tokio::fs::remove_file(&oids_path).await;
     if !out.status.success() {
         return Err(EngineError::GitFailed(
             String::from_utf8_lossy(&out.stderr).trim().to_owned(),
