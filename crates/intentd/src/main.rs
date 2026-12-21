@@ -3183,9 +3183,19 @@ async fn cmd_serve_owned(
             }
         })
     };
+    let runner_waits: Arc<dyn Fn() -> Option<Vec<intent_transport::RunnerWaits>> + Send + Sync> = {
+        #[cfg(unix)]
+        let slot = executor_slot.clone();
+        #[cfg(unix)]
+        let waits = Arc::new(move || slot.runner_waits());
+        #[cfg(not(unix))]
+        let waits = Arc::new(|| None);
+        waits
+    };
     let control = Arc::new(DaemonControl {
         startup: Some(bootstrap.dispatch.status().clone()),
         remote_links,
+        runner_waits,
         manager: manager.clone(),
         shutdown: shutdown_notify.clone(),
         ws_runtime: runtime.clone(),
@@ -3811,6 +3821,9 @@ struct DaemonControl {
     startup: Option<intent_core::startup::StartupStatus>,
     /// Live daemon-to-daemon link counts for `system.status.remoteLinks`.
     remote_links: Arc<dyn Fn() -> intent_transport::RemoteLinks + Send + Sync>,
+    /// What each backend's runner here waits on, for
+    /// `system.status.runnerWaits`.
+    runner_waits: Arc<dyn Fn() -> Option<Vec<intent_transport::RunnerWaits>> + Send + Sync>,
     manager: Arc<AgentManager>,
     shutdown: Arc<tokio::sync::Notify>,
     /// Runtime state for settings-driven listener control (§5.12). Holds the
@@ -5218,6 +5231,7 @@ impl SystemControl for DaemonControl {
             // Two in-memory reads: the executor's open inbound links and the
             // exposed-machine connectors' link state.
             remote_links: Some((self.remote_links)()),
+            runner_waits: (self.runner_waits)(),
             // Two small sysfs reads in cgroup mode (memory.current,
             // memory.events), none otherwise.
             workload_containment: Some(intent_core::workload::status()),
@@ -8057,6 +8071,92 @@ fn print_status(config: &Config, r: &Value) {
         host["hasDisplay"].as_bool().unwrap_or(false),
         host["locality"].as_str().unwrap_or("?"),
     );
+    for line in runner_waits_lines(&r["runnerWaits"]) {
+        println!("{line}");
+    }
+}
+
+/// `system.status.runnerWaits` for `intentd status`: per backend, each
+/// launch not started yet and each lock held or awaited, with its holder.
+fn runner_waits_lines(waits: &Value) -> Vec<String> {
+    let Some(backends) = waits.as_array() else {
+        return Vec::new();
+    };
+    let secs = |v: &Value| v.as_u64().unwrap_or(0) / 1000;
+    let lock = |what: String, state: &Value| {
+        let holder = match state.get("holder") {
+            Some(h) => format!(
+                "held by {} for {}s",
+                h["op"].as_str().unwrap_or("?"),
+                secs(&h["heldMs"])
+            ),
+            None => "free".to_owned(),
+        };
+        let waiters: Vec<String> = state["waiters"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|w| {
+                format!(
+                    "{} {}s",
+                    w["op"].as_str().unwrap_or("?"),
+                    secs(&w["waitedMs"])
+                )
+            })
+            .collect();
+        if waiters.is_empty() {
+            format!("      {what}: {holder}")
+        } else {
+            format!("      {what}: {holder}; waiting: {}", waiters.join(", "))
+        }
+    };
+    let mut lines = vec!["  runnerWaits:".to_owned()];
+    if backends.is_empty() {
+        lines.push("    (no backend runs agents here)".to_owned());
+    }
+    for backend in backends {
+        let name = backend["backend"].as_str().unwrap_or("?");
+        let launches = backend["launches"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let homes = backend["homeLocks"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let cache = backend.get("cacheLock");
+        if launches.is_empty() && homes.is_empty() && cache.is_none() {
+            lines.push(format!("    {name}: nothing in flight"));
+            continue;
+        }
+        lines.push(format!("    {name}:"));
+        for launch in launches {
+            let home = launch["homeId"]
+                .as_str()
+                .map(|home| format!(" (home {home})"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "      launch {} of {}: {}{home} for {}s, {}s since it arrived",
+                launch["agentId"].as_str().unwrap_or("?"),
+                launch["workspaceId"].as_str().unwrap_or("?"),
+                launch["stage"].as_str().unwrap_or("?"),
+                secs(&launch["stageMs"]),
+                secs(&launch["waitedMs"]),
+            ));
+        }
+        for home in homes {
+            lines.push(lock(
+                format!(
+                    "{} lock of home {}",
+                    home["lock"].as_str().unwrap_or("?"),
+                    home["homeId"].as_str().unwrap_or("?")
+                ),
+                home,
+            ));
+        }
+        if let Some(cache) = cache {
+            lines.push(lock("checkout caches' lock".to_owned(), cache));
+        }
+    }
+    lines
 }
 
 /// Ask a running daemon to stop (§5.7): issue the graceful `system.shutdown`

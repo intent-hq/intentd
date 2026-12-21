@@ -473,6 +473,7 @@ impl StatusControl {
                     .map_or(0, intent_app::remote::RemoteFeature::connected_machines),
             }),
             workload_containment: Some(intent_core::workload::status()),
+            runner_waits: None,
         }
     }
 }

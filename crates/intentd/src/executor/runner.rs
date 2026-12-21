@@ -54,6 +54,7 @@ use super::workspace_api::{self, HeadLink};
 mod home_calls;
 mod home_events;
 mod homes;
+mod waits;
 
 pub(super) mod codes {
     /// The machine's shared agent limits (count or memory) deny the launch.
@@ -635,6 +636,8 @@ struct Inner {
     /// "Home final stop"): a resend waits for the stop under way, and a stop
     /// of one home never waits on another's.
     home_stops: homes::HomeLocks,
+    /// Launches waiting before their agent exists, for the runner's waits.
+    pending_launches: waits::PendingLaunches,
     /// Terminals on the bound backend's homes (nodeProtocol 19).
     terminals: crate::executor::terminals::HomeTerminals,
     /// The repositories whose warm template is being built: one build per
@@ -882,6 +885,8 @@ pub(super) struct PendingLaunch {
     failed: Option<JournalEntry>,
     /// This launch's turn to take idle agents back, held until it starts.
     reclaim_turn: Option<tokio::sync::OwnedMutexGuard<()>>,
+    /// Lists the launch in the runner's waits until it starts.
+    listed: waits::PendingEntry,
 }
 
 impl PendingLaunch {
@@ -1142,6 +1147,8 @@ struct Agent {
     /// Whether the agent's exit record reached the journal.
     journaled: watch::Receiver<ExitRecord>,
     ready: watch::Receiver<Option<Arc<Ready>>>,
+    /// Where its launch is until `ready`, for the runner's waits.
+    launch: waits::LaunchProgress,
     /// Why the agent exited ([`exit_detail`]), set before `ready` closes so
     /// a turn waiting for the session can say why it never came.
     exit_detail: Mutex<Option<String>>,
@@ -1819,6 +1826,7 @@ impl Runner {
                 home_ops_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 home_relay: std::sync::atomic::AtomicBool::new(false),
                 home_stops: homes::HomeLocks::default(),
+                pending_launches: waits::PendingLaunches::default(),
                 warm_builds: Mutex::new(std::collections::HashSet::new()),
                 acked: watch::channel(NodeCounter(0)).0,
                 last_touched: Mutex::new(HashMap::new()),
@@ -2619,22 +2627,48 @@ impl Runner {
     /// up no frame for another agent; [`Self::launch_resume`] then finishes
     /// the launch, under the gate again.
     pub(super) async fn launch_step(&self, command: LaunchCommand) -> LaunchStep {
+        let since = std::time::Instant::now();
         if !self.try_claim_checkout(&command.agent_id) {
             tracing::info!(agent = %command.agent_id, "node: launch waits for the removal of its agent's checkout");
-            return LaunchStep::Wait(Box::new(PendingLaunch {
-                command,
-                wait: LaunchWait::CheckoutRemoval,
-                failed: None,
-                reclaim_turn: None,
-            }));
+            return self.pending(command, LaunchWait::CheckoutRemoval, since);
         }
-        self.launch_claimed(command).await
+        self.launch_claimed(command, since).await
+    }
+
+    /// `command` waiting for `wait`, listed in the runner's waits.
+    fn pending(
+        &self,
+        command: LaunchCommand,
+        wait: LaunchWait,
+        since: std::time::Instant,
+    ) -> LaunchStep {
+        let stage = match wait {
+            LaunchWait::CheckoutRemoval => waits::LaunchStage::CheckoutRemoval,
+            LaunchWait::Reclaim(_) => waits::LaunchStage::Reclaim,
+        };
+        let listed = self.inner.pending_launches.enter(
+            &command.agent_id,
+            &command.workspace_id,
+            stage,
+            since,
+        );
+        LaunchStep::Wait(Box::new(PendingLaunch {
+            command,
+            wait,
+            failed: None,
+            reclaim_turn: None,
+            listed,
+        }))
     }
 
     /// A launch whose checkout is claimed: start it, unless its one
     /// remaining obstacle is the shared limits, which idle local agents may
     /// free (then wait for that first).
-    async fn launch_claimed(&self, command: LaunchCommand) -> LaunchStep {
+    async fn launch_claimed(
+        &self,
+        command: LaunchCommand,
+        since: std::time::Instant,
+    ) -> LaunchStep {
         // A launch brings an ended agent back (a restored agent keeps its
         // id): it may hold secrets again. After the claim, as a sweep that
         // removed its checkout ends its secrets.
@@ -2647,14 +2681,9 @@ impl Runner {
         let resolved = tokio::task::spawn_blocking(move || launch.resolve(&provider))
             .await
             .unwrap_or_else(|_| Err("provider resolution failed".to_owned()));
-        let refusal = self.begin_launch(command.clone(), resolved.clone());
+        let refusal = self.begin_launch(command.clone(), resolved.clone(), since);
         if refusal.as_ref().is_some_and(is_capacity_refusal) {
-            return LaunchStep::Wait(Box::new(PendingLaunch {
-                command,
-                wait: LaunchWait::Reclaim(Box::new(resolved)),
-                failed: None,
-                reclaim_turn: None,
-            }));
+            return self.pending(command, LaunchWait::Reclaim(Box::new(resolved)), since);
         }
         if let Some(refusal) = refusal {
             self.append(refusal).await;
@@ -2710,7 +2739,9 @@ impl Runner {
             wait,
             failed,
             reclaim_turn: _reclaim_turn,
+            listed,
         } = *pending;
+        let since = listed.since();
         if let Some(failed) = failed {
             self.append(failed).await;
             return LaunchStep::Done;
@@ -2719,17 +2750,12 @@ impl Runner {
             LaunchWait::CheckoutRemoval => {
                 if !self.try_claim_checkout(&command.agent_id) {
                     // Another removal began meanwhile: wait for that too.
-                    return LaunchStep::Wait(Box::new(PendingLaunch {
-                        command,
-                        wait: LaunchWait::CheckoutRemoval,
-                        failed: None,
-                        reclaim_turn: None,
-                    }));
+                    return self.pending(command, LaunchWait::CheckoutRemoval, since);
                 }
-                self.launch_claimed(command).await
+                self.launch_claimed(command, since).await
             }
             LaunchWait::Reclaim(resolved) => {
-                if let Some(refusal) = self.begin_launch(command, *resolved) {
+                if let Some(refusal) = self.begin_launch(command, *resolved, since) {
                     self.append(refusal).await;
                 }
                 LaunchStep::Done
@@ -2762,6 +2788,7 @@ impl Runner {
         &self,
         command: LaunchCommand,
         resolved: Result<ProviderLaunch, String>,
+        since: std::time::Instant,
     ) -> Option<JournalEntry> {
         let forge_fetch_modules_valid = command.forge_fetch_modules_valid();
         let forge_modules_valid = command.forge_modules_valid();
@@ -2937,6 +2964,11 @@ impl Runner {
         if let Some(home_ref) = &home {
             self.touch_home_activity(&home_ref.home_id, true);
         }
+        let first_stage = if home.is_some() {
+            waits::LaunchStage::HomeSetup
+        } else {
+            waits::LaunchStage::Checkout
+        };
         let agent = Arc::new(Agent {
             id: agent_id.clone(),
             workspace_id: workspace_id.clone(),
@@ -2984,6 +3016,7 @@ impl Runner {
             stop: Mutex::new(Some(stop_tx)),
             journaled: journaled_rx,
             ready: ready_rx,
+            launch: waits::LaunchProgress::new(since, first_stage),
             exit_detail: Mutex::new(None),
             turn: watch::Sender::new(TurnState::default()),
             descendants: Arc::new(Descendants::default()),
@@ -3369,7 +3402,7 @@ impl Runner {
             Some(self.shared_checkout(&agent.id, owner))
         } else if let Some(home) = &agent.home {
             let home_prepared = tokio::select! {
-                prepared = self.home_checkout_for(&agent.id, home, agent.resuming) => Some(prepared),
+                prepared = self.home_checkout_for(&agent, home) => Some(prepared),
                 _ = &mut stop => None,
             };
             home_prepared.map(|res| {
@@ -3636,6 +3669,7 @@ impl Runner {
         let (exit_code, error) = match started {
             Err(error) => (None, error),
             Ok((bridge, mcp, cwd, tmp, helper_env)) => {
+                agent.launch.enter(waits::LaunchStage::Provider);
                 let mut retried = false;
                 let via_npx = launch.via_npx();
                 let result = loop {

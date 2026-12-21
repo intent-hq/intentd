@@ -699,7 +699,7 @@ async fn final_stop_while_home_agent_script_waits_for_reopen_cancels_start() {
         !h.runner.home_run_checkout_now(&home_ref),
         "home must require async reopen"
     );
-    let hold_open = h.runner.inner.home_opens.of(&home_id).lock_owned().await;
+    let hold_open = h.runner.inner.home_opens.lock(&home_id, "test").await;
 
     let link_dir = tempfile::tempdir().unwrap();
     let (link, mut head, _served) = crate::executor::test_link::bound_link(link_dir.path()).await;

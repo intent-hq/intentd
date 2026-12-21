@@ -20,7 +20,8 @@ pub use context::{
     Caller,
 };
 pub use control::{
-    FileWatchStatus, IdleUpdateCheckStatus, LoadAverage, RemoteLinks, SystemControl, SystemStatus,
+    FileWatchStatus, HomeLockWait, IdleUpdateCheckStatus, LaunchWait, LoadAverage, LockHolder,
+    LockWait, LockWaiter, RemoteLinks, RunnerWaits, SystemControl, SystemStatus,
 };
 pub use drafts::handle_frame as drafts_fast_path;
 pub use forward::{

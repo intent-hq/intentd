@@ -83,6 +83,7 @@ impl FakeControl {
                     machines: 2,
                 }),
                 workload_containment: None,
+                runner_waits: None,
             },
             shutdown_called: AtomicBool::new(false),
             credential: None,
@@ -275,6 +276,7 @@ fn status_json_uds_only_has_no_port_or_fingerprint() {
         idle_update_check: IdleUpdateCheckStatus::default(),
         remote_links: None,
         workload_containment: None,
+        runner_waits: None,
     };
     let v = status_json(&status, true);
     assert_eq!(v["transports"], json!(["uds"]));

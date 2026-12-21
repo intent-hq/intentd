@@ -1521,13 +1521,48 @@ pub struct Seeded {
 /// How often a wait for the caches' lock logs what holds it.
 const SERIAL_WAIT_REPORT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The caches' machine-wide lock, which knows which operation holds it: a
-/// waiter that waits long logs the holder, so a stalled checkout names what
-/// it waits behind.
+/// Who holds the checkout caches' lock and who waits for it, at one moment
+/// ([`CheckoutCache::lock_status`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LockStatus {
+    /// The operation holding it and for how long.
+    pub holder: Option<(&'static str, std::time::Duration)>,
+    /// The operations waiting for it and for how long, longest first.
+    pub waiters: Vec<(&'static str, std::time::Duration)>,
+}
+
+/// The caches' machine-wide lock, which knows which operation holds it and
+/// which wait: a waiter that waits long logs the holder, and
+/// [`CheckoutCache::lock_status`] shows both to a live runner's status, so a
+/// stalled checkout names what it waits behind.
 #[derive(Debug, Default)]
 struct SerialLock {
     lock: tokio::sync::Mutex<()>,
     holder: std::sync::Mutex<Option<(&'static str, std::time::Instant)>>,
+    waiters: std::sync::Mutex<Waiters>,
+}
+
+#[derive(Debug, Default)]
+struct Waiters {
+    next: u64,
+    waiting: std::collections::BTreeMap<u64, (&'static str, std::time::Instant)>,
+}
+
+/// One waiter of a [`SerialLock`], listed until dropped (also when the wait
+/// is cancelled).
+struct Waiting<'a> {
+    id: u64,
+    waiters: &'a std::sync::Mutex<Waiters>,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .waiting
+            .remove(&self.id);
+    }
 }
 
 /// Held [`SerialLock`]; clears the holder when dropped.
@@ -1546,11 +1581,44 @@ impl Drop for Serial<'_> {
 }
 
 impl SerialLock {
+    fn status(&self) -> LockStatus {
+        let holder = *self
+            .holder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut waiters: Vec<_> = self
+            .waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .waiting
+            .values()
+            .map(|(op, since)| (*op, since.elapsed()))
+            .collect();
+        waiters.sort_by_key(|(_, waited)| std::cmp::Reverse(*waited));
+        LockStatus {
+            holder: holder.map(|(op, since)| (op, since.elapsed())),
+            waiters,
+        }
+    }
+
     async fn lock(&self, op: &'static str) -> Serial<'_> {
         let guard = if let Ok(guard) = self.lock.try_lock() {
             guard
         } else {
             let started = std::time::Instant::now();
+            let _waiting = {
+                let mut waiters = self
+                    .waiters
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                waiters.next += 1;
+                let id = waiters.next;
+                waiters.waiting.insert(id, (op, started));
+                Waiting {
+                    id,
+                    waiters: &self.waiters,
+                }
+            };
             let wait = self.lock.lock();
             tokio::pin!(wait);
             loop {
@@ -1606,6 +1674,12 @@ impl CheckoutCache {
     #[must_use]
     pub fn git(&self) -> &NodeGit {
         &self.git
+    }
+
+    /// Who holds the caches' machine-wide lock and who waits for it now.
+    #[must_use]
+    pub fn lock_status(&self) -> LockStatus {
+        self.lock.status()
     }
 
     fn cache(&self, repo_key: &str) -> Result<PathBuf> {
