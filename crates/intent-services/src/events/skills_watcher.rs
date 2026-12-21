@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use intent_core::{events::SKILLS_CHANGED, now_iso, ActorType, EventActor, WorkspaceId};
+use intent_core::{
+    events::SKILLS_CHANGED, now_iso, ActorType, EventActor, TenantKind, WorkspaceId,
+};
 use intent_store::NewEvent;
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -34,8 +36,8 @@ const DEBOUNCE: Duration = Duration::from_millis(500);
 type UserCatalog =
     Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = u64> + Send>> + Send + Sync>;
 
-fn user_catalog() -> UserCatalog {
-    Arc::new(|| Box::pin(skills_fingerprint(Path::new(""))))
+fn user_catalog(tenant: TenantKind) -> UserCatalog {
+    Arc::new(move || Box::pin(skills_fingerprint(Path::new(""), tenant)))
 }
 
 /// Holds watchers for all skills directories (user-tier + project-tier).
@@ -67,12 +69,16 @@ impl SkillsWatcher {
 
     /// Start watching skills directories for all workspaces.
     /// `workspaces` is a list of (`workspace_id`, `workspace_path`) pairs.
+    /// A `tenant` cloud tenant sees no skill from the daemon process's
+    /// shared plugin folder ([`crate::skills::for_tenant`]), so its watcher
+    /// neither watches that folder nor counts it in a change.
     pub(super) fn start(
         hub: &Arc<SharedWatchHub>,
         bus: EventBus,
         workspaces: Vec<(WorkspaceId, PathBuf)>,
+        tenant: TenantKind,
     ) -> Self {
-        Self::start_with(hub, bus, workspaces, user_catalog())
+        Self::start_with(hub, bus, workspaces, user_catalog(tenant), tenant)
     }
 
     fn start_with(
@@ -80,12 +86,13 @@ impl SkillsWatcher {
         bus: EventBus,
         workspaces: Vec<(WorkspaceId, PathBuf)>,
         user_catalog: UserCatalog,
+        tenant: TenantKind,
     ) -> Self {
         let (raw_tx, raw_rx) = mpsc::unbounded_channel::<SkillsMsg>();
 
         // Start user-tier watchers (affect all workspaces)
         let mut user_watchers = Vec::new();
-        let user_roots = get_user_skill_roots();
+        let user_roots = get_user_skill_roots(tenant);
         for root in user_roots {
             user_watchers.push(watch_directory(hub, root, None, raw_tx.clone()));
         }
@@ -106,6 +113,7 @@ impl SkillsWatcher {
             Arc::clone(hub),
             raw_tx.clone(),
             user_catalog,
+            tenant,
         ));
 
         Self {
@@ -269,9 +277,9 @@ enum SkillsMsg {
 /// Fingerprint the resolved skill set for a workspace: a hash of the
 /// serialized [`crate::skills::SkillMetadata`] list, including descriptions
 /// and locations. Body-only edits do not change the discovery catalog.
-async fn skills_fingerprint(workspace_path: &Path) -> u64 {
+async fn skills_fingerprint(workspace_path: &Path, tenant: TenantKind) -> u64 {
     let skills = crate::skills::discover_skills(&workspace_path.to_string_lossy()).await;
-    fingerprint_of(&skills)
+    fingerprint_of(&crate::skills::for_tenant(tenant, skills))
 }
 
 fn fingerprint_of(skills: &[crate::skills::SkillMetadata]) -> u64 {
@@ -303,14 +311,16 @@ fn is_skill_md(path: &Path) -> bool {
             .is_ok_and(|metadata| metadata.is_symlink())
 }
 
-fn get_user_skill_roots() -> Vec<PathBuf> {
+fn get_user_skill_roots(tenant: TenantKind) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(home) = home_dir() {
         roots.push(home.join(".agents").join("skills"));
         roots.push(crate::skills::claude_config_dir(&home).join("skills"));
         roots.push(home.join(".intent").join("skills"));
         roots.push(home.join(".augment").join("skills"));
-        roots.push(home.join(".intent").join("plugins"));
+        if !tenant.is_cloud() {
+            roots.push(home.join(".intent").join("plugins"));
+        }
     } else if let Some(config) =
         std::env::var_os("CLAUDE_CONFIG_DIR").filter(|path| !path.is_empty())
     {
@@ -344,6 +354,7 @@ async fn debounce_loop(
     hub: Arc<SharedWatchHub>,
     tx: mpsc::UnboundedSender<SkillsMsg>,
     user_catalog: UserCatalog,
+    tenant: TenantKind,
 ) {
     let mut pending: HashMap<WorkspaceId, tokio::time::Instant> = HashMap::new();
     let mut workspace_paths: HashMap<WorkspaceId, PathBuf> = workspaces.into_iter().collect();
@@ -404,7 +415,7 @@ async fn debounce_loop(
                 Some(SkillsMsg::Pause(ws_id)) => {
                     linked.watches.remove(&ws_id);
                     if let Some(path) = workspace_paths.get(&ws_id) {
-                        suspend_baselines.insert(ws_id.clone(), skills_fingerprint(path).await);
+                        suspend_baselines.insert(ws_id.clone(), skills_fingerprint(path, tenant).await);
                     }
                     workspace_paths.remove(&ws_id);
                     pending.remove(&ws_id);
@@ -422,7 +433,7 @@ async fn debounce_loop(
                 }
                 None => {
                     // All senders dropped: flush and exit
-                    flush_all(&bus, &workspace_paths, &mut suspend_baselines, &mut pending, &mut linked).await;
+                    flush_all(&bus, &workspace_paths, &mut suspend_baselines, &mut pending, &mut linked, tenant).await;
                     return;
                 }
             },
@@ -443,7 +454,7 @@ async fn debounce_loop(
                         }
                     }
                 }
-                flush_due(&bus, &workspace_paths, &mut suspend_baselines, &mut pending, &mut linked).await;
+                flush_due(&bus, &workspace_paths, &mut suspend_baselines, &mut pending, &mut linked, tenant).await;
             }
         }
     }
@@ -455,6 +466,7 @@ async fn flush_due(
     suspend_baselines: &mut HashMap<WorkspaceId, u64>,
     pending: &mut HashMap<WorkspaceId, tokio::time::Instant>,
     linked: &mut LinkedSkillWatches,
+    tenant: TenantKind,
 ) {
     let now = tokio::time::Instant::now();
     let due: Vec<WorkspaceId> = pending
@@ -468,7 +480,7 @@ async fn flush_due(
         if let Some(path) = workspace_paths.get(&ws_id) {
             linked.refresh(&ws_id, path).await;
             let baseline = suspend_baselines.get(&ws_id).copied();
-            let fingerprint = emit_skills_changed(bus, &ws_id, path, baseline).await;
+            let fingerprint = emit_skills_changed(bus, &ws_id, path, baseline, tenant).await;
             suspend_baselines.insert(ws_id, fingerprint);
         }
     }
@@ -480,12 +492,13 @@ async fn flush_all(
     suspend_baselines: &mut HashMap<WorkspaceId, u64>,
     pending: &mut HashMap<WorkspaceId, tokio::time::Instant>,
     linked: &mut LinkedSkillWatches,
+    tenant: TenantKind,
 ) {
     for (ws_id, _) in pending.drain() {
         if let Some(path) = workspace_paths.get(&ws_id) {
             linked.refresh(&ws_id, path).await;
             let baseline = suspend_baselines.get(&ws_id).copied();
-            let fingerprint = emit_skills_changed(bus, &ws_id, path, baseline).await;
+            let fingerprint = emit_skills_changed(bus, &ws_id, path, baseline, tenant).await;
             suspend_baselines.insert(ws_id, fingerprint);
         }
     }
@@ -498,9 +511,11 @@ async fn emit_skills_changed(
     workspace_id: &WorkspaceId,
     workspace_path: &Path,
     suspend_baseline: Option<u64>,
+    tenant: TenantKind,
 ) -> u64 {
     // Re-run discovery to check if the skill set actually changed
-    let (skills, _) = crate::skills::check_skills_changed(&workspace_path.to_string_lossy()).await;
+    let (skills, _) =
+        crate::skills::check_skills_changed(&workspace_path.to_string_lossy(), tenant).await;
     let fingerprint = fingerprint_of(&skills);
     let changed = match suspend_baseline {
         Some(baseline) => fingerprint != baseline,
@@ -655,7 +670,12 @@ mod tests {
         // 250ms -> 500ms so the runtime registration + its OS watch establish
         // before the SKILL.md is created, which under nextest's oversubscribed
         // parallelism a 250ms warm-up can lose.
-        let watcher = SkillsWatcher::start(&SharedWatchHub::new(), bus.clone(), vec![]);
+        let watcher = SkillsWatcher::start(
+            &SharedWatchHub::new(),
+            bus.clone(),
+            vec![],
+            TenantKind::SelfHosted,
+        );
         watcher.wait_established(LIVENESS).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
 
@@ -725,6 +745,7 @@ mod tests {
             &hub,
             bus,
             vec![(WorkspaceId::from("ws-skills-dead"), ws_path)],
+            TenantKind::SelfHosted,
         ));
         let waiter = Arc::clone(&watcher);
         let panic = tokio::spawn(async move { waiter.wait_established(LIVENESS).await })
@@ -780,6 +801,7 @@ mod tests {
                 (WorkspaceId::from("ws-user-fan-2"), ws2.path.clone()),
             ],
             catalog,
+            TenantKind::SelfHosted,
         );
         watcher.wait_established(LIVENESS).await;
         tokio::time::sleep(DEBOUNCE * 2).await;
@@ -836,6 +858,7 @@ mod tests {
             &SharedWatchHub::new(),
             bus.clone(),
             vec![(ws_id.clone(), ws.path.clone())],
+            TenantKind::SelfHosted,
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
 

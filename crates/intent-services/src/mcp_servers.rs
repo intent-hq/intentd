@@ -305,13 +305,33 @@ pub(crate) async fn read_configs(secrets: &AsyncSecretStore) -> Map<String, Valu
 /// never persisted; a user server keeps its name when a plugin server clashes.
 /// A plugin server listed in `disabled` (`mcp.disabledServers`) reads as
 /// `enabled: false`, the way a switched-off user server does.
+/// A cloud tenant reads no plugin: the folder is the daemon process's own,
+/// shared by every tenant it serves ([`crate::plugins::PluginPaths::for_tenant`]).
 pub(crate) async fn read_all_configs(
     secrets: &AsyncSecretStore,
     disabled: &[String],
+    tenant: intent_core::TenantKind,
+) -> Map<String, Value> {
+    read_all_configs_from(
+        secrets,
+        disabled,
+        crate::plugins::PluginPaths::for_tenant(tenant),
+    )
+    .await
+}
+
+/// [`read_all_configs`] with the plugin folder given (`None`: no plugins).
+pub(crate) async fn read_all_configs_from(
+    secrets: &AsyncSecretStore,
+    disabled: &[String],
+    plugin_paths: Option<crate::plugins::PluginPaths>,
 ) -> Map<String, Value> {
     let mut configs = read_configs(secrets).await;
-    let plugin_configs = tokio::task::spawn_blocking(|| {
-        let plugins = crate::plugins::enabled_user_plugins();
+    let Some(plugin_paths) = plugin_paths else {
+        return configs;
+    };
+    let plugin_configs = tokio::task::spawn_blocking(move || {
+        let plugins = crate::plugins::enabled_plugins(&plugin_paths);
         crate::plugins::ensure_data_dirs(&plugins);
         let exe = std::env::current_exe().unwrap_or_else(|_| "intentd".into());
         let (launcher, path) =
@@ -1171,8 +1191,12 @@ pub(crate) fn same_origin(a: &str, b: &str) -> bool {
 
 /// The configured `url` of the saved external server `server_id`, when one
 /// exists (§5.22.2 OAuth-injection guard).
-pub(crate) async fn config_url(secrets: &AsyncSecretStore, server_id: &str) -> Option<String> {
-    read_all_configs(secrets, &[])
+pub(crate) async fn config_url(
+    secrets: &AsyncSecretStore,
+    tenant: intent_core::TenantKind,
+    server_id: &str,
+) -> Option<String> {
+    read_all_configs(secrets, &[], tenant)
         .await
         .get(server_id)?
         .get("url")
@@ -1652,6 +1676,8 @@ pub(crate) struct McpServersService<'a> {
     secrets: &'a AsyncSecretStore,
     hub: &'a McpHub,
     store: Option<&'a Store>,
+    /// A cloud tenant gets no plugin servers ([`read_all_configs`]).
+    tenant: intent_core::TenantKind,
 }
 
 impl<'a> McpServersService<'a> {
@@ -1666,7 +1692,15 @@ impl<'a> McpServersService<'a> {
             secrets,
             hub,
             store,
+            tenant: intent_core::TenantKind::SelfHosted,
         }
+    }
+
+    /// Serve a `tenant` tenant (default self-hosted).
+    #[must_use]
+    pub(crate) fn with_tenant(mut self, tenant: intent_core::TenantKind) -> Self {
+        self.tenant = tenant;
+        self
     }
 
     /// Refuse a stdio definition when the hub refuses stdio servers.
@@ -1688,10 +1722,14 @@ impl<'a> McpServersService<'a> {
 
     /// Fetch one stored config by id, or `NotFound`.
     async fn require_config(&self, server_id: &str) -> Result<Value> {
-        read_all_configs(self.secrets, &disabled_servers(&self.effective()))
-            .await
-            .remove(server_id)
-            .ok_or_else(|| Error::NotFound(format!("mcp server not found: {server_id}")))
+        read_all_configs(
+            self.secrets,
+            &disabled_servers(&self.effective()),
+            self.tenant,
+        )
+        .await
+        .remove(server_id)
+        .ok_or_else(|| Error::NotFound(format!("mcp server not found: {server_id}")))
     }
 
     /// The server ids disabled in `workspace_id` (§5.22 per-workspace layer).
@@ -1731,7 +1769,12 @@ impl<'a> McpServersService<'a> {
     /// disable layered over the global setting (global disable wins; the
     /// workspace layer only narrows an otherwise-enabled server).
     pub(crate) async fn list(&self, workspace_id: Option<&str>) -> Result<Value> {
-        let configs = read_all_configs(self.secrets, &disabled_servers(&self.effective())).await;
+        let configs = read_all_configs(
+            self.secrets,
+            &disabled_servers(&self.effective()),
+            self.tenant,
+        )
+        .await;
         let mut servers: Vec<Value> = configs.values().map(redact_config).collect();
         servers.sort_by_key(config_id);
         if workspace_id.is_some() {
@@ -1908,11 +1951,15 @@ impl<'a> McpServersService<'a> {
         if self.hub.background_stopping() || !enable_user_servers(&self.effective()) {
             return;
         }
-        let ids: Vec<String> = read_all_configs(self.secrets, &disabled_servers(&self.effective()))
-            .await
-            .keys()
-            .map(String::from)
-            .collect();
+        let ids: Vec<String> = read_all_configs(
+            self.secrets,
+            &disabled_servers(&self.effective()),
+            self.tenant,
+        )
+        .await
+        .keys()
+        .map(String::from)
+        .collect();
         for id in ids {
             if self.hub.background_stopping() {
                 break;
@@ -1951,9 +1998,13 @@ impl<'a> McpServersService<'a> {
         if !enable_user_servers(&settings) || disabled_servers(&settings).iter().any(|d| d == id) {
             return None;
         }
-        let config = read_all_configs(self.secrets, &disabled_servers(&self.effective()))
-            .await
-            .remove(id)?;
+        let config = read_all_configs(
+            self.secrets,
+            &disabled_servers(&self.effective()),
+            self.tenant,
+        )
+        .await
+        .remove(id)?;
         config
             .get("enabled")
             .and_then(Value::as_bool)
@@ -1970,7 +2021,12 @@ impl<'a> McpServersService<'a> {
             return;
         }
         let tracked = self.hub.tracked_configs();
-        let configs = read_all_configs(self.secrets, &disabled_servers(&self.effective())).await;
+        let configs = read_all_configs(
+            self.secrets,
+            &disabled_servers(&self.effective()),
+            self.tenant,
+        )
+        .await;
         let mut ids: Vec<&String> = tracked
             .keys()
             .chain(configs.keys())
@@ -2170,7 +2226,12 @@ impl<'a> McpServersService<'a> {
     pub(crate) async fn agent_list_servers(&self, workspace_id: Option<&str>) -> Result<Value> {
         self.require_agent_mcp()?;
         let ws_disabled = self.workspace_disabled_ids(workspace_id).await?;
-        let configs = read_all_configs(self.secrets, &disabled_servers(&self.effective())).await;
+        let configs = read_all_configs(
+            self.secrets,
+            &disabled_servers(&self.effective()),
+            self.tenant,
+        )
+        .await;
         let mut servers: Vec<Value> = configs
             .values()
             .map(|config| {

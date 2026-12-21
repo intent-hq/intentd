@@ -232,6 +232,7 @@ mod tests {
             allowed_tools: None,
             compatibility: compatibility.map(str::to_string),
             mcp_servers: Vec::new(),
+            plugin: None,
         };
         let skills = [skill("pdf", None), skill("desktop", Some("Cowork only"))];
         let environment = crate::skill_catalog::SkillEnvironment::new("codex", None);

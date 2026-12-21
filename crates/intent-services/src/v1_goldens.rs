@@ -1793,6 +1793,7 @@ fn golden_skills_catalog_wrapper() {
         allowed_tools: None,
         compatibility: None,
         mcp_servers: Vec::new(),
+        plugin: None,
     };
     assert_eq!(crate::skills::build_skills_catalog(&[]), "");
     assert_eq!(

@@ -66,6 +66,11 @@ pub(crate) struct SkillMetadata {
     /// The MCP servers whose tools the skill names (`mcp__<server>__`).
     #[serde(skip)]
     pub mcp_servers: Vec<String>,
+    /// The user plugin that contributed the skill (`<plugin>:<skill>`), from
+    /// the daemon process's shared plugin folder; `None` for every other
+    /// tier. [`for_tenant`] drops these for a cloud tenant.
+    #[serde(skip)]
+    pub plugin: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -171,6 +176,23 @@ fn record_collision(name: &str, kept: &str, shadowed: &str) -> CollisionReport {
         .record(key)
 }
 
+/// The skills a `kind` tenant may see: a cloud tenant gets none from the
+/// daemon process's shared plugin folder (its `plugin.list` is empty; monorepo
+/// `docs/protocol/methods/plugins.md` "Cloud tenants"). A self-hosted
+/// tenant's list is unchanged.
+pub(crate) fn for_tenant(
+    kind: intent_core::TenantKind,
+    skills: Vec<SkillMetadata>,
+) -> Vec<SkillMetadata> {
+    if !kind.is_cloud() {
+        return skills;
+    }
+    skills
+        .into_iter()
+        .filter(|skill| skill.plugin.is_none())
+        .collect()
+}
+
 /// Public API: discover skills for a workspace
 pub(crate) async fn discover_skills(workspace_path: &str) -> Vec<SkillMetadata> {
     let payload = load_skills_payload(workspace_path).await;
@@ -252,6 +274,7 @@ impl SkillMetadata {
             allowed_tools: skill.allowed_tools,
             compatibility: skill.compatibility,
             mcp_servers: Vec::new(),
+            plugin: None,
         }
     }
 }
@@ -271,7 +294,12 @@ pub(crate) async fn discover_skills_for_prompt(workspace_path: &str) -> Vec<Skil
 
 /// Public API: check if skills have changed and return new list if they have.
 /// Returns (skills, changed) where changed=true if the skill set differs from cache.
-pub(crate) async fn check_skills_changed(workspace_path: &str) -> (Vec<SkillMetadata>, bool) {
+/// A `tenant` cloud tenant compares and gets only the skills it may see
+/// ([`for_tenant`]), so a change in the shared plugin folder is no change.
+pub(crate) async fn check_skills_changed(
+    workspace_path: &str,
+    tenant: intent_core::TenantKind,
+) -> (Vec<SkillMetadata>, bool) {
     let normalized = normalize_workspace_path(workspace_path);
     let cache_key = normalized
         .as_deref()
@@ -281,12 +309,14 @@ pub(crate) async fn check_skills_changed(workspace_path: &str) -> (Vec<SkillMeta
     // Get old skills from cache if present
     let old_skills = {
         let cache = DISCOVERY_CACHE.lock().unwrap();
-        cache.get(&cache_key).map(|e| e.payload.skills.clone())
+        cache
+            .get(&cache_key)
+            .map(|e| for_tenant(tenant, e.payload.skills.clone()))
     };
 
     // Get current skills (will refresh cache if needed)
     let payload = load_skills_payload(workspace_path).await;
-    let new_skills = payload.skills.clone();
+    let new_skills = for_tenant(tenant, payload.skills.clone());
 
     // Metadata and alias locations are observable catalog changes too.
     let changed = old_skills.map_or(!new_skills.is_empty(), |old| old != new_skills);
@@ -924,6 +954,7 @@ fn add_plugin_skills(
                 .or_insert(DiscoveredSkill {
                     metadata: SkillMetadata {
                         name,
+                        plugin: Some(plugin.manifest.name.clone()),
                         ..parsed.metadata
                     },
                     precedence: 0,
@@ -1209,6 +1240,7 @@ fn parse_skill_file(skill_path: &Path, state: &mut ScanState) -> Option<ParsedSk
             allowed_tools: parsed.allowed_tools,
             compatibility: parsed.compatibility,
             mcp_servers: mcp_server_refs(&content),
+            plugin: None,
         },
     })
 }
@@ -2077,6 +2109,7 @@ mod tests {
                     allowed_tools: None,
                     compatibility: None,
                     mcp_servers: Vec::new(),
+                    plugin: None,
                 },
                 precedence: 2,
             },

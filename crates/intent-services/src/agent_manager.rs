@@ -5352,6 +5352,7 @@ impl AgentManager {
         let configs = crate::mcp_servers::read_all_configs(
             &self.services.secrets,
             &crate::mcp_servers::disabled_servers(&settings),
+            self.services.tenant_kind(),
         )
         .await;
         let mut environment = crate::skill_catalog::SkillEnvironment::new(
@@ -5359,7 +5360,8 @@ impl AgentManager {
             Some(crate::skill_catalog::intent_mcp_servers(
                 &settings, &configs,
             )),
-        );
+        )
+        .with_tenant(self.services.tenant_kind());
         if let Some(cli) = intent_providers::installed_cli::InstalledCli::for_provider(provider_id)
         {
             if let Ok(context) =
@@ -5392,6 +5394,7 @@ impl AgentManager {
         let configs = crate::mcp_servers::read_all_configs(
             &self.services.secrets,
             &crate::mcp_servers::disabled_servers(&settings),
+            self.services.tenant_kind(),
         )
         .await;
         if configs.is_empty() {

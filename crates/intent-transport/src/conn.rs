@@ -2913,6 +2913,9 @@ async fn refuse_cloud_tenant(
         catalog::CloudRefusal::HeadExecution => {
             format!("{method} runs only on a machine for an Intent cloud tenant")
         }
+        catalog::CloudRefusal::SharedServerState => {
+            format!("{method}: plugins are not available for Intent cloud tenants yet")
+        }
     };
     match rpc_id {
         Some(id) => out_tx
@@ -5661,6 +5664,7 @@ mod tests {
                     "pairing.getInfo",
                     "server.rotateToken",
                     "host.listDirectory",
+                    "plugin.install",
                     "workspace.invite.create",
                 ]
             };

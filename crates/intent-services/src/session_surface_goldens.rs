@@ -577,6 +577,7 @@ fn frozen_sessions_keep_the_original_builders() {
         allowed_tools: None,
         compatibility: None,
         mcp_servers: Vec::new(),
+        plugin: None,
     }];
     assert_eq!(
         (context.skills_block)(&crate::harness::SkillsBlockInputs {

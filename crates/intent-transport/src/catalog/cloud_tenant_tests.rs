@@ -133,7 +133,7 @@ fn cloud_tenant_refused_methods_are_sorted_unique_and_cataloged() {
 /// contract change for cloud tenants.
 #[test]
 fn cloud_tenant_refusals_are_the_designed_list() {
-    use CloudRefusal::{Credential, HeadExecution, Membership};
+    use CloudRefusal::{Credential, HeadExecution, Membership, SharedServerState};
     let want: &[(&str, CloudRefusal)] = &[
         ("app.exec.run", HeadExecution),
         ("app.fs.delete", HeadExecution),
@@ -171,6 +171,10 @@ fn cloud_tenant_refusals_are_the_designed_list() {
         ("invite.prove", Membership),
         ("pairing.getInfo", Credential),
         ("pairing.getSelfInfo", Credential),
+        ("plugin.install", SharedServerState),
+        ("plugin.toggle", SharedServerState),
+        ("plugin.uninstall", SharedServerState),
+        ("plugin.update", SharedServerState),
         ("principal.revokeSelf", Membership),
         ("repo.list", HeadExecution),
         ("repo.remove", HeadExecution),
