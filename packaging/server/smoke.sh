@@ -34,11 +34,14 @@ PG_IMAGE=${PG_IMAGE:-docker.io/library/postgres:18}
 server_image="$prefix/intentd-server:$tag"
 router_image="$prefix/intentd-router:$tag"
 accounts_image="$prefix/intentd-accounts:$tag"
+repos_image="$prefix/intentd-repos:$tag"
 
 run_id="smoke$$"
 server_port=${SMOKE_SERVER_PORT:-15191}
 router_port=${SMOKE_ROUTER_PORT:-15192}
 accounts_port=${SMOKE_ACCOUNTS_PORT:-18080}
+repos_port=${SMOKE_REPOS_PORT:-18444}
+repos_health_port=${SMOKE_REPOS_HEALTH_PORT:-18081}
 tenant_db="intentd_${run_id}"
 accounts_db="accounts_${run_id}"
 # A throwaway tenant-secrets key (32 bytes, base64), shared by server and router.
@@ -111,7 +114,7 @@ stop_cleanly() {
 }
 
 step "--version"
-for image in "$server_image" "$router_image" "$accounts_image"; do
+for image in "$server_image" "$router_image" "$accounts_image" "$repos_image"; do
   line=$("$DOCKER" run --rm "$image" --version)
   echo "$image: $line"
   if [[ -n ${EXPECT_COMMIT:-} && $line != *"($EXPECT_COMMIT)"* ]]; then
@@ -153,6 +156,11 @@ openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
 printf 'subjectAltName=URI:urn:intent:peer:router\nextendedKeyUsage=clientAuth\n' >"$work/router.ext"
 openssl x509 -req -in "$work/router.csr" -CA "$certs/ca.pem" -CAkey "$certs/ca.key" \
   -CAcreateserial -days 1 -extfile "$work/router.ext" -out "$certs/router.pem" 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -subj /CN=smoke-repos -keyout "$certs/repos.key" -out "$work/repos.csr" 2>/dev/null
+printf 'subjectAltName=DNS:localhost,URI:urn:intent:peer:repos\nextendedKeyUsage=serverAuth\n' >"$work/repos.ext"
+openssl x509 -req -in "$work/repos.csr" -CA "$certs/ca.pem" -CAkey "$certs/ca.key" \
+  -CAcreateserial -days 1 -extfile "$work/repos.ext" -out "$certs/repos.pem" 2>/dev/null
 rm -f "$certs/ca.key"
 # The runtime user (uid 65532) reads them through the bind mount.
 chmod 0755 "$certs"
@@ -187,10 +195,34 @@ containers+=("$run_id-accounts")
   "$accounts_image" >/dev/null
 wait_for "intentd-accounts /readyz" "http://127.0.0.1:$accounts_port/readyz"
 
+step "intentd-repos serve"
+repos_fs="$work/repos-fs"
+repos_cache="$work/repos-cache"
+mkdir -p "$repos_fs" "$repos_cache"
+chmod 0777 "$repos_fs" "$repos_cache"
+containers+=("$run_id-repos")
+"$DOCKER" run -d --name "$run_id-repos" --network host \
+  -v "$certs:/certs:ro" \
+  -v "$repos_fs:/var/lib/intentd-repos" \
+  -v "$repos_cache:/var/cache/intentd-repos" \
+  -e INTENTD_POSTGRES_URL="$tenant_url" \
+  -e INTENTD_REPOS_LISTEN="127.0.0.1:$repos_port" \
+  -e INTENTD_REPOS_HEALTH_LISTEN="127.0.0.1:$repos_health_port" \
+  -e INTENTD_REPOS_TLS_CERT=/certs/repos.pem \
+  -e INTENTD_REPOS_TLS_KEY=/certs/repos.key \
+  -e INTENTD_REPOS_TLS_CA=/certs/ca.pem \
+  -e INTENTD_REPOS_CACHE_DIR=/var/cache/intentd-repos \
+  -e INTENTD_REPOS_FS_DIR=/var/lib/intentd-repos \
+  "$repos_image" >/dev/null
+wait_for "intentd-repos /health" "http://127.0.0.1:$repos_health_port/health"
+wait_for "intentd-repos /ready" "http://127.0.0.1:$repos_health_port/ready"
+wait_for "intentd-repos /metrics" "http://127.0.0.1:$repos_health_port/metrics"
+
 step "SIGTERM"
 stop_cleanly "$run_id-router"
 stop_cleanly "$run_id-server"
 stop_cleanly "$run_id-accounts"
+stop_cleanly "$run_id-repos"
 
 echo
-echo "smoke: all three images passed"
+echo "smoke: all four images passed"

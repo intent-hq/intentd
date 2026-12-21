@@ -1,0 +1,63 @@
+[package]
+name = "intentd-repos"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "Central repository service for cloud tenants (HTTP/2 internal mTLS); never shipped in desktop builds"
+# Not released or packaged: no release-plz entry, no cargo-dist artifact.
+publish = false
+
+[package.metadata.dist]
+dist = false
+
+# The binary needs `--features postgres`. Off by default, so workspace builds
+# (`make check`, `make test`) never unify intent-store's Postgres backend into
+# the other crates or desktop `intentd`.
+[[bin]]
+name = "intentd-repos"
+path = "src/main.rs"
+required-features = ["postgres"]
+
+[features]
+postgres = ["intent-store/postgres", "intent-repo-engine/postgres"]
+
+[dependencies]
+async-trait = "0.1"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["server-graceful", "tokio"] }
+intent-git = { workspace = true }
+intent-object-store = { path = "../intent-object-store", version = "0.0.0" }
+intent-repo-engine = { path = "../intent-repo-engine", version = "0.0.0" }
+intent-store = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = "2.5"
+x509-parser = "0.18.1"
+zeroize = "1.9"
+
+# `prctl(PR_SET_DUMPABLE, 0)`: keep same-uid processes out of /proc/<pid>/environ and mem.
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { workspace = true }
+
+[dev-dependencies]
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+intent-store = { workspace = true, features = ["test-support"] }
+intentd-test-support = { path = "../intentd-test-support", features = ["mtls"] }
+rcgen = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+uuid = { workspace = true }
+
+[lints]
+workspace = true

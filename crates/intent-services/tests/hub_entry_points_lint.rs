@@ -727,6 +727,8 @@ fn is_excluded(rel: &str) -> bool {
         || rel.contains("/test_support")
         || rel.starts_with("crates/intentd-test-support/")
         || rel.starts_with("crates/intentd/src/executor/")
+        // The central repository service itself (A3d-R6).
+        || rel.starts_with("crates/intentd-repos/")
         // The local implementation of RepositoryHost itself.
         || rel == "crates/intent-services/src/repository_host.rs"
         // Plugin installs are A3e, not A3d.

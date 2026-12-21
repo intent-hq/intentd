@@ -4,16 +4,17 @@
 #   ghcr.io/intent-hq/intentd-server:<sha>
 #   ghcr.io/intent-hq/intentd-router:<sha>
 #   ghcr.io/intent-hq/intentd-accounts:<sha>
+#   ghcr.io/intent-hq/intentd-repos:<sha>
 #
 # - Pull requests and pushes to main that can change the binaries (any
 #   crate, the manifests, the toolchain, vendored code, this packaging): build
 #   and smoke-test. Pull requests push nothing.
-# - Pushes to main then publish the three tags (see "Publish" below).
+# - Pushes to main then publish the four tags (see "Publish" below).
 # - By hand (workflow_dispatch): on main, the same as a push, for a commit
 #   the path filter skipped; on any other ref, build and smoke-test only, so
 #   no unreviewed code reaches the published packages.
 #
-# Publish: the three `<sha>` tags are pushed one by one, so for a moment (or
+# Publish: the four `<sha>` tags are pushed one by one, so for a moment (or
 # after a failed run) only some may exist. The set is complete only once
 # `intentd-server:complete-<sha>` exists: a single tag written last, after
 # all three pushes succeeded. Deployments (the Helm chart and its rollout
@@ -142,17 +143,17 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 -I -B scripts/cargo-deps-cache.py restore --flavor server-images --profile release
-      - name: Build the three binaries
+      - name: Build the server binaries
         id: build
         shell: bash
         run: |
           start=$SECONDS
           ./scripts/ci-lld-retry.sh cargo build --locked --release \
-            -p intentd-server -p intentd-router -p intent-accounts \
-            --features intentd-server/postgres,intentd-router/postgres,intent-accounts/postgres
+            -p intentd-server -p intentd-router -p intent-accounts -p intentd-repos -p intent-repo-engine \
+            --features intentd-server/postgres,intentd-router/postgres,intent-accounts/postgres,intentd-repos/postgres,intent-repo-engine/postgres
           echo "seconds=$((SECONDS - start))" >> "$GITHUB_OUTPUT"
           mkdir -p dist
-          cp target/release/intentd-server target/release/intentd-router target/release/intentd-accounts dist/
+          cp target/release/intentd-server target/release/intentd-router target/release/intentd-accounts target/release/intentd-repos target/release/intent-repo-pre-receive dist/
           ls -l dist
       - name: Save prebuilt Cargo dependencies
         shell: bash
@@ -166,7 +167,7 @@ jobs:
         env:
           BUILD_SECONDS: ${{ steps.build.outputs.seconds }}
         run: |
-          echo "Release build of the three binaries: ${BUILD_SECONDS} s" >> "$GITHUB_STEP_SUMMARY"
+          echo "Release build of the server binaries: ${BUILD_SECONDS} s" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           name: server-binaries
@@ -208,7 +209,7 @@ jobs:
         shell: bash
         run: |
           chmod 0755 dist/*
-          for target in intentd-server intentd-router intentd-accounts; do
+          for target in intentd-server intentd-router intentd-accounts intentd-repos; do
             start=$SECONDS
             docker build --file packaging/server/Dockerfile \
               --build-arg BINARIES=prebuilt --target "$target" \
@@ -223,7 +224,7 @@ jobs:
           {
             echo '| Image | Size (uncompressed) |'
             echo '|---|---|'
-            for target in intentd-server intentd-router intentd-accounts; do
+            for target in intentd-server intentd-router intentd-accounts intentd-repos; do
               bytes=$(docker image inspect --format '{{.Size}}' "$IMAGE_PREFIX/$target:$TAG")
               echo "| $target:$TAG | $((bytes / 1048576)) MiB |"
             done
@@ -243,10 +244,10 @@ jobs:
           ACTOR: ${{ github.actor }}
         run: |
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
-          for target in intentd-server intentd-router intentd-accounts; do
+          for target in intentd-server intentd-router intentd-accounts intentd-repos; do
             docker push "$IMAGE_PREFIX/$target:$TAG"
           done
-      # All three are in the registry: write the one completion record
+      # All four are in the registry: write the one completion record
       # deployments check (a manifest-only tag), retried on registry errors.
       - name: Mark the set complete
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
@@ -265,7 +266,7 @@ jobs:
           {
             echo
             echo 'Published (complete: `'"$IMAGE_PREFIX"'/intentd-server:complete-'"$TAG"'`):'
-            for target in intentd-server intentd-router intentd-accounts; do
+            for target in intentd-server intentd-router intentd-accounts intentd-repos; do
               echo "- \`$IMAGE_PREFIX/$target:$TAG\`"
             done
           } >> "$GITHUB_STEP_SUMMARY"

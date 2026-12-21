@@ -517,6 +517,19 @@ impl RepositoryStore {
         Self { pool }
     }
 
+    /// Lightweight database reachability check (`SELECT 1`) for readiness probes.
+    ///
+    /// # Errors
+    /// `Error::StoreBusy` on pool checkout timeout, or `Error::Internal` on
+    /// database failure.
+    pub async fn ping(&self) -> Result<()> {
+        let _: i32 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| self.pool_err(e))?;
+        Ok(())
+    }
+
     fn pool_err(&self, e: sqlx::Error) -> Error {
         match e {
             sqlx::Error::PoolTimedOut => Error::StoreBusy(format!(
