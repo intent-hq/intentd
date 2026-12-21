@@ -366,6 +366,15 @@ impl AccountService {
         let code_hash = ids::hash_secret(code);
         let now = self.now();
         let mut tx = self.pool().begin().await?;
+        // The user row before any org or tenant row, as a mint and a
+        // disable take it: a disable either waits for this accept and then
+        // bumps the new org's tenants too, or commits first and is seen
+        // here.
+        if store::user_disabled(&mut tx, &session.user_id, store::UserLock::Share).await?
+            != Some(false)
+        {
+            return Err(AccountError::AccountDisabled);
+        }
         let org_id: Option<String> =
             sqlx::query_scalar("SELECT org_id FROM org_invite WHERE code_hash = $1")
                 .bind(&code_hash)
@@ -391,14 +400,6 @@ impl AccountService {
         let expires_at: DateTime<Utc> = invite.get("expires_at");
         if !invite.get::<bool, _>("open") || expires_at <= now {
             return Err(AccountError::InviteInvalid);
-        }
-        // After the tenant rows, as a disable takes the ones it bumps, so
-        // the two cannot deadlock. A disable that has already bumped its
-        // tenants waits here and then revokes the user everywhere.
-        if store::user_disabled(&mut tx, &session.user_id, store::UserLock::Share).await?
-            != Some(false)
-        {
-            return Err(AccountError::AccountDisabled);
         }
         if orgs::org_role(&mut tx, &org_id, &session.user_id)
             .await?
