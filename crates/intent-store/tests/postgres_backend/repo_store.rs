@@ -307,6 +307,11 @@ async fn multi_ref_update_is_all_or_nothing_on_conflict() {
     let store = RepositoryStore::new(db.app.clone());
     let tenant = tid("trepoatom0001");
     let (_owned, epoch) = claim_tenant_epoch(&db, &tenant, "srv-1").await;
+
+    // verify_lease succeeds for the active epoch and rejects a stale epoch.
+    store.verify_lease(&tenant, epoch).await.unwrap();
+    let stale_err = store.verify_lease(&tenant, epoch - 1).await.unwrap_err();
+    assert!(matches!(stale_err, Error::NotOwner(_)), "got {stale_err:?}");
     store
         .ensure_repository(&tenant, &sample_repo("repo-1", "hub-1"), None)
         .await
@@ -1340,6 +1345,11 @@ async fn create_repository_with_initial_state_and_commit_push_are_atomic() {
     let store = RepositoryStore::new(db.app.clone());
     let tenant = tid("trepoatom0001");
     let (_owned, epoch) = claim_tenant_epoch(&db, &tenant, "srv-1").await;
+
+    // verify_lease succeeds for the active epoch and rejects a stale epoch.
+    store.verify_lease(&tenant, epoch).await.unwrap();
+    let stale_err = store.verify_lease(&tenant, epoch - 1).await.unwrap_err();
+    assert!(matches!(stale_err, Error::NotOwner(_)), "got {stale_err:?}");
 
     let pack1 = NewRepositoryPack {
         pack_sha: "1".repeat(40),

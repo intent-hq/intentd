@@ -402,6 +402,12 @@ const MULTI_READ_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "repo_store.rs",
+        "verify_lease",
+        "locking fence check: check_tenant_lease_epoch runs SELECT ... FOR SHARE on lease, \
+         which PostgreSQL forbids inside a READ ONLY transaction",
+    ),
+    (
+        "repo_store.rs",
         "commit_push",
         "not a read: atomic pack + CAS ref update transaction with tenant-lease epoch fence",
     ),
