@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.522] - 2026-12-21
+
+### 🐛 Bug Fixes
+
+- Cap concurrent workspace list reads so they cannot starve the read pool ([#4609](https://github.com/intent-hq/intentd/pull/4609))
+- *(node)* Carry the provider's turn usage to head for orchestrator usage stats ([#4626](https://github.com/intent-hq/intentd/pull/4626))
+- *(remote)* An unsent stop for an agent not running owes no exit ([#4610](https://github.com/intent-hq/intentd/pull/4610))
+
+
 ## [0.11.521] - 2026-12-21
 
 ### 🚀 Features
