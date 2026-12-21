@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.524] - 2026-12-21
+
+### 🚀 Features
+
+- *(terminal)* Open terminals on other machines and sandboxes ([#4645](https://github.com/intent-hq/intentd/pull/4645))
+
+### 🐛 Bug Fixes
+
+- *(test)* Wait for the startup identity refresh before the GitLab unbound-host baseline ([#4637](https://github.com/intent-hq/intentd/pull/4637))
+
+
 ## [0.11.523] - 2026-12-21
 
 ### 🐛 Bug Fixes
