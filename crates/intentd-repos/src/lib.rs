@@ -12,6 +12,7 @@ pub mod backend;
 pub mod config;
 pub mod error;
 pub mod health;
+pub mod jobs;
 pub mod limits;
 pub mod metrics;
 pub mod tls;

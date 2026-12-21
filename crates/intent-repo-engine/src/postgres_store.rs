@@ -1,15 +1,19 @@
 //! Postgres [`RefStore`] adapter backed by [`intent_store::postgres::RepositoryStore`].
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use intent_core::Error as CoreError;
 use intent_object_store::TenantId;
 use intent_store::postgres::{self as pg, RepositoryStore, TenantId as PgTenantId};
+use time::OffsetDateTime;
 
 use crate::error::{EngineError, Result};
 use crate::ref_store::{
     CommitPushOutcome, CreateRepoWithStateOutcome, EnsureRepository, EnsureRepositoryOutcome,
-    InsertPackOutcome, NewRepositoryPack, RefConflict, RefExpectation, RefStore, RefUpdate,
-    RefUpdateOutcome, RepositoryPackRecord, RepositoryRecord, RepositoryRefRecord, RepositoryState,
+    InsertPackOutcome, NewRepositoryPack, PlacedTenant, RefConflict, RefExpectation, RefStore,
+    RefUpdate, RefUpdateOutcome, RepoLease, RepositoryPackRecord, RepositoryRecord,
+    RepositoryRefRecord, RepositoryState,
 };
 
 /// Adapter exposing [`intent_store::postgres::RepositoryStore`] as a [`RefStore`].
@@ -39,6 +43,7 @@ fn map_err(err: CoreError) -> EngineError {
     match err {
         CoreError::NotFound(m) => EngineError::NotFound(m),
         CoreError::NotOwner(m) => EngineError::Fenced(m),
+        CoreError::LeaseLost(m) => EngineError::LeaseLost(m),
         CoreError::InvalidParams(m) => EngineError::InvalidInput(m),
         other => EngineError::Internal(other.to_string()),
     }
@@ -65,6 +70,30 @@ fn map_repo(r: pg::RepositoryRecord) -> RepositoryRecord {
         bytes_stored: r.bytes_stored,
         state: map_state(r.state),
         created_at: r.created_at,
+        last_full_repack_at: r.last_full_repack_at,
+        unused_since: r.unused_since,
+    }
+}
+
+fn to_pg_lease(l: &RepoLease) -> pg::RepoLease {
+    pg::RepoLease {
+        tenant_id: l.tenant_id.clone(),
+        scope: l.scope.clone(),
+        key: l.key.clone(),
+        holder: l.holder.clone(),
+        lease_id: l.lease_id.clone(),
+        token: l.token,
+    }
+}
+
+fn map_lease(l: pg::RepoLease) -> RepoLease {
+    RepoLease {
+        tenant_id: l.tenant_id,
+        scope: l.scope,
+        key: l.key,
+        holder: l.holder,
+        lease_id: l.lease_id,
+        token: l.token,
     }
 }
 
@@ -357,6 +386,179 @@ impl RefStore for PostgresRefStore {
         let t = pg_tenant(tenant)?;
         self.inner
             .delete_refs_by_prefix(&t, repo_id, prefix, tenant_lease_epoch)
+            .await
+            .map_err(map_err)
+    }
+
+    async fn retire_packs(
+        &self,
+        tenant: &TenantId,
+        repo_id: &str,
+        pack_shas: &[String],
+        replacement: Option<&NewRepositoryPack>,
+        lease: Option<&RepoLease>,
+    ) -> Result<u64> {
+        let t = pg_tenant(tenant)?;
+        let pg_rep = replacement.map(to_pg_pack);
+        let pg_lease = lease.map(to_pg_lease);
+        self.inner
+            .retire_packs_guarded(&t, repo_id, pack_shas, pg_rep.as_ref(), pg_lease.as_ref())
+            .await
+            .map_err(map_err)
+    }
+
+    async fn list_placed_tenants(&self) -> Result<Vec<PlacedTenant>> {
+        let tenants = self.inner.list_placed_tenants().await.map_err(map_err)?;
+        Ok(tenants
+            .into_iter()
+            .map(|p| PlacedTenant {
+                tenant_id: p.tenant_id,
+                status: p.status,
+            })
+            .collect())
+    }
+
+    async fn list_repositories(&self, tenant: &TenantId) -> Result<Vec<RepositoryRecord>> {
+        let t = pg_tenant(tenant)?;
+        let repos = self.inner.list_repositories(&t).await.map_err(map_err)?;
+        Ok(repos.into_iter().map(map_repo).collect())
+    }
+
+    async fn list_all_packs(
+        &self,
+        tenant: &TenantId,
+        repo_id: &str,
+    ) -> Result<Vec<RepositoryPackRecord>> {
+        let t = pg_tenant(tenant)?;
+        let packs = self
+            .inner
+            .list_all_packs(&t, repo_id)
+            .await
+            .map_err(map_err)?;
+        Ok(packs.into_iter().map(map_pack).collect())
+    }
+
+    async fn list_expired_retired_packs(
+        &self,
+        tenant: &TenantId,
+        older_than: Duration,
+        limit: u32,
+    ) -> Result<Vec<RepositoryPackRecord>> {
+        let t = pg_tenant(tenant)?;
+        let packs = self
+            .inner
+            .list_expired_retired_packs(&t, older_than, limit)
+            .await
+            .map_err(map_err)?;
+        Ok(packs.into_iter().map(map_pack).collect())
+    }
+
+    async fn delete_retired_pack_row(
+        &self,
+        tenant: &TenantId,
+        repo_id: &str,
+        pack_sha: &str,
+    ) -> Result<bool> {
+        let t = pg_tenant(tenant)?;
+        self.inner
+            .delete_retired_pack_row(&t, repo_id, pack_sha)
+            .await
+            .map_err(map_err)
+    }
+
+    async fn record_full_repack(&self, tenant: &TenantId, repo_id: &str) -> Result<()> {
+        let t = pg_tenant(tenant)?;
+        self.inner
+            .record_full_repack(&t, repo_id)
+            .await
+            .map_err(map_err)
+    }
+
+    async fn refresh_unused_status(
+        &self,
+        tenant: &TenantId,
+        repo_id: &str,
+    ) -> Result<Option<OffsetDateTime>> {
+        let t = pg_tenant(tenant)?;
+        self.inner
+            .refresh_unused_status(&t, repo_id)
+            .await
+            .map_err(map_err)
+    }
+
+    async fn list_unused_repositories(
+        &self,
+        tenant: &TenantId,
+        unused_for: Duration,
+    ) -> Result<Vec<RepositoryRecord>> {
+        let t = pg_tenant(tenant)?;
+        let repos = self
+            .inner
+            .list_unused_repositories(&t, unused_for)
+            .await
+            .map_err(map_err)?;
+        Ok(repos.into_iter().map(map_repo).collect())
+    }
+
+    async fn mark_repository_deleting(&self, tenant: &TenantId, repo_id: &str) -> Result<bool> {
+        let t = pg_tenant(tenant)?;
+        self.inner
+            .mark_repository_deleting(&t, repo_id)
+            .await
+            .map_err(map_err)
+    }
+
+    async fn delete_repository_row(&self, tenant: &TenantId, repo_id: &str) -> Result<bool> {
+        let t = pg_tenant(tenant)?;
+        self.inner
+            .delete_repository_row(&t, repo_id)
+            .await
+            .map_err(map_err)
+    }
+
+    async fn delete_tenant_repositories(&self, tenant: &TenantId) -> Result<u64> {
+        let t = pg_tenant(tenant)?;
+        self.inner
+            .delete_tenant_repositories(&t)
+            .await
+            .map_err(map_err)
+    }
+
+    async fn reconcile_quota_counters(&self, tenant: &TenantId) -> Result<u64> {
+        let t = pg_tenant(tenant)?;
+        self.inner
+            .reconcile_quota_counters(&t)
+            .await
+            .map_err(map_err)
+    }
+
+    async fn acquire_repo_lease(
+        &self,
+        tenant: &TenantId,
+        scope: &str,
+        key: &str,
+        holder: &str,
+        ttl: Duration,
+    ) -> Result<Option<RepoLease>> {
+        let t = pg_tenant(tenant)?;
+        let lease = self
+            .inner
+            .acquire_repo_lease(&t, scope, key, holder, ttl)
+            .await
+            .map_err(map_err)?;
+        Ok(lease.map(map_lease))
+    }
+
+    async fn renew_repo_lease(&self, lease: &RepoLease, ttl: Duration) -> Result<bool> {
+        self.inner
+            .renew_repo_lease(&to_pg_lease(lease), ttl)
+            .await
+            .map_err(map_err)
+    }
+
+    async fn release_repo_lease(&self, lease: &RepoLease) -> Result<()> {
+        self.inner
+            .release_repo_lease(&to_pg_lease(lease))
             .await
             .map_err(map_err)
     }

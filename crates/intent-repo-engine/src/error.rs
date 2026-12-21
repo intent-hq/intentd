@@ -37,6 +37,10 @@ pub enum EngineError {
     #[error("fenced: {0}")]
     Fenced(String),
 
+    /// Maintenance lease was lost before committing metadata.
+    #[error("lease lost: {0}")]
+    LeaseLost(String),
+
     /// Tenant repository count or stored-bytes quota exceeded.
     #[error("repository {kind} quota exceeded (current: {current})")]
     QuotaExceeded { kind: QuotaKind, current: u64 },

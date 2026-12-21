@@ -97,6 +97,7 @@ impl<R: RefStore> EngineBackend<R> {
         match err {
             EngineError::NotFound(m) => ApiError::NotFound(m),
             EngineError::Fenced(m) => ApiError::Fenced(m),
+            EngineError::LeaseLost(m) => ApiError::Internal(format!("lease lost: {m}")),
             EngineError::QuotaExceeded { kind, current } => match kind {
                 QuotaKind::Count => ApiError::RepositoryQuota {
                     limit: QuotaLimitKind::Count,

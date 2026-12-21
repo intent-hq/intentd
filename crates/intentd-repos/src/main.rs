@@ -15,6 +15,7 @@ use intentd_repos::backend::{BackendReadyCheck, EngineBackend};
 use intentd_repos::config::{secret_vars, ReposConfig, StorageConfig};
 use intentd_repos::error::ApiError;
 use intentd_repos::health::{serve_health, ReadyProbe};
+use intentd_repos::jobs::{MaintenanceConfig, MaintenanceRunner};
 use intentd_repos::metrics::ReposMetrics;
 use intentd_repos::tls::repos_tls_config;
 use tokio::net::TcpListener;
@@ -191,13 +192,19 @@ async fn serve(cfg: ReposConfig) -> Result<(), String> {
             .map_err(|e| format!("init repository engine: {e}"))?,
     );
     let backend: Arc<dyn ReposBackend> = Arc::new(EngineBackend::new(
-        engine,
-        object_store,
+        Arc::clone(&engine),
+        Arc::clone(&object_store),
         cfg.limits.clone(),
         Some(ready_check),
     ));
 
     let metrics = Arc::new(ReposMetrics::new());
+    let maintenance = Arc::new(MaintenanceRunner::new(
+        Arc::clone(&engine),
+        Arc::clone(&object_store),
+        Arc::clone(&metrics),
+        MaintenanceConfig::default(),
+    ));
     let state = Arc::new(ReposApiState::new(
         Arc::clone(&backend),
         cfg.limits.clone(),
@@ -233,13 +240,17 @@ async fn serve(cfg: ReposConfig) -> Result<(), String> {
     });
 
     let mut api_rx = shutdown_rx.clone();
-    let mut health_rx = shutdown_rx;
+    let mut health_rx = shutdown_rx.clone();
+    let mut maint_rx = shutdown_rx;
     tokio::join!(
         serve_internal_h2(api_listener, tls, state, async move {
             let _ = api_rx.wait_for(|v| *v).await;
         }),
         serve_health(health_listener, ready, metrics, async move {
             let _ = health_rx.wait_for(|v| *v).await;
+        }),
+        maintenance.serve(async move {
+            let _ = maint_rx.wait_for(|v| *v).await;
         }),
     );
 

@@ -397,6 +397,11 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         &self.ref_store
     }
 
+    #[must_use]
+    pub(crate) fn empty_hooks_dir(&self) -> &Path {
+        &self.empty_hooks_dir
+    }
+
     fn ensure_slot(&self, tenant: &str, hub_key: &str) -> EnsureSlot {
         let mut guard = self
             .ensure_slots
