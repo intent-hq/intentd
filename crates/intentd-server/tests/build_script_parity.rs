@@ -13,7 +13,7 @@ fn router_and_accounts_build_scripts_match_the_server_one() {
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
     };
     let server = read("intentd-server");
-    for krate in ["intentd-router", "intent-accounts"] {
+    for krate in ["intentd-router", "intent-accounts", "intentd-repos"] {
         assert!(
             read(krate) == server,
             "crates/{krate}/build.rs differs from crates/intentd-server/build.rs; copy it over"

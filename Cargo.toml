@@ -204,6 +204,8 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 [profile.dev.package.intentd]
 debug = "line-tables-only"
+[profile.dev.package.intentd-repos]
+debug = "line-tables-only"
 [profile.dev.package.intentd-sitter]
 debug = "line-tables-only"
 

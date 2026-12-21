@@ -3314,6 +3314,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "intentd-repos"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "intent-git",
+ "intent-object-store",
+ "intent-store",
+ "intentd-test-support",
+ "nix 0.32.0",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "x509-parser",
+ "zeroize",
+]
+
+[[package]]
 name = "intentd-router"
 version = "0.0.0"
 dependencies = [
