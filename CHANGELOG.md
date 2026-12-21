@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.520] - 2026-12-21
+
+### 🚀 Features
+
+- *(server)* Admit Intent cloud sign-ins on cloud tenants ([#4623](https://github.com/intent-hq/intentd/pull/4623))
+
+### ⚡ Performance
+
+- Start background work at agent CPU and IO priority ([#4613](https://github.com/intent-hq/intentd/pull/4613))
+
+
 ## [0.11.519] - 2026-12-21
 
 ### 🚀 Features
