@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.521] - 2026-12-21
+
+### 🚀 Features
+
+- *(server)* Close revoked cloud members and reconcile tenant membership ([#4624](https://github.com/intent-hq/intentd/pull/4624))
+
+
 ## [0.11.520] - 2026-12-21
 
 ### 🚀 Features
