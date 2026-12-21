@@ -34,7 +34,7 @@ pub(crate) struct SkillEnvironment {
     /// prefix. `None` when unknown: no skill is hidden for its MCP servers.
     mcp_servers: Option<BTreeMap<String, McpServerState>>,
     /// The tenant the agent belongs to: a cloud tenant's agents list no
-    /// skill from the daemon process's shared plugin folder
+    /// skill from the daemon process's user tiers or plugin folder
     /// ([`crate::skills::for_tenant`]).
     tenant: intent_core::TenantKind,
 }
@@ -860,7 +860,7 @@ mod tests {
             allowed_tools: None,
             compatibility: None,
             mcp_servers: Vec::new(),
-            plugin: None,
+            origin: crate::skills::SkillOrigin::User,
         };
         let mut skills: Vec<SkillMetadata> = (0..30)
             .map(|i| skill(&format!("user-{i}"), &format!("user-{i}"), "user"))

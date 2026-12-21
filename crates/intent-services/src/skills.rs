@@ -66,11 +66,24 @@ pub(crate) struct SkillMetadata {
     /// The MCP servers whose tools the skill names (`mcp__<server>__`).
     #[serde(skip)]
     pub mcp_servers: Vec<String>,
-    /// The user plugin that contributed the skill (`<plugin>:<skill>`), from
-    /// the daemon process's shared plugin folder; `None` for every other
-    /// tier. [`for_tenant`] drops these for a cloud tenant.
+    /// Where the skill was found. Not on the wire (`scope` says project or
+    /// user); [`for_tenant`] reads it.
     #[serde(skip)]
-    pub plugin: Option<String>,
+    pub origin: SkillOrigin,
+}
+
+/// Where discovery found a skill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SkillOrigin {
+    /// The workspace's project tiers (`<workspace>/.agents/skills`, …).
+    Project,
+    /// The daemon process's user tiers (`~/.agents/skills`, `~/.claude/skills`,
+    /// `~/.augment/skills`, `~/.intent/skills`).
+    User,
+    /// An enabled plugin in the daemon process's plugin folder.
+    Plugin,
+    /// A skill Intent itself ships (`bundled-skills`).
+    Bundled,
 }
 
 #[derive(Debug, Clone)]
@@ -176,10 +189,12 @@ fn record_collision(name: &str, kept: &str, shadowed: &str) -> CollisionReport {
         .record(key)
 }
 
-/// The skills a `kind` tenant may see: a cloud tenant gets none from the
-/// daemon process's shared plugin folder (its `plugin.list` is empty; monorepo
-/// `docs/protocol/methods/plugins.md` "Cloud tenants"). A self-hosted
-/// tenant's list is unchanged.
+/// The skills a `kind` tenant may see. The user tiers and the plugin folder
+/// are the daemon process's own, so on a multi-tenant server every tenant
+/// would share them: a cloud tenant reads none of them and keeps only its
+/// project skills and the ones Intent ships (monorepo
+/// `docs/protocol/methods/agent-aux.md` §5.34, "Cloud tenants"). A
+/// self-hosted tenant's list is unchanged.
 pub(crate) fn for_tenant(
     kind: intent_core::TenantKind,
     skills: Vec<SkillMetadata>,
@@ -189,7 +204,7 @@ pub(crate) fn for_tenant(
     }
     skills
         .into_iter()
-        .filter(|skill| skill.plugin.is_none())
+        .filter(|skill| matches!(skill.origin, SkillOrigin::Project | SkillOrigin::Bundled))
         .collect()
 }
 
@@ -274,7 +289,11 @@ impl SkillMetadata {
             allowed_tools: skill.allowed_tools,
             compatibility: skill.compatibility,
             mcp_servers: Vec::new(),
-            plugin: None,
+            origin: if skill.scope == "project" {
+                SkillOrigin::Project
+            } else {
+                SkillOrigin::User
+            },
         }
     }
 }
@@ -295,7 +314,7 @@ pub(crate) async fn discover_skills_for_prompt(workspace_path: &str) -> Vec<Skil
 /// Public API: check if skills have changed and return new list if they have.
 /// Returns (skills, changed) where changed=true if the skill set differs from cache.
 /// A `tenant` cloud tenant compares and gets only the skills it may see
-/// ([`for_tenant`]), so a change in the shared plugin folder is no change.
+/// ([`for_tenant`]), so a change in the server's user tiers or plugin folder is no change.
 pub(crate) async fn check_skills_changed(
     workspace_path: &str,
     tenant: intent_core::TenantKind,
@@ -663,6 +682,11 @@ fn scan_skills_sync(workspace_path: Option<&str>, home_override: Option<PathBuf>
                         DiscoveredSkill {
                             metadata: SkillMetadata {
                                 scope: target.scope.clone(),
+                                origin: if target.scope == "project" {
+                                    SkillOrigin::Project
+                                } else {
+                                    SkillOrigin::User
+                                },
                                 ..parsed.metadata
                             },
                             precedence: target.precedence,
@@ -954,7 +978,7 @@ fn add_plugin_skills(
                 .or_insert(DiscoveredSkill {
                     metadata: SkillMetadata {
                         name,
-                        plugin: Some(plugin.manifest.name.clone()),
+                        origin: SkillOrigin::Plugin,
                         ..parsed.metadata
                     },
                     precedence: 0,
@@ -1066,6 +1090,7 @@ fn register_bundle(
         .or_insert(DiscoveredSkill {
             metadata: SkillMetadata {
                 scope: "user".to_string(),
+                origin: SkillOrigin::Bundled,
                 ..parsed.metadata
             },
             precedence: 0,
@@ -1240,7 +1265,7 @@ fn parse_skill_file(skill_path: &Path, state: &mut ScanState) -> Option<ParsedSk
             allowed_tools: parsed.allowed_tools,
             compatibility: parsed.compatibility,
             mcp_servers: mcp_server_refs(&content),
-            plugin: None,
+            origin: SkillOrigin::User,
         },
     })
 }
@@ -2109,7 +2134,7 @@ mod tests {
                     allowed_tools: None,
                     compatibility: None,
                     mcp_servers: Vec::new(),
-                    plugin: None,
+                    origin: SkillOrigin::User,
                 },
                 precedence: 2,
             },

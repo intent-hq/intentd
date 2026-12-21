@@ -401,7 +401,11 @@ fn a_cloud_tenant_gets_no_plugin_skills_from_the_shared_folder() {
             .collect()
     };
     assert_eq!(names(TenantKind::SelfHosted), ["acme:review", "solo"]);
-    assert_eq!(names(TenantKind::Cloud), ["solo"]);
+    assert!(
+        !names(TenantKind::Cloud).contains(&"acme:review".to_string()),
+        "{:?}",
+        names(TenantKind::Cloud)
+    );
     // `skill.read` reads from the tenant's list: a cloud tenant cannot open
     // a plugin skill by name.
     let read = |kind: TenantKind| {
@@ -454,4 +458,61 @@ async fn a_cloud_tenant_gets_no_plugin_mcp_servers_from_the_shared_folder() {
     )
     .await;
     assert!(cloud.is_empty(), "{cloud:?}");
+}
+
+/// A cloud tenant reads no skill from the server's disk: not the shared
+/// plugin folder, and not the server process's own user tiers
+/// (`~/.agents/skills`, `~/.claude/skills`, `~/.intent/skills`,
+/// `~/.augment/skills`), which hold the operator's content. Its workspace's
+/// project skills stay. A self-hosted tenant keeps every tier.
+#[test]
+fn a_cloud_tenant_reads_no_skill_from_the_servers_user_tiers() {
+    use intent_core::TenantKind;
+    let home = crate::test_support::test_tempdir("intentd-user-tier-");
+    let workspace = crate::test_support::test_tempdir("intentd-user-tier-ws-");
+    let paths = PluginPaths::new(home.path().join(".intent"));
+    let root = paths.plugin_dir("acme");
+    write(&root.join(MANIFEST_FILE), &manifest("acme"));
+    write(&root.join("skills/review/SKILL.md"), &skill("review"));
+    for tier in [
+        ".agents/skills",
+        ".claude/skills",
+        ".intent/skills",
+        ".augment/skills",
+    ] {
+        let name = format!(
+            "user-{}",
+            tier.trim_start_matches('.').replace("/skills", "")
+        );
+        write(
+            &home.path().join(tier).join(&name).join("SKILL.md"),
+            &skill(&name),
+        );
+    }
+    write(
+        &workspace.path().join(".agents/skills/proj/SKILL.md"),
+        &skill("proj"),
+    );
+    let found = crate::skills::discover_skills_sync(
+        Some(workspace.path()),
+        Some(home.path().to_path_buf()),
+    );
+    let names = |kind: TenantKind| -> Vec<String> {
+        crate::skills::for_tenant(kind, found.clone())
+            .into_iter()
+            .map(|s| s.name)
+            .collect()
+    };
+    assert_eq!(
+        names(TenantKind::SelfHosted),
+        [
+            "acme:review",
+            "proj",
+            "user-agents",
+            "user-augment",
+            "user-claude",
+            "user-intent",
+        ]
+    );
+    assert_eq!(names(TenantKind::Cloud), ["proj"]);
 }

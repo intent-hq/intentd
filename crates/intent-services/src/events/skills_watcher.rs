@@ -69,9 +69,9 @@ impl SkillsWatcher {
 
     /// Start watching skills directories for all workspaces.
     /// `workspaces` is a list of (`workspace_id`, `workspace_path`) pairs.
-    /// A `tenant` cloud tenant sees no skill from the daemon process's
-    /// shared plugin folder ([`crate::skills::for_tenant`]), so its watcher
-    /// neither watches that folder nor counts it in a change.
+    /// A `tenant` cloud tenant sees no skill from the daemon process's user
+    /// tiers or plugin folder ([`crate::skills::for_tenant`]), so its watcher
+    /// neither watches them nor counts them in a change.
     pub(super) fn start(
         hub: &Arc<SharedWatchHub>,
         bus: EventBus,
@@ -313,14 +313,15 @@ fn is_skill_md(path: &Path) -> bool {
 
 fn get_user_skill_roots(tenant: TenantKind) -> Vec<PathBuf> {
     let mut roots = Vec::new();
+    if tenant.is_cloud() {
+        return roots;
+    }
     if let Some(home) = home_dir() {
         roots.push(home.join(".agents").join("skills"));
         roots.push(crate::skills::claude_config_dir(&home).join("skills"));
         roots.push(home.join(".intent").join("skills"));
         roots.push(home.join(".augment").join("skills"));
-        if !tenant.is_cloud() {
-            roots.push(home.join(".intent").join("plugins"));
-        }
+        roots.push(home.join(".intent").join("plugins"));
     } else if let Some(config) =
         std::env::var_os("CLAUDE_CONFIG_DIR").filter(|path| !path.is_empty())
     {

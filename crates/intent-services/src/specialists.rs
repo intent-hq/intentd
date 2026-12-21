@@ -1376,8 +1376,8 @@ pub(crate) struct SpecialistsService {
     /// [`Self::with_embedded`] keeps it that way (session pins never restore
     /// the shipped bundle behind a startup-pinned replacement).
     base_replaced: bool,
-    /// A cloud tenant sees no skill from the daemon process's shared plugin
-    /// folder ([`crate::skills::for_tenant`]), so a plugin skill a
+    /// A cloud tenant sees no skill from the daemon process's user tiers or
+    /// plugin folder ([`crate::skills::for_tenant`]), so such a skill a
     /// specialist requires is missing for it.
     tenant: intent_core::TenantKind,
 }
