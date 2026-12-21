@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.523] - 2026-12-21
+
+### 🐛 Bug Fixes
+
+- Stop git spawns and SQLite memory stats from serializing parallel work ([#4630](https://github.com/intent-hq/intentd/pull/4630))
+
+
 ## [0.11.522] - 2026-12-21
 
 ### 🐛 Bug Fixes
