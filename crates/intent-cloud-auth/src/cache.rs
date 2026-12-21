@@ -26,20 +26,29 @@ struct State {
 #[derive(Debug)]
 pub struct JwksCache {
     state: Mutex<State>,
+    issuer: String,
     refetch_interval: Duration,
 }
 
 impl JwksCache {
-    /// A cache starting with `keys`.
+    /// A cache starting with `keys`, accepting tokens issued by `issuer`
+    /// (see [`crate::names::issuer_from_env`]).
     #[must_use]
-    pub fn new(keys: KeySet, refetch_interval: Duration) -> Self {
+    pub fn new(keys: KeySet, issuer: impl Into<String>, refetch_interval: Duration) -> Self {
         Self {
+            issuer: issuer.into(),
             state: Mutex::new(State {
                 keys: Arc::new(keys),
                 last_refetch: None,
             }),
             refetch_interval,
         }
+    }
+
+    /// The issuer tokens must carry.
+    #[must_use]
+    pub fn issuer(&self) -> &str {
+        &self.issuer
     }
 
     /// The minimum time between unknown-`kid` refetches.
@@ -86,7 +95,7 @@ impl JwksCache {
         Fut: Future<Output = Result<Jwks, E>>,
     {
         let keys = self.keys();
-        match verify(token, &keys, expected_aud, now) {
+        match verify(token, &keys, &self.issuer, expected_aud, now) {
             Err(VerifyError::UnknownKid(_)) => {}
             other => return other,
         }
@@ -98,7 +107,7 @@ impl JwksCache {
             // A malformed set keeps the last good one.
             let _ = self.replace(&jwks);
         }
-        verify(token, &self.keys(), expected_aud, now)
+        verify(token, &self.keys(), &self.issuer, expected_aud, now)
     }
 
     /// Whether a refetch may run now; if so, records it.
@@ -124,14 +133,14 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
-    use crate::{audience_for, Es256Signer, TenantRole, ISSUER};
+    use crate::{audience_for, Es256Signer, TenantRole, DEFAULT_ISSUER};
 
     const NOW: i64 = 1_800_000_000;
 
     fn token(signer: &Es256Signer) -> String {
         signer
             .sign(&AccessClaims {
-                iss: ISSUER.into(),
+                iss: DEFAULT_ISSUER.into(),
                 aud: audience_for("t1"),
                 sub: "u".into(),
                 tid: "t1".into(),
@@ -172,6 +181,7 @@ mod tests {
         let new = Es256Signer::generate("new").unwrap();
         let cache = JwksCache::new(
             KeySet::from_jwks(&jwks(&[&old])).unwrap(),
+            DEFAULT_ISSUER,
             Duration::from_secs(3600),
         );
         let fetches = Cell::new(0);
@@ -198,7 +208,11 @@ mod tests {
     fn failed_or_malformed_fetch_keeps_last_good_set() {
         let old = Es256Signer::generate("old").unwrap();
         let new = Es256Signer::generate("new").unwrap();
-        let cache = JwksCache::new(KeySet::from_jwks(&jwks(&[&old])).unwrap(), Duration::ZERO);
+        let cache = JwksCache::new(
+            KeySet::from_jwks(&jwks(&[&old])).unwrap(),
+            DEFAULT_ISSUER,
+            Duration::ZERO,
+        );
         let failed = block_on(cache.verify(&token(&new), "tenant:t1", NOW, || {
             std::future::ready(Err::<Jwks, _>("account api down"))
         }));

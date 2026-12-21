@@ -2,9 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The issuer every cloud access token carries.
-pub const ISSUER: &str = "https://accounts.intentapp.dev";
-
 /// A user's role on one tenant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -18,7 +15,7 @@ pub enum TenantRole {
 /// The claims of a cloud access token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessClaims {
-    /// Issuer, [`ISSUER`].
+    /// Issuer: the account API origin ([`crate::DEFAULT_ISSUER`] in production).
     pub iss: String,
     /// Audience: `tenant:<tenant id>`, see [`audience_for`].
     pub aud: String,
@@ -58,7 +55,7 @@ pub const ACCOUNTS_AUDIENCE: &str = "accounts";
 /// refresh endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountClaims {
-    /// Always [`ISSUER`].
+    /// The issuer, as in [`AccessClaims::iss`].
     pub iss: String,
     /// Always [`ACCOUNTS_AUDIENCE`].
     pub aud: String,
@@ -103,7 +100,7 @@ mod tests {
     #[test]
     fn generation_is_serialized_as_gen() {
         let claims = AccessClaims {
-            iss: ISSUER.into(),
+            iss: crate::DEFAULT_ISSUER.into(),
             aud: audience_for("t1"),
             sub: "u".into(),
             tid: "t1".into(),

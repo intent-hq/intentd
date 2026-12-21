@@ -749,7 +749,7 @@ async fn account_token_ends_with_its_session_and_refuses_other_tokens() {
     let now = h.clock_now().timestamp();
     let forged = stranger
         .sign_account(&intent_cloud_auth::AccountClaims {
-            iss: intent_cloud_auth::ISSUER.into(),
+            iss: intent_cloud_auth::DEFAULT_ISSUER.into(),
             aud: intent_cloud_auth::ACCOUNTS_AUDIENCE.into(),
             sub: grant.user.id.clone(),
             sid: grant.session_id.clone(),
@@ -820,8 +820,13 @@ async fn kid_rotation_publishes_next_early_and_keeps_old_keys_25_hours() {
     let keys = h.key_set().await;
     assert!(keys.contains(&old_kid));
     assert_eq!(kid_of(&last_old), old_kid);
-    intent_cloud_auth::verify_account(&last_old, &keys, last_old_at)
-        .expect("the old key still verifies what it signed");
+    intent_cloud_auth::verify_account(
+        &last_old,
+        &keys,
+        intent_cloud_auth::DEFAULT_ISSUER,
+        last_old_at,
+    )
+    .expect("the old key still verifies what it signed");
     h.clock.advance(TimeDelta::minutes(2));
     let done = h.service.rotate_keys().await.unwrap();
     assert_eq!(done.deleted, vec![old_kid.clone()]);
@@ -916,7 +921,7 @@ async fn a_key_planted_in_the_database_is_never_published_or_trusted() {
     let now = h.clock_now().timestamp();
     let forged = attacker
         .sign_account(&intent_cloud_auth::AccountClaims {
-            iss: intent_cloud_auth::ISSUER.into(),
+            iss: intent_cloud_auth::DEFAULT_ISSUER.into(),
             aud: intent_cloud_auth::ACCOUNTS_AUDIENCE.into(),
             sub: grant.user.id.clone(),
             sid: grant.session_id.clone(),

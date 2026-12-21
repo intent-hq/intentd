@@ -4,8 +4,7 @@ use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED};
 use serde::Deserialize;
 
 use crate::{
-    b64, tenant_from_audience, AccessClaims, AccountClaims, KeySet, ACCOUNTS_AUDIENCE, ALG, ISSUER,
-    TYP,
+    b64, tenant_from_audience, AccessClaims, AccountClaims, KeySet, ACCOUNTS_AUDIENCE, ALG, TYP,
 };
 
 /// Allowed clock difference, in seconds, for `exp` and `nbf`.
@@ -33,7 +32,7 @@ pub enum VerifyError {
     /// The signature does not verify.
     #[error("bad signature")]
     BadSignature,
-    /// `iss` is not [`ISSUER`].
+    /// `iss` is not the expected issuer.
     #[error("wrong issuer")]
     WrongIssuer,
     /// `aud` is not the expected audience, or `tid` disagrees with it.
@@ -76,7 +75,7 @@ pub(crate) fn header_kid(token: &str) -> Result<String, VerifyError> {
         .ok_or(VerifyError::Malformed)
 }
 
-/// Verifies `token` against `keys` for `expected_aud` (see
+/// Verifies `token` against `keys`, issued by `issuer`, for `expected_aud` (see
 /// [`crate::audience_for`]) at `now` (seconds since the Unix epoch).
 ///
 /// # Errors
@@ -84,11 +83,12 @@ pub(crate) fn header_kid(token: &str) -> Result<String, VerifyError> {
 pub fn verify(
     token: &str,
     keys: &KeySet,
+    issuer: &str,
     expected_aud: &str,
     now: i64,
 ) -> Result<AccessClaims, VerifyError> {
     let claims: AccessClaims = verified_payload(token, keys)?;
-    if claims.iss != ISSUER {
+    if claims.iss != issuer {
         return Err(VerifyError::WrongIssuer);
     }
     if claims.aud != expected_aud || tenant_from_audience(&claims.aud) != Some(claims.tid.as_str())
@@ -105,9 +105,14 @@ pub fn verify(
 ///
 /// # Errors
 /// A [`VerifyError`] naming the first check that failed.
-pub fn verify_account(token: &str, keys: &KeySet, now: i64) -> Result<AccountClaims, VerifyError> {
+pub fn verify_account(
+    token: &str,
+    keys: &KeySet,
+    issuer: &str,
+    now: i64,
+) -> Result<AccountClaims, VerifyError> {
     let claims: AccountClaims = verified_payload(token, keys)?;
-    if claims.iss != ISSUER {
+    if claims.iss != issuer {
         return Err(VerifyError::WrongIssuer);
     }
     if claims.aud != ACCOUNTS_AUDIENCE {
@@ -165,13 +170,13 @@ fn check_times(exp: i64, nbf: i64, now: i64) -> Result<(), VerifyError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{audience_for, Es256Signer, Jwks, TenantRole};
+    use crate::{audience_for, Es256Signer, Jwks, TenantRole, DEFAULT_ISSUER};
 
     const NOW: i64 = 1_800_000_000;
 
     fn claims(tenant: &str) -> AccessClaims {
         AccessClaims {
-            iss: ISSUER.into(),
+            iss: DEFAULT_ISSUER.into(),
             aud: audience_for(tenant),
             sub: "01JUSER".into(),
             tid: tenant.into(),
@@ -198,8 +203,38 @@ mod tests {
     fn accepts_a_good_token() {
         let signer = Es256Signer::generate("k1").unwrap();
         let token = signer.sign(&claims("t1")).unwrap();
-        let got = verify(&token, &keys(&signer), "tenant:t1", NOW + 10).unwrap();
+        let got = verify(
+            &token,
+            &keys(&signer),
+            DEFAULT_ISSUER,
+            "tenant:t1",
+            NOW + 10,
+        )
+        .unwrap();
         assert_eq!(got, claims("t1"));
+    }
+
+    #[test]
+    fn the_issuer_is_the_verifiers_not_a_constant() {
+        const STAGING: &str = "https://accounts.staging.example";
+        let signer = Es256Signer::generate("k1").unwrap();
+        let staging = signer
+            .sign(&AccessClaims {
+                iss: STAGING.into(),
+                ..claims("t1")
+            })
+            .unwrap();
+        let production = signer.sign(&claims("t1")).unwrap();
+        let keys = keys(&signer);
+        assert!(verify(&staging, &keys, STAGING, "tenant:t1", NOW).is_ok());
+        assert_eq!(
+            verify(&staging, &keys, DEFAULT_ISSUER, "tenant:t1", NOW),
+            Err(VerifyError::WrongIssuer)
+        );
+        assert_eq!(
+            verify(&production, &keys, STAGING, "tenant:t1", NOW),
+            Err(VerifyError::WrongIssuer)
+        );
     }
 
     #[test]
@@ -207,14 +242,14 @@ mod tests {
         let signer = Es256Signer::generate("k1").unwrap();
         let token = signer.sign(&claims("t1")).unwrap();
         assert_eq!(
-            verify(&token, &keys(&signer), "tenant:t2", NOW),
+            verify(&token, &keys(&signer), DEFAULT_ISSUER, "tenant:t2", NOW),
             Err(VerifyError::WrongAudience)
         );
         let mut mismatched = claims("t1");
         mismatched.tid = "t2".into();
         let token = signer.sign(&mismatched).unwrap();
         assert_eq!(
-            verify(&token, &keys(&signer), "tenant:t1", NOW),
+            verify(&token, &keys(&signer), DEFAULT_ISSUER, "tenant:t1", NOW),
             Err(VerifyError::WrongAudience)
         );
     }
@@ -225,14 +260,40 @@ mod tests {
         let keys = keys(&signer);
         let token = signer.sign(&claims("t1")).unwrap();
         let exp = NOW + 24 * 3600;
-        assert!(verify(&token, &keys, "tenant:t1", exp + CLOCK_SKEW_SECS - 1).is_ok());
+        assert!(verify(
+            &token,
+            &keys,
+            DEFAULT_ISSUER,
+            "tenant:t1",
+            exp + CLOCK_SKEW_SECS - 1
+        )
+        .is_ok());
         assert_eq!(
-            verify(&token, &keys, "tenant:t1", exp + CLOCK_SKEW_SECS),
+            verify(
+                &token,
+                &keys,
+                DEFAULT_ISSUER,
+                "tenant:t1",
+                exp + CLOCK_SKEW_SECS
+            ),
             Err(VerifyError::Expired)
         );
-        assert!(verify(&token, &keys, "tenant:t1", NOW - CLOCK_SKEW_SECS).is_ok());
+        assert!(verify(
+            &token,
+            &keys,
+            DEFAULT_ISSUER,
+            "tenant:t1",
+            NOW - CLOCK_SKEW_SECS
+        )
+        .is_ok());
         assert_eq!(
-            verify(&token, &keys, "tenant:t1", NOW - CLOCK_SKEW_SECS - 1),
+            verify(
+                &token,
+                &keys,
+                DEFAULT_ISSUER,
+                "tenant:t1",
+                NOW - CLOCK_SKEW_SECS - 1
+            ),
             Err(VerifyError::NotYetValid)
         );
     }
@@ -243,13 +304,13 @@ mod tests {
         let other = Es256Signer::generate("k2").unwrap();
         let token = signer.sign(&claims("t1")).unwrap();
         assert_eq!(
-            verify(&token, &keys(&other), "tenant:t1", NOW),
+            verify(&token, &keys(&other), DEFAULT_ISSUER, "tenant:t1", NOW),
             Err(VerifyError::UnknownKid("k1".into()))
         );
         // Same kid, different key: the signature fails.
         let impostor = Es256Signer::generate("k1").unwrap();
         assert_eq!(
-            verify(&token, &keys(&impostor), "tenant:t1", NOW),
+            verify(&token, &keys(&impostor), DEFAULT_ISSUER, "tenant:t1", NOW),
             Err(VerifyError::BadSignature)
         );
         // Swap in another payload under the original signature.
@@ -260,7 +321,7 @@ mod tests {
         let forged: Vec<&str> = forged_payload.split('.').collect();
         let tampered = format!("{}.{}.{}", parts[0], forged[1], parts[2]);
         assert_eq!(
-            verify(&tampered, &keys(&signer), "tenant:t1", NOW),
+            verify(&tampered, &keys(&signer), DEFAULT_ISSUER, "tenant:t1", NOW),
             Err(VerifyError::BadSignature)
         );
     }
@@ -278,7 +339,13 @@ mod tests {
         ] {
             let encoded = b64::encode(header.as_bytes());
             assert_eq!(
-                verify(&format!("{encoded}.{payload}.AA"), &keys, "tenant:t1", NOW),
+                verify(
+                    &format!("{encoded}.{payload}.AA"),
+                    &keys,
+                    DEFAULT_ISSUER,
+                    "tenant:t1",
+                    NOW
+                ),
                 Err(VerifyError::UnsupportedAlg),
                 "{header}"
             );
@@ -289,19 +356,25 @@ mod tests {
         );
         let long_kid = b64::encode(long_kid.as_bytes());
         assert_eq!(
-            verify(&format!("{long_kid}.{payload}.AA"), &keys, "tenant:t1", NOW),
+            verify(
+                &format!("{long_kid}.{payload}.AA"),
+                &keys,
+                DEFAULT_ISSUER,
+                "tenant:t1",
+                NOW
+            ),
             Err(VerifyError::Malformed)
         );
         let mut wrong_iss = claims("t1");
         wrong_iss.iss = "https://evil.example".into();
         let token = signer.sign(&wrong_iss).unwrap();
         assert_eq!(
-            verify(&token, &keys, "tenant:t1", NOW),
+            verify(&token, &keys, DEFAULT_ISSUER, "tenant:t1", NOW),
             Err(VerifyError::WrongIssuer)
         );
         for garbage in ["", "a", "a.b", "a.b.c.d", &"x".repeat(MAX_TOKEN_LEN + 1)] {
             assert_eq!(
-                verify(garbage, &keys, "tenant:t1", NOW),
+                verify(garbage, &keys, DEFAULT_ISSUER, "tenant:t1", NOW),
                 Err(VerifyError::Malformed),
                 "{garbage:.20}"
             );
@@ -310,7 +383,7 @@ mod tests {
 
     fn account_claims() -> AccountClaims {
         AccountClaims {
-            iss: ISSUER.into(),
+            iss: DEFAULT_ISSUER.into(),
             aud: ACCOUNTS_AUDIENCE.into(),
             sub: "01JUSER".into(),
             sid: "sess".into(),
@@ -327,32 +400,37 @@ mod tests {
         let keys = keys(&signer);
         let account = signer.sign_account(&account_claims()).unwrap();
         assert_eq!(
-            verify_account(&account, &keys, NOW + 1).unwrap(),
+            verify_account(&account, &keys, DEFAULT_ISSUER, NOW + 1).unwrap(),
             account_claims()
         );
         // An account token never opens a tenant: it names no tenant.
-        assert!(verify(&account, &keys, "tenant:t1", NOW + 1).is_err());
-        assert!(verify(&account, &keys, ACCOUNTS_AUDIENCE, NOW + 1).is_err());
+        assert!(verify(&account, &keys, DEFAULT_ISSUER, "tenant:t1", NOW + 1).is_err());
+        assert!(verify(&account, &keys, DEFAULT_ISSUER, ACCOUNTS_AUDIENCE, NOW + 1).is_err());
         // A tenant token is not an account bearer.
         let tenant = signer.sign(&claims("t1")).unwrap();
         assert_eq!(
-            verify_account(&tenant, &keys, NOW + 1),
+            verify_account(&tenant, &keys, DEFAULT_ISSUER, NOW + 1),
             Err(VerifyError::WrongAudience)
         );
         let mut forged = account_claims();
         forged.aud = "tenant:accounts".into();
         let forged = signer.sign_account(&forged).unwrap();
         assert_eq!(
-            verify_account(&forged, &keys, NOW + 1),
+            verify_account(&forged, &keys, DEFAULT_ISSUER, NOW + 1),
             Err(VerifyError::WrongAudience)
         );
         assert_eq!(
-            verify_account(&account, &keys, NOW + 900 + CLOCK_SKEW_SECS),
+            verify_account(&account, &keys, DEFAULT_ISSUER, NOW + 900 + CLOCK_SKEW_SECS),
             Err(VerifyError::Expired)
         );
         let other = Es256Signer::generate("k1").unwrap();
         assert_eq!(
-            verify_account(&other.sign_account(&account_claims()).unwrap(), &keys, NOW),
+            verify_account(
+                &other.sign_account(&account_claims()).unwrap(),
+                &keys,
+                DEFAULT_ISSUER,
+                NOW
+            ),
             Err(VerifyError::BadSignature)
         );
         assert_eq!(token_kid(&account).unwrap(), "k1");

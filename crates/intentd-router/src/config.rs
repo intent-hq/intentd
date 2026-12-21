@@ -59,8 +59,11 @@ pub const INTERNAL_SERVER_NAME_ENV: &str = "INTENTD_ROUTER_INTERNAL_SERVER_NAME"
 pub const MODE_ENV: &str = "INTENTD_ROUTER_MODE";
 
 /// Cloud tenant domain (`<tenant>.<cloud domain>`, e.g.
-/// `cloud.intentapp.dev`). Upgrades to hosts under it need a tenant access
-/// token; unset: no cloud hosts.
+/// [`intent_cloud_auth::DEFAULT_CLOUD_DOMAIN`]). Upgrades to hosts under it
+/// need a tenant access token; unset: no cloud hosts. When the shared
+/// [`intent_cloud_auth::CLOUD_DOMAIN_ENV`] is also set, the two must agree, and
+/// setting only the shared one is refused.
+/// Tokens must carry the issuer from [`intent_cloud_auth::ISSUER_ENV`].
 pub const CLOUD_DOMAIN_ENV: &str = "INTENTD_ROUTER_CLOUD_DOMAIN";
 
 /// PEM file of the public wildcard certificate (`*.<cloud domain>`, chain
@@ -258,6 +261,8 @@ impl NatsSettings {
 pub struct CloudSettings {
     /// The cloud domain, lowercase, without dots at the ends.
     pub domain: String,
+    /// The issuer cloud tokens must carry.
+    pub issuer: String,
     /// The wildcard certificate PEM file.
     pub cert_path: PathBuf,
     /// The wildcard key PEM file.
@@ -445,18 +450,28 @@ impl RouterConfig {
         };
 
         let cloud = match non_empty(CLOUD_DOMAIN_ENV) {
+            // The shared name alone would leave cloud hosts off unnoticed.
+            None if non_empty(intent_cloud_auth::CLOUD_DOMAIN_ENV).is_some() => {
+                return Err(format!(
+                    "{} is set but {CLOUD_DOMAIN_ENV} is not: set both to serve cloud hosts",
+                    intent_cloud_auth::CLOUD_DOMAIN_ENV
+                ));
+            }
             None => None,
             Some(raw) => {
-                let domain = raw.trim_matches('.').to_ascii_lowercase();
                 if insecure_public {
                     return Err(format!(
                         "{CLOUD_DOMAIN_ENV} needs TLS: unset {INSECURE_ENV} (cloud bearers never cross plain WS)"
                     ));
                 }
-                if domain.is_empty() || !domain.contains('.') {
-                    return Err(format!(
-                        "{CLOUD_DOMAIN_ENV}={raw:?}: expected a domain such as cloud.intentapp.dev"
-                    ));
+                let domain = intent_cloud_auth::names::parse_cloud_domain(CLOUD_DOMAIN_ENV, &raw)?;
+                if let Some(shared) = intent_cloud_auth::names::cloud_domain_from_env(non_empty)? {
+                    if shared != domain {
+                        return Err(format!(
+                            "{CLOUD_DOMAIN_ENV} ({domain:?}) and {} ({shared:?}) disagree",
+                            intent_cloud_auth::CLOUD_DOMAIN_ENV
+                        ));
+                    }
                 }
                 if public_domain.as_deref().is_some_and(|p| {
                     p == domain
@@ -473,6 +488,7 @@ impl RouterConfig {
                 };
                 Some(CloudSettings {
                     domain,
+                    issuer: intent_cloud_auth::names::issuer_from_env(non_empty)?,
                     cert_path: PathBuf::from(need(CLOUD_CERT_ENV)?),
                     key_path: PathBuf::from(need(CLOUD_KEY_ENV)?),
                     accounts_url: need(ACCOUNTS_INTERNAL_URL_ENV)?,
@@ -730,12 +746,12 @@ mod tests {
         let cfg = RouterConfig::from_env(|_| None, true).unwrap();
         assert_eq!(cfg.cloud, None, "self-hosted by default");
 
-        let err = RouterConfig::from_env(env(&[(CLOUD_DOMAIN_ENV, "cloud.intentapp.dev")]), true)
+        let err = RouterConfig::from_env(env(&[(CLOUD_DOMAIN_ENV, "cloud.example.com")]), true)
             .unwrap_err();
         assert!(err.contains(CLOUD_CERT_ENV), "{err}");
 
         let full: &'static [(&'static str, &'static str)] = &[
-            (CLOUD_DOMAIN_ENV, ".Cloud.IntentApp.dev."),
+            (CLOUD_DOMAIN_ENV, ".Cloud.Example.com."),
             (CLOUD_CERT_ENV, "/certs/tls.crt"),
             (CLOUD_KEY_ENV, "/certs/tls.key"),
             (ACCOUNTS_INTERNAL_URL_ENV, "https://accounts-internal:8443"),
@@ -745,13 +761,13 @@ mod tests {
             .unwrap()
             .cloud
             .unwrap();
-        assert_eq!(cloud.domain, "cloud.intentapp.dev");
+        assert_eq!(cloud.domain, "cloud.example.com");
         assert_eq!(cloud.accounts_url, "https://accounts-internal:8443");
         assert!(cloud.nats.unwrap().require_tls);
 
         let overlap: &'static [(&'static str, &'static str)] = &[
-            (CLOUD_DOMAIN_ENV, "cloud.intentapp.dev"),
-            (PUBLIC_DOMAIN_ENV, "intentapp.dev"),
+            (CLOUD_DOMAIN_ENV, "cloud.example.com"),
+            (PUBLIC_DOMAIN_ENV, "example.com"),
             (CLOUD_CERT_ENV, "/c"),
             (CLOUD_KEY_ENV, "/k"),
             (ACCOUNTS_INTERNAL_URL_ENV, "https://a"),
@@ -759,7 +775,7 @@ mod tests {
         assert!(RouterConfig::from_env(env(overlap), true).is_err());
 
         let plain_nats: &'static [(&'static str, &'static str)] = &[
-            (CLOUD_DOMAIN_ENV, "cloud.intentapp.dev"),
+            (CLOUD_DOMAIN_ENV, "cloud.example.com"),
             (CLOUD_CERT_ENV, "/c"),
             (CLOUD_KEY_ENV, "/k"),
             (ACCOUNTS_INTERNAL_URL_ENV, "https://a"),
@@ -770,7 +786,7 @@ mod tests {
 
         // Cloud hosts are TLS only: their bearer must never cross plain WS.
         let plain_ws: &'static [(&'static str, &'static str)] = &[
-            (CLOUD_DOMAIN_ENV, "cloud.intentapp.dev"),
+            (CLOUD_DOMAIN_ENV, "cloud.example.com"),
             (CLOUD_CERT_ENV, "/c"),
             (CLOUD_KEY_ENV, "/k"),
             (ACCOUNTS_INTERNAL_URL_ENV, "https://a"),
@@ -778,6 +794,64 @@ mod tests {
         ];
         let err = RouterConfig::from_env(env(plain_ws), true).unwrap_err();
         assert!(err.contains(INSECURE_ENV), "{err}");
+    }
+
+    #[test]
+    fn cloud_issuer_and_shared_domain_come_from_the_environment() {
+        let env = |pairs: Vec<(&'static str, &'static str)>| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        let base = vec![
+            (CLOUD_DOMAIN_ENV, "cloud.staging.example"),
+            (CLOUD_CERT_ENV, "/c"),
+            (CLOUD_KEY_ENV, "/k"),
+            (ACCOUNTS_INTERNAL_URL_ENV, "https://a"),
+        ];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut pairs = base.clone();
+            pairs.extend_from_slice(extra);
+            RouterConfig::from_env(env(pairs), true)
+        };
+
+        let cloud = with(&[]).unwrap().cloud.unwrap();
+        assert_eq!(cloud.issuer, intent_cloud_auth::DEFAULT_ISSUER);
+
+        let cloud = with(&[
+            (
+                intent_cloud_auth::ISSUER_ENV,
+                "https://accounts.staging.example/",
+            ),
+            (intent_cloud_auth::CLOUD_DOMAIN_ENV, "Cloud.Staging.Example"),
+        ])
+        .unwrap()
+        .cloud
+        .unwrap();
+        assert_eq!(cloud.issuer, "https://accounts.staging.example");
+        assert_eq!(cloud.domain, "cloud.staging.example");
+
+        let err = with(&[(intent_cloud_auth::CLOUD_DOMAIN_ENV, "cloud.example.com")]).unwrap_err();
+        assert!(
+            err.contains(CLOUD_DOMAIN_ENV) && err.contains(intent_cloud_auth::CLOUD_DOMAIN_ENV),
+            "{err}"
+        );
+        let err = with(&[(intent_cloud_auth::ISSUER_ENV, "accounts.staging.example")]).unwrap_err();
+        assert!(err.contains(intent_cloud_auth::ISSUER_ENV), "{err}");
+
+        // The shared name alone is refused, not silently ignored.
+        let err = RouterConfig::from_env(
+            env(vec![(
+                intent_cloud_auth::CLOUD_DOMAIN_ENV,
+                "cloud.staging.example",
+            )]),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains(CLOUD_DOMAIN_ENV), "{err}");
     }
 
     #[test]

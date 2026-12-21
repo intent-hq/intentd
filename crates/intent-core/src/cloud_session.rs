@@ -12,7 +12,10 @@ use crate::HostMemberRole;
 
 /// The `principal.identity_provider` of every Intent cloud user.
 pub const CLOUD_IDENTITY_PROVIDER: &str = "intent";
-/// The `principal.instance_host` of every Intent cloud user.
+/// The `principal.instance_host` of every Intent cloud user: a fixed
+/// identity namespace stored in each principal row, not the DNS domain. It
+/// does not follow `INTENTD_CLOUD_DOMAIN` (staging has its own database), so
+/// renaming the domain never orphans principals.
 pub const CLOUD_IDENTITY_HOST: &str = "cloud.intentapp.dev";
 
 /// What an access token says, once its signature, issuer, audience and

@@ -9,7 +9,7 @@ use sqlx::PgPool;
 
 use url::Url;
 
-use intent_cloud_auth::{AccountClaims, Jwks, ACCOUNTS_AUDIENCE, ISSUER};
+use intent_cloud_auth::{AccountClaims, Jwks, ACCOUNTS_AUDIENCE};
 
 use crate::error::{AccountError, Result};
 use crate::keys::{self, Keyring, Rotation, SigningKeys};
@@ -545,7 +545,7 @@ impl AccountService {
             .signer(conn)
             .await?
             .sign_account(&AccountClaims {
-                iss: ISSUER.into(),
+                iss: self.config.issuer.clone(),
                 aud: ACCOUNTS_AUDIENCE.into(),
                 sub: user_id.to_owned(),
                 sid: family_id.to_owned(),
@@ -663,8 +663,13 @@ impl AccountService {
             intent_cloud_auth::token_kid(access_token).map_err(|_| AccountError::InvalidToken)?;
         let mut conn = self.pool.acquire().await?;
         let keys = self.keys.verify_keys(&mut conn, &kid, now).await?;
-        let claims = intent_cloud_auth::verify_account(access_token, &keys, now.timestamp())
-            .map_err(|_| AccountError::InvalidToken)?;
+        let claims = intent_cloud_auth::verify_account(
+            access_token,
+            &keys,
+            &self.config.issuer,
+            now.timestamp(),
+        )
+        .map_err(|_| AccountError::InvalidToken)?;
         // The token outlives nothing: a logout, a reuse revocation or a
         // disable ends it at once.
         if store::user_disabled(&mut conn, &claims.sub, UserLock::Share).await? != Some(false) {
