@@ -474,6 +474,7 @@ where
     let reverse_guard = reverse_registry.register(reverse.clone(), ReverseTransport::Uds);
     // Per-connection logical-client binding (§16): `None` until `client.hello`.
     let mut client_id: Option<intent_core::ClientId> = None;
+    let conn_id = crate::context::next_connection_id();
     let mut line = Vec::new();
     let mut app_ended = false;
     let connection = async {
@@ -528,30 +529,38 @@ where
             // UDS is the local control transport, so `is_local = true` (§12.3).
             // Wrap in connection context (is_tcp=false for UDS) so server.* RPCs can
             // gate on real origin (§5.2), with the primary principal bound.
-            let frame_ok = crate::context::with_credential_context(
-                false,
-                caller.clone(),
-                None,
-                reverse_guard.desktop_connection(),
-                read_connection.run(async {
-                    crate::context::with_repository_frame(trimmed, || {
-                        process_frame(
-                            trimmed,
-                            &api,
-                            &bus,
-                            &out_tx,
-                            &mut subs,
-                            &reverse,
-                            &reverse_guard,
-                            control.as_ref(),
-                            server_pairing_info.as_ref(),
-                            &mut client_id,
-                            true,
-                            &limiter,
-                        )
-                    })
-                    .await
-                }),
+            let origin = crate::context::RpcOrigin {
+                transport: crate::context::RpcTransport::Uds,
+                conn_id: Some(conn_id),
+                client_id: client_id.clone(),
+            };
+            let frame_ok = crate::context::with_rpc_origin(
+                Some(origin),
+                crate::context::with_credential_context(
+                    false,
+                    caller.clone(),
+                    None,
+                    reverse_guard.desktop_connection(),
+                    read_connection.run(async {
+                        crate::context::with_repository_frame(trimmed, || {
+                            process_frame(
+                                trimmed,
+                                &api,
+                                &bus,
+                                &out_tx,
+                                &mut subs,
+                                &reverse,
+                                &reverse_guard,
+                                control.as_ref(),
+                                server_pairing_info.as_ref(),
+                                &mut client_id,
+                                true,
+                                &limiter,
+                            )
+                        })
+                        .await
+                    }),
+                ),
             )
             .await;
             if !frame_ok || subs.pairing.revoked {

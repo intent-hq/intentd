@@ -39,6 +39,22 @@ pub const RPC_DISPATCH_SPAN_TARGET: &str = "intent_transport::rpc_dispatch";
 /// Name of the per-dispatch profiling span (the literal passed to
 /// `info_span!` in [`handle_message`]).
 pub const RPC_DISPATCH_SPAN_NAME: &str = "rpc_dispatch";
+
+/// Record the current [`crate::context::RpcOrigin`] on an `rpc_dispatch` span
+/// declared with empty `transport` / `conn_id` / `client_id` fields, so the
+/// `rpc_profile` WARNs and every event inside the span name the caller.
+pub(crate) fn record_rpc_origin(span: &tracing::Span) {
+    let Some(origin) = crate::context::current_rpc_origin() else {
+        return;
+    };
+    span.record("transport", origin.transport.as_str());
+    if let Some(conn_id) = origin.conn_id {
+        span.record("conn_id", conn_id);
+    }
+    if let Some(client_id) = &origin.client_id {
+        span.record("client_id", client_id.as_str());
+    }
+}
 /// Optional string field on the per-dispatch profiling span naming the
 /// request VARIANT a handler served (intent-hq/intent#5531): today only
 /// `agent.list` records it — `default`, `includeRetired`, `retiredOnly`, or
@@ -897,7 +913,11 @@ pub(crate) async fn prepare_message(
         encode_elapsed_ms = tracing::field::Empty,
         oversized_replacement = tracing::field::Empty,
         encode_failed = tracing::field::Empty,
+        transport = tracing::field::Empty,
+        conn_id = tracing::field::Empty,
+        client_id = tracing::field::Empty,
     );
+    record_rpc_origin(&span);
     let profile_span = span.clone();
     async move {
         // On a replica every step runs inside its request-write scope: the

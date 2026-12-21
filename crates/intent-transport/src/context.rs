@@ -64,6 +64,64 @@ tokio::task_local! {
     static REVIEW_FRAME: Option<intent_core::repository_request::NativeReviewFrame>;
     static SELECTION_FRAME: Option<intent_core::repository_request::RepositorySelectionFrame>;
     static REPOSITORY_FRAME: Option<intent_core::repository_request::RepositoryContextQuery>;
+    static RPC_ORIGIN: Option<RpcOrigin>;
+}
+
+/// The transport a JSON-RPC frame arrived on, for log attribution only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcTransport {
+    /// The local Unix-domain socket (desktop app, CLI, agents on the host).
+    Uds,
+    /// A WebSocket connection: a remote desktop or browser client, or a hosted
+    /// home reached through the cloud router.
+    Wss,
+    /// A call a replica forwarded to this holder on behalf of its own client.
+    Forwarded,
+}
+
+impl RpcTransport {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Uds => "uds",
+            Self::Wss => "wss",
+            Self::Forwarded => "forwarded",
+        }
+    }
+}
+
+/// Who sent the current JSON-RPC frame. Ids only: never a credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpcOrigin {
+    pub transport: RpcTransport,
+    /// The daemon-assigned connection id, when the transport has one.
+    pub conn_id: Option<u64>,
+    /// The logical client id bound by `client.hello`, when the frame arrived
+    /// after one.
+    pub client_id: Option<intent_core::ClientId>,
+}
+
+/// Bind the frame's [`RpcOrigin`] for everything that runs inside `f`.
+/// Detached dispatch keeps it through [`CapturedFrame`]. `f` is boxed: the
+/// per-frame futures it wraps are large, and debug builds would otherwise copy
+/// them through this scope onto the worker stack.
+pub fn with_rpc_origin<F: Future>(
+    origin: Option<RpcOrigin>,
+    f: F,
+) -> impl Future<Output = F::Output> {
+    RPC_ORIGIN.scope(origin, Box::pin(f))
+}
+
+/// The [`RpcOrigin`] of the frame being handled, if a transport bound one.
+#[must_use]
+pub fn current_rpc_origin() -> Option<RpcOrigin> {
+    RPC_ORIGIN.try_with(Clone::clone).ok().flatten()
+}
+
+/// Next process-wide connection id. Shared by every transport so one id
+/// names one connection in the log.
+pub(crate) fn next_connection_id() -> u64 {
+    crate::ws::GLOBAL_CLIENT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Bind only the new method's declared root while constructing the ORIGINAL
@@ -499,6 +557,7 @@ pub(crate) struct CapturedFrame {
     credential: Option<intent_core::caller::WireCredential>,
     completion: Option<Arc<RequestCompletion>>,
     desktop: Option<intent_core::desktop::DesktopConnection>,
+    origin: Option<RpcOrigin>,
 }
 
 impl CapturedFrame {
@@ -509,6 +568,7 @@ impl CapturedFrame {
             caller: current_caller(),
             credential: intent_core::caller::current_wire_credential(),
             desktop: intent_core::desktop::current_connection(),
+            origin: current_rpc_origin(),
             completion: READ_CONNECTION
                 .try_with(|owner| {
                     owner.as_ref().and_then(|owner| {
@@ -554,22 +614,25 @@ impl CapturedFrame {
     }
 
     pub(crate) async fn run<T: Send>(&self, body: impl Future<Output = T> + Send) -> T {
-        with_credential_context(
-            self.is_tcp,
-            self.caller.clone(),
-            self.credential.clone(),
-            self.desktop.clone(),
-            async {
-                if let Some(scope) = self.read_scope() {
-                    let mut result = None;
-                    scope
-                        .scope(Box::pin(async { result = Some(body.await) }))
-                        .await;
-                    result.expect("repository request scope must execute its body exactly once")
-                } else {
-                    body.await
-                }
-            },
+        with_rpc_origin(
+            self.origin.clone(),
+            with_credential_context(
+                self.is_tcp,
+                self.caller.clone(),
+                self.credential.clone(),
+                self.desktop.clone(),
+                async {
+                    if let Some(scope) = self.read_scope() {
+                        let mut result = None;
+                        scope
+                            .scope(Box::pin(async { result = Some(body.await) }))
+                            .await;
+                        result.expect("repository request scope must execute its body exactly once")
+                    } else {
+                        body.await
+                    }
+                },
+            ),
         )
         .await
     }

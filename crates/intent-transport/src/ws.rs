@@ -1195,40 +1195,48 @@ impl WsApiServer {
         let limiter = ready.rpc_limiter.clone();
         let api = ready.api.clone();
         let bus = ready.bus.clone();
-        let _ = intent_core::desktop::with_connection(
-            desktop,
-            intent_core::caller::with_wire_credential(
-                credential,
-                crate::context::with_request_context(is_tcp, Some(caller), async {
-                    if let Some(identity) = hello {
-                        conn::bind_forwarded_hello(
-                            identity,
-                            client_id.as_ref(),
-                            api.as_ref(),
-                            &reverse,
-                            &reverse_guard,
-                            &mut subs,
-                        )
-                        .await;
-                    }
-                    crate::context::with_repository_frame(raw_request, || {
-                        conn::process_frame(
-                            raw_request,
-                            &api,
-                            &bus,
-                            &out_tx,
-                            &mut subs,
-                            &reverse,
-                            &reverse_guard,
-                            control.as_ref(),
-                            pairing.as_ref(),
-                            &mut client_id,
-                            false,
-                            &limiter,
-                        )
-                    })
-                    .await
-                }),
+        let origin = crate::context::RpcOrigin {
+            transport: crate::context::RpcTransport::Forwarded,
+            conn_id: None,
+            client_id: client_id.clone(),
+        };
+        let _ = crate::context::with_rpc_origin(
+            Some(origin),
+            intent_core::desktop::with_connection(
+                desktop,
+                intent_core::caller::with_wire_credential(
+                    credential,
+                    crate::context::with_request_context(is_tcp, Some(caller), async {
+                        if let Some(identity) = hello {
+                            conn::bind_forwarded_hello(
+                                identity,
+                                client_id.as_ref(),
+                                api.as_ref(),
+                                &reverse,
+                                &reverse_guard,
+                                &mut subs,
+                            )
+                            .await;
+                        }
+                        crate::context::with_repository_frame(raw_request, || {
+                            conn::process_frame(
+                                raw_request,
+                                &api,
+                                &bus,
+                                &out_tx,
+                                &mut subs,
+                                &reverse,
+                                &reverse_guard,
+                                control.as_ref(),
+                                pairing.as_ref(),
+                                &mut client_id,
+                                false,
+                                &limiter,
+                            )
+                        })
+                        .await
+                    }),
+                ),
             ),
         )
         .await;
@@ -1291,29 +1299,37 @@ impl WsApiServer {
         let limiter = ready.rpc_limiter.clone();
         let api = ready.api.clone();
         let bus = ready.bus.clone();
-        let _ = intent_core::desktop::with_connection(
-            desktop,
-            intent_core::caller::with_wire_credential(
-                credential,
-                crate::context::with_request_context(is_tcp, Some(caller), async {
-                    crate::context::with_repository_frame(raw_request, || {
-                        conn::process_frame(
-                            raw_request,
-                            &api,
-                            &bus,
-                            &out_tx,
-                            &mut subs,
-                            &reverse,
-                            &reverse_guard,
-                            control.as_ref(),
-                            pairing.as_ref(),
-                            &mut client_id,
-                            false,
-                            &limiter,
-                        )
-                    })
-                    .await
-                }),
+        let origin = crate::context::RpcOrigin {
+            transport: crate::context::RpcTransport::Forwarded,
+            conn_id: None,
+            client_id: client_id.clone(),
+        };
+        let _ = crate::context::with_rpc_origin(
+            Some(origin),
+            intent_core::desktop::with_connection(
+                desktop,
+                intent_core::caller::with_wire_credential(
+                    credential,
+                    crate::context::with_request_context(is_tcp, Some(caller), async {
+                        crate::context::with_repository_frame(raw_request, || {
+                            conn::process_frame(
+                                raw_request,
+                                &api,
+                                &bus,
+                                &out_tx,
+                                &mut subs,
+                                &reverse,
+                                &reverse_guard,
+                                control.as_ref(),
+                                pairing.as_ref(),
+                                &mut client_id,
+                                false,
+                                &limiter,
+                            )
+                        })
+                        .await
+                    }),
+                ),
             ),
         )
         .await;
@@ -1374,29 +1390,37 @@ impl WsApiServer {
         let limiter = ready.rpc_limiter.clone();
         let api = ready.api.clone();
         let bus = ready.bus.clone();
-        let _ = intent_core::desktop::with_connection(
-            desktop,
-            intent_core::caller::with_wire_credential(
-                credential,
-                crate::context::with_request_context(is_tcp, Some(caller), async {
-                    crate::context::with_repository_frame(raw_request, || {
-                        conn::process_frame(
-                            raw_request,
-                            &api,
-                            &bus,
-                            &out_tx,
-                            &mut subs,
-                            &reverse,
-                            &reverse_guard,
-                            control.as_ref(),
-                            pairing.as_ref(),
-                            &mut client_id,
-                            false,
-                            &limiter,
-                        )
-                    })
-                    .await
-                }),
+        let origin = crate::context::RpcOrigin {
+            transport: crate::context::RpcTransport::Forwarded,
+            conn_id: None,
+            client_id: client_id.clone(),
+        };
+        let _ = crate::context::with_rpc_origin(
+            Some(origin),
+            intent_core::desktop::with_connection(
+                desktop,
+                intent_core::caller::with_wire_credential(
+                    credential,
+                    crate::context::with_request_context(is_tcp, Some(caller), async {
+                        crate::context::with_repository_frame(raw_request, || {
+                            conn::process_frame(
+                                raw_request,
+                                &api,
+                                &bus,
+                                &out_tx,
+                                &mut subs,
+                                &reverse,
+                                &reverse_guard,
+                                control.as_ref(),
+                                pairing.as_ref(),
+                                &mut client_id,
+                                false,
+                                &limiter,
+                            )
+                        })
+                        .await
+                    }),
+                ),
             ),
         )
         .await;
@@ -3187,32 +3211,40 @@ impl WsInner {
                             // Wrap in connection context (is_tcp=true for WSS) so server.*
                             // RPCs gate on real origin, not the locality flag (§5.2), and
                             // bind the caller resolved at upgrade (multiplayer w1).
-                            let frame_ok = intent_core::desktop::with_connection(
-                                reverse_guard.desktop_connection(),
-                                intent_core::caller::with_wire_credential(
-                                    credential_binding.clone(),
-                                    crate::context::with_request_context(
-                                        true,
-                                        caller.clone(),
-                                        read_connection.run(async {
-                                            crate::context::with_repository_frame(&text, || {
-                                                conn::process_frame(
-                                                    &text,
-                                                    &self.api,
-                                                    &self.bus,
-                                                    &app_tx,
-                                                    &mut subs,
-                                                    &reverse,
-                                                    &reverse_guard,
-                                                    self.control.as_ref(),
-                                                    self.server_pairing_info.as_ref(),
-                                                    &mut client_id,
-                                                    self.locality_is_local,
-                                                    &self.rpc_limiter,
-                                                )
-                                            })
-                                            .await
-                                        }),
+                            let origin = crate::context::RpcOrigin {
+                                transport: crate::context::RpcTransport::Wss,
+                                conn_id: Some(id),
+                                client_id: client_id.clone(),
+                            };
+                            let frame_ok = crate::context::with_rpc_origin(
+                                Some(origin),
+                                intent_core::desktop::with_connection(
+                                    reverse_guard.desktop_connection(),
+                                    intent_core::caller::with_wire_credential(
+                                        credential_binding.clone(),
+                                        crate::context::with_request_context(
+                                            true,
+                                            caller.clone(),
+                                            read_connection.run(async {
+                                                crate::context::with_repository_frame(&text, || {
+                                                    conn::process_frame(
+                                                        &text,
+                                                        &self.api,
+                                                        &self.bus,
+                                                        &app_tx,
+                                                        &mut subs,
+                                                        &reverse,
+                                                        &reverse_guard,
+                                                        self.control.as_ref(),
+                                                        self.server_pairing_info.as_ref(),
+                                                        &mut client_id,
+                                                        self.locality_is_local,
+                                                        &self.rpc_limiter,
+                                                    )
+                                                })
+                                                .await
+                                            }),
+                                        ),
                                     ),
                                 ),
                             )
