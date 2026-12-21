@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.527] - 2026-12-21
+
+### 🚀 Features
+
+- *(store)* Add repository tables, CAS ref store, and service grants ([#4654](https://github.com/intent-hq/intentd/pull/4654))
+
+
 ## [0.11.526] - 2026-12-21
 
 ### 🚀 Features
