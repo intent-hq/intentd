@@ -170,7 +170,7 @@ impl ByteRange {
     /// Number of bytes spanned by this range.
     #[must_use]
     pub const fn len(&self) -> u64 {
-        self.end_inclusive - self.start + 1
+        (self.end_inclusive - self.start).saturating_add(1)
     }
 
     /// Always false for a valid inclusive range.
@@ -382,14 +382,34 @@ pub async fn download_parallel_stream(
         return Ok(store.get(&key, None).await?.body);
     }
 
+    let expected_etag = meta.etag;
     let ranges = compute_byte_ranges(meta.size, chunk_size);
     let piece_stream = stream::iter(ranges)
         .map(move |range| {
             let store = Arc::clone(&store);
             let key = key.clone();
+            let expected_etag = expected_etag.clone();
             async move {
                 let resp = store.get(&key, Some(range)).await?;
-                resp.collect_bytes().await
+                if resp.meta.etag != expected_etag {
+                    return Err(ObjectStoreError::PreconditionFailed {
+                        key: key.as_str().to_owned(),
+                        message: format!(
+                            "object changed during parallel download (expected ETag {expected_etag}, got {})",
+                            resp.meta.etag
+                        ),
+                    });
+                }
+                let bytes = resp.collect_bytes().await?;
+                if bytes.len() as u64 != range.len() {
+                    return Err(ObjectStoreError::Unavailable(format!(
+                        "short ranged read for {}: expected {} bytes, got {}",
+                        key.as_str(),
+                        range.len(),
+                        bytes.len()
+                    )));
+                }
+                Ok(bytes)
             }
         })
         .buffered(concurrency);
@@ -424,12 +444,33 @@ pub async fn download_parallel_bytes(
             meta.size
         ))
     })?;
+    let expected_etag = meta.etag;
     let ranges = compute_byte_ranges(meta.size, chunk_size);
     let chunks: Vec<(u64, Bytes)> = stream::iter(ranges)
-        .map(|range| async move {
-            let resp = store.get(key, Some(range)).await?;
-            let bytes = resp.collect_bytes().await?;
-            Ok::<_, ObjectStoreError>((range.start, bytes))
+        .map(|range| {
+            let expected_etag = expected_etag.clone();
+            async move {
+                let resp = store.get(key, Some(range)).await?;
+                if resp.meta.etag != expected_etag {
+                    return Err(ObjectStoreError::PreconditionFailed {
+                        key: key.as_str().to_owned(),
+                        message: format!(
+                            "object changed during parallel download (expected ETag {expected_etag}, got {})",
+                            resp.meta.etag
+                        ),
+                    });
+                }
+                let bytes = resp.collect_bytes().await?;
+                if bytes.len() as u64 != range.len() {
+                    return Err(ObjectStoreError::Unavailable(format!(
+                        "short ranged read for {}: expected {} bytes, got {}",
+                        key.as_str(),
+                        range.len(),
+                        bytes.len()
+                    )));
+                }
+                Ok::<_, ObjectStoreError>((range.start, bytes))
+            }
         })
         .buffer_unordered(concurrency)
         .try_collect()
@@ -486,13 +527,32 @@ pub async fn download_parallel_to_file(
         file.set_len(meta.size).await?;
         let file = Arc::new(Mutex::new(file));
 
+        let expected_etag = meta.etag;
         let ranges = compute_byte_ranges(meta.size, chunk_size);
         stream::iter(ranges)
             .map(|range| {
                 let file = Arc::clone(&file);
+                let expected_etag = expected_etag.clone();
                 async move {
                     let resp = store.get(key, Some(range)).await?;
+                    if resp.meta.etag != expected_etag {
+                        return Err(ObjectStoreError::PreconditionFailed {
+                            key: key.as_str().to_owned(),
+                            message: format!(
+                                "object changed during parallel download (expected ETag {expected_etag}, got {})",
+                                resp.meta.etag
+                            ),
+                        });
+                    }
                     let chunk = resp.collect_bytes().await?;
+                    if chunk.len() as u64 != range.len() {
+                        return Err(ObjectStoreError::Unavailable(format!(
+                            "short ranged read for {}: expected {} bytes, got {}",
+                            key.as_str(),
+                            range.len(),
+                            chunk.len()
+                        )));
+                    }
                     let mut guard = file.lock().await;
                     guard.seek(SeekFrom::Start(range.start)).await?;
                     guard.write_all(&chunk).await?;

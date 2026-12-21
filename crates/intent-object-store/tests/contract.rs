@@ -13,8 +13,7 @@ use futures_util::stream::{self, TryStreamExt as _};
 use intent_object_store::packs::{self, PackKind};
 use intent_object_store::{
     ByteRange, FsObjectStore, ListOptions, ObjectKind, ObjectStore, ObjectStoreError,
-    ParallelDownloadConfig, PutBody, PutOptions, S3ObjectStore, S3ObjectStoreConfig,
-    StaticCredentials, TenantId, TenantStore,
+    ParallelDownloadConfig, PutBody, PutOptions, TenantId, TenantStore,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -140,6 +139,66 @@ async fn run_contract(backend: Arc<dyn ObjectStore>, expect_presign: bool) {
         Err(ObjectStoreError::InvalidRange { .. })
     ));
 
+    // If-Match on a missing key must fail with PreconditionFailed.
+    assert!(matches!(
+        tenant_a
+            .put(
+                &missing_key,
+                PutBody::from_bytes(Bytes::from_static(b"nope")),
+                PutOptions::default().if_match("\"00000000000000000000000000000000\""),
+            )
+            .await,
+        Err(ObjectStoreError::PreconditionFailed { .. })
+    ));
+
+    // 0-byte object round-trip: put, head, get, get_range -> InvalidRange, parallel downloads.
+    let zero_key = tenant_a
+        .key(ObjectKind::NoteAssets, &["note-1", "empty.bin"])
+        .unwrap();
+    let put_zero = tenant_a
+        .put(
+            &zero_key,
+            PutBody::from_bytes(Bytes::new()),
+            PutOptions::default(),
+        )
+        .await
+        .expect("put 0-byte object");
+    assert_eq!(put_zero.bytes, 0);
+    assert_eq!(put_zero.sha256, sha256_bytes(&[]));
+    let head_zero = tenant_a.head(&zero_key).await.expect("head 0-byte object");
+    assert_eq!(head_zero.size, 0);
+    assert!(tenant_a
+        .get(&zero_key, None)
+        .await
+        .unwrap()
+        .collect_bytes()
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(matches!(
+        tenant_a
+            .get_range(&zero_key, ByteRange::new(0, 0).unwrap())
+            .await,
+        Err(ObjectStoreError::InvalidRange { .. })
+    ));
+    assert!(tenant_a
+        .download_parallel_bytes(&zero_key, ParallelDownloadConfig::default())
+        .await
+        .unwrap()
+        .is_empty());
+    let zero_stream: Vec<Bytes> = tenant_a
+        .get_parallel_stream(&zero_key, ParallelDownloadConfig::default())
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(zero_stream.is_empty());
+    tenant_a
+        .delete(&zero_key)
+        .await
+        .expect("delete 0-byte object");
+
     // 4. Conditional puts: If-None-Match: * and If-Match: <etag>.
     let cond_key = tenant_a
         .key(ObjectKind::NoteAssets, &["note-1", "img.png"])
@@ -231,6 +290,13 @@ async fn run_contract(backend: Arc<dyn ObjectStore>, expect_presign: bool) {
         .expect("streaming multipart put");
     assert_eq!(put_large.bytes, large_len as u64);
     assert_eq!(put_large.sha256, sha256_bytes(&large_bytes));
+
+    // head() on a multipart object must never return a mismatched composite checksum.
+    let head_large = tenant_a.head(&large_key).await.expect("head large");
+    assert_eq!(head_large.size, large_len as u64);
+    if let Some(sha) = head_large.sha256 {
+        assert_eq!(sha, sha256_bytes(&large_bytes));
+    }
 
     let dl_cfg = ParallelDownloadConfig {
         chunk_size: 1024 * 1024,
@@ -468,6 +534,174 @@ async fn run_contract(backend: Arc<dyn ObjectStore>, expect_presign: bool) {
 }
 
 #[tokio::test]
+async fn parallel_downloads_reject_overwrite_between_ranges() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use intent_object_store::{
+        GetResponse, KeyPrefix, ListPage, ObjectKey, ObjectMeta, PresignedUrl, PutResult,
+    };
+
+    /// Wraps an `ObjectStore` and overwrites `target_key` with an equal-sized
+    /// replacement immediately after the first ranged GET is served.
+    struct OverwriteAfterFirstRange {
+        inner: Arc<dyn ObjectStore>,
+        target_key: ObjectKey,
+        replacement: Bytes,
+        ranged_gets: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ObjectStore for OverwriteAfterFirstRange {
+        async fn put(
+            &self,
+            key: &ObjectKey,
+            body: PutBody,
+            opts: PutOptions,
+        ) -> intent_object_store::Result<PutResult> {
+            self.inner.put(key, body, opts).await
+        }
+
+        async fn get(
+            &self,
+            key: &ObjectKey,
+            range: Option<ByteRange>,
+        ) -> intent_object_store::Result<GetResponse> {
+            let resp = self.inner.get(key, range).await?;
+            if range.is_some()
+                && key == &self.target_key
+                && self.ranged_gets.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                self.inner
+                    .put(
+                        &self.target_key,
+                        PutBody::from_bytes(self.replacement.clone()),
+                        PutOptions::default(),
+                    )
+                    .await
+                    .expect("overwrite between ranges");
+            }
+            Ok(resp)
+        }
+
+        async fn head(&self, key: &ObjectKey) -> intent_object_store::Result<ObjectMeta> {
+            self.inner.head(key).await
+        }
+
+        async fn list(
+            &self,
+            prefix: &KeyPrefix,
+            opts: ListOptions,
+        ) -> intent_object_store::Result<ListPage> {
+            self.inner.list(prefix, opts).await
+        }
+
+        async fn delete(&self, key: &ObjectKey) -> intent_object_store::Result<()> {
+            self.inner.delete(key).await
+        }
+
+        async fn delete_prefix(&self, prefix: &KeyPrefix) -> intent_object_store::Result<u64> {
+            self.inner.delete_prefix(prefix).await
+        }
+
+        async fn presign_get(
+            &self,
+            key: &ObjectKey,
+            expires_in: Duration,
+        ) -> intent_object_store::Result<PresignedUrl> {
+            self.inner.presign_get(key, expires_in).await
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let inner: Arc<dyn ObjectStore> = Arc::new(FsObjectStore::new(dir.path()));
+    let tenant_id = TenantId::new("tenant-race").unwrap();
+    let base_store = TenantStore::new(Arc::clone(&inner), tenant_id.clone());
+    let key = base_store
+        .key(ObjectKind::Attachments, &["ws-1", "mutating.bin"])
+        .unwrap();
+
+    // 256 KiB object, downloaded in 64 KiB chunks with concurrency 1 so the
+    // overwrite between chunk 0 and chunk 1 is 100% deterministic.
+    let v1 = Bytes::from(deterministic_bytes(256 * 1024, 1));
+    let v2 = Bytes::from(deterministic_bytes(256 * 1024, 2));
+    let cfg = ParallelDownloadConfig {
+        chunk_size: 64 * 1024,
+        max_concurrency: 1,
+    };
+
+    // 1. download_parallel_bytes
+    base_store
+        .put(&key, PutBody::from_bytes(v1.clone()), PutOptions::default())
+        .await
+        .unwrap();
+    let wrapped = TenantStore::new(
+        Arc::new(OverwriteAfterFirstRange {
+            inner: Arc::clone(&inner),
+            target_key: key.clone(),
+            replacement: v2.clone(),
+            ranged_gets: AtomicUsize::new(0),
+        }),
+        tenant_id.clone(),
+    );
+    assert!(matches!(
+        wrapped.download_parallel_bytes(&key, cfg).await,
+        Err(ObjectStoreError::PreconditionFailed { .. })
+    ));
+
+    // 2. download_parallel_to_file (must fail AND not publish a mixed file)
+    base_store
+        .put(&key, PutBody::from_bytes(v1.clone()), PutOptions::default())
+        .await
+        .unwrap();
+    let wrapped = TenantStore::new(
+        Arc::new(OverwriteAfterFirstRange {
+            inner: Arc::clone(&inner),
+            target_key: key.clone(),
+            replacement: v2.clone(),
+            ranged_gets: AtomicUsize::new(0),
+        }),
+        tenant_id.clone(),
+    );
+    let out_path = dir.path().join("should-not-exist.bin");
+    assert!(matches!(
+        wrapped
+            .download_parallel_to_file(&key, &out_path, cfg)
+            .await,
+        Err(ObjectStoreError::PreconditionFailed { .. })
+    ));
+    assert!(
+        !out_path.exists(),
+        "failed parallel download must not publish partial/mixed destination file"
+    );
+
+    // 3. get_parallel_stream
+    base_store
+        .put(&key, PutBody::from_bytes(v1), PutOptions::default())
+        .await
+        .unwrap();
+    let wrapped = TenantStore::new(
+        Arc::new(OverwriteAfterFirstRange {
+            inner,
+            target_key: key.clone(),
+            replacement: v2,
+            ranged_gets: AtomicUsize::new(0),
+        }),
+        tenant_id,
+    );
+    let stream_res: intent_object_store::Result<Vec<Bytes>> = wrapped
+        .get_parallel_stream(&key, cfg)
+        .await
+        .expect("stream starts")
+        .try_collect()
+        .await;
+    assert!(matches!(
+        stream_res,
+        Err(ObjectStoreError::PreconditionFailed { .. })
+    ));
+}
+
+#[tokio::test]
 async fn filesystem_backend_passes_contract() {
     let dir = tempfile::tempdir().expect("fs store tempdir");
     let backend: Arc<dyn ObjectStore> = Arc::new(FsObjectStore::new(dir.path()));
@@ -477,6 +711,7 @@ async fn filesystem_backend_passes_contract() {
 #[cfg(unix)]
 #[tokio::test]
 async fn s3_backend_passes_contract_against_minio() {
+    use intent_object_store::{S3ObjectStore, S3ObjectStoreConfig, StaticCredentials};
     use intentd_test_support::minio::MinioServer;
 
     let Some(minio) = MinioServer::start().await else {

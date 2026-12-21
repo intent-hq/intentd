@@ -243,20 +243,25 @@ fn parse_api_addr(log: &str) -> Option<SocketAddr> {
 }
 
 async fn health_live(addr: SocketAddr) -> bool {
-    let Ok(mut stream) = tokio::net::TcpStream::connect(addr).await else {
-        return false;
+    let probe = async {
+        let Ok(mut stream) = tokio::net::TcpStream::connect(addr).await else {
+            return false;
+        };
+        let req =
+            format!("GET /minio/health/live HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        if stream.write_all(req.as_bytes()).await.is_err() {
+            return false;
+        }
+        let mut buf = [0u8; 64];
+        let Ok(n) = stream.read(&mut buf).await else {
+            return false;
+        };
+        let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
+        head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
     };
-    let req =
-        format!("GET /minio/health/live HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(req.as_bytes()).await.is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 64];
-    let Ok(n) = stream.read(&mut buf).await else {
-        return false;
-    };
-    let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
-    head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+    tokio::time::timeout(test_timeout(Duration::from_secs(2)), probe)
+        .await
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

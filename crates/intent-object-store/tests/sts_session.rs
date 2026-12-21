@@ -221,9 +221,18 @@ async fn sts_assume_role_tags_tenant_caches_and_refreshes() {
     assert_eq!(fake_sts.calls().len(), 1);
 
     // Call for tenant-two assumes separate session with tenant-two tag.
-    let _ = t2.head(&k2).await;
+    // Fire 8 concurrent calls on cold tenant-two to verify single-flight deduplication.
+    let mut futs = Vec::new();
+    for _ in 0..8 {
+        futs.push(t2.head(&k2));
+    }
+    let _ = futures_util::future::join_all(futs).await;
     let calls = fake_sts.calls();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls.len(),
+        2,
+        "concurrent cold requests for tenant-two must share one STS AssumeRole call"
+    );
     assert!(calls[1].body.contains("Tags.member.1.Value=tenant-two"));
 
     // Short expiration inside refresh_margin forces refresh on next call.
@@ -250,5 +259,24 @@ async fn sts_assume_role_tags_tenant_caches_and_refreshes() {
     assert!(
         matches!(err, ObjectStoreError::Sts { ref tenant, .. } if tenant == "tenant-fail"),
         "expected ObjectStoreError::Sts, got {err:?}"
+    );
+}
+
+#[test]
+fn static_credentials_debug_redacts_secrets() {
+    let creds = StaticCredentials {
+        access_key_id: "AKIA123".into(),
+        secret_access_key: "super-secret-value".into(),
+        session_token: Some("session-secret-token".into()),
+    };
+    let rendered = format!("{creds:?}");
+    assert!(rendered.contains("AKIA123"), "rendered: {rendered}");
+    assert!(
+        !rendered.contains("super-secret-value"),
+        "secret_access_key leaked in Debug: {rendered}"
+    );
+    assert!(
+        !rendered.contains("session-secret-token"),
+        "session_token leaked in Debug: {rendered}"
     );
 }

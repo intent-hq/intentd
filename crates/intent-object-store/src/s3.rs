@@ -2,6 +2,7 @@
 //! `AssumeRole` with session tag `tenant=<id>`.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{
-    ChecksumAlgorithm, ChecksumMode, CompletedMultipartUpload, CompletedPart, Delete,
+    ChecksumAlgorithm, ChecksumMode, ChecksumType, CompletedMultipartUpload, CompletedPart, Delete,
     ObjectIdentifier,
 };
 use aws_sdk_s3::Client as S3Client;
@@ -50,7 +51,7 @@ pub const MAX_TENANT_SESSION_DURATION: Duration = Duration::from_secs(3600);
 pub const DEFAULT_SESSION_REFRESH_MARGIN: Duration = Duration::from_secs(300);
 
 /// Static access key credentials (used for `MinIO` and local tests).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StaticCredentials {
     /// AWS access key ID.
     pub access_key_id: String,
@@ -58,6 +59,19 @@ pub struct StaticCredentials {
     pub secret_access_key: String,
     /// Optional session token.
     pub session_token: Option<String>,
+}
+
+impl fmt::Debug for StaticCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StaticCredentials")
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"<redacted>")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// Optional per-tenant STS `AssumeRole` configuration.
@@ -156,20 +170,62 @@ struct TenantSessionManager {
     endpoint_url: Option<String>,
     force_path_style: bool,
     cache: Mutex<HashMap<String, CachedTenantClient>>,
+    in_flight: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl TenantSessionManager {
-    async fn client_for_tenant(&self, tenant: &str) -> Result<S3Client> {
+    async fn client_for_tenant(
+        &self,
+        tenant: &str,
+        min_remaining: Option<Duration>,
+    ) -> Result<(S3Client, SystemTime)> {
+        let now = SystemTime::now();
+        let required_until = |entry: &CachedTenantClient| {
+            let margin_until = entry
+                .expires_at
+                .checked_sub(self.role_config.refresh_margin)
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let min_ok = min_remaining.is_none_or(|min_ttl| {
+                now.checked_add(min_ttl)
+                    .is_some_and(|needed| entry.expires_at >= needed)
+            });
+            now < margin_until && min_ok
+        };
+
+        {
+            let guard = self.cache.lock().await;
+            if let Some(entry) = guard.get(tenant) {
+                if required_until(entry) {
+                    return Ok((entry.client.clone(), entry.expires_at));
+                }
+            }
+        }
+
+        // Single-flight per tenant so concurrent cold/expiring requests share one AssumeRole call.
+        let tenant_lock = {
+            let mut locks = self.in_flight.lock().await;
+            Arc::clone(
+                locks
+                    .entry(tenant.to_owned())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _flight_guard = tenant_lock.lock().await;
+
         let now = SystemTime::now();
         {
             let guard = self.cache.lock().await;
             if let Some(entry) = guard.get(tenant) {
-                let refresh_at = entry
+                let margin_until = entry
                     .expires_at
                     .checked_sub(self.role_config.refresh_margin)
                     .unwrap_or(SystemTime::UNIX_EPOCH);
-                if now < refresh_at {
-                    return Ok(entry.client.clone());
+                let min_ok = min_remaining.is_none_or(|min_ttl| {
+                    now.checked_add(min_ttl)
+                        .is_some_and(|needed| entry.expires_at >= needed)
+                });
+                if now < margin_until && min_ok {
+                    return Ok((entry.client.clone(), entry.expires_at));
                 }
             }
         }
@@ -234,14 +290,21 @@ impl TenantSessionManager {
         let client = S3Client::from_conf(s3_builder.build());
 
         let mut guard = self.cache.lock().await;
-        guard.insert(
-            tenant.to_owned(),
-            CachedTenantClient {
-                client: client.clone(),
-                expires_at,
-            },
-        );
-        Ok(client)
+        // Prune expired entries so the cache does not grow unboundedly across ephemeral tenants.
+        guard.retain(|_, v| v.expires_at > now);
+        let should_insert = guard
+            .get(tenant)
+            .is_none_or(|existing| existing.expires_at < expires_at);
+        if should_insert {
+            guard.insert(
+                tenant.to_owned(),
+                CachedTenantClient {
+                    client: client.clone(),
+                    expires_at,
+                },
+            );
+        }
+        Ok((client, expires_at))
     }
 }
 
@@ -339,6 +402,7 @@ impl S3ObjectStore {
                 endpoint_url: config.endpoint_url.clone(),
                 force_path_style: config.force_path_style,
                 cache: Mutex::new(HashMap::new()),
+                in_flight: Mutex::new(HashMap::new()),
             })
         });
 
@@ -385,9 +449,23 @@ impl S3ObjectStore {
 
     async fn client_for_tenant(&self, tenant: &str) -> Result<S3Client> {
         if let Some(ref mgr) = self.tenant_sessions {
-            mgr.client_for_tenant(tenant).await
+            let (client, _) = mgr.client_for_tenant(tenant, None).await?;
+            Ok(client)
         } else {
             Ok(self.default_client.clone())
+        }
+    }
+
+    async fn client_for_presign(
+        &self,
+        tenant: &str,
+        expires_in: Duration,
+    ) -> Result<(S3Client, Option<SystemTime>)> {
+        if let Some(ref mgr) = self.tenant_sessions {
+            let (client, creds_exp) = mgr.client_for_tenant(tenant, Some(expires_in)).await?;
+            Ok((client, Some(creds_exp)))
+        } else {
+            Ok((self.default_client.clone(), None))
         }
     }
 
@@ -423,7 +501,7 @@ impl S3ObjectStore {
         let out = req
             .send()
             .await
-            .map_err(|err| map_put_error(key, "put_object", err))?;
+            .map_err(|err| map_put_error(key, "put_object", &opts.condition, err))?;
         let etag = out.e_tag().unwrap_or_default().to_owned();
         Ok(PutResult {
             bytes: len,
@@ -693,7 +771,12 @@ async fn complete_multipart(
         Ok(out) => Ok(out.e_tag().unwrap_or_default().to_owned()),
         Err(err) => {
             abort_multipart(client, bucket, key.as_str(), upload_id).await;
-            Err(map_put_error(key, "complete_multipart_upload", err))
+            Err(map_put_error(
+                key,
+                "complete_multipart_upload",
+                condition,
+                err,
+            ))
         }
     }
 }
@@ -813,21 +896,26 @@ impl ObjectStore for S3ObjectStore {
             .and_then(|n| u64::try_from(n).ok())
             .unwrap_or(0);
         let etag = resp.e_tag().unwrap_or_default().to_owned();
-        let sha256 = resp.checksum_sha256().and_then(decode_base64_sha256);
+        let sha256 = if range.is_none() {
+            extract_full_object_sha256(resp.checksum_sha256(), resp.checksum_type(), &etag)
+        } else {
+            None
+        };
         let last_modified = resp
             .last_modified()
             .and_then(|dt| SystemTime::try_from(*dt).ok())
             .unwrap_or(SystemTime::UNIX_EPOCH);
 
-        let body_stream = stream::unfold(resp.body, |mut body| async move {
+        let body_stream = stream::unfold(Some(resp.body), |state| async move {
+            let mut body = state?;
             match body.try_next().await {
-                Ok(Some(chunk)) => Some((Ok(chunk), body)),
+                Ok(Some(chunk)) => Some((Ok(chunk), Some(body))),
                 Ok(None) => None,
                 Err(err) => Some((
                     Err(ObjectStoreError::Unavailable(format!(
                         "read S3 body stream: {err}"
                     ))),
-                    body,
+                    None,
                 )),
             }
         });
@@ -865,7 +953,8 @@ impl ObjectStore for S3ObjectStore {
                 ))
             })?;
         let etag = head.e_tag().unwrap_or_default().to_owned();
-        let sha256 = head.checksum_sha256().and_then(decode_base64_sha256);
+        let sha256 =
+            extract_full_object_sha256(head.checksum_sha256(), head.checksum_type(), &etag);
         let last_modified = head
             .last_modified()
             .and_then(|dt| SystemTime::try_from(*dt).ok())
@@ -966,6 +1055,7 @@ impl ObjectStore for S3ObjectStore {
                 .contents()
                 .iter()
                 .filter_map(|obj| obj.key())
+                .filter(|k| k.starts_with(prefix.as_str()))
                 .map(|k| {
                     ObjectIdentifier::builder()
                         .key(k)
@@ -1015,10 +1105,26 @@ impl ObjectStore for S3ObjectStore {
     }
 
     async fn presign_get(&self, key: &ObjectKey, expires_in: Duration) -> Result<PresignedUrl> {
-        let client = self.client_for_tenant(key.tenant().as_str()).await?;
-        let presign_cfg = PresigningConfig::expires_in(expires_in)
+        let (client, creds_exp) = self
+            .client_for_presign(key.tenant().as_str(), expires_in)
+            .await?;
+        let now = SystemTime::now();
+        let effective_duration = match creds_exp {
+            Some(exp) => {
+                let remaining = exp.duration_since(now).unwrap_or(Duration::ZERO);
+                expires_in.min(remaining)
+            }
+            None => expires_in,
+        };
+        if effective_duration.is_zero() {
+            return Err(ObjectStoreError::Sts {
+                tenant: key.tenant().as_str().to_owned(),
+                message: "STS credentials have no remaining lifetime for presign_get".to_owned(),
+            });
+        }
+        let presign_cfg = PresigningConfig::expires_in(effective_duration)
             .map_err(|err| ObjectStoreError::Backend(format!("invalid presign expiry: {err}")))?;
-        let expires_at = SystemTime::now() + expires_in;
+        let expires_at = now + effective_duration;
         let presigned = client
             .get_object()
             .bucket(&self.bucket)
@@ -1031,6 +1137,25 @@ impl ObjectStore for S3ObjectStore {
             expires_at,
         })
     }
+}
+
+fn is_multipart_etag(etag: &str) -> bool {
+    let trimmed = etag.trim().trim_matches('"');
+    matches!(trimmed.rsplit_once('-'), Some((_, suffix)) if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn extract_full_object_sha256(
+    encoded: Option<&str>,
+    checksum_type: Option<&ChecksumType>,
+    etag: &str,
+) -> Option<[u8; 32]> {
+    if matches!(checksum_type, Some(ChecksumType::Composite)) {
+        return None;
+    }
+    if checksum_type.is_none() && is_multipart_etag(etag) {
+        return None;
+    }
+    encoded.and_then(decode_base64_sha256)
 }
 
 fn decode_base64_sha256(encoded: &str) -> Option<[u8; 32]> {
@@ -1056,17 +1181,27 @@ fn compute_part_ranges(total_bytes: u64, part_size: u64) -> Vec<(i32, u64, usize
     parts
 }
 
-fn map_put_error<E, R>(key: &ObjectKey, op: &str, err: SdkError<E, R>) -> ObjectStoreError
+fn map_put_error<E>(
+    key: &ObjectKey,
+    op: &str,
+    condition: &PutCondition,
+    err: SdkError<E, aws_sdk_s3::config::http::HttpResponse>,
+) -> ObjectStoreError
 where
     E: std::fmt::Debug + aws_sdk_s3::error::ProvideErrorMetadata,
-    R: std::fmt::Debug,
 {
     if let SdkError::ServiceError(ref service_err) = err {
+        let status = service_err.raw().status().as_u16();
         let code = service_err.err().meta().code().unwrap_or("");
-        if matches!(
-            code,
-            "PreconditionFailed" | "ConditionalRequestConflict" | "412" | "409"
-        ) {
+        let missing_for_if_match = matches!(condition, PutCondition::IfMatch(_))
+            && (status == 404 || matches!(code, "NoSuchKey" | "NotFound" | "404"));
+        if missing_for_if_match
+            || matches!(status, 409 | 412)
+            || matches!(
+                code,
+                "PreconditionFailed" | "ConditionalRequestConflict" | "412" | "409"
+            )
+        {
             return ObjectStoreError::PreconditionFailed {
                 key: key.as_str().to_owned(),
                 message: service_err
@@ -1081,19 +1216,22 @@ where
     map_sdk_error(op, err)
 }
 
-fn map_head_or_get_error<E, R>(key: &ObjectKey, err: SdkError<E, R>) -> ObjectStoreError
+fn map_head_or_get_error<E>(
+    key: &ObjectKey,
+    err: SdkError<E, aws_sdk_s3::config::http::HttpResponse>,
+) -> ObjectStoreError
 where
     E: std::fmt::Debug + aws_sdk_s3::error::ProvideErrorMetadata,
-    R: std::fmt::Debug,
 {
     if let SdkError::ServiceError(ref service_err) = err {
+        let status = service_err.raw().status().as_u16();
         let code = service_err.err().meta().code().unwrap_or("");
-        if matches!(code, "NotFound" | "NoSuchKey" | "404") {
+        if status == 404 || matches!(code, "NotFound" | "NoSuchKey" | "404") {
             return ObjectStoreError::NotFound {
                 key: key.as_str().to_owned(),
             };
         }
-        if matches!(code, "InvalidRange" | "416") {
+        if status == 416 || matches!(code, "InvalidRange" | "416") {
             return ObjectStoreError::InvalidRange {
                 key: key.as_str().to_owned(),
                 message: service_err
@@ -1108,10 +1246,13 @@ where
     map_sdk_error("get/head", err)
 }
 
-fn map_sdk_error<E: std::fmt::Debug, R: std::fmt::Debug>(
+fn map_sdk_error<E>(
     op: &str,
-    err: SdkError<E, R>,
-) -> ObjectStoreError {
+    err: SdkError<E, aws_sdk_s3::config::http::HttpResponse>,
+) -> ObjectStoreError
+where
+    E: std::fmt::Debug + aws_sdk_s3::error::ProvideErrorMetadata,
+{
     match err {
         SdkError::DispatchFailure(d) => {
             ObjectStoreError::Unavailable(format!("{op} dispatch failure: {d:?}"))
@@ -1119,6 +1260,17 @@ fn map_sdk_error<E: std::fmt::Debug, R: std::fmt::Debug>(
         SdkError::TimeoutError(t) => ObjectStoreError::Unavailable(format!("{op} timeout: {t:?}")),
         SdkError::ResponseError(r) => {
             ObjectStoreError::Unavailable(format!("{op} response error: {r:?}"))
+        }
+        SdkError::ServiceError(service_err) => {
+            let status = service_err.raw().status().as_u16();
+            let code = service_err.err().meta().code().unwrap_or("");
+            if (500..=599).contains(&status)
+                || matches!(code, "InternalError" | "SlowDown" | "ServiceUnavailable")
+            {
+                ObjectStoreError::Unavailable(format!("{op} HTTP {status} ({code})"))
+            } else {
+                ObjectStoreError::Backend(format!("{op} failed (HTTP {status}): {service_err:?}"))
+            }
         }
         other => ObjectStoreError::Backend(format!("{op} failed: {other:?}")),
     }

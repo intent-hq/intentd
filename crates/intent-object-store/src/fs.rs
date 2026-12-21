@@ -223,8 +223,8 @@ impl ObjectStore for FsObjectStore {
 
     async fn get(&self, key: &ObjectKey, range: Option<ByteRange>) -> Result<GetResponse> {
         let path = self.key_path(key);
-        let meta = match tokio::fs::metadata(&path).await {
-            Ok(meta) => meta,
+        let mut file = match tokio::fs::File::open(&path).await {
+            Ok(file) => file,
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 return Err(ObjectStoreError::NotFound {
                     key: key.as_str().to_owned(),
@@ -232,9 +232,21 @@ impl ObjectStore for FsObjectStore {
             }
             Err(err) => return Err(ObjectStoreError::Io(err)),
         };
+        let meta = file.metadata().await?;
         let total_size = meta.len();
         let last_modified = meta.modified()?;
-        let (_, sha256) = hash_file(&path).await?;
+
+        // Compute SHA-256 on the already-opened file descriptor (avoids TOCTOU re-open).
+        let mut hasher = Sha256::new();
+        let mut hash_buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = file.read(&mut hash_buf).await?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&hash_buf[..n]);
+        }
+        let sha256: [u8; 32] = hasher.finalize().into();
         let etag = format_etag(&sha256);
 
         let (start, remaining) = match range {
@@ -254,10 +266,7 @@ impl ObjectStore for FsObjectStore {
             }
         };
 
-        let mut file = tokio::fs::File::open(&path).await?;
-        if start > 0 {
-            file.seek(SeekFrom::Start(start)).await?;
-        }
+        file.seek(SeekFrom::Start(start)).await?;
 
         let body_stream = stream::unfold((file, remaining), |(mut file, mut rem)| async move {
             if rem == 0 {
@@ -334,7 +343,11 @@ impl ObjectStore for FsObjectStore {
             let Ok(key) = ObjectKey::parse_for_tenant(prefix.tenant(), &raw_key) else {
                 continue;
             };
-            let meta = tokio::fs::metadata(&path).await?;
+            let meta = match tokio::fs::metadata(&path).await {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => return Err(ObjectStoreError::Io(err)),
+            };
             let last_modified = meta.modified()?;
             all.push(ListedObject {
                 key,
