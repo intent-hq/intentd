@@ -799,8 +799,9 @@ CREATE TABLE IF NOT EXISTS forge_budget (
 -- from the quota's own rows under the lock, so nothing can drift. Scopes:
 -- 'pr-monitor' (lock_key: the agent id; its active monitors) and
 -- 'invite-nonce' (lock_key ''; the tenant's outstanding nonces) and
--- 'guest-connection' (lock_key ''; the tenant's guest connections). SQLite
--- (desktop) has one writer, so its transaction alone serializes the count.
+-- 'guest-connection' (lock_key ''; the tenant's guest connections) and
+-- 'repository' (lock_key ''; the tenant's repository count and byte quota).
+-- SQLite (desktop) has one writer, so its transaction alone serializes the count.
 -- A row outlives its agent: one key-sized row per agent that ever admitted
 -- a monitor, and deleting it could race a concurrent seed.
 CREATE TABLE IF NOT EXISTS quota_lock (
@@ -808,7 +809,7 @@ CREATE TABLE IF NOT EXISTS quota_lock (
     scope text NOT NULL,
     lock_key text NOT NULL,
     PRIMARY KEY (tenant_id, scope, lock_key),
-    CHECK (scope IN ('pr-monitor', 'invite-nonce', 'guest-connection'))
+    CHECK (scope IN ('pr-monitor', 'invite-nonce', 'guest-connection', 'repository'))
 );
 
 -- Postgres only (orchestrator mode): one row per live guest connection
@@ -2124,8 +2125,68 @@ CREATE TABLE IF NOT EXISTS workspace (
     work_done bigint NOT NULL DEFAULT 0,
     -- sqlite: 0209_workspace_parent.sql
     parent_workspace_id text,
+    -- Postgres only (cloud repository service, A3d): repository row id;
+    -- NULL for local/self-hosted workspaces.
+    repo_id text,
     row_seq bigint NOT NULL,
     PRIMARY KEY (tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_workspace_repo_id
+    ON workspace (tenant_id, repo_id)
+    WHERE repo_id IS NOT NULL;
+
+-- Postgres only (cloud repository service, A3d): tenant-sharded repository
+-- metadata, immutable pack inventory (backed by S3), and CAS ref store.
+-- Accessed by intentd-repos through REPOSITORY_SERVICE_GRANTS.
+CREATE TABLE IF NOT EXISTS repository (
+    tenant_id text NOT NULL,
+    repo_id text NOT NULL,
+    provider text NOT NULL,
+    host text NOT NULL,
+    owner text NOT NULL,
+    name text NOT NULL,
+    hub_key text NOT NULL,
+    remote_url text NOT NULL,
+    default_branch text,
+    bytes_stored bigint NOT NULL DEFAULT 0,
+    state text NOT NULL DEFAULT 'ready',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, repo_id),
+    UNIQUE (tenant_id, hub_key),
+    CHECK (bytes_stored >= 0),
+    CHECK (state IN ('ready', 'deleting'))
+);
+
+CREATE TABLE IF NOT EXISTS repository_pack (
+    tenant_id text NOT NULL,
+    repo_id text NOT NULL,
+    pack_sha text NOT NULL,
+    bytes bigint NOT NULL,
+    objects bigint NOT NULL,
+    generation bigint NOT NULL DEFAULT 0,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    retired_at timestamptz,
+    PRIMARY KEY (tenant_id, repo_id, pack_sha),
+    FOREIGN KEY (tenant_id, repo_id) REFERENCES repository (tenant_id, repo_id) ON DELETE CASCADE,
+    CHECK (bytes >= 0),
+    CHECK (objects >= 0),
+    CHECK (generation >= 0)
+);
+CREATE INDEX IF NOT EXISTS idx_repository_pack_live
+    ON repository_pack (tenant_id, repo_id, generation, created_at)
+    WHERE retired_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_repository_pack_retired
+    ON repository_pack (tenant_id, retired_at)
+    WHERE retired_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS repository_ref (
+    tenant_id text NOT NULL,
+    repo_id text NOT NULL,
+    name text NOT NULL,
+    target text NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, repo_id, name),
+    FOREIGN KEY (tenant_id, repo_id) REFERENCES repository (tenant_id, repo_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS workspace_context_item (
@@ -4454,4 +4515,23 @@ BEGIN
     )
     ON CONFLICT (tenant_id, id) DO NOTHING;
 END
+$$;
+
+-- Acquires a FOR SHARE row lock on the tenant's lease row (held through the
+-- caller's transaction commit) and returns its holder, lease_id, epoch token,
+-- and liveness on the database clock. SECURITY DEFINER lets narrow service
+-- roles (such as intentd-repos, which holds SELECT-only grants on lease)
+-- serialize ref writes against tenant lease takeover/release without granting
+-- UPDATE on the lease table. Callers must first pin the transaction to
+-- p_tenant's Neki shard with a tenant_id-filtered statement.
+CREATE OR REPLACE FUNCTION intent_lock_tenant_lease_share(p_tenant text)
+RETURNS TABLE (holder text, lease_id text, token bigint, live boolean)
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path FROM CURRENT AS $$
+    SELECT l.holder, l.lease_id, l.token,
+           (l.lease_id IS NOT NULL AND l.expires_at > clock_timestamp()) AS live
+    FROM lease AS l
+    WHERE l.tenant_id = p_tenant AND l.scope = 'tenant' AND l.lease_key = ''
+    FOR SHARE;
 $$;

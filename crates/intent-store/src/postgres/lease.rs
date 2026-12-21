@@ -311,6 +311,78 @@ const TENANT_LIVE_HOLDER_SQL: &str = "SELECT holder FROM lease \
      WHERE tenant_id = $1 AND scope = 'tenant' AND lease_key = '' \
      AND lease_id IS NOT NULL AND expires_at > clock_timestamp()";
 
+/// Pins the transaction to `$1`'s Neki shard on the `lease` table before
+/// invoking [`TENANT_LEASE_FENCE_SQL`].
+const TENANT_LEASE_SHARD_PIN_SQL: &str =
+    "SELECT 1 FROM lease WHERE tenant_id = $1 AND scope = 'tenant' AND lease_key = ''";
+
+/// Acquires a `FOR SHARE` row lock on `$1`'s tenant lease row (held through
+/// transaction commit) and reads its holder, `lease_id`, epoch token, and
+/// liveness by the database clock. Runs via `SECURITY DEFINER` function
+/// `intent_lock_tenant_lease_share` so a narrow service role with `SELECT`-only
+/// grants on `lease` (such as `intentd-repos`) serializes its writes against
+/// `claim_tenant` and `release_tenant_lease` without needing `UPDATE` on `lease`.
+const TENANT_LEASE_FENCE_SQL: &str =
+    "SELECT holder, lease_id, token, live FROM intent_lock_tenant_lease_share($1)";
+
+/// Checks inside an existing transaction that `tenant`'s lease row
+/// (`scope = 'tenant', lease_key = ''`) is currently live (not released and
+/// unexpired by the database clock) and at `expected_epoch`, holding a
+/// `FOR SHARE` lock on that row through commit so concurrent ownership
+/// transitions (`claim_tenant` / `release_tenant_lease`) serialize with the
+/// caller's transaction.
+///
+/// Fails with [`Error::NotOwner`] when the tenant has no lease, its lease was
+/// released or expired, or another holder took over at a newer epoch.
+pub(crate) async fn check_tenant_lease_epoch(
+    conn: &mut sqlx::PgConnection,
+    tenant: &str,
+    expected_epoch: i64,
+) -> Result<()> {
+    if expected_epoch <= 0 {
+        return Err(Error::NotOwner(format!(
+            "tenant {tenant}: invalid tenant lease epoch {expected_epoch}; nothing was written"
+        )));
+    }
+    // Pin Neki's single-shard router to `tenant`'s shard before calling the
+    // function, which Neki does not inspect for a `tenant_id` predicate.
+    let _ = sqlx::query_scalar::<_, i32>(TENANT_LEASE_SHARD_PIN_SQL)
+        .bind(tenant)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db)?;
+    let row: Option<(Option<String>, Option<String>, i64, bool)> =
+        sqlx::query_as(TENANT_LEASE_FENCE_SQL)
+            .bind(tenant)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(db)?;
+    let Some((holder, lease_id, token, live)) = row else {
+        return Err(Error::NotOwner(format!(
+            "tenant {tenant} has no active tenant lease; expected epoch {expected_epoch}; \
+             nothing was written"
+        )));
+    };
+    if token != expected_epoch {
+        let owner = holder.as_deref().unwrap_or("<none>");
+        return Err(Error::NotOwner(format!(
+            "tenant {tenant} is at lease epoch {token} (holder {owner}), not {expected_epoch}; \
+             nothing was written"
+        )));
+    }
+    if lease_id.is_none() {
+        return Err(Error::NotOwner(format!(
+            "tenant {tenant} lease at epoch {token} has been released; nothing was written"
+        )));
+    }
+    if !live {
+        return Err(Error::NotOwner(format!(
+            "tenant {tenant} lease at epoch {token} has expired; nothing was written"
+        )));
+    }
+    Ok(())
+}
+
 /// The holder of lease ($1 tenant, $2 scope, $3 key) while it is live:
 /// claimed, not released, and not expired by the database clock.
 const SCOPED_LIVE_HOLDER_SQL: &str = "SELECT holder FROM lease \

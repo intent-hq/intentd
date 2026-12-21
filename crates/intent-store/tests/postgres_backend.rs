@@ -110,6 +110,8 @@ mod quotas;
 mod read_snapshots;
 #[path = "postgres_backend/redundant_indexes.rs"]
 mod redundant_indexes;
+#[path = "postgres_backend/repo_store.rs"]
+mod repo_store;
 #[path = "postgres_backend/repositories.rs"]
 mod repositories;
 #[path = "postgres_backend/request_gates.rs"]
