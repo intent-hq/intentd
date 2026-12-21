@@ -2,13 +2,13 @@
 //! domain, with their production defaults.
 //!
 //! This is the one place server code may spell an `intentapp.dev` name
-//! (`tests/no_hardcoded_cloud_names.rs` enforces it). Staging runs the same
+//! (`tests/cloud_names_lint.rs` enforces it). Staging runs the same
 //! binaries with the variables below set:
 //!
 //! | Variable | Read by | Default |
 //! |---|---|---|
 //! | [`ISSUER_ENV`] | `intentd-accounts`, `intentd-router`, `intentd-server` | [`DEFAULT_ISSUER`] |
-//! | [`CLOUD_DOMAIN_ENV`] | `intentd-accounts` (tenant hosts); `intentd-router` refuses to start when it differs from its own cloud domain | [`DEFAULT_CLOUD_DOMAIN`] |
+//! | [`CLOUD_DOMAIN_ENV`] | `intentd-accounts` (tenant hosts); `intentd-router` refuses to start when it differs from, or is set without, its own cloud domain | [`DEFAULT_CLOUD_DOMAIN`] |
 //!
 //! The account API also refuses an issuer that is not the origin of its
 //! public URL, and an account host under the cloud domain.
@@ -37,35 +37,38 @@ pub fn parse_issuer(raw: &str) -> Result<String, String> {
              (no path; http only on a loopback host)"
         )
     };
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let (scheme, authority) = lower.split_once("://").ok_or_else(bad)?;
-    let authority = authority.strip_suffix('/').unwrap_or(authority);
-    if authority.is_empty()
-        || authority
-            .chars()
-            .any(|c| matches!(c, '/' | '?' | '#' | '@' | '\\') || c.is_whitespace())
-    {
-        return Err(bad());
-    }
-    let host = match authority.strip_prefix('[') {
-        Some(v6) => v6.split_once(']').map(|(h, _)| h).ok_or_else(bad)?,
-        None => authority.split(':').next().unwrap_or_default(),
+    let url = url::Url::parse(raw.trim()).map_err(|_| bad())?;
+    let dns_ok = |name: &str| {
+        name.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
     };
-    let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1");
-    match scheme {
-        "https" => {}
-        "http" if loopback => {}
-        _ => return Err(bad()),
-    }
-    let host_ok = !host.is_empty()
-        && host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
-    if !host_ok {
+    if matches!(url.host(), Some(url::Host::Domain(name)) if !dns_ok(name)) {
         return Err(bad());
     }
-    Ok(format!("{scheme}://{authority}"))
+    let loopback = match url.host() {
+        Some(url::Host::Domain(name)) => name == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    let scheme_ok = url.scheme() == "https" || (url.scheme() == "http" && loopback);
+    let bare = matches!(url.path(), "" | "/")
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.username().is_empty()
+        && url.password().is_none();
+    if !scheme_ok || !bare {
+        return Err(bad());
+    }
+    // The origin, serialized as a URL parser would (default port dropped),
+    // so it compares equal to the account API's public URL origin.
+    Ok(url.origin().ascii_serialization())
 }
 
 /// Normalizes a cloud domain: lowercase, no dots at the ends, at least two
@@ -158,6 +161,9 @@ mod tests {
             ("http://127.0.0.1:8080/", "http://127.0.0.1:8080"),
             ("http://[::1]:8080", "http://[::1]:8080"),
             ("http://localhost:1", "http://localhost:1"),
+            ("https://a.example:443", "https://a.example"),
+            ("http://127.0.0.1:80/", "http://127.0.0.1"),
+            ("https://a.example:", "https://a.example"),
         ] {
             assert_eq!(parse_issuer(raw).unwrap(), want, "{raw}");
         }
@@ -171,6 +177,10 @@ mod tests {
             "https://",
             "https://a b",
             "ftp://accounts.intentapp.dev",
+            "https://a.example:x",
+            "http://[::1]x",
+            "https://-",
+            "https://a.example/?",
         ] {
             let err = parse_issuer(bad).unwrap_err();
             assert!(err.contains(ISSUER_ENV), "{err}");

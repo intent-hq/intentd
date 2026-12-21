@@ -735,6 +735,17 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_default_port_names_the_same_origin() {
+        let mut vars = GITHUB.to_vec();
+        vars.extend([
+            (PUBLIC_URL_ENV, "https://accounts.staging.example:443/"),
+            (ISSUER_ENV, "https://accounts.staging.example:443"),
+        ]);
+        let config = read(&vars).unwrap().config;
+        assert_eq!(config.issuer, "https://accounts.staging.example");
+    }
+
+    #[test]
     fn inconsistent_names_are_refused_at_start() {
         let with = |extra: &[(&'static str, &'static str)]| {
             let mut vars = GITHUB.to_vec();

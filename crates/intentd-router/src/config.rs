@@ -61,7 +61,8 @@ pub const MODE_ENV: &str = "INTENTD_ROUTER_MODE";
 /// Cloud tenant domain (`<tenant>.<cloud domain>`, e.g.
 /// [`intent_cloud_auth::DEFAULT_CLOUD_DOMAIN`]). Upgrades to hosts under it
 /// need a tenant access token; unset: no cloud hosts. When the shared
-/// [`intent_cloud_auth::CLOUD_DOMAIN_ENV`] is also set, the two must agree.
+/// [`intent_cloud_auth::CLOUD_DOMAIN_ENV`] is also set, the two must agree, and
+/// setting only the shared one is refused.
 /// Tokens must carry the issuer from [`intent_cloud_auth::ISSUER_ENV`].
 pub const CLOUD_DOMAIN_ENV: &str = "INTENTD_ROUTER_CLOUD_DOMAIN";
 
@@ -449,6 +450,13 @@ impl RouterConfig {
         };
 
         let cloud = match non_empty(CLOUD_DOMAIN_ENV) {
+            // The shared name alone would leave cloud hosts off unnoticed.
+            None if non_empty(intent_cloud_auth::CLOUD_DOMAIN_ENV).is_some() => {
+                return Err(format!(
+                    "{} is set but {CLOUD_DOMAIN_ENV} is not: set both to serve cloud hosts",
+                    intent_cloud_auth::CLOUD_DOMAIN_ENV
+                ));
+            }
             None => None,
             Some(raw) => {
                 if insecure_public {
@@ -833,6 +841,17 @@ mod tests {
         );
         let err = with(&[(intent_cloud_auth::ISSUER_ENV, "accounts.staging.example")]).unwrap_err();
         assert!(err.contains(intent_cloud_auth::ISSUER_ENV), "{err}");
+
+        // The shared name alone is refused, not silently ignored.
+        let err = RouterConfig::from_env(
+            env(vec![(
+                intent_cloud_auth::CLOUD_DOMAIN_ENV,
+                "cloud.staging.example",
+            )]),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains(CLOUD_DOMAIN_ENV), "{err}");
     }
 
     #[test]
