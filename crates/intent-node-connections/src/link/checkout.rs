@@ -99,17 +99,18 @@ pub fn pin_home_head(
 
 /// After a home push: drop each pin of `pins` the new `home/head` still
 /// contains (the push only added commits), and move the orchestrator's
-/// worktree, its read-only mirror, to the new `home/head`.
+/// worktree, its read-only mirror, to the new `home/head` via `follow_mirror`.
 ///
 /// # Errors
 ///
 /// When the repository cannot be opened, a pin cannot be dropped or the
 /// worktree cannot be moved.
-pub fn settle_home_push(
+pub fn settle_home_push_with_mirror(
     git: &dyn GitStorage,
     checkout: &std::path::Path,
     remote: &AgentRemote,
     pins: &[String],
+    follow_mirror: impl FnOnce(&std::path::Path, git2::Oid) -> Result<()>,
 ) -> Result<()> {
     let refs = git
         .open(checkout)
@@ -136,18 +137,37 @@ pub fn settle_home_push(
             }
         }
     }
-    // The worktree is the orchestrator's mirror, not the home's refs. With
-    // refs kept elsewhere than this repository, `head` must be fetched into
-    // it before the reset.
-    let repo =
-        git2::Repository::open(checkout).map_err(git_error("open the workspace repository"))?;
-    let at = repo.head().ok().and_then(|head| head.target());
-    if at != Some(head) {
-        let commit = repo
-            .find_object(head, Some(git2::ObjectType::Commit))
-            .map_err(git_error("read the home's head"))?;
-        repo.reset(&commit, git2::ResetType::Hard, None)
-            .map_err(git_error("move the mirror to the home's head"))?;
-    }
-    Ok(())
+    follow_mirror(checkout, head)
+}
+
+/// After a home push: drop each pin of `pins` the new `home/head` still
+/// contains (the push only added commits), and move the orchestrator's
+/// worktree, its read-only mirror, to the new `home/head`.
+///
+/// # Errors
+///
+/// When the repository cannot be opened, a pin cannot be dropped or the
+/// worktree cannot be moved.
+pub fn settle_home_push(
+    git: &dyn GitStorage,
+    checkout: &std::path::Path,
+    remote: &AgentRemote,
+    pins: &[String],
+) -> Result<()> {
+    settle_home_push_with_mirror(git, checkout, remote, pins, |checkout, head| {
+        // The worktree is the orchestrator's mirror, not the home's refs. With
+        // refs kept elsewhere than this repository, `head` must be fetched into
+        // it before the reset.
+        let repo =
+            git2::Repository::open(checkout).map_err(git_error("open the workspace repository"))?;
+        let at = repo.head().ok().and_then(|head| head.target());
+        if at != Some(head) {
+            let commit = repo
+                .find_object(head, Some(git2::ObjectType::Commit))
+                .map_err(git_error("read the home's head"))?;
+            repo.reset(&commit, git2::ResetType::Hard, None)
+                .map_err(git_error("move the mirror to the home's head"))?;
+        }
+        Ok(())
+    })
 }

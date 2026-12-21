@@ -4,6 +4,7 @@
 //! change notices). The domain implements [`NodeInbound`] once; the service
 //! never names the domain's types.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use intent_core::node_link::{
@@ -11,6 +12,7 @@ use intent_core::node_link::{
     WorkerStop, WorkerStopReply,
 };
 use intent_core::{AgentId, BoxFuture, HomeId, Result, WorkspaceId};
+use intent_git::node_git::{self, forge, AgentRemote, GitService, ReceiveRefPolicy};
 use intent_git::ref_storage::GitStorage;
 use intent_node_link::IncomingRequest;
 use tokio::time::Instant;
@@ -220,4 +222,103 @@ pub trait NodeInbound: Send + Sync + 'static {
 
     /// Where the head keeps the refs machines push.
     fn git_storage(&self) -> Arc<dyn GitStorage>;
+
+    /// Create a disposable bare repository sink for a discarded home push.
+    ///
+    /// # Errors
+    ///
+    /// When the sink cannot be created.
+    fn create_home_push_sink(&self) -> Result<PathBuf> {
+        let dir = std::env::temp_dir().join(format!("intentd-home-sink-{}", uuid::Uuid::new_v4()));
+        git2::Repository::init_bare(&dir).map_err(|e| {
+            intent_core::Error::Internal(format!(
+                "node-git-unavailable: could not make a sink: {e}"
+            ))
+        })?;
+        Ok(dir)
+    }
+
+    /// Refresh `repository`'s forge namespace from `url`.
+    fn forge_fetch<'a>(
+        &'a self,
+        repository: &'a Path,
+        url: &'a str,
+        token: Option<&'a str>,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            if forge::refresh(repository, url, token).await.is_ok() {
+                true
+            } else {
+                if !forge::has_refs(repository).await {
+                    let _ = forge::seed_from_origin(repository).await;
+                }
+                false
+            }
+        })
+    }
+
+    /// Move the server's read-only mirror worktree at `checkout` to `head`.
+    ///
+    /// # Errors
+    ///
+    /// When the mirror cannot be opened or reset.
+    fn follow_mirror(&self, checkout: &Path, head: git2::Oid) -> Result<()> {
+        let repo = git2::Repository::open(checkout).map_err(|e| {
+            intent_core::Error::Internal(format!("open the workspace repository: {e}"))
+        })?;
+        let at = repo.head().ok().and_then(|h| h.target());
+        if at != Some(head) {
+            let commit = repo
+                .find_object(head, Some(git2::ObjectType::Commit))
+                .map_err(|e| intent_core::Error::Internal(format!("read the home's head: {e}")))?;
+            repo.reset(&commit, git2::ResetType::Hard, None)
+                .map_err(|e| {
+                    intent_core::Error::Internal(format!("move the mirror to the home's head: {e}"))
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Read the URL of `remote_name` in `repo_path`.
+    ///
+    /// # Errors
+    ///
+    /// When the repository cannot be opened or the remote read fails.
+    fn remote_url(&self, repo_path: &Path, remote_name: &str) -> Result<Option<String>> {
+        intent_git::remote::remote_url(repo_path, remote_name)
+    }
+
+    /// Build a `git upload-pack` command for `remote` against `repository`.
+    ///
+    /// # Errors
+    ///
+    /// When the session command cannot be prepared.
+    fn upload_pack_command(
+        &self,
+        repository: &Path,
+        remote: &AgentRemote,
+    ) -> Result<tokio::process::Command> {
+        node_git::service_command(GitService::UploadPack, repository, remote)
+    }
+
+    /// Build a `git receive-pack` command for `remote` against `repository`
+    /// under `policy`.
+    ///
+    /// # Errors
+    ///
+    /// When the session command cannot be prepared.
+    fn receive_pack_command(
+        &self,
+        repository: &Path,
+        remote: &AgentRemote,
+        policy: &ReceiveRefPolicy,
+    ) -> Result<tokio::process::Command> {
+        let _ = policy;
+        node_git::service_command(GitService::ReceivePack, repository, remote)
+    }
+
+    /// Build a `git upload-pack` command serving a forge session.
+    fn forge_upload_pack_command(&self, repository: &Path) -> tokio::process::Command {
+        forge::upload_pack_command(repository)
+    }
 }

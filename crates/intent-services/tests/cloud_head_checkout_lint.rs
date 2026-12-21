@@ -98,6 +98,13 @@ const SITES: &[(&str, Cloud)] = &[
         ),
     ),
     (
+        "crates/intent-node-connections/src/inbound.rs",
+        Cloud::Open(
+            "Inbound bridge default for the empty bare home-push sink in standalone \
+             connector tests; holds no checkout",
+        ),
+    ),
+    (
         "crates/intent-services/src/checkout_ownership.rs",
         Cloud::Hub(&[CREATE]),
     ),
@@ -123,6 +130,10 @@ const SITES: &[(&str, Cloud)] = &[
     (
         "crates/intent-services/src/repository_admission/native_checkout/create.rs",
         Cloud::Hub(&[CREATE]),
+    ),
+    (
+        "crates/intent-services/src/repository_host.rs",
+        Cloud::Helper("local-disk implementation of RepositoryHost; callers enforce cloud gates"),
     ),
     (
         "crates/intent-services/src/retire.rs",

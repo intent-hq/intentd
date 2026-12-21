@@ -150,6 +150,9 @@ impl WorkspaceApi for HeadCheckouts {
 
     fn watches_checkout_here(&self, id: WorkspaceId) -> BoxFuture<'_, bool> {
         Box::pin(async move {
+            if !self.services.repository_host().holds_local_mirror() {
+                return false;
+            }
             match self.homed_on_machine(&id).await {
                 Ok(homed) => !homed,
                 Err(error) => {

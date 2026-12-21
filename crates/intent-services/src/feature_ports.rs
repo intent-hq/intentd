@@ -38,6 +38,7 @@ use intent_core::{
     ScriptCreateParams, WorkspaceApi, WorkspaceId,
 };
 
+use crate::repository_host::{LocalRepositoryHost, RepositoryHost};
 use crate::Services;
 
 pub use intent_core::machine_calls::{MachineSecretAnswer, MachineSecretOp, MachineSkills};
@@ -3370,6 +3371,9 @@ feature_port_registry! {
     /// an execution node, the composition root registers
     /// [`UnavailableRemoteLaunch`].
     remote_launch: RemoteLaunchPort = UnavailableRemoteLaunch, with_remote_launch_port;
+    /// Register the repository host (hub and mirror operations).
+    /// [`Services::new`] registers [`LocalRepositoryHost`].
+    repository_host: RepositoryHost = LocalRepositoryHost, with_repository_host;
 }
 
 /// Writes `WorkspaceApi` methods that forward to a feature port: each
@@ -3396,6 +3400,12 @@ impl FeaturePorts {
     /// borrow of `Services` (the script manager).
     pub(crate) fn agent_wake_port(&self) -> Arc<dyn AgentWakePort> {
         Arc::clone(&self.agent_wake.port)
+    }
+
+    /// A shared handle on the repository host port, for blocking tasks and
+    /// cross-crate callers.
+    pub(crate) fn repository_host_port(&self) -> Arc<dyn RepositoryHost> {
+        Arc::clone(&self.repository_host.port)
     }
 }
 
@@ -3504,7 +3514,13 @@ mod tests {
         let svc = bare_services(&tmp).await;
         assert_eq!(
             FeaturePorts::NAMES,
-            ["transfer", "runtime", "agent_wake", "remote_launch"]
+            [
+                "transfer",
+                "runtime",
+                "agent_wake",
+                "remote_launch",
+                "repository_host"
+            ]
         );
         assert_eq!(
             FeaturePorts::default().unregistered(),

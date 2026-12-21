@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use intent_core::{Error, Result};
-use intent_git::ref_storage::{GitStorage, LocalGitStorage};
+use intent_git::ref_storage::GitStorage;
 use intent_node_connections::{InProcessNodeConnections, NodeConnections};
 use intent_services::feature_api::Services;
 
@@ -109,8 +109,6 @@ pub struct RemoteFeature {
     pub(crate) cloud: cloud::CloudState,
     /// The GitHub token every linked machine holds (nodeProtocol 15).
     forge: std::sync::OnceLock<Arc<link::forge_token::ForgeTokens>>,
-    /// Where remote agents' and homes' refs live.
-    git: GitStore,
     /// The `hello.headSession` every link of this backend offers.
     head_session: HeadSession,
     /// Who owns this backend's machine links, shared by every connector:
@@ -232,20 +230,9 @@ impl Default for Connections {
     }
 }
 
-/// [`RemoteFeature::git`]: the workspaces' own repositories unless set.
-struct GitStore(Arc<dyn GitStorage>);
-
-impl Default for GitStore {
-    fn default() -> Self {
-        Self(Arc::new(LocalGitStorage))
-    }
-}
-
-/// The git storage of the remote feature registered on `svc`, or the
-/// workspaces' own repositories without one.
+/// The git storage of the repository host registered on `svc`.
 pub(crate) fn git_storage(svc: &Services) -> Arc<dyn GitStorage> {
-    svc.remote_feature()
-        .map_or_else(|| GitStore::default().0, |feature| feature.git.0.clone())
+    svc.repository_host().git_storage()
 }
 
 impl RemoteFeature {
