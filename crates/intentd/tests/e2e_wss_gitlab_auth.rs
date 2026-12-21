@@ -1654,8 +1654,16 @@ async fn gitlab_env_token_is_bound_to_the_configured_host_over_wss() {
         assert_eq!(r["method"], json!("env"));
         assert_eq!(r["host"], json!(HOST));
         assert_eq!(r["user"]["login"], json!("glab-octocat"));
+        // `GITLAB_TOKEN` is held from boot, so the startup identity refresh
+        // (`identity.primary-refresh`) also probes the bound instance once, at
+        // its own time. Wait for it so only this test's RPCs move the count.
+        await_user_requests(
+            &mock.flags,
+            2,
+            "the bound probe and the startup identity refresh",
+        )
+        .await;
         let probes = mock.flags.user_requests.load(Ordering::SeqCst);
-        assert!(probes >= 1, "the bound probe reached the instance");
 
         // Another host: not configured, no error, and nothing leaves the daemon
         // (the bound instance's API override is not applied to another host, so
@@ -1826,6 +1834,24 @@ async fn await_latch(latch: &Notify, what: &str) {
     )
     .await
     .unwrap_or_else(|_| panic!("timed out waiting for the mock to {what}"));
+}
+
+/// Wait until the mock has received at least `n` `GET /api/v4/user` requests.
+async fn await_user_requests(flags: &MockFlags, n: usize, what: &str) {
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(15)),
+        async {
+            loop {
+                let hit = flags.user_hit.notified();
+                if flags.user_requests.load(Ordering::SeqCst) >= n {
+                    return;
+                }
+                hit.await;
+            }
+        },
+    )
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what} to reach the mock"));
 }
 
 async fn bind_startup_host(rpc: &mut Ws, mock: &MockGitlab, host: &str) {
