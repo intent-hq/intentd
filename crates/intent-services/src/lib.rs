@@ -22518,6 +22518,10 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn specialists_user_dir(&self) -> Option<PathBuf> {
+        self.specialists_user_dir.clone()
+    }
+
     fn mcp_servers_list(
         &self,
         workspace_id: Option<WorkspaceId>,

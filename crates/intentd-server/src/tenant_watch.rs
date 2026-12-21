@@ -138,6 +138,10 @@ fn on_machine(home: &intent_core::WorkspaceHome) -> bool {
 }
 
 impl WorkspaceApi for HeadCheckouts {
+    fn specialists_user_dir(&self) -> Option<std::path::PathBuf> {
+        WorkspaceApi::specialists_user_dir(&self.services)
+    }
+
     fn get_workspace(&self, id: WorkspaceId) -> BoxFuture<'_, Result<Workspace>> {
         Box::pin(async move {
             let mut workspace = WorkspaceApi::get_workspace(&self.services, id.clone()).await?;
@@ -252,5 +256,19 @@ mod tests {
                 .map(|workspace| &workspace.id)
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// Head's watchers follow the tenant's own user specialists, so a
+    /// change there reaches its workspaces and not every tenant's.
+    #[tokio::test]
+    async fn head_watches_the_tenants_own_user_specialists() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = intent_store::Store::open(&dir.path().join("state.db"))
+            .await
+            .unwrap();
+        let tier = dir.path().join("specialists");
+        let services = Services::new(store).with_specialist_dirs(Some(tier.clone()), None);
+        let checkouts = HeadCheckouts::new(services);
+        assert_eq!(WorkspaceApi::specialists_user_dir(&checkouts), Some(tier));
     }
 }

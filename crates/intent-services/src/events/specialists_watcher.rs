@@ -62,13 +62,16 @@ impl SpecialistsWatcher {
     }
 
     /// Start watching specialist directories for all workspaces.
-    /// `workspaces` is a list of (`workspace_id`, `workspace_path`) pairs.
+    /// `workspaces` is a list of (`workspace_id`, `workspace_path`) pairs;
+    /// `user_dir` is the services' own user tier
+    /// (`WorkspaceApi::specialists_user_dir`), else the process default.
     pub(super) fn start(
         hub: &Arc<SharedWatchHub>,
         bus: EventBus,
         workspaces: Vec<(WorkspaceId, PathBuf)>,
+        user_dir: Option<PathBuf>,
     ) -> Self {
-        Self::start_with_user_dir(hub, bus, workspaces, default_user_dir())
+        Self::start_with_user_dir(hub, bus, workspaces, user_dir.or_else(default_user_dir))
     }
 
     /// Like [`Self::start`] but with an explicit user-tier root (tests inject a

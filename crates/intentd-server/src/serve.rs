@@ -730,6 +730,9 @@ fn follow_settings(services: &Services, fence: &TenantFence) -> SettingsFollower
     slot
 }
 
+/// The folder under a tenant's directory that holds its user specialists.
+pub(crate) const TENANT_SPECIALISTS_DIR: &str = "specialists";
+
 /// The tenant's `Services` over `bus`: every path under `dir`, in
 /// orchestrator mode, dispatching to clients through `reverse`, with
 /// `settings` as its settings registry (the tenant's Postgres row in
@@ -782,6 +785,11 @@ fn tenant_services(
             .with_reverse_dispatch(reverse)
             .with_settings_registry(settings)
             .with_hooks_max_per_agent(hooks_max_per_agent)
+            // Every tenant keeps its own user specialists: the process
+            // default (`~/.intent/specialists`) is one folder for all of
+            // them. Not under `.intent`, so the Claude user-agents fallback
+            // and user skills never read the server's home for a tenant.
+            .with_specialist_dirs(Some(dir.join(TENANT_SPECIALISTS_DIR)), None)
             .with_secret_store(secrets)
             .with_workspaces_root(dir.join("workspaces"))
             .with_assets_root(dir.join("assets"))
@@ -1796,6 +1804,76 @@ mod tests {
             ),
             dir,
         )
+    }
+
+    /// The ids of every specialist `services` lists from the user tier.
+    async fn user_specialists(services: &Services) -> Vec<String> {
+        let listed = services.specialist_list(None, None).await.unwrap();
+        listed["specialists"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|def| def["source"] == "user")
+            .map(|def| def["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// Two tenants of one process each keep their own user specialists: what
+    /// tenant A creates, tenant B can neither list, read, edit nor delete, and
+    /// neither writes the process's user tier (`~/.intent/specialists` or
+    /// `INTENTD_USER_SPECIALISTS_DIR`). Before this, every tenant fell back to
+    /// that one shared folder (A7 design §1 row 12).
+    #[tokio::test]
+    async fn each_tenant_keeps_its_own_user_specialists() {
+        intent_core::with_caller(
+            intent_core::Caller::Daemon,
+            each_tenant_keeps_its_own_user_specialists_body(),
+        )
+        .await;
+    }
+
+    async fn each_tenant_keeps_its_own_user_specialists_body() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        // The process-wide user tier: `$HOME/.intent/specialists`, or the
+        // folder `INTENTD_USER_SPECIALISTS_DIR` names (the test runner sets it).
+        let shared = root.path().join("process-user-specialists");
+        let _env = EnvVars::set(&[
+            ("HOME", home.as_os_str()),
+            ("INTENTD_USER_SPECIALISTS_DIR", shared.as_os_str()),
+        ]);
+        let (a, a_dir) = tenant(root.path(), "a").await;
+        let (b, _) = tenant(root.path(), "b").await;
+
+        let spec = json!({"name": "Probe", "description": "d", "prompt": "tenant a only"});
+        a.specialist_create("probe".into(), spec.clone(), Some("user".into()), None)
+            .await
+            .unwrap();
+
+        assert_eq!(user_specialists(&a).await, ["probe"]);
+        assert!(
+            a_dir.join("specialists/probe.md").is_file(),
+            "tenant a's user tier is under its own directory"
+        );
+        for process_tier in [home.join(".intent/specialists"), shared] {
+            assert!(
+                !process_tier.join("probe.md").exists(),
+                "no tenant writes the process's user tier {}",
+                process_tier.display()
+            );
+        }
+        assert!(user_specialists(&b).await.is_empty(), "b lists none of a's");
+        assert!(b.specialist_get("probe".into(), None, None).await.is_err());
+        let edit = b
+            .specialist_edit("probe".into(), spec, "user".into(), None)
+            .await;
+        assert!(edit.is_err(), "b cannot edit a's: {edit:?}");
+        let delete = b
+            .specialist_delete("probe".into(), "user".into(), None)
+            .await;
+        assert!(delete.is_err(), "b cannot delete a's: {delete:?}");
+        assert_eq!(user_specialists(&a).await, ["probe"], "a's is untouched");
     }
 
     /// A desktop that connects through the tenant's listeners is reachable

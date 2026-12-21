@@ -8518,6 +8518,15 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// The user specialist tier these services were given
+    /// (`Services::with_specialist_dirs`), or `None` for the process default
+    /// (`~/.intent/specialists`, or `INTENTD_USER_SPECIALISTS_DIR`). Each
+    /// tenant of `intentd-server` has its own; the specialists watcher
+    /// follows the same folder.
+    fn specialists_user_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
     // ------------------------------------------------------------------------
     // mcp.servers.* — external MCP-server lifecycle/config (PROTOCOL §5.22,
     // §18.3). Config lives in the **sensitive** `mcp.servers` setting (`env`/
