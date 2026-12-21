@@ -7,10 +7,13 @@ use std::process::Command;
 const FORBIDDEN: &[&str] = &[
     "intent-accounts",
     "intent-cloud-auth",
+    "intent-object-store",
     "intentd-server",
     "intentd-router",
     "sqlx-postgres",
     "async-nats",
+    "aws-sdk-s3",
+    "aws-sdk-sts",
 ];
 
 #[test]

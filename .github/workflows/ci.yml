@@ -2145,6 +2145,8 @@ jobs:
         run: python3 -I -B scripts/cargo-deps-cache.py restore --flavor coverage-llvm-cov --profile debug --target-dir target/llvm-cov-target
       # The NATS fixture tests fail here, not skip, without nats-server.
       - uses: ./.github/actions/nats-server
+      # The S3 pack-store tests fail here, not skip, without minio.
+      - uses: ./.github/actions/minio
       - name: Acquire the shared transfer selection contract
         uses: ./.github/actions/transfer-selection-fixtures
       - name: Verify bounded coverage profile pooling
@@ -2438,6 +2440,9 @@ jobs:
           tools: cargo-llvm-cov nextest
       # The NATS fixture tests fail here, not skip, without nats-server.
       - uses: ./.github/actions/nats-server
+        if: steps.select.outputs.has_selection == 'true'
+      # The S3 pack-store tests fail here, not skip, without minio.
+      - uses: ./.github/actions/minio
         if: steps.select.outputs.has_selection == 'true'
       - name: Acquire the shared transfer selection contract
         if: steps.select.outputs.has_selection == 'true'
@@ -2855,6 +2860,7 @@ jobs:
           python3 -I -B scripts/test-cargo-deps-cache.py
           python3 -I -B scripts/test-download-retry.py
           python3 -I -B scripts/test-install-nats-server.py
+          python3 -I -B scripts/test-install-minio.py
           python3 -I -B scripts/test-coverage-storage.py
           python3 -B scripts/test-hosted-runners.py
           python3 -B scripts/test-configure-runner-routing.py
