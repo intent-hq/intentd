@@ -186,6 +186,28 @@ pub async fn set_tenant_placement_status(
     Ok(moved > 0)
 }
 
+// Adds the row suspended, or suspends it (a deleted row stays deleted).
+const SUSPEND_SQL: &str = "INSERT INTO tenant_placement (tenant, kind, status) \
+    VALUES ($1, 'cloud', 'suspended') ON CONFLICT (tenant) DO UPDATE \
+    SET status = 'suspended' WHERE tenant_placement.status <> 'deleted'";
+
+/// Suspends cloud tenant `tenant`'s placement in one statement, adding it as
+/// a suspended row when it has none, so a provision that lands later (a seed
+/// that timed out in the account API but still committed) keeps it
+/// suspended instead of adding an active row a server would claim. A
+/// deleted row stays deleted. Idempotent.
+///
+/// # Errors
+/// `Error::Internal` on database error.
+pub async fn suspend_tenant_placement(pool: &PgPool, tenant: &TenantId) -> Result<()> {
+    sqlx::query(SUSPEND_SQL)
+        .bind(tenant.as_str())
+        .execute(pool)
+        .await
+        .map_err(db)?;
+    Ok(())
+}
+
 /// Every row, ordered by tenant.
 ///
 /// # Errors

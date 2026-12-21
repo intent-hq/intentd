@@ -37,15 +37,20 @@ use super::{add_tenant_placement, db, PgPool, PlacementKind, TenantId, WRITER_SE
 /// every other column takes its default, which needs no privilege.
 /// `ON CONFLICT (key)` needs `SELECT` on the key column.
 ///
-/// The role also moves an existing placement's `status` when the account
-/// API suspends a tenant ([`set_tenant_placement_status`](super::set_tenant_placement_status)):
-/// `UPDATE` of that column alone, and `SELECT` of the columns its `WHERE`
-/// reads. The schema's status guard keeps a deleted placement deleted, so
+/// The role also moves a placement's `status` when the account API
+/// suspends a tenant ([`suspend_tenant_placement`](super::suspend_tenant_placement), and
+/// [`set_tenant_placement_status`](super::set_tenant_placement_status) to
+/// resume):
+/// `UPDATE` of that column alone, `INSERT` of it (a tenant suspended before
+/// it was seeded gets a suspended row), and `SELECT` of the columns the
+/// statements read. The schema's status guard keeps a deleted placement deleted, so
 /// the role can move a row only between active and suspended, or to
 /// deleted. It cannot read or write the holder hint, the kind or anything
-/// in a tenant's own tables.
+/// in a tenant's own tables. Accepted risk: the role can also mark any
+/// placement deleted, which is final; no account API path writes that
+/// today.
 pub const PROVISIONER_GRANTS: &[&str] = &[
-    "GRANT INSERT (tenant, kind), SELECT (tenant, status), UPDATE (status) \
+    "GRANT INSERT (tenant, kind, status), SELECT (tenant, status), UPDATE (status) \
      ON TABLE tenant_placement",
     "GRANT INSERT (tenant_id), SELECT (tenant_id) ON TABLE tenant_writer",
 ];

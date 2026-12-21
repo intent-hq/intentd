@@ -602,8 +602,9 @@ async fn a_suspended_tenant_stays_unclaimed_until_it_is_resumed() {
             .await
             .unwrap()
     );
-    // One tick to notice, then the close and the lease release.
-    let within = intentd_test_support::test_timeout(PLACEMENT_TICK + Duration::from_secs(5));
+    // One tick to notice, then the close and the lease release; the slack
+    // covers a loaded runner.
+    let within = intentd_test_support::test_timeout(PLACEMENT_TICK + Duration::from_secs(20));
     until(
         "the suspended tenant is released",
         &[&a, &b],

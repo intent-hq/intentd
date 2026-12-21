@@ -5,8 +5,8 @@
 //! provisioner that died part-way simply runs it again.
 
 use intent_store::postgres::{
-    add_tenant_placement, provision_tenant, set_tenant_placement_status, tenant_exists,
-    tenant_placement, tenant_placements, PlacementKind, PlacementStatus, TenantId,
+    add_tenant_placement, provision_tenant, set_tenant_placement_status, suspend_tenant_placement,
+    tenant_exists, tenant_placement, tenant_placements, PlacementKind, PlacementStatus, TenantId,
     PROVISIONER_GRANTS,
 };
 
@@ -140,6 +140,18 @@ async fn the_documented_grants_are_enough_to_provision() {
     )
     .await
     .unwrap());
+    // Suspending a tenant that was never seeded leaves a suspended row, so
+    // a late seed (one that timed out in the account API but still
+    // committed) keeps it suspended rather than adding an active row.
+    let late = tid("tnarrowlate01");
+    suspend_tenant_placement(&narrow, &late).await.unwrap();
+    suspend_tenant_placement(&narrow, &late).await.unwrap();
+    provision_tenant(&narrow, &late).await.unwrap();
+    let row = tenant_placement(&db.app, &late).await.unwrap().unwrap();
+    assert_eq!(
+        (row.kind, row.status),
+        (PlacementKind::Cloud, PlacementStatus::Suspended)
+    );
     // A deleted placement stays deleted, even for a direct update.
     let gone = tid("tnarrowgone01");
     provision_tenant(&narrow, &gone).await.unwrap();
@@ -162,6 +174,7 @@ async fn the_documented_grants_are_enough_to_provision() {
         reopen.is_err(),
         "the provisioner role reopened a deleted placement"
     );
+    suspend_tenant_placement(&narrow, &gone).await.unwrap();
     let row = tenant_placement(&db.app, &gone).await.unwrap().unwrap();
     assert_eq!(row.status, PlacementStatus::Deleted);
     // And nothing more: the role cannot read or change tenant state, the
@@ -176,14 +189,12 @@ async fn the_documented_grants_are_enough_to_provision() {
         "DELETE FROM tenant_placement",
         "DELETE FROM tenant_writer",
         "SELECT id FROM principal",
-        // It sets only the keys (and the kind) on a new row: no preset
-        // state, sequence, status or holder hint that a later provision
-        // would keep.
+        // On a new row it sets only the keys, the kind and (to add a
+        // suspended tenant) the status: no preset state, sequence or holder
+        // hint that a later provision would keep.
         "INSERT INTO tenant_writer (tenant_id, state) VALUES ('tplanted00001', 'closed')",
         "INSERT INTO tenant_placement (tenant, kind, holder_hint) \
          VALUES ('tplanted00002', 'cloud', 'srv-x')",
-        "INSERT INTO tenant_placement (tenant, kind, status) \
-         VALUES ('tplanted00003', 'cloud', 'suspended')",
     ] {
         let answer = sqlx::raw_sql(refused).execute(&narrow).await;
         assert!(answer.is_err(), "the provisioner role ran {refused}");

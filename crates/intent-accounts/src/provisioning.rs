@@ -103,9 +103,10 @@ pub trait TenantProvisioner: Send + Sync {
         tenant_id: &'a str,
     ) -> BoxFuture<'a, std::result::Result<(), String>>;
 
-    /// Moves `tenant_id`'s placement row to `target`. A tenant with no row
-    /// (never seeded) or a deleted one is done; an error leaves it marked
-    /// for the next pass.
+    /// Moves `tenant_id`'s placement row to `target`. For `Suspended` it
+    /// leaves a suspended row even when the tenant has none yet, so a seed
+    /// that lands later keeps it suspended. A deleted row stays deleted. An
+    /// error leaves the tenant marked for the next pass.
     fn sync_placement<'a>(
         &'a self,
         tenant_id: &'a str,
@@ -150,14 +151,19 @@ impl TenantProvisioner for StoreProvisioner {
         Box::pin(async move {
             let tenant =
                 intent_store::postgres::TenantId::new(tenant_id).map_err(|e| e.to_string())?;
-            let status = match target {
-                PlacementTarget::Active => intent_store::postgres::PlacementStatus::Active,
-                PlacementTarget::Suspended => intent_store::postgres::PlacementStatus::Suspended,
-            };
-            intent_store::postgres::set_tenant_placement_status(&self.pool, &tenant, status)
+            match target {
+                PlacementTarget::Suspended => {
+                    intent_store::postgres::suspend_tenant_placement(&self.pool, &tenant).await
+                }
+                PlacementTarget::Active => intent_store::postgres::set_tenant_placement_status(
+                    &self.pool,
+                    &tenant,
+                    intent_store::postgres::PlacementStatus::Active,
+                )
                 .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+                .map(|_| ()),
+            }
+            .map_err(|e| e.to_string())
         })
     }
 }
@@ -178,6 +184,9 @@ pub struct SyncPass {
     pub synced: Vec<String>,
     /// Tenants whose placement write failed or timed out (still marked).
     pub failed: Vec<String>,
+    /// Marked tenants another transaction held, so this pass left them
+    /// (still marked; the loop tries them again shortly).
+    pub busy: Vec<String>,
 }
 
 enum Outcome {
@@ -260,8 +269,11 @@ impl AccountService {
         )
     }
 
-    /// Moves the placement row of up to 50 marked tenants (see the module
-    /// docs) to match their status, and clears each mark that synced.
+    /// Moves the placement row of up to 50 marked tenants not in `skip`
+    /// (see the module docs) to match their status, and clears each mark
+    /// that synced. Tenants that never failed come first; those in
+    /// `retrying` (failed before) after them, so a full batch of tenants
+    /// that keep failing cannot keep a later suspension from syncing.
     ///
     /// # Errors
     /// Account-database errors. A failed placement write is reported, not
@@ -270,15 +282,21 @@ impl AccountService {
         &self,
         provisioner: &dyn TenantProvisioner,
         options: &ProvisionOptions,
+        skip: &[String],
+        retrying: &[String],
     ) -> Result<SyncPass> {
-        let marked: Vec<String> =
-            sqlx::query("SELECT id FROM tenant WHERE placement_pending ORDER BY id LIMIT $1")
-                .bind(BATCH)
-                .fetch_all(self.pool())
-                .await?
-                .iter()
-                .map(|r| r.get("id"))
-                .collect();
+        let marked: Vec<String> = sqlx::query(
+            "SELECT id FROM tenant WHERE placement_pending AND id <> ALL($2) \
+             ORDER BY id = ANY($3), id LIMIT $1",
+        )
+        .bind(BATCH)
+        .bind(skip)
+        .bind(retrying)
+        .fetch_all(self.pool())
+        .await?
+        .iter()
+        .map(|r| r.get("id"))
+        .collect();
         let outcomes: Vec<(String, Result<Outcome>)> = stream::iter(marked)
             .map(|tenant| async move {
                 let outcome = self.sync_one(provisioner, options, &tenant).await;
@@ -293,7 +311,7 @@ impl AccountService {
             match outcome {
                 Ok(Outcome::Done) => pass.synced.push(tenant),
                 Ok(Outcome::Failed) => pass.failed.push(tenant),
-                Ok(Outcome::Skipped) => {}
+                Ok(Outcome::Skipped) => pass.busy.push(tenant),
                 Err(e) => error = Some(e),
             }
         }
@@ -307,6 +325,22 @@ impl AccountService {
         }
     }
 
+    /// Of `tenants`, those still marked for a placement sync.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub async fn still_marked(&self, tenants: &[String]) -> Result<Vec<String>> {
+        Ok(
+            sqlx::query("SELECT id FROM tenant WHERE placement_pending AND id = ANY($1)")
+                .bind(tenants)
+                .fetch_all(self.pool())
+                .await?
+                .iter()
+                .map(|r| r.get("id"))
+                .collect(),
+        )
+    }
+
     async fn sync_one(
         &self,
         provisioner: &dyn TenantProvisioner,
@@ -315,10 +349,12 @@ impl AccountService {
     ) -> Result<Outcome> {
         let mut tx = self.pool().begin().await?;
         // Hold the row through the write: a status change waits for it and
-        // marks the tenant again, and a second replica skips it.
+        // marks the tenant again, and a second replica skips it. NO KEY
+        // UPDATE, so an insert that references the tenant (a member, an
+        // invite) does not make the pass skip it.
         let status: Option<String> = sqlx::query_scalar(
             "SELECT status FROM tenant WHERE id = $1 AND placement_pending \
-             FOR UPDATE SKIP LOCKED",
+             FOR NO KEY UPDATE SKIP LOCKED",
         )
         .bind(tenant)
         .fetch_optional(&mut *tx)
@@ -329,8 +365,8 @@ impl AccountService {
         let target = match status.as_str() {
             "active" => Some(PlacementTarget::Active),
             "suspended" => Some(PlacementTarget::Suspended),
-            // Still provisioning: the seed adds an active row when it is
-            // activated. Deleted: no account path writes it yet.
+            // Deleted: no account path writes it yet. (Only a suspension
+            // marks a tenant, so it is never still provisioning here.)
             _ => None,
         };
         if let Some(target) = target {
@@ -453,35 +489,51 @@ struct Retry {
 /// Provisions new tenants and syncs suspended tenants' placements until the
 /// task is dropped: a pass whenever a tenant is created or suspended on this
 /// replica, when a failed tenant is due again, and at least every
-/// [`ProvisionOptions::idle_poll`]. A failed placement sync is retried after
-/// [`ProvisionOptions::first_retry`], doubling up to a minute.
+/// [`ProvisionOptions::idle_poll`]. Each tenant whose seed or placement sync
+/// fails backs off on its own, from [`ProvisionOptions::first_retry`]
+/// doubling up to a minute; a marked tenant another transaction held is
+/// tried again after `first_retry`.
 pub async fn run_provisioner(
     service: Arc<AccountService>,
     provisioner: Arc<dyn TenantProvisioner>,
     options: ProvisionOptions,
 ) {
     let mut retries: HashMap<String, Retry> = HashMap::new();
+    let mut sync_retries: HashMap<String, Retry> = HashMap::new();
     let mut pass_backoff = FIRST_BACKOFF;
-    let mut sync_backoff = options.first_retry;
+    let mut sync_pass_backoff = FIRST_BACKOFF;
+    let svc: &AccountService = &service;
     loop {
+        let now = Instant::now();
+        let (sync_due, sync_waiting) = split_due(&sync_retries, now);
         let sync_wait = match service
-            .sync_placements(provisioner.as_ref(), &options)
+            .sync_placements(provisioner.as_ref(), &options, &sync_waiting, &sync_due)
             .await
         {
-            Ok(pass) if pass.failed.is_empty() => {
-                sync_backoff = options.first_retry;
-                None
+            Ok(pass) => {
+                sync_pass_backoff = FIRST_BACKOFF;
+                for tenant in &pass.synced {
+                    sync_retries.remove(tenant);
+                }
+                let now = Instant::now();
+                schedule_retries(&mut sync_retries, pass.failed, now, options.first_retry);
+                prune_retries(&mut sync_retries, |ids| async move {
+                    svc.still_marked(&ids).await
+                })
+                .await;
+                let wait = earliest(&sync_retries, now, options.idle_poll);
+                if pass.busy.is_empty() {
+                    wait
+                } else {
+                    wait.min(options.first_retry)
+                }
             }
-            Ok(_) => Some(next_backoff(&mut sync_backoff)),
             Err(error) => {
                 tracing::error!(%error, "tenant placement sync pass failed");
-                Some(next_backoff(&mut sync_backoff))
+                next_backoff(&mut sync_pass_backoff)
             }
         };
-        let now = Instant::now();
-        let (due, waiting): (Vec<_>, Vec<_>) = retries.iter().partition(|(_, r)| r.at <= now);
-        let due: Vec<String> = due.into_iter().map(|(id, _)| id.clone()).collect();
-        let waiting: Vec<String> = waiting.into_iter().map(|(id, _)| id.clone()).collect();
+        let (due, waiting) = split_due(&retries, Instant::now());
         let wait = match service
             .provision_pending(provisioner.as_ref(), &options, &waiting, &due)
             .await
@@ -492,28 +544,21 @@ pub async fn run_provisioner(
                     retries.remove(tenant);
                 }
                 let now = Instant::now();
-                for tenant in pass.failed {
-                    let retry = retries.entry(tenant).or_insert(Retry {
-                        at: now,
-                        backoff: options.first_retry,
-                    });
-                    retry.at = now + retry.backoff;
-                    retry.backoff = (retry.backoff * 2).min(MAX_BACKOFF);
-                }
-                forget_settled(&service, &mut retries).await;
-                retries
-                    .values()
-                    .map(|r| r.at.saturating_duration_since(now))
-                    .fold(options.idle_poll, Duration::min)
+                schedule_retries(&mut retries, pass.failed, now, options.first_retry);
+                // Tenants no longer `provisioning` (suspended, or finished by
+                // another replica) leave the map, so it stays bounded.
+                prune_retries(&mut retries, |ids| async move {
+                    svc.still_provisioning(&ids).await
+                })
+                .await;
+                earliest(&retries, now, options.idle_poll)
             }
             Err(error) => {
                 tracing::error!(%error, "tenant provisioning pass failed");
-                let wait = pass_backoff;
-                pass_backoff = (pass_backoff * 2).min(MAX_BACKOFF);
-                wait
+                next_backoff(&mut pass_backoff)
             }
         };
-        let wait = sync_wait.map_or(wait, |w| w.min(wait));
+        let wait = sync_wait.min(wait);
         tokio::select! {
             () = service.tenant_created() => {}
             // timing-guard: the provisioner's idle poll and retry backoff.
@@ -529,15 +574,51 @@ fn next_backoff(backoff: &mut Duration) -> Duration {
     wait
 }
 
-/// Drops retry entries for tenants no longer `provisioning` (suspended, or
-/// finished by another replica), so the map stays bounded.
-async fn forget_settled(service: &AccountService, retries: &mut HashMap<String, Retry>) {
+/// Puts each of `failed` off by its backoff from `now`, doubling the
+/// backoff for next time up to a minute.
+fn schedule_retries(
+    retries: &mut HashMap<String, Retry>,
+    failed: Vec<String>,
+    now: Instant,
+    first: Duration,
+) {
+    for tenant in failed {
+        let retry = retries.entry(tenant).or_insert(Retry {
+            at: now,
+            backoff: first,
+        });
+        retry.at = now + retry.backoff;
+        retry.backoff = (retry.backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+/// The retry entries due at `now`, and those still waiting.
+fn split_due(retries: &HashMap<String, Retry>, now: Instant) -> (Vec<String>, Vec<String>) {
+    let (due, waiting): (Vec<_>, Vec<_>) = retries.iter().partition(|(_, r)| r.at <= now);
+    let ids = |v: Vec<(&String, &Retry)>| v.into_iter().map(|(id, _)| id.clone()).collect();
+    (ids(due), ids(waiting))
+}
+
+/// The wait until the first retry is due, at most `idle`.
+fn earliest(retries: &HashMap<String, Retry>, now: Instant, idle: Duration) -> Duration {
+    retries
+        .values()
+        .map(|r| r.at.saturating_duration_since(now))
+        .fold(idle, Duration::min)
+}
+
+/// Keeps only the retry entries `still` (a database read) still reports.
+async fn prune_retries<F, Fut>(retries: &mut HashMap<String, Retry>, still: F)
+where
+    F: FnOnce(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<String>>>,
+{
     if retries.is_empty() {
         return;
     }
     let ids: Vec<String> = retries.keys().cloned().collect();
-    match service.still_provisioning(&ids).await {
-        Ok(pending) => retries.retain(|id, _| pending.contains(id)),
-        Err(error) => tracing::warn!(%error, "could not prune provisioning retries"),
+    match still(ids).await {
+        Ok(kept) => retries.retain(|id, _| kept.contains(id)),
+        Err(error) => tracing::warn!(%error, "could not prune provisioner retries"),
     }
 }
