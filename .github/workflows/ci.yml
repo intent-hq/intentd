@@ -3334,6 +3334,10 @@ jobs:
       # helpers) build only with the feature, so no other job runs them.
       - name: Postgres unit tests
         run: cargo nextest run -p intent-store --features postgres --lib -E 'test(/^postgres::/)'
+      # The repository engine's Postgres integration test builds only with its
+      # `postgres` feature.
+      - name: Repo engine Postgres tests
+        run: cargo nextest run -p intent-repo-engine --features postgres
       - name: Save prebuilt Cargo dependencies
         shell: bash
         env:
@@ -3497,6 +3501,8 @@ jobs:
         run: ./scripts/ci-lld-retry.sh cargo clippy -p intentd-router --features postgres --all-targets --no-deps -- -D warnings
       - name: Clippy (account API, postgres feature)
         run: ./scripts/ci-lld-retry.sh cargo clippy -p intent-accounts --features postgres --all-targets --no-deps -- -D warnings
+      - name: Clippy (repo engine, postgres feature)
+        run: ./scripts/ci-lld-retry.sh cargo clippy -p intent-repo-engine --features postgres --all-targets --no-deps -- -D warnings
       - name: Save prebuilt Cargo dependencies
         shell: bash
         env:
