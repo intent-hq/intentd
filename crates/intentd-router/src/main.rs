@@ -161,6 +161,7 @@ async fn start_cloud(
     let revocations = SharedRevocations::new();
     let auth = Arc::new(CloudAuth::new(
         &settings.domain,
+        &settings.issuer,
         cert,
         key_source,
         revocations.clone(),

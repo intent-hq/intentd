@@ -533,7 +533,9 @@ async fn jwks_endpoint_publishes_the_signing_key() {
     let grant = sign_in(&api, "github", "gh-ada").await;
     let access = grant["access_token"].as_str().unwrap();
     let now = h.clock_now().timestamp();
-    let claims = intent_cloud_auth::verify_account(access, &keys, now).unwrap();
+    let claims =
+        intent_cloud_auth::verify_account(access, &keys, intent_cloud_auth::DEFAULT_ISSUER, now)
+            .unwrap();
     assert_eq!(claims.sub, grant["user"]["id"].as_str().unwrap());
     assert_eq!(claims.sid, grant["session_id"].as_str().unwrap());
     assert!(claims.exp - claims.iat <= 15 * 60);

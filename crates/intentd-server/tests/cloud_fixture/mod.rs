@@ -31,6 +31,10 @@ fn now() -> i64 {
         .cast_signed()
 }
 
+/// A non-production issuer: the server takes it from its settings
+/// (`INTENTD_ACCOUNTS_ISSUER`), so staging runs the same binary.
+pub const FIXTURE_ISSUER: &str = "https://accounts.staging.test";
+
 impl CloudFixture {
     pub fn new() -> Self {
         let signer = intent_cloud_auth::Es256Signer::generate("k1").unwrap();
@@ -39,6 +43,7 @@ impl CloudFixture {
         };
         let cache = Arc::new(intent_cloud_auth::JwksCache::new(
             intent_cloud_auth::KeySet::from_jwks(&jwks).unwrap(),
+            FIXTURE_ISSUER,
             std::time::Duration::from_secs(30),
         ));
         let fetch: JwksFetch = Arc::new(|| Box::pin(async { Err("offline".to_owned()) }));
@@ -84,7 +89,7 @@ impl CloudFixture {
         let now = now();
         self.signer
             .sign(&intent_cloud_auth::AccessClaims {
-                iss: intent_cloud_auth::ISSUER.into(),
+                iss: FIXTURE_ISSUER.into(),
                 aud: intent_cloud_auth::audience_for(tenant),
                 sub: user.into(),
                 tid: tenant.into(),

@@ -75,9 +75,13 @@ impl Default for KeyPolicy {
 /// Account API settings.
 #[derive(Debug, Clone)]
 pub struct AccountsConfig {
-    /// The API's public base URL (`https://accounts.intentapp.dev/`); the
-    /// provider callbacks are under it.
+    /// The API's public base URL ([`intent_cloud_auth::DEFAULT_ACCOUNTS_PUBLIC_URL`]
+    /// in production); the provider callbacks are under it.
     pub public_url: Url,
+    /// The `iss` of every token the API signs, and the only one it accepts
+    /// ([`intent_cloud_auth::DEFAULT_ISSUER`] by default). `intentd-accounts`
+    /// refuses to start unless it is the origin of [`Self::public_url`].
+    pub issuer: String,
     /// Client redirect URIs accepted verbatim besides the loopback form
     /// (for example the iOS universal link).
     pub extra_redirect_uris: Vec<String>,
@@ -128,11 +132,13 @@ impl Default for ConnLimits {
 }
 
 impl AccountsConfig {
-    /// Defaults for `public_url`.
+    /// Defaults for `public_url`, with the production issuer and cloud
+    /// domain.
     #[must_use]
     pub fn new(public_url: Url) -> Self {
         Self {
             public_url,
+            issuer: intent_cloud_auth::DEFAULT_ISSUER.into(),
             extra_redirect_uris: Vec::new(),
             pending_ttl: TimeDelta::minutes(10),
             code_ttl: TimeDelta::seconds(60),
@@ -140,7 +146,7 @@ impl AccountsConfig {
             session_ttl: TimeDelta::days(180),
             account_token_ttl: TimeDelta::minutes(15),
             access_token_ttl: TimeDelta::hours(24),
-            cloud_domain: "cloud.intentapp.dev".into(),
+            cloud_domain: intent_cloud_auth::DEFAULT_CLOUD_DOMAIN.into(),
             key_policy: KeyPolicy::default(),
             provider_budget: Duration::from_secs(25),
         }
@@ -214,7 +220,7 @@ mod tests {
         let mut config = AccountsConfig::new(Url::parse("https://accounts.example/").unwrap());
         config
             .extra_redirect_uris
-            .push("https://intentapp.dev/ios/callback".into());
+            .push("https://app.example/ios/callback".into());
         config
     }
 
@@ -232,7 +238,7 @@ mod tests {
         for ok in [
             "http://127.0.0.1:53682/callback",
             "http://[::1]:1/callback",
-            "https://intentapp.dev/ios/callback",
+            "https://app.example/ios/callback",
         ] {
             assert!(config.validate_redirect_uri(ok).is_ok(), "{ok}");
         }

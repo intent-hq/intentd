@@ -102,6 +102,7 @@ async fn org_admin_gets_admin_on_every_org_tenant() {
             let claims = intent_cloud_auth::verify(
                 &minted.access_token,
                 &h.key_set().await,
+                intent_cloud_auth::DEFAULT_ISSUER,
                 &audience_for(tenant),
                 h.clock_now().timestamp(),
             )
@@ -118,6 +119,54 @@ async fn org_admin_gets_admin_on_every_org_tenant() {
     assert!(listed
         .iter()
         .all(|t| t.host == format!("{}.cloud.intentapp.dev", t.id)));
+}
+
+#[tokio::test]
+async fn staging_names_reach_tenant_hosts_and_tokens() {
+    const ISSUER: &str = "https://accounts.staging.example";
+    let Some(h) = Harness::with_config(|config| {
+        config.issuer = ISSUER.into();
+        config.cloud_domain = "cloud.staging.example".into();
+    })
+    .await
+    else {
+        return;
+    };
+    let p = people(&h).await;
+    let (_, tenant) = org_with_tenant(&h, &p).await;
+    let listed = h.service.list_tenants(&p.admin.access_token).await.unwrap();
+    assert_eq!(listed[0].host, format!("{tenant}.cloud.staging.example"));
+    let minted = h
+        .service
+        .mint_tenant_token(&p.admin.access_token, &tenant)
+        .await
+        .unwrap();
+    assert_eq!(minted.tenant.host, listed[0].host);
+    let keys = h.key_set().await;
+    let now = h.clock_now().timestamp();
+    let claims = intent_cloud_auth::verify(
+        &minted.access_token,
+        &keys,
+        ISSUER,
+        &audience_for(&tenant),
+        now,
+    )
+    .unwrap();
+    assert_eq!(claims.iss, ISSUER);
+    assert_eq!(
+        intent_cloud_auth::verify(
+            &minted.access_token,
+            &keys,
+            intent_cloud_auth::DEFAULT_ISSUER,
+            &audience_for(&tenant),
+            now,
+        ),
+        Err(intent_cloud_auth::VerifyError::WrongIssuer),
+        "a production verifier refuses a staging token"
+    );
+    // The account API's own bearer carries the same issuer and still
+    // authenticates there.
+    h.service.list_tenants(&p.admin.access_token).await.unwrap();
 }
 
 #[tokio::test]
@@ -197,6 +246,7 @@ async fn kid_rotation_keeps_old_tenant_tokens_valid_for_25_hours() {
     intent_cloud_auth::verify(
         &old.access_token,
         &h.key_set().await,
+        intent_cloud_auth::DEFAULT_ISSUER,
         &aud,
         h.clock_now().timestamp(),
     )
@@ -309,6 +359,7 @@ async fn generation(h: &Harness, tenant: &str, token: &str) -> i64 {
     intent_cloud_auth::verify(
         token,
         &h.key_set().await,
+        intent_cloud_auth::DEFAULT_ISSUER,
         &audience_for(tenant),
         h.clock_now().timestamp(),
     )
@@ -541,6 +592,7 @@ async fn concurrent_removal_and_mint_never_mint_after_the_removal() {
                 let claims = intent_cloud_auth::verify(
                     &minted.access_token,
                     &h.key_set().await,
+                    intent_cloud_auth::DEFAULT_ISSUER,
                     &audience_for(&tenant),
                     h.clock_now().timestamp(),
                 )
@@ -600,6 +652,7 @@ async fn an_org_role_change_and_a_mint_take_locks_in_one_order() {
     let claims = intent_cloud_auth::verify(
         &minted.access_token,
         &h.key_set().await,
+        intent_cloud_auth::DEFAULT_ISSUER,
         &audience_for(&tenant),
         h.clock_now().timestamp(),
     )

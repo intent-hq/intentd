@@ -32,6 +32,7 @@ pub mod client;
 #[cfg(feature = "client")]
 pub mod feed;
 mod jwk;
+pub mod names;
 pub mod revocation;
 mod sign;
 mod verify;
@@ -39,13 +40,15 @@ mod verify;
 pub use cache::{JwksCache, DEFAULT_REFETCH_INTERVAL};
 pub use claims::{
     audience_for, tenant_from_audience, AccessClaims, AccountClaims, TenantRole, ACCOUNTS_AUDIENCE,
-    ISSUER,
 };
 #[cfg(feature = "client")]
 pub use client::{ClientError, InternalAccountsClient};
 #[cfg(feature = "client")]
 pub use feed::{run_revocation_feed, FeedConfig, RevocationSource, SharedRevocations};
 pub use jwk::{Jwk, Jwks, KeySet, KeySetError};
+pub use names::{
+    CLOUD_DOMAIN_ENV, DEFAULT_ACCOUNTS_PUBLIC_URL, DEFAULT_CLOUD_DOMAIN, DEFAULT_ISSUER, ISSUER_ENV,
+};
 pub use revocation::{RevocationEvent, RevocationSet, REVOCATIONS_SUBJECT};
 pub use sign::{Es256Signer, SignError};
 pub use verify::{token_kid, verify, verify_account, VerifyError, CLOCK_SKEW_SECS};

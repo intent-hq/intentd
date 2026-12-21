@@ -12,7 +12,7 @@
 //! before or wholly after it.
 
 use chrono::{DateTime, Utc};
-use intent_cloud_auth::{audience_for, AccessClaims, TenantRole, ISSUER};
+use intent_cloud_auth::{audience_for, AccessClaims, TenantRole};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, Row as _};
 
@@ -846,7 +846,7 @@ impl AccountService {
             .signer(&mut tx)
             .await?
             .sign(&AccessClaims {
-                iss: ISSUER.into(),
+                iss: self.config().issuer.clone(),
                 aud: audience_for(tenant_id),
                 sub: session.user_id.clone(),
                 tid: tenant_id.to_owned(),

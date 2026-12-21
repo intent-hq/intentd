@@ -1,7 +1,7 @@
 //! Cloud tenant hosts: token check at the upgrade, the public wildcard
 //! certificate, and revocation (A0 §5).
 //!
-//! A host under the cloud domain (`<tenant>.cloud.intentapp.dev`) is a
+//! A host under the cloud domain (`<tenant>.<cloud domain>`) is a
 //! cloud tenant. Its upgrades must carry a tenant access token
 //! (`intent-cloud-auth`) as `Authorization: Bearer <jwt>` or as the
 //! WebSocket subprotocol `intent.bearer.<jwt>` beside `intent.v1`. The
@@ -403,6 +403,7 @@ fn load_files(
 /// Everything the router needs for cloud hosts.
 pub struct CloudAuth {
     domain: String,
+    issuer: String,
     cert: CloudCert,
     keys: RwLock<Option<Arc<JwksCache>>>,
     key_source: KeySource,
@@ -411,11 +412,13 @@ pub struct CloudAuth {
 }
 
 impl CloudAuth {
-    /// Cloud auth for hosts under `domain`, holding no keys until
+    /// Cloud auth for hosts under `domain`, accepting tokens issued by
+    /// `issuer`, holding no keys until
     /// [`Self::refresh_keys`] succeeds.
     #[must_use]
     pub fn new(
         domain: &str,
+        issuer: &str,
         cert: CloudCert,
         key_source: KeySource,
         revocations: SharedRevocations,
@@ -423,6 +426,7 @@ impl CloudAuth {
         let (revoked_tx, _) = broadcast::channel(1024);
         Self {
             domain: domain.trim().trim_matches('.').to_ascii_lowercase(),
+            issuer: issuer.to_owned(),
             cert,
             keys: RwLock::new(None),
             key_source,
@@ -435,6 +439,12 @@ impl CloudAuth {
     #[must_use]
     pub fn domain(&self) -> &str {
         &self.domain
+    }
+
+    /// The issuer tokens must carry.
+    #[must_use]
+    pub fn issuer(&self) -> &str {
+        &self.issuer
     }
 
     /// The wildcard certificate.
@@ -481,8 +491,9 @@ impl CloudAuth {
                 *self
                     .keys
                     .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(Arc::new(JwksCache::new(keys, DEFAULT_REFETCH_INTERVAL)));
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(
+                    JwksCache::new(keys, self.issuer.clone(), DEFAULT_REFETCH_INTERVAL),
+                ));
                 true
             }
             Err(error) => {
@@ -705,6 +716,7 @@ mod tests {
         let pair = intent_transport::generate_certificate(vec!["*.cloud.test".into()]).unwrap();
         CloudAuth::new(
             "cloud.test",
+            intent_cloud_auth::DEFAULT_ISSUER,
             CloudCert::from_pem(&pair.cert, &pair.key).unwrap(),
             Arc::new(|| Box::pin(async { Err("no".to_owned()) })),
             SharedRevocations::new(),

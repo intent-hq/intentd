@@ -68,7 +68,15 @@ pub const TENANT_DATABASE_URL_ENV: &str = "INTENTD_ACCOUNTS_TENANT_DATABASE_URL"
 /// load balancer.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
 /// The production host.
-pub const DEFAULT_PUBLIC_URL: &str = "https://accounts.intentapp.dev/";
+pub const DEFAULT_PUBLIC_URL: &str = intent_cloud_auth::DEFAULT_ACCOUNTS_PUBLIC_URL;
+
+/// The tenant domain: tenant hosts are `<tenant id>.<domain>`, never
+/// containing the account API host. Default
+/// [`intent_cloud_auth::DEFAULT_CLOUD_DOMAIN`].
+pub use intent_cloud_auth::CLOUD_DOMAIN_ENV;
+/// The token issuer, shared with the router and the server; it must be the
+/// origin of [`PUBLIC_URL_ENV`]. Default [`intent_cloud_auth::DEFAULT_ISSUER`].
+pub use intent_cloud_auth::ISSUER_ENV;
 
 /// `INTENTD_ACCOUNTS_<PROVIDER>_CLIENT_ID`.
 #[must_use]
@@ -413,6 +421,11 @@ impl ServeSettings {
                 )
             })?;
         let mut config = AccountsConfig::new(public_url);
+        config.issuer = intent_cloud_auth::names::issuer_from_env(&get)?;
+        if let Some(domain) = intent_cloud_auth::names::cloud_domain_from_env(&get)? {
+            config.cloud_domain = domain;
+        }
+        check_names(&config)?;
         config.extra_redirect_uris = nonempty(EXTRA_REDIRECTS_ENV)
             .map(|v| {
                 v.split(',')
@@ -494,6 +507,29 @@ impl ServeSettings {
     }
 }
 
+/// Refuses names that cannot work together: an issuer that is not the
+/// public URL's origin (tokens the API signs would name another API), or an
+/// account host under the cloud domain (where every label is a tenant).
+fn check_names(config: &AccountsConfig) -> Result<(), String> {
+    let origin = config.public_url.origin().ascii_serialization();
+    if config.issuer != origin {
+        return Err(format!(
+            "{ISSUER_ENV} ({:?}) must be the origin of {PUBLIC_URL_ENV} ({origin:?}): \
+             set both for a non-production account API",
+            config.issuer
+        ));
+    }
+    let host = config.public_url.host_str().unwrap_or_default();
+    if intent_cloud_auth::names::is_under(host, &config.cloud_domain) {
+        return Err(format!(
+            "{PUBLIC_URL_ENV} host {host:?} is under {CLOUD_DOMAIN_ENV} ({:?}), \
+             where every name is a tenant",
+            config.cloud_domain
+        ));
+    }
+    Ok(())
+}
+
 /// https, or http on a loopback host (local runs); no user, query or
 /// fragment, which the callback URLs built from it would drop.
 fn public_url_ok(url: &Url) -> bool {
@@ -539,6 +575,11 @@ mod tests {
         .unwrap();
         assert_eq!(settings.listen.to_string(), DEFAULT_LISTEN);
         assert_eq!(settings.config.public_url.as_str(), DEFAULT_PUBLIC_URL);
+        assert_eq!(settings.config.issuer, intent_cloud_auth::DEFAULT_ISSUER);
+        assert_eq!(
+            settings.config.cloud_domain,
+            intent_cloud_auth::DEFAULT_CLOUD_DOMAIN
+        );
         assert_eq!(settings.providers.len(), 1);
         assert_eq!(settings.limits, ConnLimits::default());
         assert!(!format!("{settings:?}").contains("s3cret"));
@@ -658,6 +699,7 @@ mod tests {
                 ("INTENTD_ACCOUNTS_GITHUB_CLIENT_ID", "id"),
                 ("INTENTD_ACCOUNTS_GITHUB_CLIENT_SECRET", "s"),
                 (PUBLIC_URL_ENV, url),
+                (ISSUER_ENV, url),
             ])
         };
         for good in [
@@ -677,6 +719,49 @@ mod tests {
         ] {
             assert!(with(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn staging_names_come_from_the_environment() {
+        let mut vars = GITHUB.to_vec();
+        vars.extend([
+            (PUBLIC_URL_ENV, "https://accounts.staging.example/"),
+            (ISSUER_ENV, "https://accounts.staging.example"),
+            (CLOUD_DOMAIN_ENV, "Cloud.Staging.Example."),
+        ]);
+        let config = read(&vars).unwrap().config;
+        assert_eq!(config.issuer, "https://accounts.staging.example");
+        assert_eq!(config.cloud_domain, "cloud.staging.example");
+    }
+
+    #[test]
+    fn inconsistent_names_are_refused_at_start() {
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut vars = GITHUB.to_vec();
+            vars.extend_from_slice(extra);
+            read(&vars)
+        };
+        // A staging URL with the production issuer: every token would
+        // name the production API.
+        let err = with(&[(PUBLIC_URL_ENV, "https://accounts.staging.example/")]).unwrap_err();
+        assert!(
+            err.contains(ISSUER_ENV) && err.contains(PUBLIC_URL_ENV),
+            "{err}"
+        );
+        // The staging issuer on the production URL.
+        let err = with(&[(ISSUER_ENV, "https://accounts.staging.example")]).unwrap_err();
+        assert!(err.contains(ISSUER_ENV), "{err}");
+        // A malformed issuer or domain.
+        assert!(with(&[(ISSUER_ENV, "https://accounts.staging.example/v1")]).is_err());
+        assert!(with(&[(CLOUD_DOMAIN_ENV, "localhost")]).is_err());
+        // The account host inside the tenant wildcard.
+        let err = with(&[
+            (PUBLIC_URL_ENV, "https://accounts.staging.example/"),
+            (ISSUER_ENV, "https://accounts.staging.example"),
+            (CLOUD_DOMAIN_ENV, "staging.example"),
+        ])
+        .unwrap_err();
+        assert!(err.contains(CLOUD_DOMAIN_ENV), "{err}");
     }
 
     #[test]

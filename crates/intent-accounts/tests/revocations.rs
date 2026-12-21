@@ -232,6 +232,7 @@ async fn a_token_minted_earlier_in_the_same_second_is_still_revoked() {
     let iat = intent_cloud_auth::verify(
         &minted.access_token,
         &h.key_set().await,
+        intent_cloud_auth::DEFAULT_ISSUER,
         &audience_for(&tenant),
         h.clock_now().timestamp(),
     )

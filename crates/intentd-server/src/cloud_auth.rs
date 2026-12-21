@@ -281,7 +281,9 @@ fn path_safe(tenant: &str) -> bool {
         && tenant != ".."
 }
 
-/// Builds the cloud authority from [`ACCOUNTS_INTERNAL_URL_ENV`] and the
+/// Builds the cloud authority from [`ACCOUNTS_INTERNAL_URL_ENV`], the issuer
+/// tokens must carry ([`intent_cloud_auth::ISSUER_ENV`], production by
+/// default), and the
 /// server's internal mTLS certificate (`INTENTD_SERVER_INTERNAL_CERT`,
 /// `_KEY`, `_CA`: the account API admits the server role), installs it, and
 /// keeps its revocation set current from `nats` (the process's connection;
@@ -293,7 +295,7 @@ fn path_safe(tenant: &str) -> bool {
 /// reconcile.
 ///
 /// # Errors
-/// A bad URL, a missing or unreadable certificate, or an authority already
+/// A bad URL or issuer, a missing or unreadable certificate, or an authority already
 /// installed.
 #[cfg(feature = "postgres")]
 pub async fn start_from_env(
@@ -308,6 +310,7 @@ pub async fn start_from_env(
     let Some(url) = var(ACCOUNTS_INTERNAL_URL_ENV).filter(|v| !v.trim().is_empty()) else {
         return Ok(None);
     };
+    let issuer = intent_cloud_auth::names::issuer_from_env(&var)?;
     let read = |name: &str| -> Result<String, String> {
         let path = var(name)
             .filter(|v| !v.trim().is_empty())
@@ -332,6 +335,7 @@ pub async fn start_from_env(
     });
     let jwks = Arc::new(JwksCache::new(
         KeySet::default(),
+        issuer,
         intent_cloud_auth::DEFAULT_REFETCH_INTERVAL,
     ));
     match fetch().await {
@@ -398,13 +402,13 @@ pub async fn start_from_env(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use intent_cloud_auth::{Es256Signer, KeySet, ISSUER};
+    use intent_cloud_auth::{Es256Signer, KeySet, DEFAULT_ISSUER};
 
     const NOW: i64 = 1_800_000_000;
 
     fn claims(tenant: &str, role: TenantRole) -> AccessClaims {
         AccessClaims {
-            iss: ISSUER.into(),
+            iss: DEFAULT_ISSUER.into(),
             aud: audience_for(tenant),
             sub: "u-ann".into(),
             tid: tenant.into(),
@@ -426,6 +430,7 @@ mod tests {
         };
         let cache = Arc::new(JwksCache::new(
             KeySet::from_jwks(&jwks).unwrap(),
+            DEFAULT_ISSUER,
             std::time::Duration::from_secs(30),
         ));
         let fetch: JwksFetch = Arc::new(|| Box::pin(async { Err("offline".to_owned()) }));
@@ -608,5 +613,21 @@ mod tests {
         };
         assert_eq!(member_list("t1", Err(status(404))), Ok(None));
         assert!(member_list("t1", Err(status(500))).is_err());
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn a_bad_issuer_is_refused_before_anything_starts() {
+        let err = start_from_env(
+            |name| match name {
+                ACCOUNTS_INTERNAL_URL_ENV => Some("https://accounts-internal:8443".into()),
+                intent_cloud_auth::ISSUER_ENV => Some("https://accounts.staging.example/v1".into()),
+                _ => None,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains(intent_cloud_auth::ISSUER_ENV), "{err}");
     }
 }

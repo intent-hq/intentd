@@ -17,7 +17,6 @@ use std::time::Duration;
 use futures_util::{SinkExt as _, StreamExt as _};
 use intent_cloud_auth::{
     audience_for, AccessClaims, Es256Signer, Jwks, RevocationEvent, SharedRevocations, TenantRole,
-    ISSUER,
 };
 use intent_store::postgres::{
     add_tenant_placement, get_tenant_tls_cert_fingerprint, migrate, register_server_process,
@@ -44,6 +43,9 @@ use tokio_tungstenite::tungstenite::Message;
 
 const LONG_TTL: Duration = Duration::from_secs(600);
 const CLOUD: &str = "cloud.test";
+/// A non-production issuer: the router takes it from its settings, never a
+/// built-in constant (staging runs the same binary).
+const ISSUER: &str = "https://accounts.staging.test";
 const SELF_HOSTED: &str = "intent.test";
 
 #[track_caller]
@@ -291,6 +293,7 @@ fn cloud_auth(keys_down: Arc<AtomicBool>) -> Cloud {
     });
     let auth = Arc::new(CloudAuth::new(
         CLOUD,
+        ISSUER,
         CloudCert::from_pem(&wildcard.cert, &wildcard.key).unwrap(),
         key_source,
         SharedRevocations::new(),
