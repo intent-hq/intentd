@@ -2742,6 +2742,7 @@ impl Services {
         self
     }
 
+    #[cfg_attr(not(any(test, feature = "test-hooks")), allow(clippy::unused_self))]
     fn allows_test_clone_urls(&self) -> bool {
         #[cfg(any(test, feature = "test-hooks"))]
         {
