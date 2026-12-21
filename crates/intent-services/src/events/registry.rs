@@ -274,7 +274,8 @@ impl WatcherRegistry {
         let skills =
             SkillsWatcher::start(&hub, bus.clone(), initial.clone(), services.tenant_kind());
         tracing::info!("skills watcher started");
-        let specialists = SpecialistsWatcher::start(&hub, bus.clone(), initial);
+        let specialists =
+            SpecialistsWatcher::start(&hub, bus.clone(), initial, services.specialists_user_dir());
         tracing::info!("specialists watcher started");
 
         let (stopping, stopped) = tokio::sync::watch::channel(false);
@@ -1037,6 +1038,7 @@ mod tests {
     struct FakeApi {
         workspaces: Mutex<Vec<Workspace>>,
         watched_on_home: Mutex<HashSet<WorkspaceId>>,
+        user_specialists: Option<PathBuf>,
     }
 
     impl FakeApi {
@@ -1044,7 +1046,15 @@ mod tests {
             Self {
                 workspaces: Mutex::new(workspaces),
                 watched_on_home: Mutex::new(HashSet::new()),
+                user_specialists: None,
             }
+        }
+
+        /// These services' own user specialist tier, as each
+        /// `intentd-server` tenant has.
+        fn with_user_specialists(mut self, dir: PathBuf) -> Self {
+            self.user_specialists = Some(dir);
+            self
         }
 
         /// Move `id`'s checkout watch to its home, without any event.
@@ -1054,6 +1064,10 @@ mod tests {
     }
 
     impl WorkspaceApi for FakeApi {
+        fn specialists_user_dir(&self) -> Option<PathBuf> {
+            self.user_specialists.clone()
+        }
+
         fn list_workspaces(
             &self,
             _filter: intent_core::WorkspaceListFilter,
@@ -1374,6 +1388,57 @@ mod tests {
             }
         }
         panic!("watch for {ws_id} never became live");
+    }
+
+    /// The specialists watcher follows the user tier the services were
+    /// given (each `intentd-server` tenant has its own), not the process
+    /// default: a change there reaches the tenant's workspaces.
+    #[tokio::test]
+    #[expect(clippy::await_holding_lock)]
+    async fn specialists_watcher_follows_the_services_user_tier() {
+        let _serial = crate::events::WATCHER_TEST_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let budget = TestBudget::liveness();
+        let (_db, bus, _files) = bus_and_sub().await;
+        let mut sub = bus.subscribe(SubscriptionFilter {
+            event_types: vec![intent_core::events::SPECIALISTS_CHANGED.to_string()],
+            ..SubscriptionFilter::default()
+        });
+        let root = TempDir::new("tier-ws");
+        let user = TempDir::new("tier-user");
+        let ws = test_workspace("ws-tier", &root.path);
+        let api: Arc<dyn WorkspaceApi> =
+            Arc::new(FakeApi::new(vec![ws.clone()]).with_user_specialists(user.path.clone()));
+
+        let registry = start_registry(&bus, api).await;
+        wait_for_root(&registry, &root.path, true).await;
+
+        // Retried: the user-tier watch starts with the registry, and a write
+        // before it is live is not seen.
+        for attempt in 0.. {
+            assert!(
+                !budget.remaining().is_zero(),
+                "no specialists:changed from the services' user tier"
+            );
+            std::fs::write(
+                user.path.join("tenant.md"),
+                format!("---\nname: \"Tenant {attempt}\"\ndescription: \"d\"\n---\n\nbody"),
+            )
+            .expect("write user specialist");
+            let attempt_wait = intentd_test_support::test_timeout(Duration::from_secs(3));
+            let end = Instant::now() + attempt_wait.min(budget.remaining());
+            while let Ok(Some(batch)) =
+                timeout(end.saturating_duration_since(Instant::now()), sub.recv()).await
+            {
+                if batch.iter().any(|ev| {
+                    ev.event_type == intent_core::events::SPECIALISTS_CHANGED
+                        && ev.workspace_id == ws.id
+                }) {
+                    return;
+                }
+            }
+        }
     }
 
     #[tokio::test]
