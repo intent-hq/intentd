@@ -590,9 +590,13 @@ impl Services {
         triggering_agent: Option<&AgentId>,
     ) -> Result<Option<RevivedCheckout>> {
         retire_supported(ws)?;
-        // A cloud tenant makes no checkout on the server: with no machine
-        // or sandbox home, there is nowhere to revive it.
-        if self.tenant_kind().is_cloud() && self.store.get_workspace_home(&ws.id).await?.is_none() {
+        // A cloud tenant makes no checkout on the server without a machine
+        // or sandbox home. Archive ended the old home and the revived
+        // workspace is re-homed after this, so check (writing nothing) that
+        // a home can be chosen now, as `workspace.create` does: no machine
+        // fails `no-agent-machine`, and a daemon without homes refuses.
+        if self.tenant_kind().is_cloud() && self.choose_workspace_home(false, None).await?.is_none()
+        {
             self.require_head_execution("reviving a retired checkout")?;
         }
         // Same ownership proof as retire: revive detaches whatever sits at

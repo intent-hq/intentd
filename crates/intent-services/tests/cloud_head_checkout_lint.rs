@@ -2,7 +2,8 @@
 //! accounts design §6.8, "head checkouts: Off") makes no repository
 //! checkout on the server host. Every file that creates a repository on the
 //! daemon's disk (calls one of [`PRIMITIVES`], opens the qualified
-//! repository cache with `.cache(`, or runs `git clone`) is
+//! repository cache with `.cache(`, calls git2 `Repository::init` /
+//! `Repository::clone`, or runs `git clone`) is
 //! listed in [`SITES`] with what keeps it from doing so for a cloud tenant
 //! without a machine or sandbox home. The lint fails on an unlisted file, on
 //! a listed one that no longer creates a repository, and on a gate that no
@@ -24,6 +25,7 @@ use intentd_test_support::source_lint::{test_code_files, tokenize, workspace_roo
 
 /// Functions that clone, check out or initialize a repository on disk.
 const PRIMITIVES: &[&str] = &[
+    "clone_exact",
     "ensure_cached_repo",
     "ensure_cached_repo_with_options",
     "ensure_cached_repo_with_progress",
@@ -35,6 +37,7 @@ const PRIMITIVES: &[&str] = &[
     "provision_standalone_direct_checkout",
     "provision_worktree",
     "QualifiedRepositoryCache",
+    "RepoBuilder",
 ];
 
 /// What keeps a gate: a function (file from the workspace root, `fn` name)
@@ -62,16 +65,19 @@ enum Cloud {
 
 const LIB: &str = "crates/intent-services/src/lib.rs";
 const CATALOG: &str = "crates/intent-transport/src/catalog.rs";
-const CREATE: Gate = Gate::Fn(LIB, "create_workspace");
+const CREATE: Gate = Gate::Text(
+    LIB,
+    "services.require_head_execution(\"a repository workspace\")",
+);
 const GIT_CLONE: Gate = Gate::Text(CATALOG, "(\"git.clone\", CloudRefusal::HeadExecution)");
 const WARM_REPO_CACHE: Gate = Gate::Text(LIB, "self.require_head_execution(\"repo.warmCache\")");
 const INITIALIZE: Gate = Gate::Text(
     CATALOG,
     "\"workspace.initializeRepository\",\n        CloudRefusal::HeadExecution",
 );
-const REVIVE: Gate = Gate::Fn(
+const REVIVE: Gate = Gate::Text(
     "crates/intent-services/src/retire.rs",
-    "revive_retired_checkout",
+    "self.require_head_execution(\"reviving a retired checkout\")",
 );
 const IMPORT: Gate = Gate::Fn(
     "crates/intent-svc-transfer/src/transfer_import.rs",
@@ -84,6 +90,13 @@ const NATIVE_WARM: Gate = Gate::Fn(
 
 /// The golden list of files that create a repository on disk.
 const SITES: &[(&str, Cloud)] = &[
+    (
+        "crates/intent-node-connections/src/git.rs",
+        Cloud::Open(
+            "an empty bare sink in the temp folder takes a deleted workspace's last \
+             home push and is removed after it; it holds no checkout",
+        ),
+    ),
     (
         "crates/intent-services/src/checkout_ownership.rs",
         Cloud::Hub(&[CREATE]),
@@ -196,7 +209,19 @@ fn creates_repositories(src: &str, whole: bool) -> bool {
         };
         a.is(".") && b.is("cache") && c.is("(") && !text.in_test(b.start)
     });
-    if primitive || qualified_cache {
+    // git2: `Repository::init(` / `::clone(` and friends.
+    let git2 = tokens.windows(3).any(|w| {
+        let [a, b, c] = w else {
+            return false;
+        };
+        a.is("Repository")
+            && b.is("::")
+            && ["init", "init_opts", "init_bare", "clone", "clone_recurse"]
+                .iter()
+                .any(|f| c.is(f))
+            && !text.in_test(a.start)
+    });
+    if primitive || qualified_cache || git2 {
         return true;
     }
     // Literals are blanked in `text.chars`: find the git argument in the
@@ -279,6 +304,22 @@ fn the_detector_sees_primitives_and_clone_outside_test_code_only() {
     ));
     assert!(creates_repositories(
         "fn a() { let c = connection.cache(&root, url)?; }",
+        false
+    ));
+    assert!(creates_repositories(
+        "fn a() { git2::Repository::init(&path)?; }",
+        false
+    ));
+    assert!(creates_repositories(
+        "fn a() { git2::build::RepoBuilder::new().clone(url, p)?; }",
+        false
+    ));
+    assert!(creates_repositories(
+        "fn a() { intent_git::clone_exact(url, p)?; }",
+        false
+    ));
+    assert!(!creates_repositories(
+        "fn a() { git2::Repository::open(&path)?; }",
         false
     ));
     assert!(!creates_repositories("fn a() { let c = cache(); }", false));

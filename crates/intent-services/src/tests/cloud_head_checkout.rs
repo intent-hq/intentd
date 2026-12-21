@@ -172,3 +172,112 @@ async fn a_cloud_tenant_does_not_revive_a_retired_checkout_without_a_home() {
         "the row stays retired"
     );
 }
+
+/// A port whose only machine can always be a home.
+struct OneMachine;
+
+impl crate::feature_ports::RemoteLaunchPort for OneMachine {
+    fn placements<'a>(
+        &'a self,
+        _svc: &'a crate::Services,
+    ) -> intent_core::BoxFuture<'a, intent_core::Result<intent_core::placement::PlatformAvailability>>
+    {
+        Box::pin(async {
+            Ok(intent_core::placement::PlatformAvailability::none(
+                intent_core::now_iso(),
+            ))
+        })
+    }
+    fn placement_help<'a>(
+        &'a self,
+        _svc: &'a crate::Services,
+        _workspace_id: &'a intent_core::WorkspaceId,
+        _render: intent_core::machine_selection::PlacementHelpRenderer,
+    ) -> intent_core::BoxFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+    fn admit<'a>(
+        &'a self,
+        _svc: &'a crate::Services,
+        _workspace_id: &'a intent_core::WorkspaceId,
+        _placement: &'a intent_core::placement::AgentPlacement,
+        _needs: &'a intent_core::remote_launch::RemoteLaunchNeeds,
+    ) -> intent_core::BoxFuture<
+        'a,
+        intent_core::Result<intent_core::remote_launch::RemotePlacementView>,
+    > {
+        Box::pin(async { Err(Error::Internal("not used".into())) })
+    }
+    fn choose_home<'a>(
+        &'a self,
+        _svc: &'a crate::Services,
+        _initial: Option<&'a intent_core::remote_launch::RemotePlacementView>,
+    ) -> intent_core::BoxFuture<'a, intent_core::Result<intent_core::WorkspaceHome>> {
+        Box::pin(async {
+            Ok(intent_core::WorkspaceHome {
+                home_id: intent_core::HomeId::new(),
+                node_id: Some("node-1".into()),
+                cloud_machine_id: None,
+                name: "Mac Studio".into(),
+                state: intent_core::HomeState::Attached,
+                since: intent_core::now_iso(),
+                last_backup_at: None,
+                backup_warning: false,
+                setup: None,
+            })
+        })
+    }
+    fn launch<'a>(
+        &'a self,
+        _svc: &'a crate::Services,
+        _request: intent_core::remote_launch::RemoteLaunchRequest,
+    ) -> intent_core::BoxFuture<'a, intent_core::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn runtime<'a>(
+        &'a self,
+        _svc: &'a crate::Services,
+        _agent_id: &'a intent_core::AgentId,
+    ) -> intent_core::BoxFuture<
+        'a,
+        intent_core::Result<std::sync::Arc<crate::feature_ports::RemoteRuntime>>,
+    > {
+        Box::pin(async { Err(Error::Internal("not used".into())) })
+    }
+}
+
+/// Archive ends a workspace's home, and the revived workspace is re-homed
+/// after the revive: on a server a cloud tenant revives when a machine can
+/// be its home, and refuses (writing nothing) when none can.
+#[intent_test_macros::daemon_test]
+async fn a_cloud_tenant_revives_when_a_machine_can_be_the_home() {
+    let f = fixture().await;
+    let ws = create_workspace(&f).await;
+    let wt = std::path::PathBuf::from(ws.worktree_path.clone().unwrap());
+    f.svc
+        .retire_workspace(ws.id.clone(), None)
+        .await
+        .expect("retire");
+    let retired = f.store.get_workspace(&ws.id).await.unwrap();
+    let server = f
+        .svc
+        .clone()
+        .with_tenant_kind(TenantKind::Cloud)
+        .with_orchestrator_mode(true);
+
+    assert!(
+        server
+            .revive_retired_checkout(&retired, None)
+            .await
+            .is_err(),
+        "no machine can be the home"
+    );
+    assert!(!wt.exists(), "nothing is written without a home");
+
+    let homed = server.with_remote_launch_port(std::sync::Arc::new(OneMachine));
+    let revived = homed
+        .revive_retired_checkout(&retired, None)
+        .await
+        .expect("a machine can be the home");
+    assert!(revived.is_some(), "the checkout is revived");
+}
