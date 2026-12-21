@@ -21,7 +21,7 @@ const REPO_QUOTA_KEY: &str = "";
 /// The grants the `intentd-repos` database role needs, and all it needs
 /// (with `USAGE` on the schema): `GRANT … TO <role>` each.
 ///
-/// The role has no access to `tenant_writer`, `tenant_secret`, `workspace`,
+/// The role has no access to `tenant_writer`, `tenant_secrets`, `workspace`,
 /// or any other tenant table, and only `SELECT` on the `lease` columns
 /// needed to verify a caller-supplied tenant-lease epoch.
 pub const REPOSITORY_SERVICE_GRANTS: &[&str] = &[
@@ -31,6 +31,7 @@ pub const REPOSITORY_SERVICE_GRANTS: &[&str] = &[
     "GRANT SELECT, INSERT, UPDATE ON TABLE quota_lock",
     "GRANT SELECT (tenant_id, scope, lease_key, holder, lease_id, token, expires_at) \
      ON TABLE lease",
+    "GRANT EXECUTE ON FUNCTION intent_lock_tenant_lease_share(text)",
 ];
 
 /// Lifecycle state of a `repository` row.
@@ -239,7 +240,9 @@ impl TryFrom<RepositoryRefRow> for RepositoryRefRecord {
 /// Precondition on one ref inside [`RepositoryStore::update_refs`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefExpectation {
-    /// Ref must not exist (create-only).
+    /// Ref must not exist (create-only). Note: when paired with
+    /// `new_target: None`, this check is best-effort under `READ COMMITTED`
+    /// because Postgres does not lock absent rows.
     Absent,
     /// Ref must exist with this exact target.
     Exact(String),
@@ -287,6 +290,9 @@ const SELECT_REPO_BY_HUB_KEY_SQL: &str = "SELECT tenant_id, repo_id, provider, h
      hub_key, remote_url, default_branch, bytes_stored, state, \
      (extract(epoch FROM created_at) * 1000)::bigint AS created_at_ms \
      FROM repository WHERE tenant_id = $1 AND hub_key = $2";
+
+const SELECT_REPO_STATE_SQL: &str =
+    "SELECT state FROM repository WHERE tenant_id = $1 AND repo_id = $2";
 
 const INSERT_REPO_SQL: &str = "INSERT INTO repository \
      (tenant_id, repo_id, provider, host, owner, name, hub_key, remote_url, default_branch) \
@@ -340,6 +346,29 @@ async fn lock_repo_quota(tx: &mut sqlx::Transaction<'_, Postgres>, tenant: &str)
     Ok(())
 }
 
+async fn require_repo_state(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    tenant: &str,
+    repo_id: &str,
+    require_ready: bool,
+) -> Result<()> {
+    let state: Option<String> = sqlx::query_scalar(SELECT_REPO_STATE_SQL)
+        .bind(tenant)
+        .bind(repo_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)?;
+    let Some(state) = state else {
+        return Err(Error::NotFound(format!("repository {repo_id} not found")));
+    };
+    if require_ready && RepositoryState::try_from(state)? != RepositoryState::Ready {
+        return Err(Error::InvalidParams(format!(
+            "repository {repo_id} is deleting and accepts no new writes"
+        )));
+    }
+    Ok(())
+}
+
 /// Pool-backed store for `repository`, `repository_pack`, and `repository_ref`.
 #[derive(Clone)]
 pub struct RepositoryStore {
@@ -352,12 +381,23 @@ impl RepositoryStore {
         Self { pool }
     }
 
+    fn pool_err(&self, e: sqlx::Error) -> Error {
+        match e {
+            sqlx::Error::PoolTimedOut => Error::StoreBusy(format!(
+                "no postgres connection came free within {} ms",
+                self.pool.options().get_acquire_timeout().as_millis()
+            )),
+            other => db(other),
+        }
+    }
+
     /// Ensures a repository row exists for `(tenant, input.hub_key)`,
     /// serializing quota admission with the tenant's `quota_lock` row when
     /// `max_repos` is set.
     ///
     /// # Errors
-    /// `Error::Internal` on database failure.
+    /// `Error::StoreBusy` on pool checkout timeout, or `Error::Internal` on
+    /// database failure.
     pub async fn ensure_repository(
         &self,
         tenant: &TenantId,
@@ -371,7 +411,7 @@ impl RepositoryStore {
             return Ok(EnsureRepositoryOutcome::Existing(existing));
         }
 
-        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
         lock_repo_quota(&mut tx, tenant.as_str()).await?;
 
         let existing: Option<RepositoryRow> = sqlx::query_as(SELECT_REPO_BY_HUB_KEY_SQL)
@@ -433,7 +473,8 @@ impl RepositoryStore {
     /// tenant's repository.
     ///
     /// # Errors
-    /// `Error::Internal` on database failure.
+    /// `Error::StoreBusy` on pool checkout timeout, or `Error::Internal` on
+    /// database failure.
     pub async fn get_repository(
         &self,
         tenant: &TenantId,
@@ -444,14 +485,15 @@ impl RepositoryStore {
             .bind(repo_id)
             .fetch_optional(&self.pool)
             .await
-            .map_err(db)?;
+            .map_err(|e| self.pool_err(e))?;
         row.map(TryInto::try_into).transpose()
     }
 
     /// Loads one repository by `(tenant, hub_key)`.
     ///
     /// # Errors
-    /// `Error::Internal` on database failure.
+    /// `Error::StoreBusy` on pool checkout timeout, or `Error::Internal` on
+    /// database failure.
     pub async fn get_repository_by_hub_key(
         &self,
         tenant: &TenantId,
@@ -462,7 +504,7 @@ impl RepositoryStore {
             .bind(hub_key)
             .fetch_optional(&self.pool)
             .await
-            .map_err(db)?;
+            .map_err(|e| self.pool_err(e))?;
         row.map(TryInto::try_into).transpose()
     }
 
@@ -470,7 +512,8 @@ impl RepositoryStore {
     /// `(generation, created_at, pack_sha)`.
     ///
     /// # Errors
-    /// `Error::Internal` on database failure.
+    /// `Error::StoreBusy` on pool checkout timeout, or `Error::Internal` on
+    /// database failure.
     pub async fn list_live_packs(
         &self,
         tenant: &TenantId,
@@ -488,7 +531,7 @@ impl RepositoryStore {
         .bind(repo_id)
         .fetch_all(&self.pool)
         .await
-        .map_err(db)?;
+        .map_err(|e| self.pool_err(e))?;
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
@@ -497,8 +540,9 @@ impl RepositoryStore {
     /// tenant's `quota_lock` row. Idempotent on `(tenant_id, repo_id, pack_sha)`.
     ///
     /// # Errors
-    /// `Error::InvalidParams` if pack counts are negative, `Error::NotFound`
-    /// if the repository does not exist in `tenant`, or `Error::Internal`.
+    /// `Error::InvalidParams` if pack counts are negative or the repository is
+    /// deleting, `Error::NotFound` if the repository does not exist in `tenant`,
+    /// `Error::StoreBusy` on pool checkout timeout, or `Error::Internal`.
     pub async fn insert_pack(
         &self,
         tenant: &TenantId,
@@ -511,20 +555,9 @@ impl RepositoryStore {
                 "pack bytes, objects, and generation must be non-negative".to_owned(),
             ));
         }
-        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
         lock_repo_quota(&mut tx, tenant.as_str()).await?;
-
-        let repo_exists: Option<i32> =
-            sqlx::query_scalar("SELECT 1 FROM repository WHERE tenant_id = $1 AND repo_id = $2")
-                .bind(tenant.as_str())
-                .bind(repo_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db)?;
-        if repo_exists.is_none() {
-            tx.rollback().await.map_err(db)?;
-            return Err(Error::NotFound(format!("repository {repo_id} not found")));
-        }
+        require_repo_state(&mut tx, tenant.as_str(), repo_id, true).await?;
 
         if let Some(existing) = sqlx::query_as::<_, RepositoryPackRow>(SELECT_PACK_SQL)
             .bind(tenant.as_str())
@@ -594,9 +627,11 @@ impl RepositoryStore {
     /// retired packs.
     ///
     /// # Errors
-    /// `Error::InvalidParams` if `replacement` has negative fields,
-    /// `Error::NotFound` if the repository does not exist in `tenant`, or
-    /// `Error::Internal`.
+    /// `Error::InvalidParams` if `replacement` has negative fields, appears in
+    /// `pack_shas`, already exists in retired state, or the repository is
+    /// deleting when `replacement` is `Some`; `Error::NotFound` if the
+    /// repository does not exist in `tenant`; `Error::StoreBusy` on pool
+    /// checkout timeout; or `Error::Internal`.
     pub async fn retire_packs(
         &self,
         tenant: &TenantId,
@@ -610,24 +645,19 @@ impl RepositoryStore {
                     "pack bytes, objects, and generation must be non-negative".to_owned(),
                 ));
             }
+            if pack_shas.iter().any(|sha| sha == &pack.pack_sha) {
+                return Err(Error::InvalidParams(format!(
+                    "replacement pack {} cannot also be in pack_shas to retire",
+                    pack.pack_sha
+                )));
+            }
         }
-        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
         lock_repo_quota(&mut tx, tenant.as_str()).await?;
-
-        let repo_exists: Option<i32> =
-            sqlx::query_scalar("SELECT 1 FROM repository WHERE tenant_id = $1 AND repo_id = $2")
-                .bind(tenant.as_str())
-                .bind(repo_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db)?;
-        if repo_exists.is_none() {
-            tx.rollback().await.map_err(db)?;
-            return Err(Error::NotFound(format!("repository {repo_id} not found")));
-        }
+        require_repo_state(&mut tx, tenant.as_str(), repo_id, replacement.is_some()).await?;
 
         if let Some(pack) = replacement {
-            sqlx::query(INSERT_PACK_SQL)
+            let inserted: Option<RepositoryPackRow> = sqlx::query_as(INSERT_PACK_SQL)
                 .bind(tenant.as_str())
                 .bind(repo_id)
                 .bind(&pack.pack_sha)
@@ -637,6 +667,22 @@ impl RepositoryStore {
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(db)?;
+            if inserted.is_none() {
+                let existing: RepositoryPackRow = sqlx::query_as(SELECT_PACK_SQL)
+                    .bind(tenant.as_str())
+                    .bind(repo_id)
+                    .bind(&pack.pack_sha)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db)?;
+                if existing.retired_at_ms.is_some() {
+                    tx.rollback().await.map_err(db)?;
+                    return Err(Error::InvalidParams(format!(
+                        "replacement pack {} is already retired",
+                        pack.pack_sha
+                    )));
+                }
+            }
         }
 
         let retired = if pack_shas.is_empty() {
@@ -671,7 +717,8 @@ impl RepositoryStore {
     /// ordered by `name`.
     ///
     /// # Errors
-    /// `Error::Internal` on database failure.
+    /// `Error::StoreBusy` on pool checkout timeout, or `Error::Internal` on
+    /// database failure.
     pub async fn list_refs_by_prefix(
         &self,
         tenant: &TenantId,
@@ -690,21 +737,24 @@ impl RepositoryStore {
         .bind(prefix)
         .fetch_all(&self.pool)
         .await
-        .map_err(db)?;
+        .map_err(|e| self.pool_err(e))?;
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
     /// Applies `updates` all-or-nothing in one Postgres transaction, checking
-    /// `tenant_lease_epoch` against `lease` in the same transaction.
+    /// `tenant_lease_epoch` against `lease` both before mutating and right
+    /// before committing (after all ref row locks are held) so a lock wait
+    /// cannot widen the plain-`SELECT` fence window.
     ///
     /// Any ref whose expectation fails rolls back the entire transaction and
     /// returns [`RefUpdateOutcome::Conflict`]. A stale, released, expired, or
     /// missing tenant lease fails with [`Error::NotOwner`].
     ///
     /// # Errors
-    /// `Error::InvalidParams` on duplicate ref names in `updates`,
-    /// `Error::NotOwner` on a failed tenant-lease fence, `Error::NotFound` if
-    /// `(tenant, repo_id)` does not exist, or `Error::Internal`.
+    /// `Error::InvalidParams` on duplicate ref names in `updates` or a
+    /// deleting repository, `Error::NotOwner` on a failed tenant-lease fence,
+    /// `Error::NotFound` if `(tenant, repo_id)` does not exist,
+    /// `Error::StoreBusy` on pool checkout timeout, or `Error::Internal`.
     pub async fn update_refs(
         &self,
         tenant: &TenantId,
@@ -725,20 +775,9 @@ impl RepositoryStore {
         let mut ordered: Vec<&RefUpdate> = updates.iter().collect();
         ordered.sort_by(|a, b| a.name.cmp(&b.name));
 
-        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
         check_tenant_lease_epoch(&mut tx, tenant.as_str(), tenant_lease_epoch).await?;
-
-        let repo_exists: Option<i32> =
-            sqlx::query_scalar("SELECT 1 FROM repository WHERE tenant_id = $1 AND repo_id = $2")
-                .bind(tenant.as_str())
-                .bind(repo_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db)?;
-        if repo_exists.is_none() {
-            tx.rollback().await.map_err(db)?;
-            return Err(Error::NotFound(format!("repository {repo_id} not found")));
-        }
+        require_repo_state(&mut tx, tenant.as_str(), repo_id, true).await?;
 
         for update in ordered {
             let applied = match (&update.expected, &update.new_target) {
@@ -851,16 +890,24 @@ impl RepositoryStore {
             }
         }
 
+        // Re-check the lease epoch after all ref row locks are acquired so a
+        // lock wait cannot let a stale holder commit after a takeover.
+        check_tenant_lease_epoch(&mut tx, tenant.as_str(), tenant_lease_epoch).await?;
         tx.commit().await.map_err(db)?;
         Ok(RefUpdateOutcome::Applied)
     }
 
-    /// Deletes all refs for `(tenant, repo_id)` whose name starts with `prefix`.
-    /// When `tenant_lease_epoch` is `Some`, verifies the tenant-lease fence in
-    /// the same transaction.
+    /// Deletes all refs for `(tenant, repo_id)` whose name starts with `prefix`
+    /// (passing `""` deletes every ref of the repository; a missing repository
+    /// returns `Ok(0)`). Locks matching rows in `name ASC` order first so
+    /// concurrent [`Self::update_refs`] batches cannot deadlock.
+    ///
+    /// When `tenant_lease_epoch` is `Some`, verifies the tenant-lease fence
+    /// before and after acquiring the row locks in the same transaction.
     ///
     /// # Errors
-    /// `Error::NotOwner` on a failed fence, or `Error::Internal`.
+    /// `Error::NotOwner` on a failed fence, `Error::StoreBusy` on pool
+    /// checkout timeout, or `Error::Internal`.
     pub async fn delete_refs_by_prefix(
         &self,
         tenant: &TenantId,
@@ -868,21 +915,40 @@ impl RepositoryStore {
         prefix: &str,
         tenant_lease_epoch: Option<i64>,
     ) -> Result<u64> {
-        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
         if let Some(epoch) = tenant_lease_epoch {
             check_tenant_lease_epoch(&mut tx, tenant.as_str(), epoch).await?;
         }
-        let deleted = sqlx::query(
-            "DELETE FROM repository_ref \
-             WHERE tenant_id = $1 AND repo_id = $2 AND starts_with(name, $3)",
+        // Lock in `name ASC` order to match `update_refs` and prevent deadlocks.
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM repository_ref \
+             WHERE tenant_id = $1 AND repo_id = $2 AND starts_with(name, $3) \
+             ORDER BY name ASC FOR UPDATE",
         )
         .bind(tenant.as_str())
         .bind(repo_id)
         .bind(prefix)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await
-        .map_err(db)?
-        .rows_affected();
+        .map_err(db)?;
+        let deleted = if names.is_empty() {
+            0
+        } else {
+            sqlx::query(
+                "DELETE FROM repository_ref \
+                 WHERE tenant_id = $1 AND repo_id = $2 AND name = ANY($3)",
+            )
+            .bind(tenant.as_str())
+            .bind(repo_id)
+            .bind(&names)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?
+            .rows_affected()
+        };
+        if let Some(epoch) = tenant_lease_epoch {
+            check_tenant_lease_epoch(&mut tx, tenant.as_str(), epoch).await?;
+        }
         tx.commit().await.map_err(db)?;
         Ok(deleted)
     }
@@ -891,13 +957,14 @@ impl RepositoryStore {
     /// from one consistent snapshot.
     ///
     /// # Errors
-    /// `Error::Internal` on database failure.
+    /// `Error::StoreBusy` on pool checkout timeout, or `Error::Internal` on
+    /// database failure.
     pub async fn quota_usage(&self, tenant: &TenantId) -> Result<RepositoryQuotaUsage> {
         let mut tx = self
             .pool
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .await
-            .map_err(db)?;
+            .map_err(|e| self.pool_err(e))?;
         let active_repos: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM repository WHERE tenant_id = $1 AND state = 'ready'",
         )

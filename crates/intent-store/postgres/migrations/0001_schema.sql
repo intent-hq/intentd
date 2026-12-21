@@ -4516,3 +4516,22 @@ BEGIN
     ON CONFLICT (tenant_id, id) DO NOTHING;
 END
 $$;
+
+-- Acquires a FOR SHARE row lock on the tenant's lease row (held through the
+-- caller's transaction commit) and returns its holder, lease_id, epoch token,
+-- and liveness on the database clock. SECURITY DEFINER lets narrow service
+-- roles (such as intentd-repos, which holds SELECT-only grants on lease)
+-- serialize ref writes against tenant lease takeover/release without granting
+-- UPDATE on the lease table. Callers must first pin the transaction to
+-- p_tenant's Neki shard with a tenant_id-filtered statement.
+CREATE OR REPLACE FUNCTION intent_lock_tenant_lease_share(p_tenant text)
+RETURNS TABLE (holder text, lease_id text, token bigint, live boolean)
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path FROM CURRENT AS $$
+    SELECT l.holder, l.lease_id, l.token,
+           (l.lease_id IS NOT NULL AND l.expires_at > clock_timestamp()) AS live
+    FROM lease AS l
+    WHERE l.tenant_id = p_tenant AND l.scope = 'tenant' AND l.lease_key = ''
+    FOR SHARE;
+$$;

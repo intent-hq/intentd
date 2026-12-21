@@ -17,6 +17,14 @@ fn tid(tenant: &str) -> TenantId {
     TenantId::new(tenant).unwrap()
 }
 
+#[track_caller]
+fn assert_denied<T: std::fmt::Debug>(res: Result<T, sqlx::Error>, what: &str) {
+    match res {
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42501") => {}
+        other => panic!("expected 42501 insufficient_privilege for {what}, got {other:?}"),
+    }
+}
+
 fn sample_repo(repo_id: &str, hub_key: &str) -> EnsureRepository {
     EnsureRepository {
         repo_id: repo_id.to_owned(),
@@ -818,22 +826,492 @@ async fn the_documented_grants_are_enough_for_repository_store_and_deny_other_ta
     );
     assert_eq!(store.quota_usage(&tenant).await.unwrap().active_repos, 1);
 
-    // The narrow role must NOT be able to read secrets or write to lease.
-    let secret_read = sqlx::query("SELECT 1 FROM tenant_secret LIMIT 1")
-        .fetch_optional(&narrow)
-        .await;
-    assert!(
-        secret_read.is_err(),
-        "narrow role must not read tenant_secret"
+    // The narrow role must be denied access with SQLSTATE 42501
+    // (insufficient_privilege) on sensitive tables and non-granted lease writes.
+    assert_denied(
+        sqlx::query("SELECT 1 FROM tenant_secrets LIMIT 1")
+            .fetch_optional(&narrow)
+            .await,
+        "SELECT tenant_secrets",
+    );
+    assert_denied(
+        sqlx::query("SELECT 1 FROM tenant_writer LIMIT 1")
+            .fetch_optional(&narrow)
+            .await,
+        "SELECT tenant_writer",
+    );
+    assert_denied(
+        sqlx::query("SELECT 1 FROM workspace LIMIT 1")
+            .fetch_optional(&narrow)
+            .await,
+        "SELECT workspace",
+    );
+    assert_denied(
+        sqlx::query("SELECT acquired_at FROM lease LIMIT 1")
+            .fetch_optional(&narrow)
+            .await,
+        "SELECT lease.acquired_at",
+    );
+    assert_denied(
+        sqlx::query(
+            "UPDATE lease SET holder = 'evil' WHERE tenant_id = $1 AND scope = 'tenant' AND lease_key = ''",
+        )
+        .bind(tenant.as_str())
+        .execute(&narrow)
+        .await,
+        "UPDATE lease",
+    );
+}
+
+#[tokio::test]
+async fn edge_cases_retire_packs_deleting_repo_and_ref_expectations() {
+    let Some(db) = test_db(false).await else {
+        return;
+    };
+    let store = RepositoryStore::new(db.app.clone());
+    let tenant = tid("trepoedge0001");
+    let (_owned, epoch) = claim_tenant_epoch(&db, &tenant, "srv-1").await;
+    store
+        .ensure_repository(&tenant, &sample_repo("repo-1", "hub-1"), None)
+        .await
+        .unwrap();
+
+    // Negative pack counts and missing repo are rejected.
+    assert!(matches!(
+        store
+            .insert_pack(
+                &tenant,
+                "repo-1",
+                &NewRepositoryPack {
+                    pack_sha: "bad".to_owned(),
+                    bytes: -1,
+                    objects: 1,
+                    generation: 0,
+                },
+                None,
+            )
+            .await,
+        Err(Error::InvalidParams(_))
+    ));
+    assert!(matches!(
+        store
+            .insert_pack(
+                &tenant,
+                "missing-repo",
+                &NewRepositoryPack {
+                    pack_sha: "p1".to_owned(),
+                    bytes: 10,
+                    objects: 1,
+                    generation: 0,
+                },
+                None,
+            )
+            .await,
+        Err(Error::NotFound(_))
+    ));
+
+    // Seed p1, then retire it.
+    let p1 = NewRepositoryPack {
+        pack_sha: "p1".to_owned(),
+        bytes: 100,
+        objects: 2,
+        generation: 0,
+    };
+    store
+        .insert_pack(&tenant, "repo-1", &p1, None)
+        .await
+        .unwrap();
+
+    // Replacement cannot also be in pack_shas to retire.
+    assert!(matches!(
+        store
+            .retire_packs(&tenant, "repo-1", &["p1".to_owned()], Some(&p1))
+            .await,
+        Err(Error::InvalidParams(_))
+    ));
+
+    // Retire p1, then attempt to use the already-retired p1 as replacement.
+    assert_eq!(
+        store
+            .retire_packs(&tenant, "repo-1", &["p1".to_owned()], None)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(matches!(
+        store.retire_packs(&tenant, "repo-1", &[], Some(&p1)).await,
+        Err(Error::InvalidParams(_))
+    ));
+
+    // update_refs edge cases: duplicate names, non-positive epoch, Exact on
+    // absent ref, Any upsert/delete, Exact delete, empty batch.
+    assert!(matches!(
+        store
+            .update_refs(
+                &tenant,
+                "repo-1",
+                epoch,
+                &[
+                    RefUpdate {
+                        name: "refs/heads/a".to_owned(),
+                        expected: RefExpectation::Any,
+                        new_target: Some("1111".to_owned()),
+                    },
+                    RefUpdate {
+                        name: "refs/heads/a".to_owned(),
+                        expected: RefExpectation::Any,
+                        new_target: Some("2222".to_owned()),
+                    },
+                ],
+            )
+            .await,
+        Err(Error::InvalidParams(_))
+    ));
+    assert!(matches!(
+        store.update_refs(&tenant, "repo-1", 0, &[]).await,
+        Err(Error::NotOwner(_))
+    ));
+    assert_eq!(
+        store
+            .update_refs(&tenant, "repo-1", epoch, &[])
+            .await
+            .unwrap(),
+        RefUpdateOutcome::Applied
+    );
+    assert_eq!(
+        store
+            .update_refs(
+                &tenant,
+                "repo-1",
+                epoch,
+                &[RefUpdate {
+                    name: "refs/heads/missing".to_owned(),
+                    expected: RefExpectation::Exact("aaaa".to_owned()),
+                    new_target: Some("bbbb".to_owned()),
+                }],
+            )
+            .await
+            .unwrap(),
+        RefUpdateOutcome::Conflict(RefConflict {
+            name: "refs/heads/missing".to_owned(),
+            expected: RefExpectation::Exact("aaaa".to_owned()),
+            actual: None,
+        })
+    );
+    assert_eq!(
+        store
+            .update_refs(
+                &tenant,
+                "repo-1",
+                epoch,
+                &[RefUpdate {
+                    name: "refs/heads/tmp".to_owned(),
+                    expected: RefExpectation::Any,
+                    new_target: Some("aaaa".to_owned()),
+                }],
+            )
+            .await
+            .unwrap(),
+        RefUpdateOutcome::Applied
+    );
+    assert_eq!(
+        store
+            .update_refs(
+                &tenant,
+                "repo-1",
+                epoch,
+                &[RefUpdate {
+                    name: "refs/heads/tmp".to_owned(),
+                    expected: RefExpectation::Exact("aaaa".to_owned()),
+                    new_target: None,
+                }],
+            )
+            .await
+            .unwrap(),
+        RefUpdateOutcome::Applied
+    );
+    assert!(store
+        .list_refs_by_prefix(&tenant, "repo-1", "refs/heads/tmp")
+        .await
+        .unwrap()
+        .is_empty());
+
+    // delete_refs_by_prefix refuses stale fence and allows None (background job).
+    assert!(matches!(
+        store
+            .delete_refs_by_prefix(&tenant, "repo-1", "refs/", Some(epoch + 99))
+            .await,
+        Err(Error::NotOwner(_))
+    ));
+    assert_eq!(
+        store
+            .delete_refs_by_prefix(&tenant, "repo-1", "refs/", None)
+            .await
+            .unwrap(),
+        0
     );
 
-    let lease_write = sqlx::query(
-        "UPDATE lease SET holder = 'evil' WHERE tenant_id = $1 AND scope = 'tenant' AND lease_key = ''",
+    // A repository in state 'deleting' refuses new packs and ref updates.
+    sqlx::query(
+        "UPDATE repository SET state = 'deleting' WHERE tenant_id = $1 AND repo_id = 'repo-1'",
     )
     .bind(tenant.as_str())
-    .execute(&narrow)
-    .await;
-    assert!(lease_write.is_err(), "narrow role must not update lease");
+    .execute(&db.admin)
+    .await
+    .unwrap();
+    assert!(matches!(
+        store
+            .insert_pack(
+                &tenant,
+                "repo-1",
+                &NewRepositoryPack {
+                    pack_sha: "p-new".to_owned(),
+                    bytes: 10,
+                    objects: 1,
+                    generation: 0,
+                },
+                None,
+            )
+            .await,
+        Err(Error::InvalidParams(_))
+    ));
+    assert!(matches!(
+        store.update_refs(&tenant, "repo-1", epoch, &[]).await,
+        Err(Error::InvalidParams(_))
+    ));
+}
+
+#[tokio::test]
+async fn takeover_serializes_with_in_flight_old_epoch_ref_write() {
+    let Some(db) = test_db(false).await else {
+        return;
+    };
+    let observer = intent_store::postgres::connect(&db.url, 4)
+        .await
+        .expect("observer pool");
+    let store = RepositoryStore::new(db.app.clone());
+    let tenant = tid("trepotakeov01");
+    let (_owned1, epoch1) = claim_tenant_epoch(&db, &tenant, "srv-1").await;
+    assert_eq!(epoch1, 1);
+
+    store
+        .ensure_repository(&tenant, &sample_repo("repo-1", "hub-1"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .update_refs(
+                &tenant,
+                "repo-1",
+                epoch1,
+                &[RefUpdate {
+                    name: "refs/heads/main".to_owned(),
+                    expected: RefExpectation::Absent,
+                    new_target: Some("aaaa".to_owned()),
+                }],
+            )
+            .await
+            .unwrap(),
+        RefUpdateOutcome::Applied
+    );
+
+    // Case A: An in-flight old-epoch update_refs holds FOR SHARE on `lease`
+    // while blocked on a `repository_ref` row lock. Meanwhile the lease is
+    // expired and srv-2 attempts to claim epoch 2. srv-2's takeover MUST wait
+    // until the old-epoch transaction ends, so epoch 2 cannot become live while
+    // epoch 1's write is in flight.
+    let mut ref_blocker = observer.begin().await.unwrap();
+    sqlx::query(
+        "SELECT 1 FROM repository_ref \
+         WHERE tenant_id = $1 AND repo_id = 'repo-1' AND name = 'refs/heads/main' FOR UPDATE",
+    )
+    .bind(tenant.as_str())
+    .fetch_one(&mut *ref_blocker)
+    .await
+    .unwrap();
+
+    let store_old = store.clone();
+    let t_old = tenant.clone();
+    let mut old_write = tokio::spawn(async move {
+        store_old
+            .update_refs(
+                &t_old,
+                "repo-1",
+                epoch1,
+                &[RefUpdate {
+                    name: "refs/heads/main".to_owned(),
+                    expected: RefExpectation::Any,
+                    new_target: Some("stale-overwrite".to_owned()),
+                }],
+            )
+            .await
+    });
+
+    // Wait until old_write is blocked on the repository_ref row lock (which
+    // means it has already acquired FOR SHARE on the tenant's lease row).
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() \
+                   AND wait_event_type = 'Lock' \
+                   AND query LIKE '%repository_ref%'",
+                )
+                .fetch_one(&observer)
+                .await
+                .unwrap();
+                if waiting > 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await
+    .expect("old_write should reach repository_ref lock wait");
+
+    // Force-expire epoch 1's lease in a separate admin connection so srv-2 can
+    // attempt takeover. Note: UPDATE lease on expires_at itself waits on
+    // old_write's FOR SHARE lock! That proves takeover cannot even touch the
+    // lease row while old_write is in flight.
+    let admin_takeover = db.admin.clone();
+    let app_takeover = db.app.clone();
+    let t_takeover = tenant.clone();
+    let mut takeover = tokio::spawn(async move {
+        sqlx::query(
+            "UPDATE lease SET expires_at = clock_timestamp() - interval '1 second' \
+             WHERE tenant_id = $1 AND scope = 'tenant' AND lease_key = ''",
+        )
+        .bind(t_takeover.as_str())
+        .execute(&admin_takeover)
+        .await
+        .unwrap();
+        Store::open_postgres_owned(
+            app_takeover,
+            t_takeover,
+            PostgresOptions::default(),
+            "srv-2",
+            Duration::from_secs(60),
+            OrchestratorOnly::for_tests(),
+        )
+        .await
+        .expect("srv-2 claims epoch 2 after old_write finishes")
+    });
+
+    // Wait until takeover is blocked on the lease row lock held FOR SHARE by old_write.
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() \
+                   AND wait_event_type = 'Lock' \
+                   AND query LIKE '%UPDATE lease SET expires_at%'",
+                )
+                .fetch_one(&observer)
+                .await
+                .unwrap();
+                if waiting > 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await
+    .expect("takeover must block on old_write's FOR SHARE lease lock");
+
+    // Neither task can have finished yet.
+    assert!(!takeover.is_finished(), "takeover must wait for old_write");
+    assert!(
+        !old_write.is_finished(),
+        "old_write is blocked on ref_blocker"
+    );
+
+    // Release ref_blocker: old_write commits strictly BEFORE takeover runs, and
+    // then takeover acquires epoch 2.
+    ref_blocker.commit().await.unwrap();
+    assert_eq!(
+        (&mut old_write).await.unwrap().unwrap(),
+        RefUpdateOutcome::Applied
+    );
+    let (_owned2, lease2) = (&mut takeover).await.unwrap();
+    assert_eq!(lease2.epoch, 2);
+
+    // Case B: Once a takeover transaction holds the lock on `lease` and commits
+    // epoch 3, a concurrent old-epoch (epoch 2) `RefExpectation::Any` write
+    // waiting on `FOR SHARE` wakes up after the commit, sees epoch 3 != 2, and
+    // fails with NotOwner without overwriting the new holder's refs.
+    let mut lease_blocker = observer.begin().await.unwrap();
+    sqlx::query(
+        "UPDATE lease SET holder = 'srv-3', lease_id = 'lease-3', token = token + 1, \
+         expires_at = clock_timestamp() + interval '60 seconds' \
+         WHERE tenant_id = $1 AND scope = 'tenant' AND lease_key = ''",
+    )
+    .bind(tenant.as_str())
+    .execute(&mut *lease_blocker)
+    .await
+    .unwrap();
+
+    let store_stale = store.clone();
+    let t_stale = tenant.clone();
+    let stale_write = tokio::spawn(async move {
+        store_stale
+            .update_refs(
+                &t_stale,
+                "repo-1",
+                lease2.epoch,
+                &[RefUpdate {
+                    name: "refs/heads/main".to_owned(),
+                    expected: RefExpectation::Any,
+                    new_target: Some("evil-epoch-2".to_owned()),
+                }],
+            )
+            .await
+    });
+
+    // Wait until stale_write is blocked on the lease row lock.
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() \
+                   AND wait_event_type = 'Lock' \
+                   AND query LIKE '%intent_lock_tenant_lease_share%'",
+                )
+                .fetch_one(&observer)
+                .await
+                .unwrap();
+                if waiting > 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await
+    .expect("stale_write must block on lease_blocker");
+
+    // Commit epoch 3; stale_write wakes up, sees epoch 3, and fails NotOwner.
+    lease_blocker.commit().await.unwrap();
+    let err = stale_write
+        .await
+        .unwrap()
+        .expect_err("stale epoch 2 write must fail after epoch 3 commits");
+    assert!(matches!(err, Error::NotOwner(_)), "got {err:?}");
+
+    // Confirm refs/heads/main was NOT overwritten by evil-epoch-2.
+    let refs = store
+        .list_refs_by_prefix(&tenant, "repo-1", "refs/heads/")
+        .await
+        .unwrap();
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].target, "stale-overwrite");
 }
 
 #[tokio::test]
