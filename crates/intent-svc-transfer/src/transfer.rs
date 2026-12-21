@@ -459,8 +459,7 @@ impl TransferPlanExt for Services {
 /// recompresses on pack — and degrades to 0 when git or the refs are
 /// unavailable.
 fn estimate_bundle_bytes(root: &Path) -> u64 {
-    let mut cmd = std::process::Command::new("git");
-    intent_git::apply_enhanced_git_path(&mut cmd);
+    let mut cmd = intent_git::git_command();
     let out = cmd
         .arg("-C")
         .arg(root)

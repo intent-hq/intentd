@@ -17,7 +17,7 @@
 //! fail-fast semantics for the remaining libgit2 network paths.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use git2::{Cred, RemoteCallbacks};
 
@@ -166,8 +166,7 @@ pub fn discover_github_helpers(
     cwd: Option<&Path>,
     inherited_config_parameters: Option<&str>,
 ) -> Option<Vec<String>> {
-    let mut cmd = Command::new("git");
-    crate::apply_enhanced_git_path(&mut cmd);
+    let mut cmd = crate::git_command();
     cmd.arg("-C").arg(cwd.unwrap_or(Path::new("/")));
     cmd.args(["config", "--list", "-z"]);
     match inherited_config_parameters {
@@ -711,6 +710,7 @@ pub(crate) fn remote_callbacks<'cb>(token: Option<&str>) -> RemoteCallbacks<'cb>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     /// The pure resolver returns `Err` the moment `attempt >= max_attempts`,
     /// regardless of the developer's actual credential-helper state — the

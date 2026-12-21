@@ -442,8 +442,7 @@ impl GitService {
 /// configuration, hooks or prompts. Removing `GIT_PROTOCOL` keeps head's
 /// services on protocol v0, where upload-pack serves only advertised tips.
 fn sanitized_git() -> Command {
-    let mut command = Command::new("git");
-    crate::apply_enhanced_git_path_tokio(&mut command);
+    let mut command = crate::git_command_tokio();
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GIT_") {
             command.env_remove(key);

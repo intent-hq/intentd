@@ -15,7 +15,8 @@
 //! Test code is exempt: whole test files and `#[cfg(test)]` items as
 //! `source_lint::test_code_files` classifies them, plus `test_support`.
 //! Limit: a spawn written through an alias or a helper in another crate is
-//! not seen.
+//! not seen. Git is one such helper: every git process starts through
+//! `intent_git::git_command`, which is never a provider run.
 
 use intentd_test_support::source_lint::{test_code_files, tokenize, workspace_root, TestCodeText};
 
@@ -85,7 +86,6 @@ const SITES: &[(&str, Spawn)] = &[
         Spawn::Provider(&[DISCOVERY, REPORT, STATUSES]),
     ),
     ("bundled_cli.rs", Spawn::Provider(&[PREPARE])),
-    ("clone_ops.rs", Spawn::Other("git clone of a repository")),
     ("codex_diagnostics/catalog.rs", Spawn::Provider(&[MODELS])),
     ("codex_diagnostics/mod.rs", Spawn::Provider(&[MODELS])),
     (
@@ -113,7 +113,6 @@ const SITES: &[(&str, Spawn)] = &[
         "installed_cli.rs",
         Spawn::Provider(&[DISCOVERY, REPORT, STATUSES]),
     ),
-    ("lib.rs", Spawn::Other("git reads of a workspace")),
     (
         "mcp_servers.rs",
         Spawn::Other("a user's stdio MCP server, not a provider run"),
@@ -123,10 +122,6 @@ const SITES: &[(&str, Spawn)] = &[
         Spawn::Provider(&[DISCOVERY, REPORT, STATUSES]),
     ),
     ("pi_cli.rs", Spawn::Provider(&[DISCOVERY, REPORT, STATUSES])),
-    (
-        "plugins/ops.rs",
-        Spawn::Other("git fetch of an agent plugin"),
-    ),
     ("provider_auth.rs", Spawn::Provider(&[AUTH, PROFILE_AUTH])),
     ("provider_cli.rs", Spawn::Provider(&[DISCOVERY])),
     ("provider_cli_launch.rs", Spawn::Provider(&[MODELS, AUTH])),
@@ -134,19 +129,7 @@ const SITES: &[(&str, Spawn)] = &[
         "provider_version.rs",
         Spawn::Provider(&[DISCOVERY, REPORT, STATUSES]),
     ),
-    (
-        "repository_context_reader.rs",
-        Spawn::Other("git reads of a repository"),
-    ),
     ("rtk.rs", Spawn::Other("the rtk output compressor")),
-    (
-        "session_import.rs",
-        Spawn::Other("git rev-parse of a listed session's folder"),
-    ),
-    (
-        "storage_guard.rs",
-        Spawn::Other("read-only git ls-files/status/rev-list safety checks before storage cleanup"),
-    ),
     ("unsloth_server.rs", Spawn::Provider(&[SPAWN])),
 ];
 

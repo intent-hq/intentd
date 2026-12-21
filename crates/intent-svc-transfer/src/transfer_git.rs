@@ -655,8 +655,7 @@ pub(crate) fn run_git(
     dir: &Path,
     configure: impl FnOnce(&mut Command),
 ) -> std::result::Result<(), String> {
-    let mut cmd = Command::new("git");
-    intent_git::apply_enhanced_git_path(&mut cmd);
+    let mut cmd = intent_git::git_command();
     configure(&mut cmd);
     let out = cmd
         .current_dir(dir)

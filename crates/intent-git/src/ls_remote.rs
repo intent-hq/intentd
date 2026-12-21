@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -195,8 +195,7 @@ pub fn ls_remote_objects_blocking(url: &str, token: Option<&str>) -> Result<Vec<
 /// off-thread (an undrained pipe blocks the child forever), poll with a
 /// deadline kill.
 fn run_ls_remote(args: &[&str], token: Option<&str>) -> Result<String> {
-    let mut cmd = Command::new("git");
-    crate::apply_enhanced_git_path(&mut cmd);
+    let mut cmd = crate::git_command();
     // Offer the resolved token as an extra github.com-scoped credential
     // helper, appended after any configured helpers (see `crate::auth`). The
     // helper reads the secret from the environment — argv carries no token.
@@ -307,6 +306,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use std::process::Command;
 
     const OID: &str = "7a55d963f474da36b4416b3acbede60075c91b4b";
 

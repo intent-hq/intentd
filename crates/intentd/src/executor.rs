@@ -1752,8 +1752,7 @@ fn refuse_foreign_upload(
 
 /// The branch `worktree` has checked out, or `""` when detached.
 async fn home_branch(worktree: &str) -> String {
-    let mut cmd = tokio::process::Command::new("git");
-    intent_git::apply_enhanced_git_path_tokio(&mut cmd);
+    let mut cmd = intent_git::git_command_tokio();
     let output = cmd
         .args(["-C", worktree, "symbolic-ref", "--quiet", "--short", "HEAD"])
         .env("GIT_TERMINAL_PROMPT", "0")

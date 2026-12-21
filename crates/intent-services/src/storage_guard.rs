@@ -6,7 +6,6 @@ use std::fs::Metadata;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -466,8 +465,7 @@ fn is_artifact_untracked(artifact_path: &Path, workspaces_root: &Path) -> bool {
     let Ok(rel) = artifact_path.strip_prefix(&git_root) else {
         return false;
     };
-    let mut ls_cmd = Command::new("git");
-    intent_git::apply_enhanced_git_path(&mut ls_cmd);
+    let mut ls_cmd = intent_git::git_command();
     let Ok(output) = ls_cmd
         .arg("-C")
         .arg(&git_root)
@@ -500,8 +498,7 @@ fn git_workspace_is_clean(ws_dir: &Path) -> Result<bool> {
         return Ok(false);
     }
     for gd in git_dirs {
-        let mut status_cmd = Command::new("git");
-        intent_git::apply_enhanced_git_path(&mut status_cmd);
+        let mut status_cmd = intent_git::git_command();
         let status = status_cmd
             .arg("-C")
             .arg(&gd)
@@ -511,8 +508,7 @@ fn git_workspace_is_clean(ws_dir: &Path) -> Result<bool> {
         if !status.status.success() || !status.stdout.iter().all(u8::is_ascii_whitespace) {
             return Ok(false);
         }
-        let mut ahead_cmd = Command::new("git");
-        intent_git::apply_enhanced_git_path(&mut ahead_cmd);
+        let mut ahead_cmd = intent_git::git_command();
         let ahead = ahead_cmd
             .arg("-C")
             .arg(&gd)
@@ -529,8 +525,7 @@ fn git_workspace_is_clean(ws_dir: &Path) -> Result<bool> {
             }
         } else {
             // No upstream configured: verify HEAD is reachable from at least one remote-tracking ref.
-            let mut remote_cmd = Command::new("git");
-            intent_git::apply_enhanced_git_path(&mut remote_cmd);
+            let mut remote_cmd = intent_git::git_command();
             let remote = remote_cmd
                 .arg("-C")
                 .arg(&gd)

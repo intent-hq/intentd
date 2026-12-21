@@ -486,8 +486,7 @@ pub(crate) async fn copy_workspace_work(
 
 /// [`copy_workspace_work`] in one repository: its `HEAD` commit.
 async fn head_commit(checkout: &Path, deadline: tokio::time::Instant) -> Result<String> {
-    let mut command = tokio::process::Command::new("git");
-    intent_git::apply_enhanced_git_path_tokio(&mut command);
+    let mut command = intent_git::git_command_tokio();
     command
         .arg("-C")
         .arg(checkout)

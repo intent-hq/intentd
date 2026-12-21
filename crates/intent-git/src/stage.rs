@@ -9,7 +9,7 @@
 
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use git2::{ObjectType, Repository};
 use intent_core::{Error, Result};
@@ -559,8 +559,7 @@ fn apply_patch_cached(worktree_path: &Path, patch: &str, reverse: bool) -> Resul
 /// Spawn `git <args>` in `worktree_path` and pipe `patch` on stdin. Non-zero
 /// exit surfaces as [`Error::Internal`] with the stderr the git binary produced.
 fn run_git_apply(worktree_path: &Path, args: &[&str], patch: &str) -> Result<()> {
-    let mut cmd = Command::new("git");
-    crate::apply_enhanced_git_path(&mut cmd);
+    let mut cmd = crate::git_command();
     let mut child = cmd
         .current_dir(worktree_path)
         .args(args)

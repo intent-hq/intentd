@@ -286,8 +286,7 @@ fn build_clone_command(
     recurse_submodules: bool,
     no_redirects: bool,
 ) -> Command {
-    let mut cmd = Command::new("git");
-    intent_git::apply_enhanced_git_path_tokio(&mut cmd);
+    let mut cmd = intent_git::git_command_tokio();
     for (key, value) in intent_git::auth::scoped_credential_env(token, inherited_config_parameters)
     {
         cmd.env(key, value);
