@@ -17,7 +17,9 @@ use intent_core::node_link::{
 };
 use intent_core::remote_launch::{FinalStopReason, RemotePlacementView};
 use intent_core::{AgentId, BoxFuture, Error, HomeId, Result, WorkspaceId};
-use intent_git::node_git::{self, forge, AgentRemote, GitService, ModuleRefusal, ReceiveRefPolicy};
+use intent_git::node_git::{
+    self, forge, AgentRemote, GitService, GitServiceSession, ModuleRefusal, ReceiveRefPolicy,
+};
 use intent_node_link::{git_codes, ForgeServe, NodeGitAccess, ReceiveHold, FORGE_REFRESH_FAILED};
 use tokio::time::Instant;
 
@@ -98,8 +100,12 @@ fn new_sink() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Whether `repository` is a sink this process made.
+/// Whether `repository` is a sink this process made (local temp bare repo or
+/// cloud in-memory discard sink).
 fn is_sink(repository: &Path) -> bool {
+    if node_git::is_cloud_sink_path(repository) {
+        return true;
+    }
     repository.parent() == Some(std::env::temp_dir().as_path())
         && repository
             .file_name()
@@ -112,7 +118,9 @@ struct SinkCleanup(PathBuf);
 
 impl Drop for SinkCleanup {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if !node_git::is_cloud_sink_path(&self.0) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -391,7 +399,7 @@ impl HeadGitAccess {
             return last;
         }
         let repo = PathBuf::from(crate::final_stop::repo_path(&workspace));
-        if !repo.is_dir() {
+        if node_git::parse_cloud_repo_id(&repo).is_none() && !repo.is_dir() {
             return Err(unavailable("the workspace's repository is gone"));
         }
         Ok(repo)
@@ -530,7 +538,10 @@ impl NodeGitAccess for HeadGitAccess {
                     }
                 }
             }
-            if remote.module_key().is_some() {
+            if remote.module_key().is_some() || node_git::parse_cloud_repo_id(repository).is_some()
+            {
+                // For cloud repositories, `intentd-repos` pins `home/rewritten/<old>`
+                // atomically in the same ref transaction as the receive-pack push.
                 return Ok(hold(None, None));
             }
             let pin_repository = repository.to_path_buf();
@@ -560,6 +571,11 @@ impl NodeGitAccess for HeadGitAccess {
             let Ok((checkout, _, false)) = self.home_checkout(binding, remote).await else {
                 return;
             };
+            if node_git::parse_cloud_repo_id(&checkout).is_some() {
+                // Cloud repositories keep no local mirror and pin rewritten
+                // heads atomically inside `intentd-repos`.
+                return;
+            }
             let pins: Vec<String> = hold.token.into_iter().collect();
             let guard = hold.guard;
             let remote = remote.clone();
@@ -664,7 +680,11 @@ impl NodeGitAccess for HeadGitAccess {
                     warning: None,
                 });
             }
-            if !forge::has_refs(&repository).await {
+            let has_refs = match self.shared.inbound() {
+                Some(inbound) => inbound.forge_has_refs(&repository).await,
+                None => forge::has_refs(&repository).await,
+            };
+            if !has_refs {
                 return Err(unavailable("no GitHub refs fetched yet"));
             }
             Ok(ForgeServe {
@@ -733,7 +753,9 @@ impl NodeGitAccess for HeadGitAccess {
                     None => &stop.repo_path,
                 };
                 let repo = PathBuf::from(repo_path);
-                if repo_path.is_empty() || !repo.is_dir() {
+                if repo_path.is_empty()
+                    || (node_git::parse_cloud_repo_id(&repo).is_none() && !repo.is_dir())
+                {
                     return Err(unavailable("the workspace's repository is gone"));
                 }
                 return Ok(repo);
@@ -812,6 +834,51 @@ impl NodeGitAccess for HeadGitAccess {
         match self.shared.inbound() {
             Some(inbound) => inbound.forge_upload_pack_command(repository),
             None => forge::upload_pack_command(repository),
+        }
+    }
+
+    fn open_upload_pack_session<'a>(
+        &'a self,
+        repository: &'a Path,
+        remote: &'a AgentRemote,
+    ) -> BoxFuture<'a, Result<GitServiceSession>> {
+        if let Some(inbound) = self.shared.inbound() {
+            Box::pin(async move { inbound.open_upload_pack_session(repository, remote).await })
+        } else {
+            let res = node_git::service_command(GitService::UploadPack, repository, remote)
+                .map(GitServiceSession::Command);
+            Box::pin(async move { res })
+        }
+    }
+
+    fn open_receive_pack_session<'a>(
+        &'a self,
+        repository: &'a Path,
+        remote: &'a AgentRemote,
+        policy: &'a ReceiveRefPolicy,
+    ) -> BoxFuture<'a, Result<GitServiceSession>> {
+        if let Some(inbound) = self.shared.inbound() {
+            Box::pin(async move {
+                inbound
+                    .open_receive_pack_session(repository, remote, policy)
+                    .await
+            })
+        } else {
+            let res = node_git::service_command(GitService::ReceivePack, repository, remote)
+                .map(GitServiceSession::Command);
+            Box::pin(async move { res })
+        }
+    }
+
+    fn open_forge_upload_pack_session<'a>(
+        &'a self,
+        repository: &'a Path,
+    ) -> BoxFuture<'a, Result<GitServiceSession>> {
+        if let Some(inbound) = self.shared.inbound() {
+            Box::pin(async move { inbound.open_forge_upload_pack_session(repository).await })
+        } else {
+            let cmd = forge::upload_pack_command(repository);
+            Box::pin(async move { Ok(GitServiceSession::Command(cmd)) })
         }
     }
 }

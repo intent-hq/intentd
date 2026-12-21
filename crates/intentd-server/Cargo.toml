@@ -27,7 +27,12 @@ postgres = ["intent-store/postgres", "intent-services/nats", "intent-cloud-auth/
 
 [dependencies]
 base64 = { workspace = true }
+bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+git2 = { workspace = true }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 intent-app = { workspace = true }
 intent-cloud-auth = { path = "../intent-cloud-auth", version = "0.0.0" }
 intent-core = { workspace = true }
@@ -46,6 +51,7 @@ tokio-rustls = { workspace = true }
 tokio-tungstenite = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+url = "2.5"
 uuid = { workspace = true }
 zeroize = "1.9"
 
@@ -54,6 +60,7 @@ zeroize = "1.9"
 nix = { workspace = true }
 
 [dev-dependencies]
+async-trait = "0.1"
 # The cloud fixture (tests/cloud_fixture) feeds a real revocation set.
 intent-cloud-auth = { path = "../intent-cloud-auth", version = "0.0.0", features = ["client"] }
 intent-services = { workspace = true, features = ["test-hooks"] }
@@ -63,6 +70,9 @@ rcgen = { workspace = true }
 intent-store = { workspace = true, features = ["test-support"] }
 # The link-ownership test drives the leased link ownership directly.
 intent-node-connections = { workspace = true, features = ["test-support"] }
+intent-object-store = { path = "../intent-object-store", version = "0.0.0" }
+intent-repo-engine = { path = "../intent-repo-engine", version = "0.0.0" }
+intentd-repos = { path = "../intentd-repos", version = "0.0.0" }
 intentd-test-support = { path = "../intentd-test-support", features = ["mtls"] }
 # The startup parity guard (tests/startup_parity.rs) scans intentd's main.rs.
 regex = "1.12"

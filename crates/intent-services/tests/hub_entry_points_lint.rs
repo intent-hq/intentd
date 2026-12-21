@@ -49,11 +49,16 @@ const PORT_CALLS: &[&str] = &[
     "create_home_push_sink",
     "delete_workspace_refs",
     "ensure_cached_repo",
+    "ensure_cloud_repository",
     "follow_mirror",
     "forge_fetch",
+    "forge_has_refs",
     "forge_upload_pack_command",
     "forge_upload_pack_session",
     "holds_local_mirror",
+    "open_forge_upload_pack_session",
+    "open_receive_pack_session",
+    "open_upload_pack_session",
     "provision_cow_checkout",
     "provision_direct_checkout",
     "provision_standalone_direct_checkout",
@@ -115,7 +120,7 @@ const ENTRY_POINTS: &[EntryPoint] = &[
         file: NODE_GIT,
         function: "forge",
         route: Route::Reason(
-            "routes forge refresh through Inbound::forge_fetch -> RepositoryHost::forge_fetch; checks forge::has_refs for offline fallback",
+            "routes forge refresh and ref checks through Inbound::forge_fetch / forge_has_refs -> RepositoryHost",
         ),
     },
     EntryPoint {
@@ -161,6 +166,27 @@ const ENTRY_POINTS: &[EntryPoint] = &[
         function: "new_sink",
         route: Route::Reason(
             "standalone connector fallback when Inbound is absent; production calls route through create_home_push_sink",
+        ),
+    },
+    EntryPoint {
+        file: NODE_GIT,
+        function: "open_forge_upload_pack_session",
+        route: Route::Reason(
+            "forwards to Inbound::open_forge_upload_pack_session -> RepositoryHost; local fallback when Inbound is absent",
+        ),
+    },
+    EntryPoint {
+        file: NODE_GIT,
+        function: "open_receive_pack_session",
+        route: Route::Reason(
+            "forwards to Inbound::open_receive_pack_session -> RepositoryHost; local fallback when Inbound is absent",
+        ),
+    },
+    EntryPoint {
+        file: NODE_GIT,
+        function: "open_upload_pack_session",
+        route: Route::Reason(
+            "forwards to Inbound::open_upload_pack_session -> RepositoryHost; local fallback when Inbound is absent",
         ),
     },
     EntryPoint {
@@ -216,7 +242,35 @@ const ENTRY_POINTS: &[EntryPoint] = &[
     },
     EntryPoint {
         file: NODE_INBOUND,
+        function: "forge_has_refs",
+        route: Route::Reason(
+            "NodeInbound bridge default for standalone connector tests; intent-svc-remote forwards to RepositoryHost",
+        ),
+    },
+    EntryPoint {
+        file: NODE_INBOUND,
         function: "forge_upload_pack_command",
+        route: Route::Reason(
+            "NodeInbound bridge default for standalone connector tests; intent-svc-remote forwards to RepositoryHost",
+        ),
+    },
+    EntryPoint {
+        file: NODE_INBOUND,
+        function: "open_forge_upload_pack_session",
+        route: Route::Reason(
+            "NodeInbound bridge default for standalone connector tests; intent-svc-remote forwards to RepositoryHost",
+        ),
+    },
+    EntryPoint {
+        file: NODE_INBOUND,
+        function: "open_receive_pack_session",
+        route: Route::Reason(
+            "NodeInbound bridge default for standalone connector tests; intent-svc-remote forwards to RepositoryHost",
+        ),
+    },
+    EntryPoint {
+        file: NODE_INBOUND,
+        function: "open_upload_pack_session",
         route: Route::Reason(
             "NodeInbound bridge default for standalone connector tests; intent-svc-remote forwards to RepositoryHost",
         ),
@@ -258,6 +312,27 @@ const ENTRY_POINTS: &[EntryPoint] = &[
     },
     EntryPoint {
         file: "crates/intent-node-link/src/git_session.rs",
+        function: "open_forge_upload_pack_session",
+        route: Route::Reason(
+            "NodeGitAccess default wrapping forge_upload_pack_command; HeadGitAccess streams via RepositoryHost",
+        ),
+    },
+    EntryPoint {
+        file: "crates/intent-node-link/src/git_session.rs",
+        function: "open_receive_pack_session",
+        route: Route::Reason(
+            "NodeGitAccess default wrapping receive_pack_command; HeadGitAccess streams via RepositoryHost",
+        ),
+    },
+    EntryPoint {
+        file: "crates/intent-node-link/src/git_session.rs",
+        function: "open_upload_pack_session",
+        route: Route::Reason(
+            "NodeGitAccess default wrapping upload_pack_command; HeadGitAccess streams via RepositoryHost",
+        ),
+    },
+    EntryPoint {
+        file: "crates/intent-node-link/src/git_session.rs",
         function: "receive_pack_command",
         route: Route::Reason(
             "NodeGitAccess default for standalone link tests; HeadGitAccess forwards to RepositoryHost",
@@ -267,9 +342,9 @@ const ENTRY_POINTS: &[EntryPoint] = &[
         file: "crates/intent-node-link/src/git_session.rs",
         function: "run_service",
         route: Route::Port(&[
-            "forge_upload_pack_command",
-            "receive_pack_command",
-            "upload_pack_command",
+            "open_forge_upload_pack_session",
+            "open_receive_pack_session",
+            "open_upload_pack_session",
         ]),
     },
     EntryPoint {
@@ -387,12 +462,14 @@ const ENTRY_POINTS: &[EntryPoint] = &[
         function: "ac_undo_push",
         route: Route::Port(&["push_refspec_to_forge"]),
     },
-    // §12 #1 — workspace create (hub clone + worktree/CoW/direct)
+    // §12 #1 — workspace create (cloud repo registration or local hub clone + worktree/CoW/direct)
     EntryPoint {
         file: LIB,
         function: "create_workspace",
         route: Route::Port(&[
             "ensure_cached_repo",
+            "ensure_cloud_repository",
+            "holds_local_mirror",
             "provision_cow_checkout",
             "provision_direct_checkout",
             "provision_worktree",
@@ -486,6 +563,11 @@ const ENTRY_POINTS: &[EntryPoint] = &[
     },
     EntryPoint {
         file: REMOTE_INBOUND,
+        function: "forge_has_refs",
+        route: Route::Port(&["forge_has_refs"]),
+    },
+    EntryPoint {
+        file: REMOTE_INBOUND,
         function: "forge_upload_pack_command",
         route: Route::Port(&["forge_upload_pack_session"]),
     },
@@ -493,6 +575,21 @@ const ENTRY_POINTS: &[EntryPoint] = &[
         file: REMOTE_INBOUND,
         function: "git_storage",
         route: Route::Port(&["git_storage"]),
+    },
+    EntryPoint {
+        file: REMOTE_INBOUND,
+        function: "open_forge_upload_pack_session",
+        route: Route::Port(&["open_forge_upload_pack_session"]),
+    },
+    EntryPoint {
+        file: REMOTE_INBOUND,
+        function: "open_receive_pack_session",
+        route: Route::Port(&["open_receive_pack_session"]),
+    },
+    EntryPoint {
+        file: REMOTE_INBOUND,
+        function: "open_upload_pack_session",
+        route: Route::Port(&["open_upload_pack_session"]),
     },
     EntryPoint {
         file: REMOTE_INBOUND,
@@ -508,6 +605,16 @@ const ENTRY_POINTS: &[EntryPoint] = &[
         file: REMOTE_INBOUND,
         function: "upload_pack_command",
         route: Route::Port(&["upload_pack_session"]),
+    },
+    EntryPoint {
+        file: "crates/intent-svc-remote/src/launch.rs",
+        function: "forge_fetch_launch",
+        route: Route::Port(&["remote_url"]),
+    },
+    EntryPoint {
+        file: "crates/intent-svc-remote/src/launch.rs",
+        function: "forge_launch",
+        route: Route::Port(&["remote_url"]),
     },
     EntryPoint {
         file: "crates/intent-svc-remote/src/launch.rs",
@@ -731,6 +838,8 @@ fn is_excluded(rel: &str) -> bool {
         || rel.starts_with("crates/intentd-repos/")
         // The local implementation of RepositoryHost itself.
         || rel == "crates/intent-services/src/repository_host.rs"
+        // The cloud RepositoryHost implementation calling intentd-repos (A3d-R7a).
+        || rel == "crates/intentd-server/src/repos.rs"
         // Plugin installs are A3e, not A3d.
         || rel == "crates/intent-services/src/plugins/ops.rs"
 }

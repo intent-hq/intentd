@@ -61,6 +61,11 @@ pub fn expired(record: &RemoteFinalStopRecord, bound: Duration, now: time::Offse
 /// the worktree is removed. Empty when the workspace has neither.
 #[must_use]
 pub fn repo_path(workspace: &Workspace) -> String {
+    if let Some(repo_id) = workspace.repo_id.as_deref().filter(|id| !id.is_empty()) {
+        return intent_git::node_git::cloud_repo_path(repo_id)
+            .to_string_lossy()
+            .into_owned();
+    }
     workspace
         .repository_path
         .as_ref()

@@ -31,7 +31,9 @@ use tokio::sync::mpsc;
 
 use intent_core::node_link::LeaseBinding;
 use intent_core::{BoxFuture, Error, Result};
-use intent_git::node_git::{service_command, AgentRemote, GitService, ReceiveRefPolicy};
+use intent_git::node_git::{
+    service_command, AgentRemote, GitService, GitServiceSession, ReceiveRefPolicy,
+};
 
 use super::{GitConnection, GitSender};
 
@@ -294,6 +296,43 @@ pub trait NodeGitAccess: Send + Sync {
     fn forge_upload_pack_command(&self, repository: &std::path::Path) -> tokio::process::Command {
         intent_git::node_git::forge::upload_pack_command(repository)
     }
+
+    /// Open a `git upload-pack` session (local command or remote stream) for
+    /// `remote` against `repository`.
+    fn open_upload_pack_session<'a>(
+        &'a self,
+        repository: &'a std::path::Path,
+        remote: &'a AgentRemote,
+    ) -> BoxFuture<'a, Result<GitServiceSession>> {
+        let res = self
+            .upload_pack_command(repository, remote)
+            .map(GitServiceSession::Command);
+        Box::pin(async move { res })
+    }
+
+    /// Open a `git receive-pack` session (local command or remote stream) for
+    /// `remote` against `repository` under `policy`.
+    fn open_receive_pack_session<'a>(
+        &'a self,
+        repository: &'a std::path::Path,
+        remote: &'a AgentRemote,
+        policy: &'a ReceiveRefPolicy,
+    ) -> BoxFuture<'a, Result<GitServiceSession>> {
+        let res = self
+            .receive_pack_command(repository, remote, policy)
+            .map(GitServiceSession::Command);
+        Box::pin(async move { res })
+    }
+
+    /// Open a `git upload-pack` session serving a forge session from
+    /// `repository`.
+    fn open_forge_upload_pack_session<'a>(
+        &'a self,
+        repository: &'a std::path::Path,
+    ) -> BoxFuture<'a, Result<GitServiceSession>> {
+        let cmd = self.forge_upload_pack_command(repository);
+        Box::pin(async move { Ok(GitServiceSession::Command(cmd)) })
+    }
 }
 
 struct HeadSession {
@@ -426,7 +465,7 @@ async fn run_service(
         return Err(codes::INVALID);
     }
     let mut hold = ReceiveHold::default();
-    let (command, accept) = if remote.is_forge() {
+    let (session, accept) = if remote.is_forge() {
         if !access.forge_supported() {
             return Err(codes::INVALID);
         }
@@ -443,16 +482,20 @@ async fn run_service(
             })
             .unwrap_or_default()
         });
-        (
-            access.forge_upload_pack_command(&served.repository),
-            accept.unwrap_or_default(),
-        )
+        let session = access
+            .open_forge_upload_pack_session(&served.repository)
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, ?service, "node git: refused the forge session");
+                access_code(&error)
+            })?;
+        (session, accept.unwrap_or_default())
     } else {
         let repository = access
             .repository(binding, &remote, service)
             .await
             .map_err(|error| access_code(&error))?;
-        let command = if service == GitService::ReceivePack {
+        let session = if service == GitService::ReceivePack {
             hold = access
                 .before_receive(binding, &remote, &repository)
                 .await
@@ -468,7 +511,8 @@ async fn run_service(
             }
             let policy = remote.receive_policy();
             access
-                .receive_pack_command(&repository, &remote, &policy)
+                .open_receive_pack_session(&repository, &remote, &policy)
+                .await
                 .map_err(|error| {
                     // The machine sees only the code; say why here.
                     tracing::warn!(%error, ?service, "node git: refused the session");
@@ -476,18 +520,84 @@ async fn run_service(
                 })?
         } else {
             access
-                .upload_pack_command(&repository, &remote)
+                .open_upload_pack_session(&repository, &remote)
+                .await
                 .map_err(|error| {
                     // The machine sees only the code; say why here.
                     tracing::warn!(%error, ?service, "node git: refused the session");
                     codes::FAILED
                 })?
         };
-        (command, Vec::new())
+        (session, Vec::new())
     };
     // A push is not killed with its session: see [`Service`]. A fetch
     // writes no ref, so it is.
     let drain = service == GitService::ReceivePack;
+    let command = match session {
+        GitServiceSession::Command(command) => command,
+        GitServiceSession::Stream(mut stream) => {
+            let _slot = slot;
+            let guard = hold.guard.take();
+            sender
+                .send(encode(ACCEPT, id, &accept))
+                .await
+                .map_err(|_| codes::UNAVAILABLE)?;
+            let mut stdin = stream.stdin;
+            let input = async move {
+                while let Some(bytes) = stdin_rx.recv().await {
+                    if stdin.write_all(&bytes).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = stdin.shutdown().await;
+            };
+            let stdout = &mut stream.stdout;
+            let output = async {
+                let mut buffer = vec![0; CHUNK];
+                loop {
+                    let count = stdout.read(&mut buffer).await.map_err(|_| codes::FAILED)?;
+                    if count == 0 {
+                        return Ok::<(), &'static str>(());
+                    }
+                    sender
+                        .send(encode(DATA, id, &buffer[..count]))
+                        .await
+                        .map_err(|_| codes::UNAVAILABLE)?;
+                }
+            };
+            let mut finish = stream.finish;
+            let mut finish_result: Option<std::io::Result<bool>> = None;
+            tokio::pin!(input, output);
+            let mut input_done = false;
+            let streamed = loop {
+                tokio::select! {
+                    result = &mut output => break result,
+                    () = &mut input, if !input_done => input_done = true,
+                    res = &mut finish, if finish_result.is_none() => finish_result = Some(res),
+                }
+            };
+            let ok = match finish_result {
+                Some(res) => res.unwrap_or(false),
+                None => finish.await.unwrap_or(false),
+            };
+            if drain {
+                access
+                    .received(
+                        binding,
+                        &remote,
+                        ReceiveHold {
+                            token: hold.token.take(),
+                            guard,
+                            orphaned: hold.orphaned.take(),
+                            pins_only: hold.pins_only,
+                        },
+                    )
+                    .await;
+            }
+            streamed?;
+            return if ok { Ok(()) } else { Err(codes::FAILED) };
+        }
+    };
     let mut command = command;
     command.kill_on_drop(!drain);
     let mut child = command.spawn().map_err(|error| {

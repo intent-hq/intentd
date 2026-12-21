@@ -170,6 +170,13 @@ const SITES: &[(&str, Cloud)] = &[
         "crates/intent-svc-transfer/src/transfer_materialize.rs",
         Cloud::Gated(&[IMPORT]),
     ),
+    (
+        "crates/intentd-server/src/repos.rs",
+        Cloud::Helper(
+            "remote RepositoryHost client for intentd-repos; its provision_worktree trait impl \
+             always refuses local-disk worktree creation",
+        ),
+    ),
 ];
 
 /// The body of `fn name` in `src`: from its signature to its matching

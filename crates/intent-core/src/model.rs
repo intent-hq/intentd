@@ -433,6 +433,11 @@ pub struct Workspace {
     pub repository_owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_name: Option<String>,
+    /// Central repository service id (`intentd-repos`, A3d) for a cloud
+    /// workspace with a home. Postgres-only and internal (never serialized on
+    /// the wire); `None` on desktop and self-hosted workspaces.
+    #[serde(skip)]
+    pub repo_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
