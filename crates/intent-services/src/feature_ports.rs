@@ -1707,6 +1707,22 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
         Box::pin(async { Ok(None) })
     }
 
+    /// Dial `target`'s machine before [`Self::open_target_terminal`], as
+    /// [`Self::connect_home`] does for the home.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open_target_terminal`].
+    fn connect_terminal_target<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+        target: &'a intent_core::terminal_targets::TerminalTargetRequest,
+    ) -> BoxFuture<'a, Result<()>> {
+        let _ = target;
+        self.connect_home(svc, workspace_id)
+    }
+
     /// Start a terminal on `target` for the workspace (nodes.md "Terminal
     /// targets"): the home as [`Self::open_home_terminal`], a remote agent's
     /// checkout or a machine's home directory. `None` when the

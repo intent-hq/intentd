@@ -48,6 +48,7 @@ use super::scripts::ScriptProcesses;
 use super::setup::{self, SetupOutput, SetupStatus, SetupView};
 use super::skills;
 use super::storage::ProviderSession;
+use super::terminals::TermOwner;
 use super::workspace_api::{self, HeadLink};
 
 /// Error codes at the start of a journaled launch or turn error.
@@ -5467,6 +5468,13 @@ impl Runner {
             None => self.push_final(agent_id).await,
         };
         // No requested push (`pushWip`) reads the checkout while it goes.
+        self.inner
+            .terminals
+            .kill_owner(
+                &TermOwner::Agent(agent_id.clone()),
+                homes::STOP_TERMINALS_WAIT,
+            )
+            .await;
         let serial = self.push_lock(agent_id);
         let _serial = serial.lock().await;
         if let Err(error) = self.inner.checkouts.remove(agent_id).await {
@@ -5784,6 +5792,13 @@ impl Runner {
             }
             #[cfg(test)]
             self.inner.checkouts.before_sweep_removal(&agent_id).await;
+            self.inner
+                .terminals
+                .kill_owner(
+                    &TermOwner::Agent(agent_id.clone()),
+                    homes::STOP_TERMINALS_WAIT,
+                )
+                .await;
             let serial = self.push_lock(&agent_id);
             let removed = {
                 let _serial = serial.lock().await;
@@ -5865,6 +5880,10 @@ impl Runner {
                 let sharers = state.sharers(&agent_id);
                 if self.inner.scripts.has_agent(&agent_id)
                     || sharers.iter().any(|s| self.inner.scripts.has_agent(s))
+                    || self
+                        .inner
+                        .terminals
+                        .has_owner(&TermOwner::Agent(agent_id.clone()))
                 {
                     continue;
                 }

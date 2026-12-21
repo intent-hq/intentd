@@ -2096,8 +2096,8 @@ fn terminal_create_in(
         // Management admission also permits deletion retries for missing
         // workspaces; a member must not spawn an unmanageable terminal there.
         svc.require_member(&workspace_id).await?;
-        // A home terminal's machine is dialed first, so the fence below
-        // never waits on a dial.
+        // The terminal's machine is dialed first, so the fence below never
+        // waits on a dial.
         let off_home = target
             .as_ref()
             .is_some_and(|target| *target != TerminalTargetRequest::Home);
@@ -2106,10 +2106,13 @@ fn terminal_create_in(
                 "terminal.create target needs an orchestrator with workspace homes".into(),
             ));
         }
-        if !off_home {
-            svc.feature_remote_launch_port()
-                .connect_home(svc, &workspace_id)
-                .await?;
+        let port = svc.feature_remote_launch_port();
+        match target.as_ref().filter(|_| off_home) {
+            Some(target) => {
+                port.connect_terminal_target(svc, &workspace_id, target)
+                    .await?;
+            }
+            None => port.connect_home(svc, &workspace_id).await?,
         }
         // Held from the retired check through the spawn: retire flips
         // the row and sweeps the workspace's PTYs under the same fence,

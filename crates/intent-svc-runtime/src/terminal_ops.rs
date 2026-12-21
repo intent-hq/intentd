@@ -179,10 +179,18 @@ pub(crate) async fn create_on_home(
     }
     let target = target.filter(|target| **target != TerminalTargetRequest::Home);
     let worktree = default_cwd(svc.store(), workspace_id, None).await;
-    let rel = cwd
-        .map(|cwd| home_relative_cwd(worktree.as_deref(), cwd))
-        .transpose()?
-        .flatten();
+    // Off the home, cwd is relative to the target's own directory, which
+    // this host cannot see.
+    let rel = match (cwd, target) {
+        (Some(cwd), Some(_)) if std::path::Path::new(cwd).is_absolute() => {
+            return Err(Error::InvalidParams(format!(
+                "cwd {cwd} must be relative on a terminal target other than the home"
+            )));
+        }
+        (Some(cwd), Some(_)) => home_relative_cwd(None, cwd)?,
+        (Some(cwd), None) => home_relative_cwd(worktree.as_deref(), cwd)?,
+        (None, _) => None,
+    };
     let display_cwd = worktree
         .as_ref()
         .filter(|_| target.is_none())

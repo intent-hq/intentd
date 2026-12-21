@@ -313,6 +313,13 @@ async fn terminals_open_on_the_home_another_machine_and_a_remote_agent() {
     .await;
     assert_eq!(malformed["error"]["code"], -32602, "{malformed}");
 
+    // Off the home, cwd is relative to the target's directory.
+    id += 2;
+    let mut absolute = open(json!({ "kind": "agent", "remoteAgentId": agent_id }));
+    absolute["cwd"] = json!(home_work.to_string_lossy());
+    let refused = rpc(&mut rpc_ws, id, "terminal.create", absolute).await;
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+
     for terminal_id in [machine_term, agent_term, home_term] {
         id += 1;
         ok(

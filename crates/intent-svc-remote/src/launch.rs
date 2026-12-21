@@ -1168,6 +1168,15 @@ impl RemoteLaunchPort for RemoteLaunch {
         Box::pin(crate::terminals::open(svc, workspace_id, pty, open))
     }
 
+    fn connect_terminal_target<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+        target: &'a intent_core::terminal_targets::TerminalTargetRequest,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(crate::terminals::connect_target(svc, workspace_id, target))
+    }
+
     fn open_target_terminal<'a>(
         &'a self,
         svc: &'a Services,

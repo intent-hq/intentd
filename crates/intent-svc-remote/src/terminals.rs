@@ -216,36 +216,41 @@ fn target_unknown(message: &str) -> Error {
     )
 }
 
-/// Start a terminal on `target` for `workspace_id` (nodes.md "Terminal
-/// targets"). The home, or a machine that is the home, opens on the home as
-/// [`open`] does, with no row `target`. `None` when the target is the home
-/// and the workspace has no home on a machine.
-///
-/// # Errors
-///
-/// `terminal-target-unknown`, `terminal-target-unavailable`,
-/// `machine-update-required` and the home's errors.
-pub(crate) async fn open_target(
+/// Where a terminal target resolves to.
+enum Resolved {
+    /// The workspace home, opened as [`open`] does.
+    Home,
+    /// Another machine's home directory, or a remote agent's checkout.
+    Off {
+        node_id: String,
+        agent: Option<(intent_core::AgentId, String)>,
+    },
+}
+
+/// Resolve `target` for `workspace_id`. A machine other than the home's
+/// needs a caller with host execution: its shell is not the workspace's.
+async fn resolve(
     svc: &Services,
     workspace_id: &WorkspaceId,
     target: &TerminalTargetRequest,
-    pty: &Arc<PtyHost>,
-    terminal: HomeTerminalOpen,
-) -> Result<Option<PtyId>> {
+) -> Result<Resolved> {
     let home_node = svc
         .store()
         .get_workspace_home(workspace_id)
         .await?
         .and_then(|home| home.node_id);
-    let (node_id, place_of) = match target {
-        TerminalTargetRequest::Home => {
-            return open(svc, workspace_id, pty, terminal).await;
-        }
+    match target {
+        TerminalTargetRequest::Home => Ok(Resolved::Home),
         TerminalTargetRequest::Machine { node_id } => {
             if home_node.as_deref() == Some(node_id.as_str()) {
-                return open(svc, workspace_id, pty, terminal).await;
+                return Ok(Resolved::Home);
             }
-            (node_id.clone(), None)
+            svc.require_host_execution("terminal.create on another machine")
+                .await?;
+            Ok(Resolved::Off {
+                node_id: node_id.clone(),
+                agent: None,
+            })
         }
         TerminalTargetRequest::Agent { remote_agent_id } => {
             let agent_id = intent_core::AgentId::from(remote_agent_id.as_str());
@@ -272,8 +277,51 @@ pub(crate) async fn open_target(
                     "the agent's checkout is gone",
                 ));
             }
-            (record.node_id, Some((agent_id, session.name.clone())))
+            Ok(Resolved::Off {
+                node_id: record.node_id,
+                agent: Some((agent_id, session.name.clone())),
+            })
         }
+    }
+}
+
+/// Dial `target`'s machine ahead of [`open_target`], so the archive fence
+/// it runs under never waits on a dial; the home as [`connect_home`].
+///
+/// # Errors
+///
+/// As [`open_target`].
+pub(crate) async fn connect_target(
+    svc: &Services,
+    workspace_id: &WorkspaceId,
+    target: &TerminalTargetRequest,
+) -> Result<()> {
+    match resolve(svc, workspace_id, target).await? {
+        Resolved::Home => connect_home(svc, workspace_id).await,
+        Resolved::Off { node_id, .. } => target_node(svc, &node_id).await.map(drop),
+    }
+}
+
+/// Start a terminal on `target` for `workspace_id` (nodes.md "Terminal
+/// targets"). The home, or a machine that is the home, opens on the home as
+/// [`open`] does, with no row `target`. `None` when the target is the home
+/// and the workspace has no home on a machine.
+///
+/// # Errors
+///
+/// `terminal-target-unknown`, `terminal-target-unavailable`,
+/// `machine-update-required`, `Forbidden` for another machine without host
+/// execution, and the home's errors.
+pub(crate) async fn open_target(
+    svc: &Services,
+    workspace_id: &WorkspaceId,
+    target: &TerminalTargetRequest,
+    pty: &Arc<PtyHost>,
+    terminal: HomeTerminalOpen,
+) -> Result<Option<PtyId>> {
+    let (node_id, place_of) = match resolve(svc, workspace_id, target).await? {
+        Resolved::Home => return open(svc, workspace_id, pty, terminal).await,
+        Resolved::Off { node_id, agent } => (node_id, agent),
     };
     let target_node = target_node(svc, &node_id).await?;
     let (place, row) = match place_of {
@@ -400,6 +448,14 @@ pub(crate) async fn targets(
             available: reason.is_none(),
             reason,
         });
+    }
+    // Only a caller with host execution may open another machine's shell.
+    if svc
+        .require_host_execution("terminal.create on another machine")
+        .await
+        .is_err()
+    {
+        return Ok(rows);
     }
     let order = crate::order::walk_order(svc, true)
         .await

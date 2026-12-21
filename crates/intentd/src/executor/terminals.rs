@@ -74,10 +74,19 @@ struct State {
     closed: bool,
 }
 
+/// The checkout a terminal runs in.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum TermOwner {
+    /// The machine user's home directory, or not known yet.
+    None,
+    Home(intent_core::HomeId),
+    Agent(intent_core::AgentId),
+}
+
 struct Term {
     id: String,
-    /// The home this terminal runs in; `None` for another target.
-    home: Option<intent_core::HomeId>,
+    /// The checkout this terminal runs in, which ends it when it goes.
+    owner: Mutex<TermOwner>,
     out: Mutex<Outbox>,
     /// The PTY reader waits here while the unacknowledged output is full.
     room: Condvar,
@@ -168,14 +177,11 @@ fn login_args(shell: &str) -> Vec<String> {
 }
 
 impl Term {
-    fn new(
-        id: String,
-        home: Option<intent_core::HomeId>,
-    ) -> (Arc<Self>, mpsc::UnboundedReceiver<Vec<u8>>) {
+    fn new(id: String, owner: TermOwner) -> (Arc<Self>, mpsc::UnboundedReceiver<Vec<u8>>) {
         let (input, rx) = mpsc::unbounded_channel();
         let term = Arc::new(Self {
             id,
-            home,
+            owner: Mutex::new(owner),
             out: Mutex::default(),
             room: Condvar::new(),
             room_async: tokio::sync::Notify::new(),
@@ -477,12 +483,23 @@ impl HomeTerminals {
         }
     }
 
-    /// Whether `home_id` has any open or pending terminal.
-    pub(super) fn has_home(&self, home_id: &intent_core::HomeId) -> bool {
+    /// Whether `owner`'s checkout has any open or pending terminal.
+    pub(super) fn has_owner(&self, owner: &TermOwner) -> bool {
         lock(&self.shared.state)
             .terms
             .values()
-            .any(|term| term.home.as_ref() == Some(home_id))
+            .any(|term| *lock(&term.owner) == *owner)
+    }
+
+    /// Whether `home_id` has any open or pending terminal.
+    pub(super) fn has_home(&self, home_id: &intent_core::HomeId) -> bool {
+        self.has_owner(&TermOwner::Home(home_id.clone()))
+    }
+
+    /// Record the checkout a reserved terminal runs in, once its target is
+    /// resolved (an agent sharing its home runs in the home).
+    pub(super) fn assign(reserved: &Reserved, owner: TermOwner) {
+        *lock(&reserved.term.owner) = owner;
     }
 
     /// Reserve `frame`'s terminal at once, so input sent after the
@@ -493,7 +510,11 @@ impl HomeTerminals {
         if state.closed || state.terms.contains_key(&frame.terminal_id) {
             return None;
         }
-        let (term, input) = Term::new(frame.terminal_id.clone(), frame.home_id.clone());
+        let owner = frame
+            .home_id
+            .clone()
+            .map_or(TermOwner::None, TermOwner::Home);
+        let (term, input) = Term::new(frame.terminal_id.clone(), owner);
         state.terms.insert(frame.terminal_id.clone(), term.clone());
         drop(state);
         let this = self.clone();
@@ -910,10 +931,16 @@ impl HomeTerminals {
     /// End every terminal of `home` (its home stop) and wait up to `wait`
     /// for their processes to end; their `ptyExited` follow.
     pub(super) async fn kill_home(&self, home: &intent_core::HomeId, wait: Duration) {
+        self.kill_owner(&TermOwner::Home(home.clone()), wait).await;
+    }
+
+    /// End every terminal in `owner`'s checkout and wait up to `wait` for
+    /// their processes to end; their `ptyExited` follow.
+    pub(super) async fn kill_owner(&self, owner: &TermOwner, wait: Duration) {
         let terms: Vec<Arc<Term>> = lock(&self.shared.state)
             .terms
             .values()
-            .filter(|term| term.home.as_ref() == Some(home))
+            .filter(|term| *lock(&term.owner) == *owner)
             .cloned()
             .collect();
         for term in &terms {
@@ -996,4 +1023,55 @@ async fn end_group(pgid: Option<u32>, child: &mut tokio::process::Child) {
 #[cfg(not(unix))]
 async fn end_group(_pgid: Option<u32>, child: &mut tokio::process::Child) {
     let _ = child.start_kill();
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    fn agent_frame(terminal_id: &str, agent: &str) -> PtyOpen {
+        PtyOpen {
+            terminal_id: terminal_id.into(),
+            workspace_id: intent_core::WorkspaceId::from("ws"),
+            home_id: None,
+            agent_id: Some(intent_core::AgentId::from(agent)),
+            machine: false,
+            mode: PtyMode::Terminal,
+            cwd: None,
+            command: None,
+            env: Vec::new(),
+            cols: None,
+            rows: None,
+        }
+    }
+
+    /// A terminal opened through an agent counts for the checkout it runs
+    /// in: the shared home keeps the home busy and a home stop ends it; an
+    /// agent's own checkout keeps that agent busy and its removal ends it.
+    #[tokio::test]
+    async fn an_agent_terminal_belongs_to_the_checkout_it_runs_in() {
+        let terminals = HomeTerminals::new(Arc::new(PtyHost::new()));
+        let home = intent_core::HomeId::from("h1");
+        let sharer = terminals.reserve(&agent_frame("t1", "a1")).unwrap();
+        assert!(!terminals.has_home(&home));
+        HomeTerminals::assign(&sharer, TermOwner::Home(home.clone()));
+        assert!(terminals.has_home(&home));
+
+        let own = intent_core::AgentId::from("a2");
+        let alone = terminals.reserve(&agent_frame("t2", "a2")).unwrap();
+        HomeTerminals::assign(&alone, TermOwner::Agent(own.clone()));
+        assert!(terminals.has_owner(&TermOwner::Agent(own.clone())));
+        assert!(!terminals.has_owner(&TermOwner::Agent("a1".into())));
+
+        terminals.kill_home(&home, Duration::ZERO).await;
+        terminals
+            .kill_owner(&TermOwner::Agent(own), Duration::ZERO)
+            .await;
+        for reserved in [&sharer, &alone] {
+            assert!(matches!(
+                &*lock(&reserved.term.process),
+                Process::Pending { killed: true, .. }
+            ));
+        }
+    }
 }

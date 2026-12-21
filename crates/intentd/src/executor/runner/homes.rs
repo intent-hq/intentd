@@ -26,6 +26,7 @@ use intent_nodes::journal::JournalEntry;
 use super::{codes, lock, InFlightGuard, Runner};
 use crate::executor::checkout::HomePush as Pushed;
 use crate::executor::setup::{self, SetupOutput, SetupStatus};
+use crate::executor::terminals::{HomeTerminals, TermOwner};
 
 /// The latest a `homeOpenReply` may come after its `homeOpen`.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -43,7 +44,7 @@ const WIP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const STOP_PUSH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long a home stop waits for the home's terminals to end.
-const STOP_TERMINALS_WAIT: Duration = Duration::from_secs(10);
+pub(super) const STOP_TERMINALS_WAIT: Duration = Duration::from_secs(10);
 
 /// How long a home stop waits for the agents sharing the home to stop; it
 /// then gives no ack, and the backend resends it.
@@ -1087,8 +1088,12 @@ impl Runner {
             let dir = match frame.target() {
                 Some(PtyTarget::Home(home)) => runner.pty_home_dir(&home).await,
                 Some(PtyTarget::Agent(agent_id)) => match runner.agent_script_target(&agent_id) {
-                    (Some(home), _) => runner.pty_home_dir(&home).await,
+                    (Some(home), _) => {
+                        HomeTerminals::assign(&reserved, TermOwner::Home(home.home_id.clone()));
+                        runner.pty_home_dir(&home).await
+                    }
                     (None, Some(owner)) => {
+                        HomeTerminals::assign(&reserved, TermOwner::Agent(owner.clone()));
                         let existing = runner.inner.checkouts.existing(&owner);
                         if existing.is_some() {
                             runner.touch_agent_activity(&owner, true);
