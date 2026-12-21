@@ -209,10 +209,12 @@ pub(crate) async fn org_role(
 }
 
 // Lock order, in every transaction that takes more than one of these:
-// the org row, then tenant rows (by id), then `org_invite` rows, then
-// `org_member` rows, then `tenant_member` rows. A path may skip a level but never go back up one;
+// the org row, then tenant rows (by id), then `org_member` rows, then
+// `tenant_member` rows. A path may skip a level but never go back up one;
 // in any other order a membership change and a mint or tenant change can
-// deadlock.
+// deadlock. `org_invite` rows are written only while the org row is held
+// exclusively (revoking one holds it shared, which still excludes the
+// others), so they never wait on another membership change.
 
 /// Locks the org row (`FOR UPDATE` for a membership change, `FOR SHARE`
 /// to add a tenant); `Forbidden` for an unknown or deleted org (callers
@@ -485,6 +487,9 @@ impl AccountService {
             .execute(&mut *tx)
             .await?;
         bump_org_tenants(&mut tx, org_id).await?;
+        if !role.manages() {
+            crate::invites::revoke_made_by(&mut tx, org_id, user_id, self.now()).await?;
+        }
         revocations::record_org_tenants(&mut tx, self.clock(), org_id, user_id, "org-role-changed")
             .await?;
         tx.commit().await?;
@@ -535,6 +540,7 @@ impl AccountService {
             .bind(user_id)
             .execute(&mut *tx)
             .await?;
+        crate::invites::revoke_made_by(&mut tx, org_id, user_id, self.now()).await?;
         revocations::record_org_tenants(
             &mut tx,
             self.clock(),

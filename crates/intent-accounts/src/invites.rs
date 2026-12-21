@@ -13,6 +13,11 @@
 //! servers re-read their member lists. Access only grows, so nothing is
 //! revoked. Every write to an invite row runs under its org row's lock,
 //! so two accepts of one code queue and the second finds it used.
+//!
+//! An invite lasts only while its maker runs the org: leaving or being
+//! removed from it, or dropping to `member`, revokes the maker's pending
+//! invites ([`revoke_made_by`]), so a removed admin cannot let themselves
+//! back in with a code they kept.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -127,6 +132,27 @@ fn check_request(request: &NewInvite) -> Result<u32> {
     Ok(days)
 }
 
+/// Revokes the pending invites `user_id` made in `org_id`, when they
+/// leave the org or stop managing it. The caller holds the org row
+/// exclusively.
+pub(crate) async fn revoke_made_by(
+    conn: &mut PgConnection,
+    org_id: &str,
+    user_id: &str,
+    now: DateTime<Utc>,
+) -> Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE org_invite SET revoked_at = $3 WHERE org_id = $1 AND created_by = $2 \
+         AND accepted_by IS NULL AND revoked_at IS NULL AND expires_at > $3",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .bind(now)
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
 /// The caller's org role, which must be owner or admin.
 async fn require_manager(conn: &mut PgConnection, org_id: &str, user_id: &str) -> Result<()> {
     orgs::org_role(conn, org_id, user_id)
@@ -155,7 +181,9 @@ impl AccountService {
         let days = check_request(&request)?;
         let now = self.now();
         let mut tx = self.pool().begin().await?;
-        orgs::lock_org(&mut tx, org_id, false).await?;
+        // Exclusive, so concurrent creates count pending invites one at a
+        // time and the cap holds.
+        orgs::lock_org(&mut tx, org_id, true).await?;
         require_manager(&mut tx, org_id, &session.user_id).await?;
         let wanted: Vec<String> = request
             .tenants
@@ -364,8 +392,9 @@ impl AccountService {
         if !invite.get::<bool, _>("open") || expires_at <= now {
             return Err(AccountError::InviteInvalid);
         }
-        // After the tenant rows, as a disable takes them: a disable waits
-        // for this, or this sees it.
+        // After the tenant rows, as a disable takes the ones it bumps, so
+        // the two cannot deadlock. A disable that has already bumped its
+        // tenants waits here and then revokes the user everywhere.
         if store::user_disabled(&mut tx, &session.user_id, store::UserLock::Share).await?
             != Some(false)
         {

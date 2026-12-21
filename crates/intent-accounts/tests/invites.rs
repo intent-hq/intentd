@@ -6,7 +6,8 @@
 mod common;
 
 use chrono::TimeDelta;
-use common::{profile, sign_in, Harness};
+use common::{profile, sign_in, wait_for_lock_waiters, Harness};
+use intent_accounts::invites::MAX_PENDING_INVITES;
 use intent_accounts::{AccountError, InviteTenant, NewInvite, OrgRole, Provider, TokenGrant};
 use intent_cloud_auth::TenantRole;
 
@@ -628,4 +629,145 @@ async fn tenant_generation(h: &Harness, tenant: &str) -> i64 {
         .fetch_one(&h.pool)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn an_admin_who_leaves_cannot_rejoin_with_their_own_codes() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let p = people(&h).await;
+    let (org, main, _) = org(&h, &p).await;
+    // `joiner` becomes an org admin and makes codes, then is removed.
+    let code = invite(&h, &p.owner, &org, OrgRole::Admin, &[]).await;
+    h.service
+        .accept_invite(&p.joiner.access_token, &code)
+        .await
+        .unwrap();
+    let kept = invite(&h, &p.joiner, &org, OrgRole::Admin, &[]).await;
+    let member_code = invite(
+        &h,
+        &p.joiner,
+        &org,
+        OrgRole::Member,
+        &[(&main, TenantRole::Admin)],
+    )
+    .await;
+    let owners = invite(&h, &p.owner, &org, OrgRole::Member, &[]).await;
+    h.service
+        .remove_org_member(&p.owner.access_token, &org, &p.joiner.user.id)
+        .await
+        .unwrap();
+    for code in [&kept, &member_code] {
+        assert_eq!(
+            h.service
+                .accept_invite(&p.joiner.access_token, code)
+                .await
+                .unwrap_err(),
+            AccountError::InviteInvalid
+        );
+    }
+    assert_eq!(org_role_of(&h, &org, &p.joiner).await, None);
+    // Other managers' invites stay.
+    let pending = h
+        .service
+        .list_invites(&p.owner.access_token, &org)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    h.service
+        .accept_invite(&p.other.access_token, &owners)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_demoted_admin_s_codes_stop_working() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let p = people(&h).await;
+    let (org, _, _) = org(&h, &p).await;
+    let code = invite(&h, &p.owner, &org, OrgRole::Admin, &[]).await;
+    h.service
+        .accept_invite(&p.joiner.access_token, &code)
+        .await
+        .unwrap();
+    let theirs = invite(&h, &p.joiner, &org, OrgRole::Admin, &[]).await;
+    h.service
+        .set_org_role(
+            &p.owner.access_token,
+            &org,
+            &p.joiner.user.id,
+            OrgRole::Member,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.service
+            .accept_invite(&p.other.access_token, &theirs)
+            .await
+            .unwrap_err(),
+        AccountError::InviteInvalid
+    );
+}
+
+#[tokio::test]
+async fn concurrent_creates_never_pass_the_pending_limit() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let p = people(&h).await;
+    let (org, _, _) = org(&h, &p).await;
+    sqlx::query(
+        "INSERT INTO org_invite (id, org_id, code_hash, role, created_by, created_at, expires_at) \
+         SELECT 'seed' || n, $1, sha256(('seed' || n)::bytea), 'member', $2, $3, $3 + interval '7 days' \
+         FROM generate_series(1, $4) AS n",
+    )
+    .bind(&org)
+    .bind(&p.owner.user.id)
+    .bind(h.clock_now())
+    .bind(MAX_PENDING_INVITES - 1)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    // Inserts wait behind this lock, but reads do not: both creates count
+    // before either inserts, unless creation is serialized per org.
+    let mut blocker = h.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE org_invite IN SHARE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let service = h.service.clone();
+    let token = p.owner.access_token.clone();
+    let org_a = org.clone();
+    let first = tokio::spawn(async move {
+        service
+            .create_invite(&token, &org_a, new_invite(OrgRole::Member, &[]))
+            .await
+    });
+    let service = h.service.clone();
+    let token = p.owner.access_token.clone();
+    let org_b = org.clone();
+    let second = tokio::spawn(async move {
+        service
+            .create_invite(&token, &org_b, new_invite(OrgRole::Member, &[]))
+            .await
+    });
+    wait_for_lock_waiters(&h.pool, 2).await;
+    blocker.rollback().await.unwrap();
+    let outcomes = [first.await.unwrap(), second.await.unwrap()];
+    assert_eq!(
+        outcomes.iter().filter(|r| r.is_ok()).count(),
+        1,
+        "{outcomes:?}"
+    );
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM org_invite WHERE org_id = $1 AND accepted_by IS NULL",
+    )
+    .bind(&org)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, MAX_PENDING_INVITES);
 }
