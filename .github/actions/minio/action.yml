@@ -1,0 +1,15 @@
+name: minio
+description: >-
+  Put the pinned, checksum-verified minio binary (scripts/install-minio.py)
+  on PATH and set INTENTD_REQUIRE_MINIO=1, so the S3 pack-store tests
+  (intentd-test-support's MinioServer fixture) fail instead of skipping when
+  minio is missing. Test-only: minio is never shipped. Needs python3.
+runs:
+  using: composite
+  steps:
+    - name: Install the pinned minio
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -I -B scripts/install-minio.py --dir "$RUNNER_TEMP/minio/bin"
+        echo "INTENTD_REQUIRE_MINIO=1" >> "$GITHUB_ENV"

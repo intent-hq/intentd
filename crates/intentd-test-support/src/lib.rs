@@ -81,6 +81,8 @@ mod egress;
 #[cfg(unix)]
 mod guarded_child;
 mod link_protocol;
+#[cfg(unix)]
+pub mod minio;
 #[cfg(feature = "mtls")]
 pub mod mtls;
 #[cfg(unix)]

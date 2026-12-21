@@ -180,6 +180,8 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 [profile.dev.package.intent-pty]
 debug = "line-tables-only"
+[profile.dev.package.intent-object-store]
+debug = "line-tables-only"
 [profile.dev.package.intent-search]
 debug = "line-tables-only"
 [profile.dev.package.intent-sentry]

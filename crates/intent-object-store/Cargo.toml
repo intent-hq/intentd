@@ -1,0 +1,42 @@
+[package]
+name = "intent-object-store"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "Per-tenant object store trait with filesystem and S3 backends (repos, attachments, note assets); server-only, never linked by the desktop intentd"
+# Not released or packaged: no release-plz entry, no cargo-dist artifact.
+# No `publish = false`: server crates (intentd-repos, A7) depend on it, and
+# release-plz's `cargo package --workspace` must resolve it (release-plz.toml
+# publishes nothing; intent-hq/intentd#3867).
+
+[package.metadata.dist]
+dist = false
+
+[dependencies]
+async-trait = "0.1"
+aws-config = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest", "credentials-process"] }
+aws-credential-types = { version = "1", features = ["hardcoded-credentials"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "http-1x", "behavior-version-latest"] }
+aws-sdk-sts = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+aws-smithy-http-client = { version = "1", default-features = false, features = ["rt-tokio", "rustls-ring"] }
+base64 = { workspace = true }
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+sha2 = "0.11"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["server-graceful", "tokio"] }
+intentd-test-support = { path = "../intentd-test-support" }
+reqwest = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
