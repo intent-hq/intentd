@@ -280,6 +280,11 @@ impl SkillMetadata {
     }
 
     pub(crate) fn from_machine(skill: intent_core::node_link::MachineSkill) -> Self {
+        let origin = if skill.scope == "project" {
+            SkillOrigin::Project
+        } else {
+            SkillOrigin::User
+        };
         Self {
             name: skill.name,
             description: skill.description,
@@ -289,11 +294,7 @@ impl SkillMetadata {
             allowed_tools: skill.allowed_tools,
             compatibility: skill.compatibility,
             mcp_servers: Vec::new(),
-            origin: if skill.scope == "project" {
-                SkillOrigin::Project
-            } else {
-                SkillOrigin::User
-            },
+            origin,
         }
     }
 }
