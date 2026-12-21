@@ -12,7 +12,8 @@
 # runs the scripts/test-* commands of ci.yml's release-scripts job, skipping
 # suites that need CI-only tooling (scripts/release-scripts-local.py), and
 # lint-workflows runs the pinned actionlint like ci.yml's release-scripts job;
-# new-harness-version makes the routine edits of a harness version bump.
+# new-harness-version makes the routine edits of a harness version bump, and
+# method-registries lists every table a daemon method must be registered in.
 
 MONOREPO_ROOT := ../..
 FORWARDED_TARGETS := check test test-changed test-select test-stress gate list-tests update-method-goldens update-surface-goldens coverage-changed fmt clippy check-windows check-macos lint-sources
@@ -22,7 +23,7 @@ FORWARDED_TARGETS := check test test-changed test-select test-stress gate list-t
 MONOREPO_PRESENT := $(and $(wildcard $(MONOREPO_ROOT)/Makefile),$(shell grep -Eqs '^[[:space:]]*path[[:space:]]*=[[:space:]]*packages/intentd[[:space:]]*$$' $(MONOREPO_ROOT)/.gitmodules && echo yes))
 
 .DEFAULT_GOAL := help
-.PHONY: help test-release-scripts lint-workflows new-harness-version $(FORWARDED_TARGETS)
+.PHONY: help test-release-scripts lint-workflows new-harness-version method-registries $(FORWARDED_TARGETS)
 
 help:
 	@echo "intentd Makefile: forwards the Rust gate targets to the intent monorepo root Makefile."
@@ -42,6 +43,8 @@ help:
 	@echo "    as ci.yml's release-scripts job does (needs actionlint + shellcheck)."
 	@echo "  new-harness-version FROM=3.15 TO=3.16 [DRY_RUN=1] — register harness TO as a copy of"
 	@echo "    the current FROM (every routine bump edit)."
+	@echo "  method-registries [METHOD=terminal.targets] — every registry a daemon method must be in;"
+	@echo "    without METHOD, every gap of every method in one report (no build)."
 
 test-release-scripts:
 	python3 scripts/release-scripts-local.py
@@ -52,6 +55,9 @@ lint-workflows:
 new-harness-version:
 	@if [ -z "$(FROM)" ] || [ -z "$(TO)" ]; then echo "usage: make new-harness-version FROM=3.15 TO=3.16 [DRY_RUN=1]" >&2; exit 2; fi
 	@python3 -I -B scripts/new-harness-version.py --from "$(FROM)" --to "$(TO)" $(if $(DRY_RUN),--dry-run)
+
+method-registries:
+	@python3 -I -B scripts/method-registries.py $(if $(METHOD),--method "$(METHOD)")
 
 ifneq ($(MONOREPO_PRESENT),)
 # One shared prerequisite preserves MAKECMDGOALS and deduplicates root work,
