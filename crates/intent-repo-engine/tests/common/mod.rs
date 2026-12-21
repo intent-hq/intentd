@@ -79,6 +79,13 @@ while sock_open:
 "#;
 
 #[track_caller]
+pub fn write_stdio_tcp_bridge(dir: &Path) -> PathBuf {
+    let bridge_script = dir.join("stdio_tcp_bridge.py");
+    std::fs::write(&bridge_script, STDIO_TCP_BRIDGE_PY).unwrap();
+    bridge_script
+}
+
+#[track_caller]
 pub fn git(dir: &Path, args: &[&str]) -> String {
     let output = StdCommand::new("git")
         .arg("-C")
@@ -192,8 +199,7 @@ impl TestHarness {
         let (forge_bare, initial_sha) = init_bare_forge_repo(root.path());
         let obj_dir = root.path().join("objects");
         let cache_dir = root.path().join("cache");
-        let bridge_script = root.path().join("stdio_tcp_bridge.py");
-        std::fs::write(&bridge_script, STDIO_TCP_BRIDGE_PY).unwrap();
+        let bridge_script = write_stdio_tcp_bridge(root.path());
 
         let backend = Arc::new(FsObjectStore::new(obj_dir));
         let tenant_id = TenantId::new(TENANT).unwrap();

@@ -9,7 +9,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{clone_worktree, commit_in_worktree, git, init_bare_forge_repo};
+use common::{
+    clone_worktree, commit_in_worktree, git, init_bare_forge_repo, write_stdio_tcp_bridge,
+};
 use intent_git::hub::AgentRef;
 use intent_git::node_git::AgentRemote;
 use intent_object_store::{FsObjectStore, TenantId, TenantStore};
@@ -61,44 +63,7 @@ async fn repo_engine_round_trip_against_real_postgres() {
 
     let root = tempfile::tempdir().unwrap();
     let (forge_bare, initial_sha) = init_bare_forge_repo(root.path());
-    let bridge = root.path().join("bridge.py");
-    std::fs::write(
-        &bridge,
-        "import os, selectors, socket, sys\n\
-         port = int(os.environ['INTENT_TEST_GIT_PORT'])\n\
-         sock = socket.create_connection(('127.0.0.1', port))\n\
-         sock.setblocking(False)\n\
-         stdin_fd, stdout_fd = sys.stdin.fileno(), sys.stdout.fileno()\n\
-         os.set_blocking(stdin_fd, False)\n\
-         sel = selectors.DefaultSelector()\n\
-         sel.register(stdin_fd, selectors.EVENT_READ, 'in')\n\
-         sel.register(sock, selectors.EVENT_READ, 'sock')\n\
-         sock_open = True\n\
-         while sock_open:\n\
-           for key, _ in sel.select():\n\
-             if key.data == 'in':\n\
-               try: chunk = os.read(stdin_fd, 65536)\n\
-               except BlockingIOError: continue\n\
-               if not chunk:\n\
-                 sel.unregister(stdin_fd)\n\
-                 try: sock.shutdown(socket.SHUT_WR)\n\
-                 except OSError: pass\n\
-               else:\n\
-                 sock.setblocking(True)\n\
-                 try: sock.sendall(chunk)\n\
-                 except OSError: sock_open = False\n\
-                 finally: sock.setblocking(False)\n\
-             else:\n\
-               try: chunk = sock.recv(65536)\n\
-               except BlockingIOError: continue\n\
-               if not chunk: sel.unregister(sock); sock_open = False\n\
-               else:\n\
-                 v = memoryview(chunk)\n\
-                 while v:\n\
-                   try: n = os.write(stdout_fd, v); v = v[n:]\n\
-                   except BlockingIOError: pass\n",
-    )
-    .unwrap();
+    let bridge = write_stdio_tcp_bridge(root.path());
 
     let backend = Arc::new(FsObjectStore::new(root.path().join("objects")));
     let tenant = TenantStore::new(backend, obj_tenant.clone());
@@ -209,15 +174,37 @@ async fn repo_engine_round_trip_against_real_postgres() {
             .await
             .expect("git push timeout")
             .expect("spawn git push");
-            let _ = srv.await.unwrap();
-            out.status.success()
+            let _ = tokio::time::timeout(
+                intentd_test_support::test_timeout(Duration::from_secs(30)),
+                srv,
+            )
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "receive_pack server task timed out (git push status={:?}, stderr={})",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            })
+            .expect("receive_pack server task panicked")
+            .expect("receive_pack server returned error");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
         }
     };
 
     // Stale epoch is fenced by Postgres.
-    assert!(!push_via_engine(format!("{c1}:{head_ref}"), epoch - 1).await);
+    let (stale_ok, stale_stderr) = push_via_engine(format!("{c1}:{head_ref}"), epoch - 1).await;
+    assert!(!stale_ok, "expected stale epoch push to be rejected");
+    assert!(
+        stale_stderr.contains("fenced"),
+        "expected fenced rejection in stderr, got: {stale_stderr}"
+    );
     // Current epoch succeeds.
-    assert!(push_via_engine(format!("{c1}:{head_ref}"), epoch).await);
+    let (ok, stderr) = push_via_engine(format!("{c1}:{head_ref}"), epoch).await;
+    assert!(ok, "expected current epoch push to succeed: {stderr}");
 
     // Push to forge with matching expected head succeeds.
     let pushed = engine
@@ -294,7 +281,24 @@ async fn repo_engine_round_trip_against_real_postgres() {
     .await
     .expect("upload_pack fetch timeout")
     .expect("spawn fetch");
-    srv.await.unwrap().unwrap();
-    assert!(out.status.success());
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(30)),
+        srv,
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "upload_pack server task timed out (git fetch status={:?}, stderr={})",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+    .expect("upload_pack server task panicked")
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "upload_pack git fetch failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(git(&client, &["rev-parse", "refs/pg"]), c1);
 }

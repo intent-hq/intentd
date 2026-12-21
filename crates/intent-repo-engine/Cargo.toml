@@ -34,6 +34,7 @@ uuid = { workspace = true }
 zeroize = "1"
 
 [dev-dependencies]
+intent-store = { workspace = true, features = ["test-support"] }
 intentd-test-support = { path = "../intentd-test-support" }
 
 [lints]
