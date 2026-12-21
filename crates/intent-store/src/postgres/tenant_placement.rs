@@ -110,7 +110,10 @@ pub struct TenantPlacement {
 const ADD_SQL: &str = "INSERT INTO tenant_placement (tenant, kind) VALUES ($1, $2) \
     ON CONFLICT (tenant) DO NOTHING";
 
-const SET_STATUS_SQL: &str = "UPDATE tenant_placement SET status = $2 WHERE tenant = $1";
+// A deleted row is final (the schema's status guard refuses reopening it),
+// so the update leaves it out instead of failing.
+const SET_STATUS_SQL: &str = "UPDATE tenant_placement SET status = $2 \
+    WHERE tenant = $1 AND status <> 'deleted'";
 
 const LIST_SQL: &str = "SELECT tenant, kind, status, holder_hint, \
         (extract(epoch FROM clock_timestamp() - hint_at) * 1000)::bigint \
@@ -161,7 +164,10 @@ pub async fn add_tenant_placement(
     Ok(added > 0)
 }
 
-/// Move `tenant`'s row to `status`. Returns `false` when it has no row.
+/// Move `tenant`'s row to `status`: between active and suspended, or to
+/// deleted. Returns `false` when it has no row or the row is deleted
+/// (deleted is final). The account API's provisioner role may call it
+/// ([`PROVISIONER_GRANTS`](super::PROVISIONER_GRANTS)).
 ///
 /// # Errors
 /// `Error::Internal` on database error.
