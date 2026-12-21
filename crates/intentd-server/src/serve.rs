@@ -766,6 +766,11 @@ fn tenant_services(
     if let Some(replica) = replica {
         services = services.with_replica(replica);
     }
+    // A cloud tenant admits Intent cloud sign-ins through the process's
+    // authority; without one it refuses every upgrade.
+    if let Some(authority) = crate::cloud_auth::cloud_authority().filter(|_| kind.is_cloud()) {
+        services = services.with_cloud_authority(authority);
+    }
     let services = intent_app::compose(
         services
             .with_event_bus(bus)
@@ -783,6 +788,7 @@ fn tenant_services(
             .with_orchestrator_mode(true)
             .with_tenant_kind(kind),
     );
+
     // No process starts on this host for a tenant: its hub refuses stdio
     // MCP servers (`crate::mcp`).
     services.mcp_hub().refuse_stdio();

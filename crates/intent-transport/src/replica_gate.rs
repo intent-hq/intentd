@@ -415,6 +415,19 @@ pub(crate) async fn credential_valid(
             principal_id,
             authority,
         } => (principal_id, authority.authorize().await.map(|_lease| true)),
+        WireCredential::Cloud {
+            principal_id,
+            session,
+        } => {
+            let Some(intent_core::Caller::Wire { host_role, .. }) = caller else {
+                return false;
+            };
+            (
+                principal_id,
+                api.cloud_credential_current(principal_id.clone(), session.clone(), *host_role)
+                    .await,
+            )
+        }
         WireCredential::Principal {
             principal_id,
             token_hash,

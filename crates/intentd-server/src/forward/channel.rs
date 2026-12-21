@@ -1170,6 +1170,14 @@ pub(crate) struct AccessWatch {
     revocations: Option<broadcast::Receiver<intent_core::PrincipalRevocation>>,
     role_changes: Option<intent_services::Subscription>,
     token_changes: Option<watch::Receiver<Option<String>>>,
+    /// A cloud sign-in's session: re-checked on a timer, since a revocation
+    /// (a sign-out, say) may end it without a principal revocation or a
+    /// roster change.
+    cloud_session: Option<intent_core::cloud_session::CloudSession>,
+    /// That timer: one interval for the watch's life, so other events (a
+    /// revocation of another principal, say) never push the next check
+    /// back.
+    cloud_recheck: Option<tokio::time::Interval>,
 }
 
 impl AccessWatch {
@@ -1179,12 +1187,17 @@ impl AccessWatch {
         token_store: Option<&AsyncTokenStore>,
         bus: Option<&intent_services::EventBus>,
     ) -> Self {
+        let cloud_session = match raw_caller {
+            ForwardedCaller::Cloud { session, .. } => Some(session.clone()),
+            _ => None,
+        };
         let (host_role, token_hash, is_legacy) = match raw_caller {
             ForwardedCaller::Principal {
                 host_role,
                 token_hash,
                 ..
             } => (*host_role, token_hash.clone(), false),
+            ForwardedCaller::Cloud { host_role, .. } => (*host_role, String::new(), false),
             ForwardedCaller::LegacyOwner { token_hash, .. } => {
                 (HostRole::Owner, token_hash.clone(), true)
             }
@@ -1216,6 +1229,8 @@ impl AccessWatch {
             revocations,
             role_changes,
             token_changes,
+            cloud_recheck: cloud_session.as_ref().map(|_| cloud_recheck_interval()),
+            cloud_session,
         }
     }
 
@@ -1246,6 +1261,11 @@ impl AccessWatch {
                 () = wait_token_change(&mut self.token_changes, &self.token_hash) => {
                     return;
                 }
+                () = cloud_recheck_tick(&mut self.cloud_recheck) => {
+                    if !self.recheck_current(fence).await {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -1257,6 +1277,18 @@ impl AccessWatch {
         if self.is_legacy {
             return true;
         }
+        if let Some(session) = &self.cloud_session {
+            return matches!(
+                self.api
+                    .cloud_credential_current(
+                        self.principal_id.clone(),
+                        session.clone(),
+                        self.host_role,
+                    )
+                    .await,
+                Ok(true)
+            );
+        }
         matches!(
             self.api
                 .replica_credential_current(
@@ -1267,6 +1299,29 @@ impl AccessWatch {
                 .await,
             Ok(true)
         )
+    }
+}
+
+/// How often a forwarded cloud channel re-checks its session, as a
+/// connection does ([`intent_transport`]'s credential recheck).
+const CLOUD_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Ticks every [`CLOUD_RECHECK`], first one period from now; a late tick
+/// does not bunch up the next ones.
+fn cloud_recheck_interval() -> tokio::time::Interval {
+    let mut interval =
+        tokio::time::interval_at(tokio::time::Instant::now() + CLOUD_RECHECK, CLOUD_RECHECK);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval
+}
+
+/// The next tick of a cloud watch's interval; never for any other caller.
+async fn cloud_recheck_tick(interval: &mut Option<tokio::time::Interval>) {
+    match interval {
+        Some(interval) => {
+            interval.tick().await;
+        }
+        None => std::future::pending::<()>().await,
     }
 }
 
@@ -1320,5 +1375,42 @@ fn end_opened_sessions(sessions: Vec<(Arc<dyn WorkspaceApi>, String)>) {
                 api.app_sessions_end(ids).await;
             },
         ));
+    }
+}
+
+#[cfg(test)]
+mod cloud_recheck_tests {
+    use super::{cloud_recheck_interval, cloud_recheck_tick, CLOUD_RECHECK};
+    use std::time::Duration;
+
+    /// Other events (other principals' revocations, say) waking the watch
+    /// every 500 ms do not push its cloud re-check back: it still comes
+    /// one period after the watch started.
+    #[tokio::test(start_paused = true)]
+    async fn unrelated_wakes_do_not_postpone_the_cloud_recheck() {
+        let mut interval = Some(cloud_recheck_interval());
+        let start = tokio::time::Instant::now();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if tx.send(()).is_err() {
+                    return;
+                }
+            }
+        });
+        // fixed-deadline: allow — a paused clock: a postponed re-check never fires, and this ends the loop
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    Some(()) = rx.recv() => {}
+                    () = cloud_recheck_tick(&mut interval) => return,
+                }
+            }
+        })
+        .await
+        .expect("the cloud re-check fires while other events keep coming");
+        // elapsed-assert: allow — a paused clock, which advances only to the next timer
+        assert_eq!(start.elapsed(), CLOUD_RECHECK);
     }
 }

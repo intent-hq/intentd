@@ -35,6 +35,8 @@ pub struct ParsedUpgradeHead {
     pub authorization: Option<String>,
     pub ws_key: Option<String>,
     pub ws_extensions: Vec<String>,
+    /// Every `Sec-WebSocket-Protocol` entry, trimmed, in order.
+    pub ws_protocols: Vec<String>,
     pub binding_headers: Vec<(String, String)>,
     pub intent_tenant: Option<String>,
     pub forwarded_for: Option<String>,
@@ -97,6 +99,7 @@ pub fn parse_upgrade_head(head: &[u8]) -> Option<ParsedUpgradeHead> {
     let mut authorization = None;
     let mut ws_key = None;
     let mut ws_extensions = Vec::new();
+    let mut ws_protocols = Vec::new();
     let mut binding_headers = Vec::new();
     let mut intent_tenant = None;
     let mut forwarded_for = None;
@@ -126,6 +129,15 @@ pub fn parse_upgrade_head(head: &[u8]) -> Option<ParsedUpgradeHead> {
             if let Some(v) = header_str(h.value) {
                 ws_extensions.push(v);
             }
+        } else if h.name.eq_ignore_ascii_case("sec-websocket-protocol") {
+            if let Some(v) = header_str(h.value) {
+                ws_protocols.extend(
+                    v.split(',')
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_owned),
+                );
+            }
         } else if h.name.eq_ignore_ascii_case(HEADER_INTENT_TENANT) {
             intent_tenant = header_str(h.value);
         } else if h.name.eq_ignore_ascii_case(HEADER_FORWARDED_FOR) {
@@ -149,6 +161,7 @@ pub fn parse_upgrade_head(head: &[u8]) -> Option<ParsedUpgradeHead> {
         authorization,
         ws_key,
         ws_extensions,
+        ws_protocols,
         binding_headers,
         intent_tenant,
         forwarded_for,

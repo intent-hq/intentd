@@ -480,6 +480,16 @@ pub(crate) async fn await_rotation(rotation: &mut Option<LegacyRotation>) {
 }
 
 impl AdmittedCredential {
+    /// An Intent cloud sign-in. The access token is not kept: later checks
+    /// match the session against revocations and re-read the mirrored role.
+    pub(crate) fn cloud(admission: intent_core::cloud_session::CloudAdmission) -> Self {
+        Self {
+            resolved: ResolvedCredential::Cloud(admission),
+            token: String::new(),
+            rotation: None,
+        }
+    }
+
     pub(crate) fn new(
         resolved: ResolvedCredential,
         token: String,
@@ -495,16 +505,20 @@ impl AdmittedCredential {
 
     pub(crate) fn binding(
         &self,
-        store: &AsyncTokenStore,
+        store: Option<&AsyncTokenStore>,
         caller: &Caller,
     ) -> Option<intent_core::caller::WireCredential> {
         use intent_core::caller::WireCredential;
         let principal_id = caller.principal_id()?.clone();
         Some(match &self.resolved {
+            ResolvedCredential::Cloud(admission) => WireCredential::Cloud {
+                principal_id: admission.principal_id.clone(),
+                session: admission.session.clone(),
+            },
             ResolvedCredential::Legacy => WireCredential::Legacy {
                 principal_id,
                 authority: Arc::new(LegacyAdmission {
-                    store: store.clone(),
+                    store: store?.clone(),
                     token: self.token.clone(),
                 }),
             },
@@ -539,6 +553,17 @@ impl AdmittedCredential {
                         .load_token()
                         .await
                         .is_some_and(|stored| token_matches(&stored, &self.token))
+            }
+            ResolvedCredential::Cloud(admission) => {
+                &admission.principal_id == id
+                    && api
+                        .cloud_credential_current(
+                            id.clone(),
+                            admission.session.clone(),
+                            admission.host_role,
+                        )
+                        .await
+                        .unwrap_or(false)
             }
             ResolvedCredential::Principal(admitted) => {
                 admitted == id
@@ -688,6 +713,9 @@ pub(crate) enum ResolvedCredential {
     /// A per-principal credential (`principal_credential` row, matched by
     /// hex SHA-256 of the token).
     Principal(intent_core::PrincipalId),
+    /// An Intent cloud access token on a cloud tenant, verified and
+    /// mirrored by [`WorkspaceApi::cloud_admit`].
+    Cloud(intent_core::cloud_session::CloudAdmission),
 }
 
 impl ResolvedCredential {
@@ -707,6 +735,10 @@ impl ResolvedCredential {
                     None
                 }
             },
+            ResolvedCredential::Cloud(admission) => Some(Caller::Wire {
+                principal_id: admission.principal_id,
+                host_role: admission.host_role,
+            }),
             ResolvedCredential::Principal(principal_id) => {
                 match api.principal_host_role(principal_id.clone()).await {
                     Ok(host_role) => Some(Caller::Wire {

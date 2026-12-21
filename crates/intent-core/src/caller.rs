@@ -226,15 +226,22 @@ pub enum WireCredential {
         principal_id: PrincipalId,
         token_hash: String,
     },
+    /// An Intent cloud access token (cloud tenants only): the session it
+    /// was issued under, matched against revocations for the connection's
+    /// lifetime.
+    Cloud {
+        principal_id: PrincipalId,
+        session: crate::cloud_session::CloudSession,
+    },
 }
 
 impl WireCredential {
     #[must_use]
     pub fn principal_id(&self) -> &PrincipalId {
         match self {
-            Self::Legacy { principal_id, .. } | Self::Principal { principal_id, .. } => {
-                principal_id
-            }
+            Self::Legacy { principal_id, .. }
+            | Self::Principal { principal_id, .. }
+            | Self::Cloud { principal_id, .. } => principal_id,
         }
     }
 }

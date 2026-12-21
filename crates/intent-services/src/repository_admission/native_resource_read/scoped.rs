@@ -99,6 +99,8 @@ pub(super) async fn authority(r: &Request) -> Result<Authority> {
                     }
                 }
                 Some(WireCredential::Legacy { .. }) | None => {}
+                // A cloud sign-in is never the primary principal.
+                Some(WireCredential::Cloud { .. }) => return Err(unavailable()),
             }
             r.check()?;
             Ok(Authority::Host(facts))

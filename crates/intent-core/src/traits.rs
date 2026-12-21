@@ -149,6 +149,42 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// Admit an Intent cloud sign-in on a cloud tenant (monorepo cloud
+    /// accounts design §6.2): verify `token` for `tenant`, then mirror the
+    /// user as a host member with the token's role and bind its principal.
+    /// Only the router mTLS hop calls this. The default refuses: only
+    /// services with a cloud authority installed admit cloud sign-ins.
+    fn cloud_admit(
+        &self,
+        token: String,
+        tenant: String,
+    ) -> BoxFuture<
+        '_,
+        std::result::Result<
+            crate::cloud_session::CloudAdmission,
+            crate::cloud_session::CloudRefusal,
+        >,
+    > {
+        let _ = (token, tenant);
+        Box::pin(async { Err(crate::cloud_session::CloudRefusal::Unavailable) })
+    }
+
+    /// Whether a cloud connection (admitted as `principal_id` with
+    /// `admitted_role` under `session`) may still be served: no revocation
+    /// this process has seen ends the session, and the mirrored host role is
+    /// unchanged. Replicas check it before each frame and on a timer, and a
+    /// holder before running a forwarded call (the cloud counterpart of
+    /// [`Self::replica_credential_current`]).
+    fn cloud_credential_current(
+        &self,
+        principal_id: crate::PrincipalId,
+        session: crate::cloud_session::CloudSession,
+        admitted_role: crate::HostRole,
+    ) -> BoxFuture<'_, Result<bool>> {
+        let _ = (principal_id, session, admitted_role);
+        Box::pin(async { Ok(false) })
+    }
+
     /// The running daemon's mode (`daemonMode` in `client.hello`,
     /// `host.status` and `pairing.getInfo`). Fixed for the process lifetime.
     fn daemon_mode(&self) -> crate::settings_file::DaemonMode {

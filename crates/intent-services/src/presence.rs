@@ -794,7 +794,7 @@ impl Services {
 
     /// Publish `presence:changed` to every workspace `principal` belongs to
     /// after an online/offline transition or an effective membership addition.
-    pub(super) async fn emit_presence_for_memberships(&self, principal: &PrincipalId) {
+    pub(crate) async fn emit_presence_for_memberships(&self, principal: &PrincipalId) {
         let memberships = match self
             .store
             .effective_principal_workspace_ids(principal)

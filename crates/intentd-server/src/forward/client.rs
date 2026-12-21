@@ -982,6 +982,19 @@ fn build_forwarded_caller(
                 token_hash: token_hash.clone(),
             })
         }
+        WireCredential::Cloud {
+            principal_id,
+            session,
+        } => {
+            let Some(Caller::Wire { host_role, .. }) = caller else {
+                return None;
+            };
+            Some(ForwardedCaller::Cloud {
+                principal_id: principal_id.clone(),
+                host_role: *host_role,
+                session: session.clone(),
+            })
+        }
     }
 }
 
