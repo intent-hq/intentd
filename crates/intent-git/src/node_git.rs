@@ -2412,26 +2412,22 @@ impl CheckoutCache {
 
     /// Forget the worktrees whose directories are gone, in every cache.
     ///
+    /// Takes the caches' lock once per cache with a stale registration, not
+    /// for the whole scan: a runner has hundreds of caches, and a launch
+    /// queued behind a prune waits for one of them only.
+    ///
     /// # Errors
     ///
     /// When the caches cannot be listed or git fails.
     pub async fn prune(&self) -> Result<()> {
-        let _serial = self.lock.lock("prune").await;
-        let entries = match std::fs::read_dir(&self.root) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(io(e)),
-        };
-        for entry in entries {
-            let path = entry.map_err(io)?.path();
-            if path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().ends_with(MODULE_CACHES))
-            {
-                self.prune_dir(&path).await?;
-            } else {
-                self.prune_cache(&path).await?;
-            }
+        let root = self.root.clone();
+        let stale = tokio::task::spawn_blocking(move || stale_caches(&root))
+            .await
+            .map_err(|e| Error::Internal(format!("node git: the prune scan failed: {e}")))?
+            .map_err(io)?;
+        for cache in stale {
+            let _serial = self.lock.lock("prune").await;
+            self.prune_cache(&cache).await?;
         }
         Ok(())
     }
@@ -2450,7 +2446,10 @@ impl CheckoutCache {
     }
 
     async fn prune_cache(&self, cache: &Path) -> Result<()> {
-        if cache.extension().is_some_and(|ext| ext == "git") && is_cache(cache) {
+        if cache.extension().is_some_and(|ext| ext == "git")
+            && is_cache(cache)
+            && has_stale_worktree(cache)
+        {
             let mut prune = self.git.command(cache);
             prune.args(["worktree", "prune"]);
             run(prune).await?;
@@ -2510,6 +2509,63 @@ async fn object_bytes(cache: &Path) -> u64 {
 /// `HEAD` without `objects`.
 fn is_cache(dir: &Path) -> bool {
     dir.join("HEAD").is_file() && dir.join("objects").is_dir()
+}
+
+/// The caches under `root` (module caches included) with a worktree
+/// registration `git worktree prune` may drop.
+fn stale_caches(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    fn scan(dir: &Path, stale: &mut Vec<PathBuf>, nested: bool) -> std::io::Result<()> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            let modules = path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with(MODULE_CACHES));
+            if modules && !nested {
+                scan(&path, stale, true)?;
+            } else if path.extension().is_some_and(|ext| ext == "git")
+                && is_cache(&path)
+                && has_stale_worktree(&path)
+            {
+                stale.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut stale = Vec::new();
+    scan(root, &mut stale, false)?;
+    Ok(stale)
+}
+
+/// Whether `cache` has a worktree registration `git worktree prune` may
+/// drop: an unlocked one whose checkout is gone or that git can't read. A
+/// doubt counts as stale, so git decides.
+fn has_stale_worktree(cache: &Path) -> bool {
+    let mut entries = match std::fs::read_dir(cache.join("worktrees")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    entries.any(|entry| {
+        let Ok(entry) = entry else { return true };
+        let admin = entry.path();
+        if !admin.is_dir() {
+            return true;
+        }
+        if admin.join("locked").exists() {
+            return false;
+        }
+        let Ok(gitdir) = std::fs::read_to_string(admin.join("gitdir")) else {
+            return true;
+        };
+        let gitdir = gitdir.trim_end_matches(['\n', '\r']);
+        // A relative path is relative to the registration's directory.
+        gitdir.is_empty() || !admin.join(gitdir).exists()
+    })
 }
 
 /// Run a git command to completion, returning its trimmed stdout.

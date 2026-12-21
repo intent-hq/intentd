@@ -1891,3 +1891,133 @@ async fn the_cache_lock_status_names_its_holder_and_waiters() {
     drop(seeding);
     assert_eq!(lock.status(), LockStatus::default());
 }
+
+/// A prune spawns git only in a cache with a registration git would drop:
+/// one prune per agent removal across hundreds of caches held the caches'
+/// lock for minutes on a loaded runner.
+#[tokio::test]
+async fn only_a_missing_or_unreadable_worktree_registration_is_stale() {
+    let fixture = Fixture::new();
+    let cache = fixture.node.path().join("cache").join("repo-1.git");
+    assert!(!has_stale_worktree(&fixture.node.path().join("none.git")));
+
+    let live = fixture.checkout("live").await;
+    assert!(!has_stale_worktree(&cache), "a live worktree");
+
+    let gone = fixture.checkout("gone").await;
+    std::fs::remove_dir_all(&gone).unwrap();
+    assert!(has_stale_worktree(&cache), "a removed worktree");
+    let gone_admin = cache.join("worktrees").join("gone");
+    std::fs::write(gone_admin.join("locked"), "").unwrap();
+    assert!(
+        !has_stale_worktree(&cache),
+        "git keeps a locked registration"
+    );
+    std::fs::remove_file(gone_admin.join("locked")).unwrap();
+    fixture.cache.prune().await.unwrap();
+    assert!(
+        !gone_admin.exists(),
+        "the prune forgets the removed worktree"
+    );
+    assert!(!has_stale_worktree(&cache));
+
+    let live_admin = cache.join("worktrees").join("live");
+    std::fs::write(
+        live_admin.join("gitdir"),
+        "../../../../worktrees/live/.git\n",
+    )
+    .unwrap();
+    assert!(
+        !has_stale_worktree(&cache),
+        "a relative path to the worktree"
+    );
+    std::fs::write(live_admin.join("gitdir"), "").unwrap();
+    assert!(has_stale_worktree(&cache), "an empty gitdir");
+    std::fs::write(
+        live_admin.join("gitdir"),
+        format!("{}\n", live.join(".git").display()),
+    )
+    .unwrap();
+    std::fs::write(cache.join("worktrees").join("stray"), "").unwrap();
+    assert!(
+        has_stale_worktree(&cache),
+        "a file where git expects a directory"
+    );
+}
+
+/// A launch queued behind a prune takes the caches' lock after one cache,
+/// not after every cache on the machine.
+#[tokio::test]
+async fn a_queued_op_takes_the_cache_lock_between_two_caches_of_one_prune() {
+    let fixture = Fixture::new();
+    for repo in ["repo-1", "repo-2"] {
+        let worktree = fixture.worktree(repo);
+        fixture
+            .cache
+            .checkout(repo, &remote(AGENT), &worktree)
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(&worktree).unwrap();
+    }
+    let waiting = |op: &str| {
+        fixture
+            .cache
+            .lock_status()
+            .waiters
+            .iter()
+            .any(|(waiter, _)| *waiter == op)
+    };
+
+    let held = fixture.cache.lock.lock("checkout").await;
+    let prune = fixture.cache.prune();
+    tokio::pin!(prune);
+    while !waiting("prune") {
+        tokio::select! {
+            biased;
+            _ = &mut prune => panic!("the prune waits behind the checkout"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+        }
+    }
+    let seed = fixture.cache.lock.lock("seed");
+    tokio::pin!(seed);
+    tokio::select! {
+        biased;
+        _ = &mut seed => panic!("the seed waits behind the checkout"),
+        () = tokio::task::yield_now() => {}
+    }
+    drop(held);
+
+    let first = tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(30)),
+        async {
+            tokio::select! {
+                serial = &mut seed => {
+                    drop(serial);
+                    "seed"
+                }
+                pruned = &mut prune => {
+                    pruned.unwrap();
+                    "prune"
+                }
+            }
+        },
+    )
+    .await
+    .expect("the seed or the prune ends");
+    assert_eq!(first, "seed", "the seed runs between the prune's caches");
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(30)),
+        prune,
+    )
+    .await
+    .expect("the prune ends")
+    .unwrap();
+    for repo in ["repo-1", "repo-2"] {
+        let cache = fixture
+            .node
+            .path()
+            .join("cache")
+            .join(format!("{repo}.git"));
+        assert!(!has_stale_worktree(&cache), "{repo} is pruned");
+    }
+}
