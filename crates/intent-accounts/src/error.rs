@@ -54,6 +54,9 @@ pub enum AccountError {
     /// The tenant is not open (still provisioning, or suspended).
     #[error("the tenant is not available")]
     TenantUnavailable,
+    /// The tenant is deleted, so it cannot be resumed.
+    #[error("the tenant was deleted")]
+    TenantDeleted,
     /// The invite code is unknown, already used, expired or revoked, or
     /// its org is gone. Deliberately one answer for all.
     #[error("the invite is invalid or expired")]
@@ -104,6 +107,7 @@ impl AccountError {
             Self::NotFound => "not_found",
             Self::LastOwner => "last_owner",
             Self::TenantUnavailable => "tenant_unavailable",
+            Self::TenantDeleted => "tenant_deleted",
             Self::InviteInvalid => "invite_invalid",
             Self::AlreadyMember => "already_member",
             Self::Provider(_) => "provider_error",
@@ -131,6 +135,7 @@ impl AccountError {
             | Self::ProviderAlreadyLinked(_)
             | Self::LastOwner
             | Self::TenantUnavailable
+            | Self::TenantDeleted
             | Self::AlreadyMember => 409,
             Self::Provider(_) => 502,
             Self::Internal(_) => 500,

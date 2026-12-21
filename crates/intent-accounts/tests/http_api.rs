@@ -618,6 +618,101 @@ async fn org_and_tenant_lists_are_wrapped_and_the_mint_matches_the_contract() {
     assert_eq!(fields, ["host", "id", "name", "org_id", "role", "status"]);
 }
 
+/// Suspend and resume over HTTP, as docs/protocol/cloud-accounts.md
+/// ("Suspending and resuming a tenant") documents them.
+#[tokio::test]
+async fn suspend_and_resume_over_http_match_the_contract() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.github.add("gh-ada", profile("1001", "ada@example.com"));
+    h.github.add("gh-bo", profile("1002", "bo@example.com"));
+    let api = api(&h).await;
+    let ada = sign_in(&api, "github", "gh-ada").await["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bo = sign_in(&api, "github", "gh-bo").await["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let org = authed(
+        &api,
+        &ada,
+        reqwest::Method::POST,
+        "v1/orgs".into(),
+        Some(json!({ "name": "Acme" })),
+    )
+    .await;
+    let tenant = authed(
+        &api,
+        &ada,
+        reqwest::Method::POST,
+        "v1/tenants".into(),
+        Some(json!({ "org_id": org["id"], "name": "Main" })),
+    )
+    .await;
+    let tenant_id = tenant["id"].as_str().unwrap().to_owned();
+    assert!(h.service.mark_tenant_provisioned(&tenant_id).await.unwrap());
+    let send = |token: &str, method: reqwest::Method, path: String| {
+        api.http
+            .request(method, api.base.join(&path).unwrap())
+            .bearer_auth(token)
+            .send()
+    };
+    let resume = format!("v1/tenants/{tenant_id}/resume");
+    let mint = format!("v1/tenants/{tenant_id}/token");
+
+    let suspended = send(
+        &ada,
+        reqwest::Method::DELETE,
+        format!("v1/tenants/{tenant_id}"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(suspended.status(), StatusCode::NO_CONTENT);
+    let refused = send(&ada, reqwest::Method::POST, mint.clone())
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+
+    // Someone outside the org: 403, and the tenant stays suspended.
+    let outsider = send(&bo, reqwest::Method::POST, resume.clone())
+        .await
+        .unwrap();
+    assert_eq!(outsider.status(), StatusCode::FORBIDDEN);
+    let body: Value = outsider.json().await.unwrap();
+    assert_eq!(body["error"], "forbidden");
+
+    // Twice: the second finds it open and changes nothing.
+    for _ in 0..2 {
+        let resumed = send(&ada, reqwest::Method::POST, resume.clone())
+            .await
+            .unwrap();
+        assert_eq!(resumed.status(), StatusCode::NO_CONTENT);
+        assert!(resumed.bytes().await.unwrap().is_empty());
+    }
+    let minted = authed(&api, &ada, reqwest::Method::POST, mint, None).await;
+    assert_eq!(minted["tenant"]["status"], "active");
+
+    let wrong = send(&ada, reqwest::Method::GET, resume.clone())
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(wrong.headers()["allow"], "POST");
+
+    sqlx::query("UPDATE tenant SET status = 'deleted' WHERE id = $1")
+        .bind(&tenant_id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let deleted = send(&ada, reqwest::Method::POST, resume).await.unwrap();
+    assert_eq!(deleted.status(), StatusCode::CONFLICT);
+    let body: Value = deleted.json().await.unwrap();
+    assert_eq!(body["error"], "tenant_deleted");
+    assert!(body["error_description"].is_string(), "{body}");
+}
+
 /// One bearer call that must answer `200`, as JSON.
 async fn authed(
     api: &Api,

@@ -21,6 +21,7 @@
 //! | `POST /v1/tenants` | bearer (org owner/admin); `{org_id, name}` | the new tenant (`provisioning`) |
 //! | `PATCH /v1/tenants/{tenant}` | bearer (tenant admin); `{name}` | the tenant |
 //! | `DELETE /v1/tenants/{tenant}` | bearer (org owner/admin) | `204`; suspends it |
+//! | `POST /v1/tenants/{tenant}/resume` | bearer (org owner/admin) | `204`; resumes a suspended tenant (no change when it is not suspended; `409 tenant_deleted` when deleted) |
 //! | `GET /v1/tenants/{tenant}/members` | bearer (member) | `{members: [{user_id, display_name, avatar_url, role, via_org}]}` |
 //! | `PUT /v1/tenants/{tenant}/members/{user}` | bearer (tenant admin); `{role}` | `204`; the user must be in the org |
 //! | `DELETE /v1/tenants/{tenant}/members/{user}` | bearer (tenant admin, or self) | `204` |
@@ -271,7 +272,7 @@ fn allowed_methods(segments: &[&str]) -> Option<&'static str> {
         ["v1", "auth", "token"]
         | ["v1", "session", "refresh" | "logout"]
         | ["v1", "me", "identities", _, "link"]
-        | ["v1", "tenants", _, "token"]
+        | ["v1", "tenants", _, "token" | "resume"]
         | ["v1", "invites", "accept"] => Some("POST"),
         ["v1", "me", "identities", _] | ["v1", "orgs", _, "invites", _] => Some("DELETE"),
         ["v1", "orgs" | "tenants"] | ["v1", "orgs", _, "invites"] => Some("GET, POST"),
@@ -519,6 +520,9 @@ async fn orgs_route(
         }
         (&Method::DELETE, ["v1", "tenants", tenant]) => {
             service.suspend_tenant(token, tenant).await.map(|()| done())
+        }
+        (&Method::POST, ["v1", "tenants", tenant, "resume"]) => {
+            service.resume_tenant(token, tenant).await.map(|()| done())
         }
         (&Method::GET, ["v1", "tenants", tenant, "members"]) => service
             .tenant_members(token, tenant)

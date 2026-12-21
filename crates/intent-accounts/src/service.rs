@@ -116,7 +116,8 @@ pub struct AccountService {
     keys: SigningKeys,
     /// Woken after a transaction writes to the outbox.
     outbox: Arc<tokio::sync::Notify>,
-    /// Woken after a tenant is created or suspended (for the provisioner).
+    /// Woken after a tenant is created, suspended or resumed (for the
+    /// provisioner).
     tenant_created: Arc<tokio::sync::Notify>,
 }
 
@@ -182,8 +183,8 @@ impl AccountService {
         }
     }
 
-    /// Wakes the provisioner; call after committing a new tenant or a
-    /// suspension.
+    /// Wakes the provisioner; call after committing a new tenant, a
+    /// suspension or a resume.
     pub(crate) fn tenant_created_now(&self) {
         self.tenant_created.notify_one();
     }
