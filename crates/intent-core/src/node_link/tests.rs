@@ -978,6 +978,8 @@ fn extra_frame_shapes(agent_id: &AgentId, request_id: LinkId) -> Vec<LinkFrame> 
             JournalBody::TurnEnded {
                 stop_reason: "end_turn".into(),
                 error: None,
+                usage: None,
+                meta: None,
             },
         )),
         LinkFrame::Journal(record(
@@ -1491,6 +1493,8 @@ fn frame_wire_shapes_are_tagged_camel_case() {
         JournalBody::TurnEnded {
             stop_reason: "cancelled".into(),
             error: None,
+            usage: None,
+            meta: None,
         },
     )))
     .unwrap();
@@ -1500,6 +1504,23 @@ fn frame_wire_shapes_are_tagged_camel_case() {
         journal["body"],
         json!({ "kind": "turnEnded", "stopReason": "cancelled" })
     );
+    let with_usage = json!({
+        "kind": "turnEnded",
+        "stopReason": "end_turn",
+        "usage": { "totalTokens": 3, "inputTokens": 2, "outputTokens": 1 },
+        "meta": { "usage": { "inputTokens": 2 } }
+    });
+    let body: JournalBody = serde_json::from_value(with_usage.clone()).unwrap();
+    assert_eq!(
+        body,
+        JournalBody::TurnEnded {
+            stop_reason: "end_turn".into(),
+            error: None,
+            usage: Some(json!({ "totalTokens": 3, "inputTokens": 2, "outputTokens": 1 })),
+            meta: Some(json!({ "usage": { "inputTokens": 2 } })),
+        }
+    );
+    assert_eq!(serde_json::to_value(&body).unwrap(), with_usage);
 }
 
 #[test]

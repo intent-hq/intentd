@@ -641,6 +641,8 @@ impl RunningTurn {
                 body: JournalBody::TurnEnded {
                     stop_reason: "end_turn".into(),
                     error: None,
+                    usage: None,
+                    meta: None,
                 },
             }))
             .await
@@ -1105,6 +1107,8 @@ async fn a_claimed_tenant_resumes_an_interrupted_agent_exactly_once() {
         JournalBody::TurnEnded {
             stop_reason: "end_turn".into(),
             error: None,
+            usage: None,
+            meta: None,
         },
     )
     .await;

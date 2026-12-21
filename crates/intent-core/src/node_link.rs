@@ -3850,12 +3850,18 @@ pub enum JournalBody {
     /// An ACP notification from the provider (`session/update` params).
     #[serde(rename_all = "camelCase")]
     Notification { notification: Value },
-    /// A turn finished; `stop_reason` is the ACP stop reason.
+    /// A turn finished; `stop_reason` is the ACP stop reason. `usage` and
+    /// `meta` are the provider's end-of-turn `usage` and `_meta`, verbatim,
+    /// when it sent them: head records the turn's tokens from them.
     #[serde(rename_all = "camelCase")]
     TurnEnded {
         stop_reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<Value>,
     },
     /// The agent's provider process exited. `error` stays
     /// `"<code>: <detail>"`; protocol 6 adds the structured `failure`.

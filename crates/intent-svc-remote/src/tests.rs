@@ -525,6 +525,8 @@ fn turn_ended(seq: u64, agent: &AgentId, turn: &str, error: Option<&str>) -> Jou
             }
             .into(),
             error: error.map(str::to_owned),
+            usage: None,
+            meta: None,
         },
     }
 }
