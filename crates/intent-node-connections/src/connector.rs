@@ -3175,6 +3175,22 @@ impl RemoteNode {
         crate::link::terminals::open_on(&self.shared, home, workspace_id, pty, open)
     }
 
+    /// Open a terminal at `place` on the machine (nodes.md "Terminal
+    /// targets").
+    ///
+    /// # Errors
+    ///
+    /// When the machine is not connected or the terminal cannot start.
+    pub fn open_terminal_at(
+        &self,
+        place: &crate::link::terminals::TerminalPlace,
+        workspace_id: &WorkspaceId,
+        pty: &Arc<intent_pty::PtyHost>,
+        open: intent_pty::home::HomeTerminalOpen,
+    ) -> Result<intent_pty::PtyId> {
+        crate::link::terminals::open_at(&self.shared, place, workspace_id, pty, open)
+    }
+
     /// Run a command in `home` on the machine, without a PTY.
     #[must_use]
     pub fn open_home_exec(

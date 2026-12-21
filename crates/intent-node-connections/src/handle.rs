@@ -179,6 +179,18 @@ pub trait MachineHomes: Send + Sync {
         pty: &Arc<intent_pty::PtyHost>,
         open: intent_pty::home::HomeTerminalOpen,
     ) -> Result<intent_pty::PtyId>;
+    /// Open a terminal at `place` (nodes.md "Terminal targets").
+    ///
+    /// # Errors
+    ///
+    /// When the machine is not connected or the terminal cannot start.
+    fn open_terminal_at(
+        &self,
+        place: &crate::link::terminals::TerminalPlace,
+        workspace_id: &WorkspaceId,
+        pty: &Arc<intent_pty::PtyHost>,
+        open: intent_pty::home::HomeTerminalOpen,
+    ) -> Result<intent_pty::PtyId>;
     fn open_home_exec(
         &self,
         home: &intent_core::WorkspaceHome,
@@ -438,6 +450,15 @@ impl MachineHomes for RemoteNode {
         open: intent_pty::home::HomeTerminalOpen,
     ) -> Result<intent_pty::PtyId> {
         RemoteNode::open_home_terminal(self, home, workspace_id, pty, open)
+    }
+    fn open_terminal_at(
+        &self,
+        place: &crate::link::terminals::TerminalPlace,
+        workspace_id: &WorkspaceId,
+        pty: &Arc<intent_pty::PtyHost>,
+        open: intent_pty::home::HomeTerminalOpen,
+    ) -> Result<intent_pty::PtyId> {
+        RemoteNode::open_terminal_at(self, place, workspace_id, pty, open)
     }
     fn open_home_exec(
         &self,

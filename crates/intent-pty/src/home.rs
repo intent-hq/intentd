@@ -15,6 +15,8 @@ pub struct HomeTerminalOpen {
     pub display_cwd: Option<String>,
     pub command: Option<String>,
     pub env: Vec<(String, String)>,
+    /// `terminal.list`'s `target` for a terminal off the home, as JSON text.
+    pub target: Option<String>,
 }
 
 /// What `RemoteLaunchPort::open_home_exec` starts on the home: one

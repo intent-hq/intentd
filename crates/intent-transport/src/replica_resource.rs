@@ -595,6 +595,7 @@ pub const REPLICA_RESOURCE_CLASSES: &[(&str, ResourceClass)] = &[
     ("terminal.list", TM_WS),
     ("terminal.readOutput", TM_ID),
     ("terminal.resize", TM_ID),
+    ("terminal.targets", TM_WS),
     ("terminal.write", TM_ID),
     ("unsloth.status", TENANT),
     ("unsloth.stop", TENANT),

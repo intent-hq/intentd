@@ -507,6 +507,7 @@ mutating terminal.kill
 read terminal.list
 read terminal.readOutput
 mutating terminal.resize
+read terminal.targets
 forbidden-to-agent terminal.write
 read unsloth.status
 mutating unsloth.stop

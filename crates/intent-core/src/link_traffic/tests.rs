@@ -1006,7 +1006,9 @@ async fn pty_input_and_open_secrets_are_masked() {
         let open = LinkFrame::PtyOpen(crate::node_link::PtyOpen {
             terminal_id: "t2".into(),
             workspace_id: crate::WorkspaceId::from("ws-1"),
-            home_id: crate::HomeId::from("h1"),
+            home_id: Some(crate::HomeId::from("h1")),
+            agent_id: None,
+            machine: false,
             mode: crate::node_link::PtyMode::Exec,
             cwd: None,
             command: Some("curl -H canary-command-token".into()),

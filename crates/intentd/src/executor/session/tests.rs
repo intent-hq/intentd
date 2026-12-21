@@ -717,7 +717,9 @@ fn sample_fenced_frames() -> Vec<LinkFrame> {
         LinkFrame::PtyOpen(PtyOpen {
             terminal_id: "term-1".into(),
             workspace_id: ws,
-            home_id: home,
+            home_id: Some(home),
+            agent_id: None,
+            machine: false,
             mode: PtyMode::Terminal,
             cwd: None,
             command: None,

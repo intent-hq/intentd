@@ -43,6 +43,8 @@ pub struct RemoteSpec {
     pub listed: bool,
     /// The working directory shown for the terminal.
     pub cwd: Option<String>,
+    /// Where the terminal runs, as JSON text: `terminal.list`'s `target`.
+    pub target: Option<String>,
     pub size: PtySize,
     pub scrollback_bytes: usize,
     /// Receives every output chunk, as [`super::SpawnSpec::output_sink`].
@@ -57,6 +59,7 @@ impl RemoteSpec {
             name: None,
             listed: true,
             cwd: None,
+            target: None,
             size: PtySize::default(),
             scrollback_bytes: DEFAULT_SCROLLBACK_BYTES,
             output_sink: None,
@@ -259,6 +262,7 @@ impl PtyHost {
         let session = Arc::new(PtySession {
             scope: spec.scope,
             name: spec.name,
+            target: spec.target,
             process: Mutex::default(),
             listed: spec.listed,
             cwd: spec.cwd,

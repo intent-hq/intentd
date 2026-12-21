@@ -511,6 +511,7 @@ pub(crate) const RETIRED_UNGATED_METHODS: &[&str] = &[
     "terminal.getBuffer",
     "terminal.list",
     "terminal.readOutput",
+    "terminal.targets",
     "unsloth.status",
     "unsloth.stop",
     "voice.getWorkspaceVocabulary",

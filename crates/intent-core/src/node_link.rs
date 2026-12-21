@@ -89,13 +89,13 @@ fn is_false(value: &bool) -> bool {
 /// lost ([`STEER_RESEND_PROTOCOL`]);
 /// each keeps everything the one before has. Neither 6 nor the single-node
 /// 5 ever shipped, and a protocol-6 peer cannot confirm a stop, so this
-/// build speaks 7 to 28: a backend never takes a stop as confirmed by a machine
+/// build speaks 7 to 29: a backend never takes a stop as confirmed by a machine
 /// that cannot acknowledge it. The
 /// prepared enrollment-based versions 2-4 in monorepo
 /// `docs/protocol/node-link.md` are a different protocol. Within a version,
 /// later additions are optional with defaults, so peers on different builds
 /// interoperate inside their common range.
-pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 28 };
+pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 29 };
 
 /// The first protocol with reads of an agent's checkout files for
 /// `ws.file.pull`: the [`LinkFrame::CheckoutRead`] /
@@ -190,6 +190,18 @@ pub const STEERING_PROTOCOL: u32 = 27;
 /// Below this version the backend sends each steer once and queues the
 /// content when no answer arrives.
 pub const STEER_RESEND_PROTOCOL: u32 = 28;
+
+/// The first protocol where `ptyOpen` may name a remote agent's checkout
+/// (`agentId`) or the machine user's home directory (`machine: true`)
+/// instead of a home. Below it the backend opens terminals only on a home.
+pub const PTY_TARGETS_PROTOCOL: u32 = 29;
+
+/// `ptyExited.error` for a `ptyOpen` whose `agentId` has no live checkout.
+pub const NODE_AGENT_UNKNOWN: &str = "node-agent-unknown";
+
+/// `ptyExited.error` for a `ptyOpen` that names not exactly one target, or
+/// asks an exec stream of a target other than a home.
+pub const NODE_PTY_TARGET_INVALID: &str = "node-pty-target-invalid";
 
 /// A home frame for a `homeId` the machine does not hold, or that is not in
 /// the bound hello's `leaseHomes`.
@@ -515,16 +527,25 @@ pub struct PtyEnvVar {
 }
 
 /// Backend to machine (nodeProtocol 19): start a terminal (or an exec
-/// process) in a home checkout. The body is closed. `Debug` leaves out the
+/// process) in a home checkout; from nodeProtocol 29 also in a remote
+/// agent's checkout or the machine user's home directory. Exactly one of
+/// `home_id`, `agent_id` and `machine` is set. The body is closed. `Debug` leaves out the
 /// command and the environment values, which can hold tokens.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PtyOpen {
     pub terminal_id: String,
     pub workspace_id: WorkspaceId,
-    pub home_id: HomeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_id: Option<HomeId>,
+    /// nodeProtocol 29: the remote agent whose checkout the terminal runs in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<AgentId>,
+    /// nodeProtocol 29: the machine user's home directory.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub machine: bool,
     pub mode: PtyMode,
-    /// Relative to the home checkout.
+    /// Relative to the target's directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -543,6 +564,8 @@ impl std::fmt::Debug for PtyOpen {
             .field("terminal_id", &self.terminal_id)
             .field("workspace_id", &self.workspace_id)
             .field("home_id", &self.home_id)
+            .field("agent_id", &self.agent_id)
+            .field("machine", &self.machine)
             .field("mode", &self.mode)
             .field("cwd", &self.cwd)
             .field("command", &self.command.as_ref().map(|_| "…"))
@@ -560,13 +583,35 @@ impl std::fmt::Debug for PtyOpen {
     }
 }
 
+/// Where a [`PtyOpen`] runs its process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PtyTarget {
+    Home(HomeRef),
+    Agent(AgentId),
+    Machine,
+}
+
 impl PtyOpen {
-    /// The home this terminal runs in.
+    /// The target the frame names, when it names exactly one.
     #[must_use]
-    pub fn home(&self) -> HomeRef {
-        HomeRef {
-            workspace_id: self.workspace_id.clone(),
-            home_id: self.home_id.clone(),
+    pub fn target(&self) -> Option<PtyTarget> {
+        match (&self.home_id, &self.agent_id, self.machine) {
+            (Some(home_id), None, false) => Some(PtyTarget::Home(HomeRef {
+                workspace_id: self.workspace_id.clone(),
+                home_id: home_id.clone(),
+            })),
+            (None, Some(agent_id), false) => Some(PtyTarget::Agent(agent_id.clone())),
+            (None, None, true) => Some(PtyTarget::Machine),
+            _ => None,
+        }
+    }
+
+    /// The home this terminal runs in, when it runs in one.
+    #[must_use]
+    pub fn home(&self) -> Option<HomeRef> {
+        match self.target() {
+            Some(PtyTarget::Home(home)) => Some(home),
+            _ => None,
         }
     }
 }

@@ -9088,6 +9088,42 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `terminal.create` with a `target` (nodes.md "Terminal targets"): on
+    /// an orchestrator, open the terminal on the home, a remote agent's
+    /// checkout or a machine's home directory. Returns `{ terminalId }`.
+    #[expect(clippy::too_many_arguments, reason = "the terminal.create RPC shape")]
+    fn terminal_create_at(
+        &self,
+        workspace_id: WorkspaceId,
+        cols: u16,
+        rows: u16,
+        cwd: Option<String>,
+        command: Option<String>,
+        env: Option<std::collections::BTreeMap<String, String>>,
+        target: crate::terminal_targets::TerminalTargetRequest,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, cols, rows, cwd, command, env, target);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::terminal_create_at not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `terminal.targets`: the rows of the terminal target picker
+    /// (nodes.md "Terminal targets"). Returns `{ targets }`.
+    fn terminal_targets(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = workspace_id;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::terminal_targets not implemented".to_string(),
+            ))
+        })
+    }
+
     /// `terminal.write`: write base64-encoded input bytes to a PTY's stdin
     /// (writes are serialized into the single master). Returns `{ ok: true }`
     /// (PROTOCOL §5.13).

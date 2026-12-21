@@ -521,6 +521,7 @@ terminal.kill forward
 terminal.list forward
 terminal.readOutput forward
 terminal.resize forward
+terminal.targets forward
 terminal.write forward
 unsloth.status forward
 unsloth.stop forward

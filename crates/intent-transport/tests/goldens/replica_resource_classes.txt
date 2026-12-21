@@ -439,6 +439,7 @@ terminal.kill terminal/terminalId
 terminal.list terminal/workspaceId
 terminal.readOutput terminal/terminalId
 terminal.resize terminal/terminalId
+terminal.targets terminal/workspaceId
 terminal.write terminal/terminalId
 unsloth.status tenant
 unsloth.stop tenant

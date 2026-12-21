@@ -1,6 +1,8 @@
 //! Terminals on a workspace home (nodeProtocol 19, node-link.md § Terminals
-//! on the home). Each `ptyOpen` is one process in the home checkout: a
-//! shell on a PTY, or (`exec`) a command on pipes. Its output goes back as
+//! on the home), and from nodeProtocol 29 in a remote agent's checkout or
+//! the machine user's home directory (§ Terminals on other targets). Each
+//! `ptyOpen` is one process in its target's directory: a shell on a PTY,
+//! or (`exec`, homes only) a command on pipes. Its output goes back as
 //! `ptyOutput`, numbered from 0, and stays here until the backend
 //! acknowledges it with `ptyAck`: it is resent after the next bind, and
 //! past [`PTY_UNACKED_BYTES`] the terminal's reader waits, so the program
@@ -16,7 +18,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use intent_core::node_link::{
     LinkFrame, PtyAck, PtyExited, PtyInput, PtyKill, PtyMode, PtyOpen, PtyOutput, PtyResize,
-    PtyStream, MAX_PTY_OUTPUT_BYTES, NODE_HOME_UNKNOWN, PTY_UNACKED_BYTES,
+    PtyStream, PtyTarget, MAX_PTY_OUTPUT_BYTES, NODE_AGENT_UNKNOWN, NODE_HOME_UNKNOWN,
+    NODE_PTY_TARGET_INVALID, PTY_UNACKED_BYTES,
 };
 use intent_core::nodes::NodeCounter;
 use intent_pty::{ExitWait, OutputSink, PtyHost, PtyId, PtySize, SpawnSpec};
@@ -73,8 +76,8 @@ struct State {
 
 struct Term {
     id: String,
-    /// The home this terminal runs in.
-    home: intent_core::HomeId,
+    /// The home this terminal runs in; `None` for another target.
+    home: Option<intent_core::HomeId>,
     out: Mutex<Outbox>,
     /// The PTY reader waits here while the unacknowledged output is full.
     room: Condvar,
@@ -165,7 +168,10 @@ fn login_args(shell: &str) -> Vec<String> {
 }
 
 impl Term {
-    fn new(id: String, home: intent_core::HomeId) -> (Arc<Self>, mpsc::UnboundedReceiver<Vec<u8>>) {
+    fn new(
+        id: String,
+        home: Option<intent_core::HomeId>,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<Vec<u8>>) {
         let (input, rx) = mpsc::unbounded_channel();
         let term = Arc::new(Self {
             id,
@@ -288,6 +294,16 @@ impl Term {
     async fn ended_here(&self) {
         let mut ended = self.ended.subscribe();
         let _ = ended.wait_for(|ended| *ended).await;
+    }
+}
+
+/// What a terminal runs in, for process names and workload labels.
+fn target_label(frame: &PtyOpen) -> String {
+    match frame.target() {
+        Some(PtyTarget::Home(home)) => home.home_id.to_string(),
+        Some(PtyTarget::Agent(agent_id)) => format!("agent {agent_id}"),
+        Some(PtyTarget::Machine) => "machine".to_owned(),
+        None => "unknown".to_owned(),
     }
 }
 
@@ -466,7 +482,7 @@ impl HomeTerminals {
         lock(&self.shared.state)
             .terms
             .values()
-            .any(|term| &term.home == home_id)
+            .any(|term| term.home.as_ref() == Some(home_id))
     }
 
     /// Reserve `frame`'s terminal at once, so input sent after the
@@ -487,26 +503,49 @@ impl HomeTerminals {
         Some(Reserved { term, input })
     }
 
-    /// Start a reserved terminal's process in `checkout`, the home checkout
-    /// (`None` when this machine does not hold the home). A refused start
-    /// answers `ptyExited` with `error`.
-    pub(super) fn start(&self, reserved: Reserved, frame: &PtyOpen, checkout: Option<&Path>) {
+    /// Start a reserved terminal's process in `dir`, its target's directory:
+    /// the home checkout, the agent's checkout or the machine user's home
+    /// directory (`None` when this machine has none for the target). A
+    /// refused start answers `ptyExited` with `error`.
+    pub(super) fn start(&self, reserved: Reserved, frame: &PtyOpen, dir: Option<&Path>) {
         let Reserved { term, input } = reserved;
         if matches!(&*lock(&term.process), Process::Pending { killed: true, .. }) {
             term.refuse(START_FAILED, "the terminal ended before it started");
             return;
         }
-        let Some(checkout) = checkout else {
-            term.refuse(
-                NODE_HOME_UNKNOWN,
-                &format!("this machine holds no home {}", frame.home_id),
-            );
+        let target = frame.target();
+        match &target {
+            None => {
+                term.refuse(
+                    NODE_PTY_TARGET_INVALID,
+                    "ptyOpen must name exactly one of homeId, agentId and machine",
+                );
+                return;
+            }
+            Some(PtyTarget::Agent(_) | PtyTarget::Machine) if frame.mode == PtyMode::Exec => {
+                term.refuse(NODE_PTY_TARGET_INVALID, "exec streams run only on a home");
+                return;
+            }
+            Some(_) => {}
+        }
+        let Some(dir) = dir else {
+            match target {
+                Some(PtyTarget::Agent(agent_id)) => term.refuse(
+                    NODE_AGENT_UNKNOWN,
+                    &format!("the agent {agent_id} has no checkout on this machine"),
+                ),
+                Some(PtyTarget::Home(home)) => term.refuse(
+                    NODE_HOME_UNKNOWN,
+                    &format!("this machine holds no home {}", home.home_id),
+                ),
+                _ => term.refuse(START_FAILED, "the machine user has no home directory"),
+            }
             return;
         };
-        let Some(cwd) = resolve_cwd(checkout, frame.cwd.as_deref()) else {
+        let Some(cwd) = resolve_cwd(dir, frame.cwd.as_deref()) else {
             term.refuse(
                 INVALID_CWD,
-                "cwd must be a directory inside the home checkout",
+                "cwd must be a directory inside the terminal's directory",
             );
             return;
         };
@@ -567,7 +606,7 @@ impl HomeTerminals {
             .as_deref()
             .filter(|command| !command.is_empty())
             .map_or_else(|| login_args(&shell), |command| shell_args(&shell, command));
-        let mut spec = SpawnSpec::new(format!("home-terminal:{}", frame.home_id), shell);
+        let mut spec = SpawnSpec::new(format!("home-terminal:{}", target_label(frame)), shell);
         spec.args = args;
         spec.env = Self::env(frame);
         spec.env_remove = scrubbed_env_vars_except(&spec.env);
@@ -576,7 +615,7 @@ impl HomeTerminals {
         spec.scrollback_bytes = SCROLLBACK_BYTES;
         spec.workload = Some(intent_core::workload::Workload::new(
             intent_core::workload::WorkloadKind::Terminal,
-            format!("home terminal {}", frame.home_id),
+            format!("home terminal {}", target_label(frame)),
         ));
         if let (Some(cols), Some(rows)) = (frame.cols, frame.rows) {
             spec.size = PtySize { rows, cols };
@@ -874,7 +913,7 @@ impl HomeTerminals {
         let terms: Vec<Arc<Term>> = lock(&self.shared.state)
             .terms
             .values()
-            .filter(|term| &term.home == home)
+            .filter(|term| term.home.as_ref() == Some(home))
             .cloned()
             .collect();
         for term in &terms {

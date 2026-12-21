@@ -521,6 +521,7 @@ router terminal.kill
 router terminal.list
 router terminal.readOutput
 router terminal.resize
+router terminal.targets
 router terminal.write
 router unsloth.status
 router unsloth.stop

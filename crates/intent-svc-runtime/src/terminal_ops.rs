@@ -171,21 +171,27 @@ pub(crate) async fn create_on_home(
     cwd: Option<&str>,
     command: Option<&str>,
     env: Option<&std::collections::BTreeMap<String, String>>,
+    target: Option<&intent_core::terminal_targets::TerminalTargetRequest>,
 ) -> Result<Option<Value>> {
+    use intent_core::terminal_targets::TerminalTargetRequest;
     if !svc.workspace_homes() {
         return Ok(None);
     }
+    let target = target.filter(|target| **target != TerminalTargetRequest::Home);
     let worktree = default_cwd(svc.store(), workspace_id, None).await;
     let rel = cwd
         .map(|cwd| home_relative_cwd(worktree.as_deref(), cwd))
         .transpose()?
         .flatten();
-    let display_cwd = worktree.as_ref().map(|worktree| {
-        rel.as_deref()
-            .map_or_else(|| worktree.clone(), |rel| worktree.join(rel))
-            .to_string_lossy()
-            .into_owned()
-    });
+    let display_cwd = worktree
+        .as_ref()
+        .filter(|_| target.is_none())
+        .map(|worktree| {
+            rel.as_deref()
+                .map_or_else(|| worktree.clone(), |rel| worktree.join(rel))
+                .to_string_lossy()
+                .into_owned()
+        });
     let open = intent_services::feature_api::feature_ports::HomeTerminalOpen {
         mode: intent_core::node_link::PtyMode::Terminal,
         cols,
@@ -196,12 +202,20 @@ pub(crate) async fn create_on_home(
         env: env
             .map(|env| env.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
             .unwrap_or_default(),
+        target: None,
     };
-    let Some(pty_id) = svc
-        .feature_remote_launch_port()
-        .open_home_terminal(svc, workspace_id, pty, open)
-        .await?
-    else {
+    let port = svc.feature_remote_launch_port();
+    let opened = match target {
+        None => {
+            port.open_home_terminal(svc, workspace_id, pty, open)
+                .await?
+        }
+        Some(target) => {
+            port.open_target_terminal(svc, workspace_id, target, pty, open)
+                .await?
+        }
+    };
+    let Some(pty_id) = opened else {
         return Ok(None);
     };
     let terminal_id = pty_id.to_string();
@@ -522,7 +536,7 @@ pub(crate) fn list(
                 .unwrap_or("Terminal");
             let is_executing = info.as_ref().is_some_and(|i| i.alive);
             let process = info.as_ref().map(|i| i.process.clone()).unwrap_or_default();
-            let value = json!({
+            let mut value = json!({
                 "id": id_str,
                 "name": name,
                 "cwd": cwd,
@@ -530,6 +544,13 @@ pub(crate) fn list(
                 "foregroundProcess": process.foreground,
                 "lastProcess": process.last,
             });
+            if let Some(target) = info
+                .as_ref()
+                .and_then(|i| i.target.as_deref())
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            {
+                value["target"] = target;
+            }
             (id_str, value)
         })
         .collect();

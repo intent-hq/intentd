@@ -432,7 +432,9 @@ fn pty_open(home: &HomeRef, terminal_id: &str, mode: PtyMode, command: Option<&s
     LinkFrame::PtyOpen(PtyOpen {
         terminal_id: terminal_id.into(),
         workspace_id: home.workspace_id.clone(),
-        home_id: home.home_id.clone(),
+        home_id: Some(home.home_id.clone()),
+        agent_id: None,
+        machine: false,
         mode,
         cwd: None,
         command: command.map(str::to_owned),

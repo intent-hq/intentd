@@ -1070,35 +1070,55 @@ impl Runner {
         report
     }
 
-    /// Start a terminal in the home checkout `frame` names; a home this
-    /// machine does not hold answers `ptyExited` with `node-home-unknown`.
-    /// The terminal is reserved at once, so input sent after the
-    /// `ptyOpen` waits for it; it starts on its own task, which may first
-    /// reopen a leased home, so no other frame waits.
+    /// Start a terminal where `frame` names: a home checkout (a home this
+    /// machine does not hold answers `ptyExited` with `node-home-unknown`),
+    /// a remote agent's checkout (or the home checkout it shares), or the
+    /// machine user's home directory. The terminal is reserved at once, so
+    /// input sent after the `ptyOpen` waits for it; it starts on its own
+    /// task, which may first reopen a leased home, so no other frame waits.
     pub(in crate::executor) fn pty_open(&self, frame: intent_core::node_link::PtyOpen) {
+        use intent_core::node_link::PtyTarget;
         let Some(reserved) = self.inner.terminals.reserve(&frame) else {
             return;
         };
         let runner = self.clone();
-        // caller-binding: allow — node-local start of one home terminal
+        // caller-binding: allow — node-local start of one terminal
         tokio::spawn(async move {
-            let home = frame.home();
-            if runner.leased_unopened(&home) {
-                runner
-                    .resume_leased_homes(std::slice::from_ref(&home))
-                    .await;
-            }
-            let worktree = runner
-                .leased_home(&home.workspace_id, &home.home_id)
-                .map(|opened| opened.worktree.clone());
-            if worktree.is_some() {
-                runner.touch_home_activity(&home.home_id, true);
-            }
+            let dir = match frame.target() {
+                Some(PtyTarget::Home(home)) => runner.pty_home_dir(&home).await,
+                Some(PtyTarget::Agent(agent_id)) => match runner.agent_script_target(&agent_id) {
+                    (Some(home), _) => runner.pty_home_dir(&home).await,
+                    (None, Some(owner)) => {
+                        let existing = runner.inner.checkouts.existing(&owner);
+                        if existing.is_some() {
+                            runner.touch_agent_activity(&owner, true);
+                        }
+                        existing
+                    }
+                    (None, None) => None,
+                },
+                Some(PtyTarget::Machine) => machine_home_dir(),
+                None => None,
+            };
             runner
                 .inner
                 .terminals
-                .start(reserved, &frame, worktree.as_deref());
+                .start(reserved, &frame, dir.as_deref());
         });
+    }
+
+    /// The open checkout of `home`, reopening a leased home first.
+    async fn pty_home_dir(&self, home: &HomeRef) -> Option<std::path::PathBuf> {
+        if self.leased_unopened(home) {
+            self.resume_leased_homes(std::slice::from_ref(home)).await;
+        }
+        let worktree = self
+            .leased_home(&home.workspace_id, &home.home_id)
+            .map(|opened| opened.worktree.clone());
+        if worktree.is_some() {
+            self.touch_home_activity(&home.home_id, true);
+        }
+        worktree
     }
 
     /// Whether [`Self::home_run_checkout`] answers without reopening a
@@ -1518,4 +1538,13 @@ fn home_entry(home: &HomeRef, body: JournalBody) -> JournalEntry {
         recorded_at: intent_core::now_iso(),
         body,
     }
+}
+
+/// The home directory of the user this intentd runs as, for a
+/// `ptyOpen` with `machine: true`.
+fn machine_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir())
 }

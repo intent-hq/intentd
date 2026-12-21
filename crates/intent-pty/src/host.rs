@@ -340,6 +340,9 @@ pub struct PtyInfo {
     pub name: Option<String>,
     /// Foreground program state last seen by [`PtyHost::refresh_process`].
     pub process: PtyProcess,
+    /// Where a remote terminal runs, as JSON text (`RemoteSpec::target`);
+    /// `None` for local terminals and home ones.
+    pub target: Option<String>,
 }
 
 /// The program a PTY's user is running, as seen through its foreground
@@ -357,6 +360,8 @@ struct PtySession {
     scope: String,
     /// Display name given at spawn (`SpawnSpec::name`), if any.
     name: Option<String>,
+    /// `RemoteSpec::target`; `None` for local PTYs.
+    target: Option<String>,
     /// Foreground program state, updated by [`PtyHost::refresh_process`].
     process: Mutex<PtyProcess>,
     /// Whether this PTY is surfaced through `terminal.list`.
@@ -682,6 +687,7 @@ impl PtyHost {
         let session = Arc::new(PtySession {
             scope: spec.scope,
             name: spec.name,
+            target: None,
             process: Mutex::default(),
             listed: spec.listed,
             cwd,
@@ -1078,6 +1084,7 @@ impl PtyHost {
             alive,
             name: session.name.clone(),
             process,
+            target: session.target.clone(),
         })
     }
 

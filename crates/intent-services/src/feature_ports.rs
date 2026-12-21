@@ -548,6 +548,44 @@ pub trait RuntimePort: Send + Sync + 'static {
         env: Option<std::collections::BTreeMap<String, String>>,
     ) -> BoxFuture<'a, Result<serde_json::Value>>;
 
+    /// `terminal.create` with a `target`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the terminal.create RPC shape plus svc"
+    )]
+    fn terminal_create_at<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: WorkspaceId,
+        cols: u16,
+        rows: u16,
+        cwd: Option<String>,
+        command: Option<String>,
+        env: Option<std::collections::BTreeMap<String, String>>,
+        target: intent_core::terminal_targets::TerminalTargetRequest,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        let _ = (svc, workspace_id, cols, rows, cwd, command, env, target);
+        Box::pin(async {
+            Err(Error::Unsupported(
+                "this daemon has no terminal targets".into(),
+            ))
+        })
+    }
+
+    /// `terminal.targets`.
+    fn terminal_targets<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: WorkspaceId,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        let _ = (svc, workspace_id);
+        Box::pin(async {
+            Err(Error::Unsupported(
+                "this daemon has no terminal targets".into(),
+            ))
+        })
+    }
+
     /// `terminal.write`.
     fn terminal_write<'a>(
         &'a self,
@@ -1667,6 +1705,46 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Option<intent_pty::PtyId>>> {
         let _ = (svc, workspace_id, pty, open);
         Box::pin(async { Ok(None) })
+    }
+
+    /// Start a terminal on `target` for the workspace (nodes.md "Terminal
+    /// targets"): the home as [`Self::open_home_terminal`], a remote agent's
+    /// checkout or a machine's home directory. `None` when the
+    /// workspace has no home on a machine and the target is the home.
+    ///
+    /// # Errors
+    ///
+    /// `terminal-target-unknown`, `terminal-target-unavailable`,
+    /// `machine-update-required` or the home's errors.
+    fn open_target_terminal<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+        target: &'a intent_core::terminal_targets::TerminalTargetRequest,
+        pty: &'a Arc<intent_pty::PtyHost>,
+        open: HomeTerminalOpen,
+    ) -> BoxFuture<'a, Result<Option<intent_pty::PtyId>>> {
+        let _ = (svc, workspace_id, target, pty, open);
+        Box::pin(async {
+            Err(Error::Unsupported(
+                "this daemon has no terminal targets".into(),
+            ))
+        })
+    }
+
+    /// `terminal.targets` rows for the workspace (nodes.md "Terminal
+    /// targets"). A daemon without remote machines has none.
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot be read.
+    fn terminal_targets<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+    ) -> BoxFuture<'a, Result<Vec<intent_core::terminal_targets::TerminalTarget>>> {
+        let _ = (svc, workspace_id);
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     /// Start a `host.execStream` process on the workspace's home
