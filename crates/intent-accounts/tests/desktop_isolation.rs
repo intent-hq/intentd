@@ -8,6 +8,7 @@ const FORBIDDEN: &[&str] = &[
     "intent-accounts",
     "intent-cloud-auth",
     "intent-object-store",
+    "intent-repo-engine",
     "intentd-server",
     "intentd-router",
     "sqlx-postgres",

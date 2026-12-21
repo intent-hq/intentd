@@ -1,0 +1,40 @@
+[package]
+name = "intent-repo-engine"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "Central repository service git engine (replica pack cache, scratch repos, upload-pack, receive-pack with typed ref policy, forge fetch/push); server-only, never linked by desktop intentd"
+# Not released or packaged: no release-plz entry, no cargo-dist artifact.
+
+[package.metadata.dist]
+dist = false
+
+[[bin]]
+name = "intent-repo-pre-receive"
+path = "src/bin/intent-repo-pre-receive.rs"
+
+[features]
+postgres = ["dep:intent-core", "dep:intent-store", "intent-store/postgres"]
+
+[dependencies]
+async-trait = "0.1"
+intent-core = { workspace = true, optional = true }
+intent-git = { workspace = true }
+intent-object-store = { path = "../intent-object-store", version = "0.0.0" }
+intent-store = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = "3"
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+zeroize = "1"
+
+[dev-dependencies]
+intentd-test-support = { path = "../intentd-test-support" }
+
+[lints]
+workspace = true

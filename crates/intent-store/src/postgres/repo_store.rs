@@ -274,6 +274,23 @@ pub enum RefUpdateOutcome {
     Conflict(RefConflict),
 }
 
+/// Outcome of [`RepositoryStore::commit_push`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitPushOutcome {
+    Applied,
+    Conflict(RefConflict),
+    QuotaExceeded { used_bytes: u64 },
+}
+
+/// Outcome of [`RepositoryStore::create_repository_with_initial_state`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateRepoWithStateOutcome {
+    Created(RepositoryRecord),
+    Existing(RepositoryRecord),
+    RepoQuotaExceeded { active_repos: u64 },
+    ByteQuotaExceeded { used_bytes: u64 },
+}
+
 /// Current repository quota usage for a tenant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RepositoryQuotaUsage {
@@ -367,6 +384,125 @@ async fn require_repo_state(
         )));
     }
     Ok(())
+}
+
+async fn apply_ref_updates_in_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    tenant: &str,
+    repo_id: &str,
+    ordered: &[&RefUpdate],
+) -> Result<RefUpdateOutcome> {
+    for update in ordered {
+        let applied =
+            match (&update.expected, &update.new_target) {
+                (RefExpectation::Absent, Some(target)) => sqlx::query(
+                    "INSERT INTO repository_ref (tenant_id, repo_id, name, target, updated_at) \
+                     VALUES ($1, $2, $3, $4, clock_timestamp()) \
+                     ON CONFLICT (tenant_id, repo_id, name) DO NOTHING",
+                )
+                .bind(tenant)
+                .bind(repo_id)
+                .bind(&update.name)
+                .bind(target)
+                .execute(&mut **tx)
+                .await
+                .map_err(db)?
+                .rows_affected()
+                    == 1,
+                (RefExpectation::Absent, None) => {
+                    let existing: Option<String> = sqlx::query_scalar(
+                        "SELECT target FROM repository_ref \
+                     WHERE tenant_id = $1 AND repo_id = $2 AND name = $3 FOR UPDATE",
+                    )
+                    .bind(tenant)
+                    .bind(repo_id)
+                    .bind(&update.name)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(db)?;
+                    existing.is_none()
+                }
+                (RefExpectation::Exact(expected), Some(target)) => {
+                    sqlx::query(
+                        "UPDATE repository_ref SET target = $4, updated_at = clock_timestamp() \
+                     WHERE tenant_id = $1 AND repo_id = $2 AND name = $3 AND target = $5",
+                    )
+                    .bind(tenant)
+                    .bind(repo_id)
+                    .bind(&update.name)
+                    .bind(target)
+                    .bind(expected)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(db)?
+                    .rows_affected()
+                        == 1
+                }
+                (RefExpectation::Exact(expected), None) => {
+                    sqlx::query(
+                        "DELETE FROM repository_ref \
+                     WHERE tenant_id = $1 AND repo_id = $2 AND name = $3 AND target = $4",
+                    )
+                    .bind(tenant)
+                    .bind(repo_id)
+                    .bind(&update.name)
+                    .bind(expected)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(db)?
+                    .rows_affected()
+                        == 1
+                }
+                (RefExpectation::Any, Some(target)) => {
+                    sqlx::query(
+                    "INSERT INTO repository_ref (tenant_id, repo_id, name, target, updated_at) \
+                     VALUES ($1, $2, $3, $4, clock_timestamp()) \
+                     ON CONFLICT (tenant_id, repo_id, name) DO UPDATE SET \
+                     target = excluded.target, updated_at = excluded.updated_at",
+                )
+                .bind(tenant)
+                .bind(repo_id)
+                .bind(&update.name)
+                .bind(target)
+                .execute(&mut **tx)
+                .await
+                .map_err(db)?;
+                    true
+                }
+                (RefExpectation::Any, None) => {
+                    sqlx::query(
+                        "DELETE FROM repository_ref \
+                     WHERE tenant_id = $1 AND repo_id = $2 AND name = $3",
+                    )
+                    .bind(tenant)
+                    .bind(repo_id)
+                    .bind(&update.name)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(db)?;
+                    true
+                }
+            };
+
+        if !applied {
+            let actual: Option<String> = sqlx::query_scalar(
+                "SELECT target FROM repository_ref \
+                 WHERE tenant_id = $1 AND repo_id = $2 AND name = $3",
+            )
+            .bind(tenant)
+            .bind(repo_id)
+            .bind(&update.name)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db)?;
+            return Ok(RefUpdateOutcome::Conflict(RefConflict {
+                name: update.name.clone(),
+                expected: update.expected.clone(),
+                actual,
+            }));
+        }
+    }
+    Ok(RefUpdateOutcome::Applied)
 }
 
 /// Pool-backed store for `repository`, `repository_pack`, and `repository_ref`.
@@ -779,115 +915,11 @@ impl RepositoryStore {
         check_tenant_lease_epoch(&mut tx, tenant.as_str(), tenant_lease_epoch).await?;
         require_repo_state(&mut tx, tenant.as_str(), repo_id, true).await?;
 
-        for update in ordered {
-            let applied = match (&update.expected, &update.new_target) {
-                (RefExpectation::Absent, Some(target)) => sqlx::query(
-                    "INSERT INTO repository_ref (tenant_id, repo_id, name, target, updated_at) \
-                         VALUES ($1, $2, $3, $4, clock_timestamp()) \
-                         ON CONFLICT (tenant_id, repo_id, name) DO NOTHING",
-                )
-                .bind(tenant.as_str())
-                .bind(repo_id)
-                .bind(&update.name)
-                .bind(target)
-                .execute(&mut *tx)
-                .await
-                .map_err(db)?
-                .rows_affected()
-                    == 1,
-                (RefExpectation::Absent, None) => {
-                    let existing: Option<String> = sqlx::query_scalar(
-                        "SELECT target FROM repository_ref \
-                         WHERE tenant_id = $1 AND repo_id = $2 AND name = $3 FOR UPDATE",
-                    )
-                    .bind(tenant.as_str())
-                    .bind(repo_id)
-                    .bind(&update.name)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(db)?;
-                    existing.is_none()
-                }
-                (RefExpectation::Exact(expected), Some(target)) => {
-                    sqlx::query(
-                        "UPDATE repository_ref SET target = $4, updated_at = clock_timestamp() \
-                         WHERE tenant_id = $1 AND repo_id = $2 AND name = $3 AND target = $5",
-                    )
-                    .bind(tenant.as_str())
-                    .bind(repo_id)
-                    .bind(&update.name)
-                    .bind(target)
-                    .bind(expected)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db)?
-                    .rows_affected()
-                        == 1
-                }
-                (RefExpectation::Exact(expected), None) => {
-                    sqlx::query(
-                        "DELETE FROM repository_ref \
-                         WHERE tenant_id = $1 AND repo_id = $2 AND name = $3 AND target = $4",
-                    )
-                    .bind(tenant.as_str())
-                    .bind(repo_id)
-                    .bind(&update.name)
-                    .bind(expected)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db)?
-                    .rows_affected()
-                        == 1
-                }
-                (RefExpectation::Any, Some(target)) => {
-                    sqlx::query(
-                        "INSERT INTO repository_ref (tenant_id, repo_id, name, target, updated_at) \
-                         VALUES ($1, $2, $3, $4, clock_timestamp()) \
-                         ON CONFLICT (tenant_id, repo_id, name) DO UPDATE SET \
-                         target = excluded.target, updated_at = excluded.updated_at",
-                    )
-                    .bind(tenant.as_str())
-                    .bind(repo_id)
-                    .bind(&update.name)
-                    .bind(target)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db)?;
-                    true
-                }
-                (RefExpectation::Any, None) => {
-                    sqlx::query(
-                        "DELETE FROM repository_ref \
-                         WHERE tenant_id = $1 AND repo_id = $2 AND name = $3",
-                    )
-                    .bind(tenant.as_str())
-                    .bind(repo_id)
-                    .bind(&update.name)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db)?;
-                    true
-                }
-            };
-
-            if !applied {
-                let actual: Option<String> = sqlx::query_scalar(
-                    "SELECT target FROM repository_ref \
-                     WHERE tenant_id = $1 AND repo_id = $2 AND name = $3",
-                )
-                .bind(tenant.as_str())
-                .bind(repo_id)
-                .bind(&update.name)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db)?;
-                tx.rollback().await.map_err(db)?;
-                return Ok(RefUpdateOutcome::Conflict(RefConflict {
-                    name: update.name.clone(),
-                    expected: update.expected.clone(),
-                    actual,
-                }));
-            }
+        if let RefUpdateOutcome::Conflict(conflict) =
+            apply_ref_updates_in_tx(&mut tx, tenant.as_str(), repo_id, &ordered).await?
+        {
+            tx.rollback().await.map_err(db)?;
+            return Ok(RefUpdateOutcome::Conflict(conflict));
         }
 
         // Re-check the lease epoch after all ref row locks are acquired so a
@@ -951,6 +983,287 @@ impl RepositoryStore {
         }
         tx.commit().await.map_err(db)?;
         Ok(deleted)
+    }
+
+    /// Verifies that `tenant_lease_epoch` matches the tenant's active lease.
+    ///
+    /// # Errors
+    /// `Error::NotOwner` on a failed tenant-lease fence, `Error::StoreBusy` on
+    /// pool checkout timeout, or `Error::Internal`.
+    pub async fn verify_lease(&self, tenant: &TenantId, tenant_lease_epoch: i64) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
+        check_tenant_lease_epoch(&mut tx, tenant.as_str(), tenant_lease_epoch).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(())
+    }
+
+    /// Atomically verifies `tenant_lease_epoch`, inserts `packs` (enforcing
+    /// `max_bytes`), and applies `updates` all-or-nothing in one Postgres
+    /// transaction.
+    ///
+    /// # Errors
+    /// `Error::InvalidParams` on negative pack counts, duplicate ref names, or
+    /// a deleting repository; `Error::NotOwner` on a failed fence;
+    /// `Error::NotFound` if `(tenant, repo_id)` does not exist;
+    /// `Error::StoreBusy` on pool checkout timeout; or `Error::Internal`.
+    pub async fn commit_push(
+        &self,
+        tenant: &TenantId,
+        repo_id: &str,
+        tenant_lease_epoch: i64,
+        packs: &[NewRepositoryPack],
+        max_bytes: Option<u64>,
+        updates: &[RefUpdate],
+    ) -> Result<CommitPushOutcome> {
+        for pack in packs {
+            if pack.bytes < 0 || pack.objects < 0 || pack.generation < 0 {
+                return Err(Error::InvalidParams(
+                    "pack bytes, objects, and generation must be non-negative".to_owned(),
+                ));
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for u in updates {
+            if !seen.insert(u.name.as_str()) {
+                return Err(Error::InvalidParams(format!(
+                    "duplicate ref name in batch: {}",
+                    u.name
+                )));
+            }
+        }
+        let mut ordered: Vec<&RefUpdate> = updates.iter().collect();
+        ordered.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
+        check_tenant_lease_epoch(&mut tx, tenant.as_str(), tenant_lease_epoch).await?;
+        if !packs.is_empty() {
+            lock_repo_quota(&mut tx, tenant.as_str()).await?;
+        }
+        require_repo_state(&mut tx, tenant.as_str(), repo_id, true).await?;
+
+        if !packs.is_empty() {
+            let mut batch_seen = BTreeSet::new();
+            let mut to_insert = Vec::new();
+            let mut add_bytes = 0u64;
+            for pack in packs {
+                if !batch_seen.insert(pack.pack_sha.as_str()) {
+                    continue;
+                }
+                let existing: Option<RepositoryPackRow> = sqlx::query_as(SELECT_PACK_SQL)
+                    .bind(tenant.as_str())
+                    .bind(repo_id)
+                    .bind(&pack.pack_sha)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db)?;
+                if existing.is_none() {
+                    add_bytes =
+                        add_bytes.saturating_add(u64::try_from(pack.bytes).unwrap_or_default());
+                    to_insert.push(pack);
+                }
+            }
+            if !to_insert.is_empty() {
+                if let Some(cap) = max_bytes {
+                    let sum: i64 = sqlx::query_scalar(
+                        "SELECT COALESCE(SUM(bytes), 0)::bigint FROM repository_pack \
+                         WHERE tenant_id = $1 AND retired_at IS NULL",
+                    )
+                    .bind(tenant.as_str())
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db)?;
+                    let used_bytes = u64::try_from(sum).unwrap_or_default();
+                    if used_bytes.saturating_add(add_bytes) > cap {
+                        tx.rollback().await.map_err(db)?;
+                        return Ok(CommitPushOutcome::QuotaExceeded { used_bytes });
+                    }
+                }
+                for pack in to_insert {
+                    sqlx::query(INSERT_PACK_SQL)
+                        .bind(tenant.as_str())
+                        .bind(repo_id)
+                        .bind(&pack.pack_sha)
+                        .bind(pack.bytes)
+                        .bind(pack.objects)
+                        .bind(pack.generation)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(db)?;
+                }
+                sqlx::query(RECOMPUTE_BYTES_STORED_SQL)
+                    .bind(tenant.as_str())
+                    .bind(repo_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db)?;
+            }
+        }
+
+        if let RefUpdateOutcome::Conflict(conflict) =
+            apply_ref_updates_in_tx(&mut tx, tenant.as_str(), repo_id, &ordered).await?
+        {
+            tx.rollback().await.map_err(db)?;
+            return Ok(CommitPushOutcome::Conflict(conflict));
+        }
+
+        check_tenant_lease_epoch(&mut tx, tenant.as_str(), tenant_lease_epoch).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(CommitPushOutcome::Applied)
+    }
+
+    /// Atomically creates a repository row together with its initial packs and
+    /// refs in one fenced Postgres transaction, so a `Ready` repository is
+    /// never published without its packs and refs.
+    ///
+    /// # Errors
+    /// `Error::InvalidParams` on negative pack counts, `Error::NotOwner` on a
+    /// failed fence, `Error::StoreBusy` on pool checkout timeout, or
+    /// `Error::Internal`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "atomic initial repo creation carries repo metadata, quotas, lease fence, packs, and initial refs"
+    )]
+    pub async fn create_repository_with_initial_state(
+        &self,
+        tenant: &TenantId,
+        input: &EnsureRepository,
+        max_repos: Option<u64>,
+        tenant_lease_epoch: i64,
+        packs: &[NewRepositoryPack],
+        max_bytes: Option<u64>,
+        initial_refs: &[(String, String)],
+    ) -> Result<CreateRepoWithStateOutcome> {
+        for pack in packs {
+            if pack.bytes < 0 || pack.objects < 0 || pack.generation < 0 {
+                return Err(Error::InvalidParams(
+                    "pack bytes, objects, and generation must be non-negative".to_owned(),
+                ));
+            }
+        }
+
+        let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
+        check_tenant_lease_epoch(&mut tx, tenant.as_str(), tenant_lease_epoch).await?;
+        lock_repo_quota(&mut tx, tenant.as_str()).await?;
+
+        let existing: Option<RepositoryRow> = sqlx::query_as(SELECT_REPO_BY_HUB_KEY_SQL)
+            .bind(tenant.as_str())
+            .bind(&input.hub_key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+        if let Some(row) = existing {
+            tx.commit().await.map_err(db)?;
+            return Ok(CreateRepoWithStateOutcome::Existing(row.try_into()?));
+        }
+
+        if let Some(cap) = max_repos {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM repository WHERE tenant_id = $1 AND state = 'ready'",
+            )
+            .bind(tenant.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+            let active_repos = u64::try_from(count).unwrap_or_default();
+            if active_repos >= cap {
+                tx.rollback().await.map_err(db)?;
+                return Ok(CreateRepoWithStateOutcome::RepoQuotaExceeded { active_repos });
+            }
+        }
+
+        let add_bytes: u64 = packs
+            .iter()
+            .map(|p| u64::try_from(p.bytes).unwrap_or_default())
+            .sum();
+        if add_bytes > 0 {
+            if let Some(cap) = max_bytes {
+                let sum: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(SUM(bytes), 0)::bigint FROM repository_pack \
+                     WHERE tenant_id = $1 AND retired_at IS NULL",
+                )
+                .bind(tenant.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db)?;
+                let used_bytes = u64::try_from(sum).unwrap_or_default();
+                if used_bytes.saturating_add(add_bytes) > cap {
+                    tx.rollback().await.map_err(db)?;
+                    return Ok(CreateRepoWithStateOutcome::ByteQuotaExceeded { used_bytes });
+                }
+            }
+        }
+
+        let inserted: Option<RepositoryRow> = sqlx::query_as(INSERT_REPO_SQL)
+            .bind(tenant.as_str())
+            .bind(&input.repo_id)
+            .bind(&input.provider)
+            .bind(&input.host)
+            .bind(&input.owner)
+            .bind(&input.name)
+            .bind(&input.hub_key)
+            .bind(&input.remote_url)
+            .bind(&input.default_branch)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+
+        let Some(row) = inserted else {
+            let existing: RepositoryRow = sqlx::query_as(SELECT_REPO_BY_HUB_KEY_SQL)
+                .bind(tenant.as_str())
+                .bind(&input.hub_key)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db)?;
+            tx.commit().await.map_err(db)?;
+            return Ok(CreateRepoWithStateOutcome::Existing(existing.try_into()?));
+        };
+
+        for pack in packs {
+            sqlx::query(INSERT_PACK_SQL)
+                .bind(tenant.as_str())
+                .bind(&input.repo_id)
+                .bind(&pack.pack_sha)
+                .bind(pack.bytes)
+                .bind(pack.objects)
+                .bind(pack.generation)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db)?;
+        }
+        if !packs.is_empty() {
+            sqlx::query(RECOMPUTE_BYTES_STORED_SQL)
+                .bind(tenant.as_str())
+                .bind(&input.repo_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+        }
+
+        for (name, target) in initial_refs {
+            sqlx::query(
+                "INSERT INTO repository_ref (tenant_id, repo_id, name, target, updated_at) \
+                 VALUES ($1, $2, $3, $4, clock_timestamp()) \
+                 ON CONFLICT (tenant_id, repo_id, name) DO UPDATE SET \
+                 target = excluded.target, updated_at = excluded.updated_at",
+            )
+            .bind(tenant.as_str())
+            .bind(&input.repo_id)
+            .bind(name)
+            .bind(target)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        }
+
+        check_tenant_lease_epoch(&mut tx, tenant.as_str(), tenant_lease_epoch).await?;
+        let final_row: RepositoryRow = sqlx::query_as(SELECT_REPO_BY_ID_SQL)
+            .bind(tenant.as_str())
+            .bind(&row.repo_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(CreateRepoWithStateOutcome::Created(final_row.try_into()?))
     }
 
     /// Returns the tenant's current active repository count and live pack bytes
