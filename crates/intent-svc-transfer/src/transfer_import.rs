@@ -740,6 +740,10 @@ impl TransferImportExt for Services {
         if !bundle.exists() {
             return Ok(None); // no repository in the archive
         }
+        // A cloud tenant makes no repository checkout on the server
+        // (monorepo cloud accounts design §6.8): the import would check out
+        // here before the workspace has a home.
+        self.require_head_execution("importing a workspace's repository")?;
         let refs = tokio::fs::read(git_dir.join("refs.json"))
             .await
             .map_err(|e| {
@@ -4183,6 +4187,61 @@ mod tests {
             svc.store().list_known_repos().await.expect("known repos"),
             vec![],
             "materialized checkout is not registered in known_repo"
+        );
+    }
+
+    /// A cloud tenant (monorepo cloud accounts design §6.8) makes no
+    /// repository checkout on the server: a git-carrying import is refused
+    /// with `cloud-managed` before anything is materialized.
+    #[tokio::test]
+    async fn a_cloud_tenant_refuses_a_git_carrying_import() {
+        let ws = WorkspaceId("ws-git-cloud".to_string());
+        let ws_root = TempDir::new("import-git-cloud-root");
+        let assets_root = TempDir::new("import-git-cloud-assets");
+        let (_db_dir, svc) = fresh_services(&ws_root.0, &assets_root.0).await;
+        let svc = svc.with_tenant_kind(intent_core::TenantKind::Cloud);
+
+        let m = manifest(&ws);
+        let t = "2026-08-11T00:00:00Z";
+        let rows: Vec<(&str, Vec<serde_json::Value>)> = vec![(
+            "workspace",
+            vec![serde_json::json!({
+                "id": ws.0, "title": "W", "branch": "main", "status": "Active",
+                "created_at": t, "updated_at": t
+            })],
+        )];
+        let archive = {
+            use std::io::Write as _;
+            let mut buf = std::io::Cursor::new(build_archive(&m, &rows));
+            buf.set_position(buf.get_ref().len() as u64);
+            let mut zip = zip::ZipWriter::new_append(buf).expect("append zip");
+            let options: zip::write::FileOptions<'_, '_, ()> = zip::write::FileOptions::default();
+            zip.start_file("git/repo.bundle", options).expect("bundle");
+            zip.write_all(b"not a real bundle").expect("bundle bytes");
+            zip.finish().expect("finish").into_inner()
+        };
+        let sha = sha256_hex(&archive);
+        let begin = svc
+            .workspace_import_begin_op(
+                serde_json::to_value(&m).expect("manifest json"),
+                archive.len() as u64,
+                sha,
+            )
+            .await
+            .expect("begin");
+        let import_id = begin["importId"].as_str().expect("importId").to_string();
+        svc.workspace_import_chunk_op(import_id.clone(), 0, b64(&archive))
+            .await
+            .expect("chunk");
+
+        let err = svc
+            .workspace_import_commit_op(import_id)
+            .await
+            .expect_err("a cloud tenant refuses the import");
+        assert!(matches!(err, Error::CloudManaged(_)), "{err:?}");
+        assert!(
+            !ws_root.0.join(&ws.0).exists(),
+            "nothing is materialized on the server"
         );
     }
 

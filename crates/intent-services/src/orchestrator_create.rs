@@ -14,6 +14,24 @@ fn non_blank(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|v| !v.is_empty())
 }
 
+/// Whether `input` makes a checkout or folder on the daemon that serves the
+/// create when the workspace has no home: any repository source, folder or
+/// path. A chat-only create names none.
+pub(crate) fn names_checkout(input: &WorkspaceCreate) -> bool {
+    input.repository_checkout.is_some()
+        || input.plain_folder == Some(true)
+        || input.is_new_repo == Some(true)
+        || [
+            &input.github_url,
+            &input.repository_path,
+            &input.clone_path,
+            &input.worktree_path,
+            &input.path,
+        ]
+        .into_iter()
+        .any(|value| non_blank(value.as_deref()).is_some())
+}
+
 impl Services {
     /// Refuse a local-folder create on an orchestrator with
     /// [`Error::OrchestratorLocalFolder`], before any side effect, with or

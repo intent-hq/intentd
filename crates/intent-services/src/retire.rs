@@ -590,6 +590,11 @@ impl Services {
         triggering_agent: Option<&AgentId>,
     ) -> Result<Option<RevivedCheckout>> {
         retire_supported(ws)?;
+        // A cloud tenant makes no checkout on the server: with no machine
+        // or sandbox home, there is nowhere to revive it.
+        if self.tenant_kind().is_cloud() && self.store.get_workspace_home(&ws.id).await?.is_none() {
+            self.require_head_execution("reviving a retired checkout")?;
+        }
         // Same ownership proof as retire: revive detaches whatever sits at
         // the persisted path, so that path must be daemon-owned.
         self.require_owned_worktree(ws)?;

@@ -25053,19 +25053,22 @@ impl WorkspaceApi for Services {
                         )
                     })
                     .await?;
-                    // A cloud tenant's clone with no machine home runs on
-                    // the server: its URL must not reach the server's own
-                    // network (A0 §6.8).
-                    if home.is_none() {
-                        if let Some(url) = input
-                            .github_url
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            boxed_await(|| cloud_clone_url::check(services.tenant_kind(), url))
-                                .await?;
-                        }
+                    // A cloud tenant makes no repository checkout on the
+                    // server (monorepo cloud accounts design §6.8): with no
+                    // machine or sandbox home, a create that names a
+                    // repository or folder is refused before any write.
+                    if home.is_none() && orchestrator_create::names_checkout(&input) {
+                        services.require_head_execution("a repository workspace")?;
+                    }
+                    // The hub clone a cloud tenant's home still has on the
+                    // server must not reach the server's own network.
+                    if let Some(url) = input
+                        .github_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        boxed_await(|| cloud_clone_url::check(services.tenant_kind(), url)).await?;
                     }
                     if let (Some(home), Some((plan, _, _))) =
                         (home.as_deref(), planned_initial_agent.as_mut())

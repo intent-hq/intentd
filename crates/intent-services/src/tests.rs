@@ -16,6 +16,7 @@ use intent_store::Store;
 use crate::{repository_backfill_probe_count, BackfillCandidate, Services};
 
 mod auto_archive_workspace;
+mod cloud_head_checkout;
 mod cross_workspace_search;
 mod egress_guard;
 mod home_isolation;
