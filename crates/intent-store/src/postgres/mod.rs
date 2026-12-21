@@ -2475,6 +2475,7 @@ mod tests {
             "CREATE OR REPLACE FUNCTION ",
             "CREATE OR REPLACE TRIGGER ",
             "CREATE EXTENSION IF NOT EXISTS ",
+            "REVOKE ALL ON FUNCTION ",
         ];
         let code: String = statement
             .lines()
