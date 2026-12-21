@@ -671,6 +671,16 @@ pub(crate) struct DeferredAttention {
     pub(crate) attention_data: serde_json::Value,
 }
 
+/// Concurrent list-shaped workspace reads ([`Services::gated_workspace_list`]).
+/// Each holds at most four read connections at once, so list reads normally
+/// use at most 12 of the 32 read-pool connections.
+pub(crate) const WORKSPACE_LIST_CONCURRENCY: usize = 3;
+
+/// Budget for one gated list read, wait included. It is under the 30 s
+/// default client request timeout, so the daemon drops a read before the
+/// client gives up on it and retries.
+pub(crate) const WORKSPACE_LIST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(25);
+
 /// Store-backed aggregates for one complete list-shaped workspace snapshot.
 /// Each component is loaded with one bulk statement and joined to workspace
 /// rows in memory. Batch projection failures fall back to the existing
@@ -999,6 +1009,9 @@ pub struct Services {
     /// replayed. In-memory only, like the completion-watch registry's
     /// live delivery state.
     failure_wake_dedup: ProcessLocal<Arc<Mutex<HashMap<(AgentId, AgentId), String>>>>,
+    /// Bulkhead for list-shaped workspace reads (`workspace.list`, the
+    /// `workspace.subscribe` snapshot): see [`Services::gated_workspace_list`].
+    workspace_list_gate: Arc<tokio::sync::Semaphore>,
     /// Child agents whose most recent `agent:idle` was skipped as an interim
     /// idle for at least one ungrouped watch (monorepo#1280). The follow-up
     /// completion is normally guaranteed by the queue drain, but a retraction
@@ -2250,6 +2263,7 @@ impl Services {
                 "failure_wake_dedup",
                 Arc::new(Mutex::new(HashMap::new())),
             ),
+            workspace_list_gate: Arc::new(tokio::sync::Semaphore::new(WORKSPACE_LIST_CONCURRENCY)),
             interim_skipped_idles: ProcessLocal::new(
                 "interim_skipped_idles",
                 Arc::new(Mutex::new(HashMap::new())),
@@ -5096,7 +5110,8 @@ impl Services {
         &self,
         workspace_ids: &[WorkspaceId],
         pr_monitor_workspace_ids: &[WorkspaceId],
-    ) -> WorkspaceAggregateSnapshot {
+        fail_fast_on_saturation: bool,
+    ) -> Result<WorkspaceAggregateSnapshot> {
         let (max_note_updated_at, task_stats, sessions, unread) = tokio::join!(
             self.store.max_note_updated_at_by_workspace(workspace_ids),
             self.store.count_task_stats_by_workspace(workspace_ids),
@@ -5118,6 +5133,11 @@ impl Services {
         let task_stats = match task_stats {
             Ok(stats) => Some(stats),
             Err(error) => {
+                // On saturation `workspace.list` fails fast: per-row reads would
+                // only queue more waits on the same pool (intent1, 2026-12-20).
+                if fail_fast_on_saturation && intent_store::is_store_saturation(&error) {
+                    return Err(error);
+                }
                 tracing::debug!(
                     %error,
                     "batch task stats projection failed; falling back to per-workspace reads"
@@ -5146,6 +5166,11 @@ impl Services {
                 Some(sessions)
             }
             Err(error) => {
+                // On saturation `workspace.list` fails fast: per-row reads would
+                // only queue more waits on the same pool (intent1, 2026-12-20).
+                if fail_fast_on_saturation && intent_store::is_store_saturation(&error) {
+                    return Err(error);
+                }
                 tracing::debug!(
                     %error,
                     "batch session projection failed; falling back to per-workspace reads"
@@ -5227,6 +5252,11 @@ impl Services {
                 })
                 .collect(),
             Err(error) => {
+                // On saturation `workspace.list` fails fast: per-row reads would
+                // only queue more waits on the same pool (intent1, 2026-12-20).
+                if fail_fast_on_saturation && intent_store::is_store_saturation(&error) {
+                    return Err(error);
+                }
                 tracing::debug!(
                     %error,
                     "batch legacy question tail read failed; falling back to per-session probes"
@@ -5251,7 +5281,7 @@ impl Services {
             }
         };
 
-        WorkspaceAggregateSnapshot {
+        Ok(WorkspaceAggregateSnapshot {
             max_note_updated_at: max_note_updated_at.unwrap_or_default(),
             task_stats,
             sessions,
@@ -5273,7 +5303,7 @@ impl Services {
             monitor_list_entries,
             git_root_prs,
             legacy_question_holds,
-        }
+        })
     }
 
     /// Join one workspace row with a pre-fetched aggregate snapshot. The full
@@ -9085,6 +9115,52 @@ impl Services {
     /// `agent.wakeOrCreate` spawns a fresh agent instead of waking it.
     /// `agent.retry` remains the escape hatch (it clears the Error status,
     /// the `stop_reason`, and the streak before redriving).
+    /// Run one list-shaped workspace read inside the list bulkhead
+    /// (intent1, 2026-12-20). Each read holds up to four read-pool
+    /// connections at once, and a client retry storm once filled the whole
+    /// pool, so runner agent starts and job reads waited for minutes. At most
+    /// [`WORKSPACE_LIST_CONCURRENCY`] reads run at once; the rest wait here,
+    /// not in the pool.
+    ///
+    /// With `deadline` (`workspace.list`), a read that cannot finish within
+    /// [`WORKSPACE_LIST_DEADLINE`] (wait included) is dropped and fails with
+    /// `StoreBusy`, so the client retries later instead of piling on. Dropping
+    /// it releases the slot at once; a statement already running in its
+    /// `SQLite` worker still finishes before its connection returns, so the
+    /// connection cap is soft for that moment. Subscribe snapshots pass
+    /// `false`: they only wait, because a failed snapshot would reach clients
+    /// as an empty list.
+    pub(crate) async fn gated_workspace_list<T>(
+        &self,
+        deadline: bool,
+        read: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        if !deadline {
+            let _permit = self
+                .workspace_list_gate
+                .acquire()
+                .await
+                .map_err(|_| Error::ShuttingDown)?;
+            return read.await;
+        }
+        let deadline = tokio::time::Instant::now() + WORKSPACE_LIST_DEADLINE;
+        let busy = || {
+            Error::StoreBusy(format!(
+                "workspace list read did not finish within {}s; retry later",
+                WORKSPACE_LIST_DEADLINE.as_secs()
+            ))
+        };
+        let Ok(permit) =
+            tokio::time::timeout_at(deadline, self.workspace_list_gate.acquire()).await
+        else {
+            return Err(busy());
+        };
+        let _permit = permit.map_err(|_| Error::ShuttingDown)?;
+        tokio::time::timeout_at(deadline, read)
+            .await
+            .unwrap_or_else(|_| Err(busy()))
+    }
+
     /// Every `workspace.list` / lite snapshot step after the store read:
     /// membership narrowing, the batched card aggregates (`full` selects the
     /// enriched `workspace.list` rows, otherwise the lite snapshot rows), the
@@ -9110,8 +9186,8 @@ impl Services {
             .map(|ws| ws.id.clone())
             .collect();
         let mut snapshot = self
-            .workspace_aggregate_snapshot(&workspace_ids, &pr_monitor_workspace_ids)
-            .await;
+            .workspace_aggregate_snapshot(&workspace_ids, &pr_monitor_workspace_ids, full)
+            .await?;
         for ws in list.iter_mut() {
             self.enrich_workspace_from_snapshot(ws, &snapshot, full)
                 .await;
@@ -24288,9 +24364,12 @@ impl WorkspaceApi for Services {
         let store = self.store.clone();
         let this = self.clone();
         Box::pin(async move {
-            let mut list = store.list_workspaces(filter).await?;
-            this.finish_workspace_list(&mut list, true).await?;
-            Ok(list)
+            this.gated_workspace_list(true, async {
+                let mut list = store.list_workspaces(filter).await?;
+                this.finish_workspace_list(&mut list, true).await?;
+                Ok(list)
+            })
+            .await
         })
     }
 
@@ -24309,9 +24388,12 @@ impl WorkspaceApi for Services {
             // self-sufficient for client status rendering, so each row carries
             // `taskStats` (counting query, no note-body hydration),
             // and `displayStatus` (same derivation as the enriched path).
-            let mut list = store.list_workspaces(filter).await?;
-            this.finish_workspace_list(&mut list, false).await?;
-            Ok(list)
+            this.gated_workspace_list(false, async {
+                let mut list = store.list_workspaces(filter).await?;
+                this.finish_workspace_list(&mut list, false).await?;
+                Ok(list)
+            })
+            .await
         })
     }
 
@@ -24340,21 +24422,26 @@ impl WorkspaceApi for Services {
                 .as_deref()
                 .map(|token| crate::pagination::decode_keyset_token(token, &scope))
                 .transpose()?;
-            // One row past the page tells whether more rows follow.
-            let mut list = this
-                .store
-                .list_workspaces_page(
-                    filter,
-                    after.as_ref().map(|(c, i)| (c.as_str(), i.as_str())),
-                    limit + 1,
-                )
+            let (mut list, has_more, last_scanned) = this
+                .gated_workspace_list(!lite, async {
+                    // One row past the page tells whether more rows follow.
+                    let mut list = this
+                        .store
+                        .list_workspaces_page(
+                            filter,
+                            after.as_ref().map(|(c, i)| (c.as_str(), i.as_str())),
+                            limit + 1,
+                        )
+                        .await?;
+                    let has_more = list.len() > limit;
+                    list.truncate(limit);
+                    let last_scanned = list.last().map(|ws| {
+                        crate::pagination::encode_keyset_token(&scope, &ws.created_at, &ws.id.0)
+                    });
+                    this.finish_workspace_list(&mut list, !lite).await?;
+                    Ok((list, has_more, last_scanned))
+                })
                 .await?;
-            let has_more = list.len() > limit;
-            list.truncate(limit);
-            let last_scanned = list
-                .last()
-                .map(|ws| crate::pagination::encode_keyset_token(&scope, &ws.created_at, &ws.id.0));
-            this.finish_workspace_list(&mut list, !lite).await?;
             let kept = crate::pagination::fit_rows_to_budget(
                 &list,
                 intent_core::WORKSPACE_LIST_BUDGET_BYTES,

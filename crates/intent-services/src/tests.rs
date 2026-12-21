@@ -39,6 +39,7 @@ mod workspace_create_stack;
 pub(crate) mod workspace_delete;
 mod workspace_label;
 mod workspace_list_latency;
+mod workspace_list_load;
 mod workspace_plain_folder;
 mod workspace_plain_folder_events;
 mod workspace_plain_folder_safety;

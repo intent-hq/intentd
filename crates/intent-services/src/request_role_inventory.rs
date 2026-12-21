@@ -115,6 +115,10 @@ const SERVICES: &[(&str, Kind)] = &[
     ("agent_failure_streaks", Local),
     ("pending_terminal_error", Local),
     ("failure_wake_dedup", Local),
+    (
+        "workspace_list_gate",
+        PerProcess("caps this process's concurrent list reads on its own read pool; it orders no write"),
+    ),
     ("interim_skipped_idles", Local),
     ("stale_report_interim_skips", Local),
     ("advisory_pending_interim_skips", Local),
