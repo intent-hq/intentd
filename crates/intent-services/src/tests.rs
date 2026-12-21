@@ -25572,6 +25572,110 @@ mod file_tracking {
         assert_eq!(ok.files, vec!["inner.txt".to_string()]);
     }
 
+    /// Regression (single-connect incident): a file inside an unregistered
+    /// nested git worktree under an ignored `.dev/worktrees` folder must not be
+    /// committed as a plain blob into the parent branch. The refusal names the
+    /// owning repository; once it is registered, `gitRootId` commits there.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_refuses_unregistered_nested_worktree() {
+        let repo = init_git_repo();
+        commit_file(&repo.dir, ".gitignore", ".dev/\n", "ignore dev");
+        let other = init_git_repo();
+        commit_file(&other.dir, "src.rs", "one\n", "seed other");
+        let nested = repo
+            .dir
+            .join(".dev")
+            .join("worktrees")
+            .join("w")
+            .join("pkg");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&other.dir)
+            .args(["worktree", "add", "-q", "-b", "nested-branch"])
+            .arg(&nested)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        std::fs::write(nested.join("src.rs"), "two\n").unwrap();
+
+        let (_t, svc, ws) = svc_with_repo(&repo).await;
+        let parent_head_before = intent_git::history::history(&repo.dir, 1).unwrap()[0]
+            .hash
+            .clone();
+        let abs = nested.join("src.rs").to_string_lossy().into_owned();
+        for path in [".dev/worktrees/w/pkg/src.rs", abs.as_str()] {
+            let err = svc
+                .git_agent_commit(
+                    ws.clone(),
+                    "nested edit".to_string(),
+                    Some(AgentId::from("agent-a")),
+                    None,
+                    Some(vec![path.to_string()]),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("belong to another git repository"),
+                "{path}: {msg}"
+            );
+            assert!(msg.contains(".dev/worktrees/w/pkg"), "{path}: {msg}");
+            assert!(msg.contains("ws.git.registerRoot"), "{path}: {msg}");
+        }
+        assert_eq!(
+            intent_git::history::history(&repo.dir, 1).unwrap()[0].hash,
+            parent_head_before
+        );
+
+        let reg = svc
+            .git_root_register(
+                ws.clone(),
+                ".dev/worktrees/w/pkg".to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let root_id = WorkspaceGitRootId(reg["id"].as_str().unwrap().to_string());
+        let err = svc
+            .git_agent_commit(
+                ws.clone(),
+                "nested edit".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec![".dev/worktrees/w/pkg/src.rs".to_string()]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains(root_id.as_str()), "{err}");
+
+        let ok = svc
+            .git_agent_commit(
+                ws,
+                "nested commit".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["src.rs".to_string()]),
+                false,
+                Some(root_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.files, vec!["src.rs".to_string()]);
+        assert_eq!(
+            intent_git::history::history(&nested, 1).unwrap()[0].hash,
+            ok.hash
+        );
+        assert_eq!(
+            intent_git::history::history(&repo.dir, 1).unwrap()[0].hash,
+            parent_head_before
+        );
+    }
+
     /// When a submodule is registered as a git root, naming a file strictly
     /// inside it keeps the submodule-internal error and includes its `gitRootId`.
     #[intent_test_macros::daemon_test]

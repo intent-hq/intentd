@@ -647,6 +647,46 @@ mod tests {
         );
     }
 
+    /// A path inside an unregistered nested repository (no gitlink, no
+    /// `.gitmodules` entry) belongs to that repository: it is refused, also as
+    /// a deletion, and HEAD and the index stay unchanged.
+    #[test]
+    fn commit_paths_rejects_path_inside_nested_repository() {
+        let dir = init_repo("commit-nested-parent");
+        commit_file(dir.path(), "seed.txt", "seed\n");
+        let nested = dir.path().join("vendor").join("inner");
+        std::fs::create_dir_all(&nested).unwrap();
+        Repository::init(&nested).unwrap();
+        write_file(&nested, "a.txt", "a\n");
+        let head_before = crate::history::history(dir.path(), 1).unwrap()[0]
+            .hash
+            .clone();
+
+        for raw in ["vendor/inner/a.txt", "vendor/inner/gone.txt"] {
+            let err = commit_paths_with_trailers(
+                dir.path(),
+                "flatten nested",
+                Some("agent-1"),
+                None,
+                &["seed.txt".to_string(), raw.to_string()],
+            )
+            .unwrap_err();
+            let msg = format!("{err}");
+            assert!(msg.contains("belongs to another git repository"), "{msg}");
+            assert!(msg.contains("vendor/inner"), "{msg}");
+        }
+        let head_after = crate::history::history(dir.path(), 1).unwrap()[0]
+            .hash
+            .clone();
+        assert_eq!(head_before, head_after);
+        let repo = Repository::open(dir.path()).unwrap();
+        assert!(repo
+            .index()
+            .unwrap()
+            .iter()
+            .all(|e| !String::from_utf8_lossy(&e.path).starts_with("vendor/")));
+    }
+
     /// Regression companion to `stage_rejects_absolute_submodule_internal_path`:
     /// the guard matches on the repo-relative form, so an in-worktree absolute
     /// path to a submodule-internal file is refused before any tree build and

@@ -259,6 +259,24 @@ fn format_nested_root_internal_error(
     ))
 }
 
+fn format_unregistered_repository_error(workdir: &Path, matches: &[(&str, String)]) -> Error {
+    let detail = matches
+        .iter()
+        .map(|(raw, repo)| format!("'{raw}' (repository: '{}')", workdir.join(repo).display()))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let register_hint = match matches {
+        [(_, repo)] => format!("`ws.git.registerRoot(\"{repo}\")`"),
+        _ => "`ws.git.registerRoot(<path>)`".to_string(),
+    };
+    Error::Internal(format!(
+        "Cannot commit path(s) that belong to another git repository: {detail}. Committing them \
+         here would copy that repository's files into this branch. Register the repository with \
+         {register_hint} and call `ws.git.commit` with its `gitRootId` and `files` paths \
+         relative to that root."
+    ))
+}
+
 /// Refuse an explicit `git.agentCommit` `files` list that names:
 /// 1. the exact path of another registered git root (including a registered
 ///    submodule), which would otherwise commit a gitlink pointer move in the
@@ -266,7 +284,10 @@ fn format_nested_root_internal_error(
 /// 2. an unregistered submodule gitlink path in the target repository;
 /// 3. a path strictly inside a registered submodule (monorepo#1714); or
 /// 4. a path strictly inside a non-submodule registered git root nested within
-///    the target worktree.
+///    the target worktree; or
+/// 5. a path inside an unregistered nested repository or worktree (a `.git`
+///    entry between the target worktree and the file), which libgit2 would
+///    otherwise copy into this repository as plain files.
 ///
 /// Paths strictly inside a sibling registered git root outside `worktree` are
 /// left to `find_git_root_containing`'s remediation hint so callers keep the
@@ -314,16 +335,13 @@ pub(crate) fn reject_submodule_or_git_root_files(
         })
         .collect();
 
-    if submodules.is_empty() && other_roots.is_empty() {
-        return Ok(());
-    }
-
     let mut exact_roots: Vec<(&str, &intent_core::WorkspaceGitRoot)> = Vec::new();
     let mut unregistered_submodules: Vec<(&str, &str)> = Vec::new();
     let mut by_submodule: std::collections::BTreeMap<(&str, Option<&str>), Vec<&str>> =
         std::collections::BTreeMap::new();
     let mut nested_root_internals: Vec<(&str, &intent_core::WorkspaceGitRoot, PathBuf)> =
         Vec::new();
+    let mut unregistered_repos: Vec<(&str, String)> = Vec::new();
 
     for f in files {
         let rel = intent_git::submodule::to_repo_relative(Some(&workdir), f, ignore_case);
@@ -413,6 +431,17 @@ pub(crate) fn reject_submodule_or_git_root_files(
             .max_by_key(|(ri, _)| ri.depth)
         {
             nested_root_internals.push((f.as_str(), ri.root, rest));
+            continue;
+        }
+
+        let nested_repo = intent_git::submodule::nested_repository_containing(&workdir, &rel)
+            .or_else(|| {
+                canon_rel.as_deref().and_then(|cr| {
+                    intent_git::submodule::nested_repository_containing(&canon_worktree, cr)
+                })
+            });
+        if let Some(nested) = nested_repo {
+            unregistered_repos.push((f.as_str(), nested));
         }
     }
 
@@ -429,6 +458,12 @@ pub(crate) fn reject_submodule_or_git_root_files(
     }
     if !nested_root_internals.is_empty() {
         return Err(format_nested_root_internal_error(&nested_root_internals));
+    }
+    if !unregistered_repos.is_empty() {
+        return Err(format_unregistered_repository_error(
+            &workdir,
+            &unregistered_repos,
+        ));
     }
     Ok(())
 }

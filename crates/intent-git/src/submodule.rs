@@ -351,11 +351,12 @@ pub(crate) fn is_submodule_path(
 ///
 /// Matching folds case when the repo has `core.ignorecase` set (the default on
 /// macOS/Windows), where a case-variant spelling names the same file on disk.
+///
+/// A path inside an unregistered nested repository or worktree (see
+/// [`nested_repository_containing`]) is refused too: libgit2 would otherwise
+/// add its files as plain blobs of this repository.
 pub(crate) fn reject_submodule_internal_paths(repo: &Repository, paths: &[String]) -> Result<()> {
     let submodules = submodule_paths(repo)?;
-    if submodules.is_empty() {
-        return Ok(());
-    }
     let ignore_case = ignores_case(repo);
     let workdir = repo.workdir().map(Path::to_path_buf);
     for raw in paths {
@@ -365,8 +366,45 @@ pub(crate) fn reject_submodule_internal_paths(repo: &Repository, paths: &[String
                 "fatal: Pathspec '{raw}' is in submodule '{sm}'"
             )));
         }
+        if let Some(nested) = workdir
+            .as_deref()
+            .and_then(|w| nested_repository_containing(w, &rel))
+        {
+            return Err(Error::Internal(format!(
+                "fatal: Pathspec '{raw}' belongs to another git repository at '{nested}'"
+            )));
+        }
     }
     Ok(())
+}
+
+/// Worktree-relative path of the innermost nested repository that owns
+/// `rel`: a directory strictly between `workdir` and `rel` that holds a
+/// `.git` file (worktree, submodule checkout) or directory. This is the
+/// lexical equivalent of `git rev-parse --show-toplevel` run from the file's
+/// directory, and works for paths that no longer exist (deletions). `None`
+/// when `rel` belongs to `workdir`'s own repository, or is absolute or
+/// escapes it.
+#[must_use]
+pub fn nested_repository_containing(workdir: &Path, rel: &str) -> Option<String> {
+    let path = Path::new(rel);
+    let mut prefix = std::path::PathBuf::new();
+    let mut owner = None;
+    let mut parts = path.components().peekable();
+    while let Some(part) = parts.next() {
+        match part {
+            std::path::Component::Normal(name) => prefix.push(name),
+            std::path::Component::CurDir => continue,
+            _ => return None,
+        }
+        if parts.peek().is_none() {
+            break;
+        }
+        if std::fs::symlink_metadata(workdir.join(&prefix).join(".git")).is_ok() {
+            owner = Some(prefix.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    owner
 }
 
 /// Repo-relative form of `raw`: relative paths pass through unchanged, and an
