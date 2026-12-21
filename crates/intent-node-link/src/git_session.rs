@@ -23,10 +23,11 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 
 use intent_core::node_link::LeaseBinding;
@@ -535,14 +536,19 @@ async fn run_service(
     let drain = service == GitService::ReceivePack;
     let command = match session {
         GitServiceSession::Command(command) => command,
-        GitServiceSession::Stream(mut stream) => {
-            let _slot = slot;
-            let guard = hold.guard.take();
+        GitServiceSession::Stream(stream) => {
+            let mut stdin = stream.stdin;
+            let mut stream_service = StreamService {
+                stdout: Some(stream.stdout),
+                finish: Some(stream.finish),
+                drain,
+                slot: Some(slot),
+                hold: hold.guard.take(),
+            };
             sender
                 .send(encode(ACCEPT, id, &accept))
                 .await
                 .map_err(|_| codes::UNAVAILABLE)?;
-            let mut stdin = stream.stdin;
             let input = async move {
                 while let Some(bytes) = stdin_rx.recv().await {
                     if stdin.write_all(&bytes).await.is_err() {
@@ -551,7 +557,7 @@ async fn run_service(
                 }
                 let _ = stdin.shutdown().await;
             };
-            let stdout = &mut stream.stdout;
+            let stdout = stream_service.stdout.as_mut().ok_or(codes::FAILED)?;
             let output = async {
                 let mut buffer = vec![0; CHUNK];
                 loop {
@@ -565,21 +571,24 @@ async fn run_service(
                         .map_err(|_| codes::UNAVAILABLE)?;
                 }
             };
-            let mut finish = stream.finish;
-            let mut finish_result: Option<std::io::Result<bool>> = None;
             tokio::pin!(input, output);
             let mut input_done = false;
             let streamed = loop {
                 tokio::select! {
                     result = &mut output => break result,
                     () = &mut input, if !input_done => input_done = true,
-                    res = &mut finish, if finish_result.is_none() => finish_result = Some(res),
                 }
             };
-            let ok = match finish_result {
-                Some(res) => res.unwrap_or(false),
-                None => finish.await.unwrap_or(false),
-            };
+            streamed?;
+            // Waited on inside `stream_service`, so a session ended meanwhile
+            // leaves the remote stream (and its guards) to `StreamService`'s drain.
+            let ok = stream_service
+                .finish
+                .as_mut()
+                .ok_or(codes::FAILED)?
+                .await
+                .unwrap_or(false);
+            stream_service.finish = None;
             if drain {
                 access
                     .received(
@@ -587,14 +596,13 @@ async fn run_service(
                         &remote,
                         ReceiveHold {
                             token: hold.token.take(),
-                            guard,
+                            guard: stream_service.hold.take(),
                             orphaned: hold.orphaned.take(),
                             pins_only: hold.pins_only,
                         },
                     )
                     .await;
             }
-            streamed?;
             return if ok { Ok(()) } else { Err(codes::FAILED) };
         }
     };
@@ -683,6 +691,53 @@ async fn run_service(
 /// Longest a service whose session ended early may run on before it is
 /// killed.
 const SERVICE_DRAIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Remote streaming counterpart of [`Service`]: when a receive-pack session
+/// ends early (`CLOSE` or lost link) before `intentd-repos` finishes, its
+/// `stdin` is dropped (closing the request body) while `stdout` is drained and
+/// `finish` is awaited under [`SERVICE_DRAIN`], keeping both the `MAX_SESSIONS`
+/// slot and [`ReceiveHold::guard`] held until the remote push settles or times
+/// out. An upload-pack stream releases immediately when dropped.
+struct StreamService {
+    stdout: Option<Pin<Box<dyn AsyncRead + Send>>>,
+    finish: Option<BoxFuture<'static, std::io::Result<bool>>>,
+    drain: bool,
+    slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// [`ReceiveHold::guard`]: kept until the remote stream finishes or drains.
+    hold: Option<Box<dyn Send>>,
+}
+
+impl Drop for StreamService {
+    fn drop(&mut self) {
+        let Some(finish) = self.finish.take() else {
+            return;
+        };
+        if !self.drain {
+            return;
+        }
+        let stdout = self.stdout.take();
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let slot = self.slot.take();
+        let hold = self.hold.take();
+        runtime.spawn(async move {
+            let drain = async {
+                if let Some(mut stdout) = stdout {
+                    let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
+                }
+                let _ = finish.await;
+            };
+            if tokio::time::timeout(SERVICE_DRAIN, drain).await.is_err() {
+                tracing::warn!(
+                    "node git: a remote receive-pack stream outlived its session; releasing guards"
+                );
+            }
+            drop(hold);
+            drop(slot);
+        });
+    }
+}
 
 /// A session's git service. When the session ends before a receive-pack
 /// does (a `CLOSE`, a lost link), it is not killed: `SIGKILL` during its
@@ -1209,5 +1264,153 @@ mod access_code_tests {
             access_code(&intent_core::Error::Internal("boom".into())),
             codes::DENIED
         );
+    }
+
+    #[tokio::test]
+    async fn remote_receive_pack_retains_guards_until_stream_finishes_after_abort() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncReadExt as _;
+
+        struct DropFlag(Arc<AtomicBool>, Arc<tokio::sync::Notify>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+                self.1.notify_waiters();
+            }
+        }
+
+        struct FakeRemoteAccess {
+            guard_dropped: Arc<AtomicBool>,
+            guard_notify: Arc<tokio::sync::Notify>,
+            stream: Mutex<Option<intent_git::node_git::GitServiceStream>>,
+        }
+
+        impl NodeGitAccess for FakeRemoteAccess {
+            fn repository<'a>(
+                &'a self,
+                _binding: &'a LeaseBinding,
+                _remote: &'a AgentRemote,
+                _service: GitService,
+            ) -> BoxFuture<'a, Result<PathBuf>> {
+                Box::pin(async { Ok(PathBuf::from("intent-repo://repo-test")) })
+            }
+
+            fn before_receive<'a>(
+                &'a self,
+                _binding: &'a LeaseBinding,
+                _remote: &'a AgentRemote,
+                _repository: &'a std::path::Path,
+            ) -> BoxFuture<'a, Result<ReceiveHold>> {
+                let flag = Arc::clone(&self.guard_dropped);
+                let notify = Arc::clone(&self.guard_notify);
+                Box::pin(async move {
+                    Ok(ReceiveHold {
+                        guard: Some(Box::new(DropFlag(flag, notify))),
+                        ..Default::default()
+                    })
+                })
+            }
+
+            fn open_receive_pack_session<'a>(
+                &'a self,
+                _repository: &'a std::path::Path,
+                _remote: &'a AgentRemote,
+                _policy: &'a ReceiveRefPolicy,
+            ) -> BoxFuture<'a, Result<GitServiceSession>> {
+                let stream = self.stream.lock().unwrap().take().expect("stream once");
+                Box::pin(async move { Ok(GitServiceSession::Stream(stream)) })
+            }
+        }
+
+        let (stdin_writer, mut stdin_reader) = tokio::io::duplex(1024);
+        let (stdout_writer, stdout_reader) = tokio::io::duplex(1024);
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<bool>();
+        let stream = intent_git::node_git::GitServiceStream {
+            stdin: Box::pin(stdin_writer),
+            stdout: Box::pin(stdout_reader),
+            finish: Box::pin(async move { Ok(finish_rx.await.unwrap_or(false)) }),
+        };
+
+        let guard_dropped = Arc::new(AtomicBool::new(false));
+        let guard_notify = Arc::new(tokio::sync::Notify::new());
+        let access = Arc::new(FakeRemoteAccess {
+            guard_dropped: Arc::clone(&guard_dropped),
+            guard_notify: Arc::clone(&guard_notify),
+            stream: Mutex::new(Some(stream)),
+        });
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let slot = Arc::clone(&sem).acquire_owned().await.unwrap();
+        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(8);
+        let (close_tx, _close_rx) = tokio::sync::watch::channel(false);
+        let sender = GitSender {
+            out: out_tx,
+            close: close_tx,
+        };
+        let (_in_tx, in_rx) = mpsc::channel::<Vec<u8>>(8);
+        let open = serde_json::to_vec(&OpenRequest {
+            service: "git-receive-pack".into(),
+            url: AgentRemote::new("ws-1", "a-1").unwrap().url(),
+        })
+        .unwrap();
+        let binding = LeaseBinding {
+            head_id: "head-1".into(),
+            node_id: "node-1".into(),
+            lease_id: "lease-1".into(),
+            generation: intent_core::nodes::NodeCounter(1),
+        };
+
+        let task = tokio::spawn(async move {
+            let _ = run_service(1, &open, &binding, access.as_ref(), &sender, in_rx, slot).await;
+        });
+
+        // Wait until ACCEPT is emitted so the stream is active and guards are owned.
+        let accepted = out_rx.recv().await.expect("ACCEPT frame");
+        assert_eq!(accepted[0], ACCEPT);
+
+        // Simulate CLOSE / dropped JoinSet aborting the session mid-push.
+        task.abort();
+        let _ = task.await;
+
+        // Input must be closed (remote sees EOF on stdin).
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            stdin_reader.read(&mut buf),
+        )
+        .await
+        .expect("stdin EOF timeout")
+        .expect("stdin read");
+        assert_eq!(n, 0, "aborting the session must close remote stdin");
+
+        // Both ReceiveHold::guard and the MAX_SESSIONS slot must remain held
+        // while the remote stream has not yet finished.
+        tokio::task::yield_now().await;
+        assert!(
+            !guard_dropped.load(Ordering::SeqCst),
+            "ReceiveHold::guard must stay held until remote stream finishes"
+        );
+        assert_eq!(
+            sem.available_permits(),
+            0,
+            "session slot permit must stay held until remote stream finishes"
+        );
+
+        // Complete the remote stream (close stdout + resolve finish).
+        let notified = guard_notify.notified();
+        drop(stdout_writer);
+        let _ = finish_tx.send(true);
+
+        // Both guards must now be released promptly.
+        tokio::time::timeout(std::time::Duration::from_secs(2), notified)
+            .await
+            .expect("ReceiveHold::guard must be released once remote stream finishes");
+        let _reacquired = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            Arc::clone(&sem).acquire_owned(),
+        )
+        .await
+        .expect("session slot permit must be released once remote stream finishes")
+        .expect("semaphore open");
     }
 }
