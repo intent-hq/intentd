@@ -332,6 +332,17 @@ async fn intentd_repos_e2e_against_real_postgres() {
     .await;
     assert_eq!(st_cross, StatusCode::NOT_FOUND);
 
+    let (st_cross_del, _) = send_json(
+        &mut client,
+        Method::DELETE,
+        &format!(
+            "/v1/tenants/{tenant_b}/repos/{repo_id}/refs?prefix=refs/intent/&tenantLeaseEpoch=1"
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(st_cross_del, StatusCode::NOT_FOUND);
+
     // 4. Stale fence refused (409 fenced) against real Postgres lease row.
     let (st_stale, stale_body) = send_json(
         &mut client,

@@ -57,8 +57,8 @@ pub const RECEIVE_PACK_HEADER: &str = "x-intent-receive-pack";
 /// Optional header carrying `tenantLeaseEpoch` for `DELETE .../refs`.
 pub const TENANT_LEASE_EPOCH_HEADER: &str = "x-intent-tenant-lease-epoch";
 
-/// Response body type supporting both JSON responses and streaming git responses.
-pub type ApiBody = BoxBody<Bytes, Infallible>;
+/// Response body type supporting both JSON responses and fallible streaming git responses.
+pub type ApiBody = BoxBody<Bytes, std::io::Error>;
 /// Type-erased async reader for git protocol streams.
 pub type BoxAsyncRead = Pin<Box<dyn AsyncRead + Send + Unpin>>;
 /// Type-erased async writer for git protocol streams.
@@ -583,6 +583,7 @@ async fn dispatch(
                 let repo_id = repo_id.to_owned();
                 let header: ReceivePackHeader =
                     parse_json_header(&parts.headers, RECEIVE_PACK_HEADER)?;
+                validate_receive_policy_prefix(&header.policy.prefix)?;
                 state.backend.verify_repo_access(&tenant, &repo_id).await?;
                 let slot = state.concurrency.acquire(tenant.as_str()).await?;
                 Ok(spawn_git_stream(
@@ -660,7 +661,7 @@ where
 {
     let (stdin_client, stdin_server) = tokio::io::duplex(64 * 1024);
     let (stdout_server, mut stdout_client) = tokio::io::duplex(64 * 1024);
-    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(16);
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(16);
 
     // Pump incoming HTTP/2 request body frames into git stdin.
     tokio::spawn(async move {
@@ -681,13 +682,14 @@ where
     });
 
     // Pump git stdout into the outgoing HTTP/2 response body stream.
-    tokio::spawn(async move {
+    let stdout_tx = tx.clone();
+    let stdout_pump = tokio::spawn(async move {
         let mut buf = vec![0u8; 32 * 1024];
         loop {
             match stdout_client.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if tx
+                    if stdout_tx
                         .send(Ok(Frame::data(Bytes::copy_from_slice(&buf[..n]))))
                         .await
                         .is_err()
@@ -699,19 +701,26 @@ where
         }
     });
 
-    // Execute the git engine operation while holding the concurrency slot and active-op gauge.
+    // Execute the git engine operation while holding the concurrency slot and
+    // active-op gauge. On failure, send an I/O error into the response stream
+    // so hyper resets the HTTP/2 stream instead of delivering a silent 200 EOF.
     tokio::spawn(async move {
         let _slot = slot;
         let _active = state.metrics.track_active_op();
-        if let Err(err) = run_op(
+        let outcome = run_op(
             Arc::clone(&state.backend),
             Box::pin(stdin_server),
             Box::pin(stdout_server),
         )
-        .await
-        {
+        .await;
+        // Ensure all buffered stdout bytes are forwarded before closing or aborting.
+        let _ = stdout_pump.await;
+        if let Err(err) = outcome {
             record_error_metrics(&state.metrics, &err);
             tracing::warn!(code = err.code(), %err, "streaming git operation failed");
+            let _ = tx
+                .send(Err(std::io::Error::other(format!("{}: {err}", err.code()))))
+                .await;
         }
     });
 
@@ -726,6 +735,19 @@ where
         HeaderValue::from_static("application/octet-stream"),
     );
     resp
+}
+
+fn validate_receive_policy_prefix(prefix: &str) -> Result<(), ApiError> {
+    if !prefix.starts_with("refs/intent/ws/")
+        || !prefix.ends_with('/')
+        || prefix.contains("..")
+        || prefix.bytes().any(|b| b.is_ascii_control() || b == b' ')
+    {
+        return Err(ApiError::InvalidInput(format!(
+            "invalid receive policy prefix: {prefix:?}"
+        )));
+    }
+    Ok(())
 }
 
 fn parse_tenant(raw: &str) -> Result<TenantId, ApiError> {
@@ -813,7 +835,11 @@ async fn read_json_body<T: serde::de::DeserializeOwned>(body: Incoming) -> Resul
 
 fn json_response(status: StatusCode, value: &impl Serialize) -> Response<ApiBody> {
     let bytes = serde_json::to_vec(value).unwrap_or_default();
-    let mut resp = Response::new(Full::new(Bytes::from(bytes)).boxed());
+    let mut resp = Response::new(
+        Full::new(Bytes::from(bytes))
+            .map_err(|never| match never {})
+            .boxed(),
+    );
     *resp.status_mut() = status;
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));

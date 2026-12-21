@@ -9,12 +9,12 @@
 # - Pull requests and pushes to main that can change the binaries (any
 #   crate, the manifests, the toolchain, vendored code, this packaging): build
 #   and smoke-test. Pull requests push nothing.
-# - Pushes to main then publish the three tags (see "Publish" below).
+# - Pushes to main then publish the four tags (see "Publish" below).
 # - By hand (workflow_dispatch): on main, the same as a push, for a commit
 #   the path filter skipped; on any other ref, build and smoke-test only, so
 #   no unreviewed code reaches the published packages.
 #
-# Publish: the three `<sha>` tags are pushed one by one, so for a moment (or
+# Publish: the four `<sha>` tags are pushed one by one, so for a moment (or
 # after a failed run) only some may exist. The set is complete only once
 # `intentd-server:complete-<sha>` exists: a single tag written last, after
 # all three pushes succeeded. Deployments (the Helm chart and its rollout
@@ -167,7 +167,7 @@ jobs:
         env:
           BUILD_SECONDS: ${{ steps.build.outputs.seconds }}
         run: |
-          echo "Release build of the three binaries: ${BUILD_SECONDS} s" >> "$GITHUB_STEP_SUMMARY"
+          echo "Release build of the server binaries: ${BUILD_SECONDS} s" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           name: server-binaries
@@ -247,7 +247,7 @@ jobs:
           for target in intentd-server intentd-router intentd-accounts intentd-repos; do
             docker push "$IMAGE_PREFIX/$target:$TAG"
           done
-      # All three are in the registry: write the one completion record
+      # All four are in the registry: write the one completion record
       # deployments check (a manifest-only tag), retried on registry errors.
       - name: Mark the set complete
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')

@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::cache::RepoCache;
-use crate::error::{EngineError, Result};
+use crate::error::{EngineError, QuotaKind, Result};
 use crate::git_exec::{
     ensure_empty_hooks_dir, forge_git, run_git_output, run_git_with_timeout, sanitized_git,
     validate_remote_url,
@@ -541,14 +541,16 @@ impl<R: RefStore + 'static> RepoEngine<R> {
                 created: false,
             }),
             CreateRepoWithStateOutcome::RepoQuotaExceeded { active_repos } => {
-                Err(EngineError::QuotaExceeded(format!(
-                    "active repositories ({active_repos}) reached tenant limit"
-                )))
+                Err(EngineError::QuotaExceeded {
+                    kind: QuotaKind::Count,
+                    current: active_repos,
+                })
             }
             CreateRepoWithStateOutcome::ByteQuotaExceeded { used_bytes } => {
-                Err(EngineError::QuotaExceeded(format!(
-                    "stored bytes ({used_bytes}) exceeded tenant limit"
-                )))
+                Err(EngineError::QuotaExceeded {
+                    kind: QuotaKind::Bytes,
+                    current: used_bytes,
+                })
             }
             CreateRepoWithStateOutcome::Created(record) => Ok(EnsureResponse {
                 repo_id: record.repo_id,
@@ -1015,9 +1017,10 @@ impl<R: RefStore + 'static> RepoEngine<R> {
                 CommitPushOutcome::Applied => {}
                 CommitPushOutcome::Conflict(c) => return Err(EngineError::RefConflict(c)),
                 CommitPushOutcome::QuotaExceeded { used_bytes } => {
-                    return Err(EngineError::QuotaExceeded(format!(
-                        "stored bytes ({used_bytes}) exceeded tenant limit"
-                    )));
+                    return Err(EngineError::QuotaExceeded {
+                        kind: QuotaKind::Bytes,
+                        current: used_bytes,
+                    });
                 }
             }
         }

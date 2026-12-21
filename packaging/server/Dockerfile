@@ -13,7 +13,7 @@
 #
 # Binaries come from one of two stages, picked with BINARIES:
 #
-#   build      (default) compile all three from this checkout:
+#   build      (default) compile all four from this checkout:
 #                docker build -f packaging/server/Dockerfile \
 #                  --build-arg INTENTD_BUILD_COMMIT=$(git rev-parse HEAD) \
 #                  --target intentd-server .
@@ -21,7 +21,8 @@
 #              on its cached runners (.github/workflows/server-images.yml):
 #                docker build -f packaging/server/Dockerfile \
 #                  --build-arg BINARIES=prebuilt --target intentd-server DIR
-#              where DIR holds intentd-server, intentd-router, intentd-accounts.
+#              where DIR holds intentd-server, intentd-router, intentd-accounts,
+#              intentd-repos, and intent-repo-pre-receive.
 #
 # Runtime: distroless cc on Debian 13 (glibc 2.41, so binaries linked on an
 # Ubuntu 24.04 runner run here), non-root (uid 65532), no shell or package
@@ -95,10 +96,13 @@ FROM docker.io/library/debian:trixie-slim AS intentd-repos
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
+ && groupadd -g 65532 nonroot \
+ && useradd -u 65532 -g 65532 -d /home/nonroot -s /usr/sbin/nologin nonroot \
  && mkdir -p /home/nonroot /var/cache/intentd-repos \
  && chown 65532:65532 /home/nonroot /var/cache/intentd-repos
 COPY --from=binaries --chmod=0755 /out/intentd-repos /usr/local/bin/intentd-repos
 COPY --from=binaries --chmod=0755 /out/intent-repo-pre-receive /usr/local/bin/intent-repo-pre-receive
+ENV HOME=/home/nonroot
 USER 65532:65532
 WORKDIR /home/nonroot
 EXPOSE 8444 8081

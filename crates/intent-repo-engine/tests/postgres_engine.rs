@@ -133,7 +133,7 @@ async fn repo_engine_round_trip_against_real_postgres() {
         .await
         .unwrap_err();
     assert!(
-        matches!(quota_err, EngineError::QuotaExceeded(_)),
+        matches!(quota_err, EngineError::QuotaExceeded { .. }),
         "got {quota_err:?}"
     );
     assert!(pg_store

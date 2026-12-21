@@ -104,6 +104,11 @@ pub fn validate_clone_url(raw: &str, allowed_hosts: &[String]) -> Result<(), Api
             url.scheme()
         )));
     }
+    if url.port().is_some_and(|p| p != 443) {
+        return Err(ApiError::CloudManaged(
+            "non-standard port is not allowed in clone URL".into(),
+        ));
+    }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(ApiError::CloudManaged(
             "clone URL must not embed credentials".into(),
@@ -159,6 +164,9 @@ fn is_disallowed_ip(ip: IpAddr) -> bool {
                 // Unique local fc00::/7 or link-local fe80::/10
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_disallowed_ip(IpAddr::V4(v4)))
         }
     }
 }

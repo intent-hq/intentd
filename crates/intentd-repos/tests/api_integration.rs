@@ -650,7 +650,9 @@ async fn cross_tenant_404_size_quota_fence_and_streaming() {
     for bad_url in [
         "http://github.com/org/repo.git",
         "https://user:pass@github.com/org/repo.git",
+        "https://github.com:8444/org/repo.git",
         "https://127.0.0.1/org/repo.git",
+        "https://[::ffff:127.0.0.1]/org/repo.git",
         "https://169.254.169.254/latest/meta-data",
         "https://gitlab.com/org/repo.git",
     ] {
@@ -926,6 +928,57 @@ async fn cross_tenant_404_size_quota_fence_and_streaming() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&body[..], b"RECEIVE:git-receive-payload");
+
+    // 9. Invalid receivePack policy prefix is rejected with 400 JSON before streaming.
+    let bad_prefix_header = serde_json::to_string(&ReceivePackHeader {
+        tenant_lease_epoch: 7,
+        policy: intentd_repos::api::ReceiveRefPolicyDto {
+            prefix: "refs/heads/".into(),
+            allow: intentd_repos::api::ReceiveRefAllowDto::Standard,
+            pin_rewritten: false,
+            max_receive_bytes: 1024 * 1024,
+        },
+    })
+    .unwrap();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/v1/tenants/tenant-a/repos/{repo_id}:receivePack"))
+        .header(
+            HeaderName::from_static(RECEIVE_PACK_HEADER),
+            HeaderValue::from_str(&bad_prefix_header).unwrap(),
+        )
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = client.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 10. Streaming backend error (stale fence in receivePack) resets the HTTP/2 stream
+    //     rather than delivering a silent 200 OK EOF.
+    let stale_recv_header = serde_json::to_string(&ReceivePackHeader {
+        tenant_lease_epoch: 6,
+        policy: intentd_repos::api::ReceiveRefPolicyDto {
+            prefix: "refs/intent/ws/w1/home/".into(),
+            allow: intentd_repos::api::ReceiveRefAllowDto::Standard,
+            pin_rewritten: false,
+            max_receive_bytes: 1024 * 1024,
+        },
+    })
+    .unwrap();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/v1/tenants/tenant-a/repos/{repo_id}:receivePack"))
+        .header(
+            HeaderName::from_static(RECEIVE_PACK_HEADER),
+            HeaderValue::from_str(&stale_recv_header).unwrap(),
+        )
+        .body(Full::new(Bytes::from_static(b"payload")))
+        .unwrap();
+    let resp = client.send_request(req).await.unwrap();
+    let collect_res = resp.into_body().collect().await;
+    assert!(
+        collect_res.is_err(),
+        "failed streaming receivePack must abort the HTTP/2 stream, not return clean EOF"
+    );
 
     stop_tx.send_replace(true);
     let _ = server_task.await;

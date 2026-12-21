@@ -29,7 +29,7 @@ pub use engine::{
     PushToForgeRequest, PushToForgeResult, ReceivePackRequest, ReceivePackResult, RepoEngine,
     UploadPackRequest,
 };
-pub use error::{EngineError, Result};
+pub use error::{EngineError, QuotaKind, Result};
 pub use intent_git::node_git::{ReceiveRefAllow, ReceiveRefPolicy, MAX_RECEIVE_BYTES};
 #[cfg(feature = "postgres")]
 pub use postgres_store::PostgresRefStore;

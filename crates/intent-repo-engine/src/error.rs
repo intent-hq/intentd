@@ -8,6 +8,24 @@ use crate::ref_store::RefConflict;
 /// Result alias using [`EngineError`].
 pub type Result<T> = std::result::Result<T, EngineError>;
 
+/// Which tenant repository quota was exceeded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaKind {
+    /// Repository count per tenant.
+    Count,
+    /// Stored pack bytes across all repositories for the tenant.
+    Bytes,
+}
+
+impl std::fmt::Display for QuotaKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Count => f.write_str("count"),
+            Self::Bytes => f.write_str("bytes"),
+        }
+    }
+}
+
 /// Errors returned by [`crate::RepoEngine`], [`crate::RepoCache`], and [`crate::RefStore`].
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -20,8 +38,8 @@ pub enum EngineError {
     Fenced(String),
 
     /// Tenant repository count or stored-bytes quota exceeded.
-    #[error("repository quota exceeded: {0}")]
-    QuotaExceeded(String),
+    #[error("repository {kind} quota exceeded (current: {current})")]
+    QuotaExceeded { kind: QuotaKind, current: u64 },
 
     /// One or more refs failed their compare-and-swap precondition.
     #[error("ref conflict on {}: expected {:?}, actual {:?}", .0.name, .0.expected, .0.actual)]

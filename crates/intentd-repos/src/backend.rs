@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 use async_trait::async_trait;
 use intent_object_store::{ObjectStore, TenantId, TenantStore};
 use intent_repo_engine::{
-    EngineError, EnsureRequest, ExpectedRemoteHead, FetchRequest, PushToForgeRequest,
+    EngineError, EnsureRequest, ExpectedRemoteHead, FetchRequest, PushToForgeRequest, QuotaKind,
     ReceivePackRequest, RefExpectation, RefStore, RefUpdate, RefUpdateOutcome, RepoEngine,
     UploadPackRequest,
 };
@@ -97,21 +97,18 @@ impl<R: RefStore> EngineBackend<R> {
         match err {
             EngineError::NotFound(m) => ApiError::NotFound(m),
             EngineError::Fenced(m) => ApiError::Fenced(m),
-            EngineError::QuotaExceeded(m) => {
-                if m.contains("count") || m.contains("repos") {
-                    ApiError::RepositoryQuota {
-                        limit: QuotaLimitKind::Count,
-                        current: self.limits.max_repos_per_tenant,
-                        max: self.limits.max_repos_per_tenant,
-                    }
-                } else {
-                    ApiError::RepositoryQuota {
-                        limit: QuotaLimitKind::Bytes,
-                        current: self.limits.max_tenant_bytes,
-                        max: self.limits.max_tenant_bytes,
-                    }
-                }
-            }
+            EngineError::QuotaExceeded { kind, current } => match kind {
+                QuotaKind::Count => ApiError::RepositoryQuota {
+                    limit: QuotaLimitKind::Count,
+                    current,
+                    max: self.limits.max_repos_per_tenant,
+                },
+                QuotaKind::Bytes => ApiError::RepositoryQuota {
+                    limit: QuotaLimitKind::Bytes,
+                    current,
+                    max: self.limits.max_tenant_bytes,
+                },
+            },
             EngineError::RefConflict(c) => ApiError::RefConflict {
                 name: c.name,
                 expected: match c.expected {
@@ -372,6 +369,7 @@ impl<R: RefStore + 'static> ReposBackend for EngineBackend<R> {
         prefix: &str,
         tenant_lease_epoch: i64,
     ) -> Result<u64, ApiError> {
+        self.verify_repo_access(tenant, repo_id).await?;
         self.engine
             .ref_store()
             .delete_refs_by_prefix(tenant, repo_id, prefix, Some(tenant_lease_epoch))
