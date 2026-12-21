@@ -370,6 +370,8 @@ pub(super) struct RunnerConfig {
     pub auth_failed: AuthFailed,
     /// Where folders other agents pull are packed (nodeProtocol 16).
     pub pull_staging: PathBuf,
+    /// Keeps terminal ids unique across restarts; `None` mints per-run ids.
+    pub pty_ids_dir: Option<PathBuf>,
 }
 
 /// The machine's git sessions and `git-remote-intent` directory, for the
@@ -1785,6 +1787,11 @@ impl Runner {
     pub(super) fn new(config: RunnerConfig) -> Self {
         let last = config.journal.last_seq();
         let pty = Arc::new(intent_pty::PtyHost::new());
+        if let Some(dir) = &config.pty_ids_dir {
+            if let Err(err) = pty.persist_ids_in(dir) {
+                tracing::warn!(%err, "pty ids not persisted; a restart may reuse terminal ids");
+            }
+        }
         let pulls = Arc::new(intent_services::checkout_transfer::PieceSource::new(
             config.pull_staging,
         ));

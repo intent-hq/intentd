@@ -572,6 +572,7 @@ impl ExecutorService {
             mcp_bridge_exe: self.deps.executable.clone(),
             git_socket: Some(socket),
             pull_staging: storage.pull_staging_dir(),
+            pty_ids_dir: Some(storage.pty_ids_dir()),
             forge_git: Some(runner::ForgeGit {
                 helper_dir,
                 sessions: git_sessions.clone(),

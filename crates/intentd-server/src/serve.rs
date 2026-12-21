@@ -797,6 +797,9 @@ fn tenant_services(
     // No process starts on this host for a tenant: its hub refuses stdio
     // MCP servers (`crate::mcp`).
     services.mcp_hub().refuse_stdio();
+    if let Err(err) = services.pty().persist_ids_in(dir) {
+        tracing::warn!(%err, "pty ids not persisted; a restart may reuse terminal ids");
+    }
     services
 }
 

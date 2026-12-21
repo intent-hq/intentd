@@ -295,10 +295,7 @@ impl PtyHost {
             #[cfg(all(test, unix))]
             watcher_waits: std::sync::atomic::AtomicUsize::new(0),
         });
-        let id = PtyId(
-            self.next_id
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        );
+        let id = PtyId(self.next_id.next());
         let mut sessions = self.sessions.lock().unwrap();
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(internal("pty host is shut down"));

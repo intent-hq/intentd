@@ -21,6 +21,7 @@ libc.workspace = true
 
 [dev-dependencies]
 intentd-test-support = { path = "../intentd-test-support" }
+tempfile = "3"
 
 [lints]
 workspace = true
