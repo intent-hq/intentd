@@ -35,6 +35,7 @@ use crate::WorkspaceSetupStates;
 
 pub use crate::agent_workers::RemoteWorkerStopper;
 pub use crate::checkout_ownership::CheckoutReservationGuard;
+pub use crate::repository_host::{LocalRepositoryHost, RepositoryHost};
 pub use crate::{
     daemon_exe_path, default_workspaces_root, is_stale_in_flight_status, known_repo_name,
     publish_event, publish_event_transient, record_setup_running, record_setup_skipped,

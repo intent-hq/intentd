@@ -2021,3 +2021,157 @@ async fn a_queued_op_takes_the_cache_lock_between_two_caches_of_one_prune() {
         assert!(!has_stale_worktree(&cache), "{repo} is pruned");
     }
 }
+
+#[test]
+fn receive_ref_policy_matches_update_hook_rules() {
+    let zero = "0".repeat(40);
+    let sha_a = "a".repeat(40);
+    let sha_b = "b".repeat(40);
+    let sha256 = "c".repeat(64);
+
+    // Standard agent session: head, wip, and create-only unapplied/<sha>.
+    let agent = AgentRemote::new("ws-1", "a-1").unwrap();
+    let policy = agent.receive_policy();
+    assert_eq!(policy.prefix, "refs/intent/ws/ws-1/agents/a-1/");
+    assert_eq!(policy.allow, ReceiveRefAllow::Standard);
+    assert!(!policy.pin_rewritten);
+    assert_eq!(policy.max_receive_bytes, MAX_RECEIVE_BYTES);
+
+    assert!(policy
+        .check_update("refs/intent/ws/ws-1/agents/a-1/head", &zero, &sha_a)
+        .is_ok());
+    assert!(policy
+        .check_update("refs/intent/ws/ws-1/agents/a-1/wip", &sha_a, &sha_b)
+        .is_ok());
+    assert!(policy
+        .check_update(
+            &format!("refs/intent/ws/ws-1/agents/a-1/unapplied/{sha_a}"),
+            &zero,
+            &sha_a,
+        )
+        .is_ok());
+    assert!(policy
+        .check_update(
+            &format!("refs/intent/ws/ws-1/agents/a-1/unapplied/{sha256}"),
+            &zero,
+            &sha256,
+        )
+        .is_ok());
+    // Idempotent retry of same commit on unapplied pin succeeds.
+    assert!(policy
+        .check_update(
+            &format!("refs/intent/ws/ws-1/agents/a-1/unapplied/{sha_a}"),
+            &sha_a,
+            &sha_a,
+        )
+        .is_ok());
+    // Refusals: outside prefix, base, mismatched unapplied sha, uppercase/short sha, overwrite.
+    assert!(policy
+        .check_update("refs/intent/ws/ws-1/agents/a-2/head", &zero, &sha_a)
+        .is_err());
+    assert!(policy
+        .check_update("refs/intent/ws/ws-1/agents/a-1/base", &zero, &sha_a)
+        .is_err());
+    assert!(policy
+        .check_update(
+            &format!("refs/intent/ws/ws-1/agents/a-1/unapplied/{sha_a}"),
+            &zero,
+            &sha_b,
+        )
+        .is_err());
+    assert!(policy
+        .check_update(
+            &format!(
+                "refs/intent/ws/ws-1/agents/a-1/unapplied/{}",
+                "A".repeat(40)
+            ),
+            &zero,
+            &"A".repeat(40),
+        )
+        .is_err());
+    assert!(policy
+        .check_update(
+            &format!("refs/intent/ws/ws-1/agents/a-1/unapplied/{sha_a}"),
+            &sha_b,
+            &sha_a,
+        )
+        .is_err());
+
+    // Home superproject pins rewritten head; submodule home does not.
+    let home = AgentRemote::home("ws-1", "h-1").unwrap();
+    let home_policy = home.receive_policy();
+    assert!(home_policy.pin_rewritten);
+    assert!(
+        !home
+            .with_module("sub-1")
+            .unwrap()
+            .receive_policy()
+            .pin_rewritten
+    );
+
+    // Pins-only home refuses head/wip and allows unapplied pins.
+    let pins_only = home.pins_only().receive_policy();
+    assert_eq!(pins_only.allow, ReceiveRefAllow::PinsOnly);
+    assert!(!pins_only.pin_rewritten);
+    assert!(pins_only
+        .check_update("refs/intent/ws/ws-1/home/head", &zero, &sha_a)
+        .is_err());
+    assert!(pins_only
+        .check_update(
+            &format!("refs/intent/ws/ws-1/home/unapplied/{sha_a}"),
+            &zero,
+            &sha_a,
+        )
+        .is_ok());
+
+    // Orphaned home allows only create-only orphaned/<ts>/{head,wip}.
+    let orphaned = home.orphaned("20261114T140107Z").unwrap().receive_policy();
+    assert!(!orphaned.pin_rewritten);
+    assert!(orphaned
+        .check_update(
+            "refs/intent/ws/ws-1/home/orphaned/20261114T140107Z/head",
+            &zero,
+            &sha_a,
+        )
+        .is_ok());
+    assert!(orphaned
+        .check_update(
+            "refs/intent/ws/ws-1/home/orphaned/20261114T140107Z/wip",
+            &sha_a,
+            &sha_a,
+        )
+        .is_ok());
+    assert!(orphaned
+        .check_update(
+            "refs/intent/ws/ws-1/home/orphaned/20261114T140107Z/head",
+            &sha_a,
+            &sha_b,
+        )
+        .is_err());
+    assert!(orphaned
+        .check_update("refs/intent/ws/ws-1/home/head", &zero, &sha_a)
+        .is_err());
+
+    // Bare "refs/intent/ws/" prefix (no workspace segment) and empty orphaned_at are refused.
+    let bare_prefix = ReceiveRefPolicy {
+        prefix: "refs/intent/ws/".to_owned(),
+        allow: ReceiveRefAllow::Standard,
+        pin_rewritten: false,
+        max_receive_bytes: MAX_RECEIVE_BYTES,
+    };
+    assert_eq!(
+        bare_prefix.check_update("refs/intent/ws/head", &zero, &sha_a),
+        Err("no session prefix")
+    );
+    let empty_orphaned = ReceiveRefPolicy {
+        prefix: "refs/intent/ws/ws-1/home/".to_owned(),
+        allow: ReceiveRefAllow::Orphaned {
+            orphaned_at: String::new(),
+        },
+        pin_rewritten: false,
+        max_receive_bytes: MAX_RECEIVE_BYTES,
+    };
+    assert!(empty_orphaned
+        .check_update("refs/intent/ws/ws-1/home/orphaned//head", &zero, &sha_a)
+        .is_err());
+}

@@ -665,6 +665,7 @@ impl Services {
                     } else {
                         None
                     };
+                    let repo_host = self.repository_host();
                     tokio::task::spawn_blocking(move || -> Result<_> {
                         let base = intent_git::branches::repo_default_branch(&repo)?;
                         let desired = if previous.is_empty() {
@@ -674,7 +675,7 @@ impl Services {
                         };
                         let branch =
                             intent_git::branches::ensure_unique_branch_name(&repo, &desired)?;
-                        let sha = intent_git::worktree::provision_worktree(
+                        let sha = repo_host.provision_worktree(
                             &repo,
                             &name,
                             &wt,
@@ -976,9 +977,10 @@ impl Services {
                 } else {
                     None
                 };
+                let repo_host = self.repository_host();
                 intent_git::repo_cache::with_cache_lock_blocking(&cache.clone(), move || {
                     let base = intent_git::branches::repo_default_branch(&cache)?;
-                    let origin = intent_git::remote::origin_url(&cache)?.ok_or_else(|| {
+                    let origin = repo_host.remote_url(&cache, "origin")?.ok_or_else(|| {
                         Error::InvalidInput(format!(
                             "workspace {name} cannot be revived: the repository cache has no origin"
                         ))
@@ -1000,7 +1002,7 @@ impl Services {
                             n += 1;
                         }
                     };
-                    let sha = intent_git::repo_cache::provision_direct_checkout_with_progress(
+                    let sha = repo_host.provision_direct_checkout(
                         &cache,
                         &wt,
                         &origin,
@@ -1027,14 +1029,18 @@ impl Services {
             self.secret_source(),
         )
         .await;
-        match intent_git::repo_cache::ensure_cached_repo(
-            &cache_root,
-            &url,
-            &owner,
-            &name,
-            token.as_deref(),
-        )
-        .await
+        match self
+            .repository_host()
+            .ensure_cached_repo(
+                &cache_root,
+                &url,
+                &owner,
+                &name,
+                token.as_deref(),
+                None,
+                true,
+            )
+            .await
         {
             Ok(cache) => Some(cache),
             Err(error) => {

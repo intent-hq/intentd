@@ -17,7 +17,7 @@ use intent_core::node_link::{
 };
 use intent_core::remote_launch::{FinalStopReason, RemotePlacementView};
 use intent_core::{AgentId, BoxFuture, Error, HomeId, Result, WorkspaceId};
-use intent_git::node_git::{self, forge, AgentRemote, GitService, ModuleRefusal};
+use intent_git::node_git::{self, forge, AgentRemote, GitService, ModuleRefusal, ReceiveRefPolicy};
 use intent_node_link::{git_codes, ForgeServe, NodeGitAccess, ReceiveHold, FORGE_REFRESH_FAILED};
 use tokio::time::Instant;
 
@@ -42,6 +42,15 @@ impl HeadGitAccess {
             },
             |inbound| inbound.git_storage(),
         )
+    }
+
+    /// A disposable bare repository sink via the repository host port (or
+    /// local fallback when the connector has no domain).
+    fn create_home_push_sink(&self) -> Result<PathBuf> {
+        match self.shared.inbound() {
+            Some(inbound) => inbound.create_home_push_sink(),
+            None => new_sink(),
+        }
     }
 }
 
@@ -252,9 +261,13 @@ impl HeadGitAccess {
             .await?;
         let checkout = crate::link::checkout::checkout_path(&workspace).ok_or_else(denied)?;
         let probe = checkout.clone();
-        let origin = tokio::task::spawn_blocking(move || intent_git::remote::origin_url(&probe))
-            .await
-            .map_err(|e| Error::Internal(format!("node git: read the origin: {e}")))??;
+        let connector = Arc::clone(&self.shared);
+        let origin = tokio::task::spawn_blocking(move || match connector.inbound() {
+            Some(inbound) => inbound.remote_url(&probe, "origin"),
+            None => intent_git::remote::origin_url(&probe),
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("node git: read the origin: {e}")))??;
         let launch = origin
             .as_deref()
             .and_then(ForgeFetchLaunch::for_github)
@@ -350,7 +363,7 @@ impl HeadGitAccess {
             .home_stop_discards_push(&HomeId::from(remote.agent_id()))
             .await?
         {
-            return new_sink();
+            return self.create_home_push_sink();
         }
         let workspace = match self
             .shared
@@ -359,7 +372,7 @@ impl HeadGitAccess {
             .await
         {
             Ok(workspace) => workspace,
-            Err(Error::NotFound(_)) => return new_sink(),
+            Err(Error::NotFound(_)) => return self.create_home_push_sink(),
             Err(error) => return Err(error),
         };
         if let Some(key) = remote.module_key() {
@@ -554,9 +567,25 @@ impl NodeGitAccess for HeadGitAccess {
             // also when this session ends meanwhile.
             // caller-binding: allow — settles one home push under its workspace lock
             let git = self.git_storage();
+            let shared = Arc::clone(&self.shared);
             let settled = tokio::spawn(async move {
                 let settled = tokio::task::spawn_blocking(move || {
-                    crate::link::checkout::settle_home_push(git.as_ref(), &checkout, &remote, &pins)
+                    if let Some(inbound) = shared.inbound() {
+                        crate::link::checkout::settle_home_push_with_mirror(
+                            git.as_ref(),
+                            &checkout,
+                            &remote,
+                            &pins,
+                            |co, head| inbound.follow_mirror(co, head),
+                        )
+                    } else {
+                        crate::link::checkout::settle_home_push(
+                            git.as_ref(),
+                            &checkout,
+                            &remote,
+                            &pins,
+                        )
+                    }
                 })
                 .await;
                 drop(guard);
@@ -609,12 +638,26 @@ impl NodeGitAccess for HeadGitAccess {
                 None => None,
             };
             let token = token.map(zeroize::Zeroizing::new);
-            let fresh = forge_refresh(
-                &repository,
-                &fetch_url(&url),
-                token.as_deref().map(String::as_str),
-            )
-            .await;
+            let fetched_url = fetch_url(&url);
+            let fresh = match self.shared.inbound() {
+                Some(inbound) => {
+                    inbound
+                        .forge_fetch(
+                            &repository,
+                            &fetched_url,
+                            token.as_deref().map(String::as_str),
+                        )
+                        .await
+                }
+                None => {
+                    forge_refresh(
+                        &repository,
+                        &fetched_url,
+                        token.as_deref().map(String::as_str),
+                    )
+                    .await
+                }
+            };
             if fresh {
                 return Ok(ForgeServe {
                     repository,
@@ -676,7 +719,7 @@ impl NodeGitAccess for HeadGitAccess {
                     },
                 };
                 if discard {
-                    return new_sink();
+                    return self.create_home_push_sink();
                 }
                 let repo_path = match remote.module_key() {
                     Some(key) => {
@@ -740,6 +783,36 @@ impl NodeGitAccess for HeadGitAccess {
                 Err(ModuleRefusal::Unavailable(what)) => Err(unavailable(&what)),
             }
         })
+    }
+
+    fn upload_pack_command(
+        &self,
+        repository: &Path,
+        remote: &AgentRemote,
+    ) -> Result<tokio::process::Command> {
+        match self.shared.inbound() {
+            Some(inbound) => inbound.upload_pack_command(repository, remote),
+            None => node_git::service_command(GitService::UploadPack, repository, remote),
+        }
+    }
+
+    fn receive_pack_command(
+        &self,
+        repository: &Path,
+        remote: &AgentRemote,
+        policy: &ReceiveRefPolicy,
+    ) -> Result<tokio::process::Command> {
+        match self.shared.inbound() {
+            Some(inbound) => inbound.receive_pack_command(repository, remote, policy),
+            None => node_git::service_command(GitService::ReceivePack, repository, remote),
+        }
+    }
+
+    fn forge_upload_pack_command(&self, repository: &Path) -> tokio::process::Command {
+        match self.shared.inbound() {
+            Some(inbound) => inbound.forge_upload_pack_command(repository),
+            None => forge::upload_pack_command(repository),
+        }
     }
 }
 

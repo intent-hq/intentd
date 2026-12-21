@@ -141,6 +141,9 @@ impl Services {
         fence: Option<&LeaseFence>,
     ) -> GitRootMaintenanceReport {
         let mut report = GitRootMaintenanceReport::default();
+        if !self.repository_host().holds_local_mirror() {
+            return report;
+        }
         let workspaces = match self
             .store
             .list_workspaces(WorkspaceListFilter::ACTIVE)

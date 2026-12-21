@@ -981,11 +981,12 @@ impl Services {
 
         let locks = (*self.worktree_locks).clone();
         let lock_key = source_repo.clone();
+        let repo_host = self.repository_host();
         let result = locks
             .with_lock(&lock_key, move || async move {
                 tokio::task::spawn_blocking(move || {
                     if initial_mode == CheckoutMode::Cow {
-                        match intent_git::cow_checkout::provision_cow_checkout(
+                        match repo_host.provision_cow_checkout(
                             &source_repo,
                             &checkout_path,
                             &branch,
@@ -1003,7 +1004,7 @@ impl Services {
                             Err(e) => return Err(e),
                         }
                     }
-                    let sha = intent_git::repo_cache::provision_standalone_direct_checkout(
+                    let sha = repo_host.provision_standalone_direct_checkout(
                         &source_repo,
                         &checkout_path,
                         &branch,

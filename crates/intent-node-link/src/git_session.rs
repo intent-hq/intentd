@@ -31,7 +31,7 @@ use tokio::sync::mpsc;
 
 use intent_core::node_link::LeaseBinding;
 use intent_core::{BoxFuture, Error, Result};
-use intent_git::node_git::{service_command, AgentRemote, GitService};
+use intent_git::node_git::{service_command, AgentRemote, GitService, ReceiveRefPolicy};
 
 use super::{GitConnection, GitSender};
 
@@ -259,6 +259,41 @@ pub trait NodeGitAccess: Send + Sync {
         let _ = (binding, remote, hold);
         Box::pin(async {})
     }
+
+    /// Build the `git upload-pack` command for `remote` against `repository`.
+    ///
+    /// # Errors
+    ///
+    /// When the session command cannot be prepared.
+    fn upload_pack_command(
+        &self,
+        repository: &std::path::Path,
+        remote: &AgentRemote,
+    ) -> Result<tokio::process::Command> {
+        service_command(GitService::UploadPack, repository, remote)
+    }
+
+    /// Build the `git receive-pack` command for `remote` against `repository`
+    /// under `policy`.
+    ///
+    /// # Errors
+    ///
+    /// When the session command cannot be prepared.
+    fn receive_pack_command(
+        &self,
+        repository: &std::path::Path,
+        remote: &AgentRemote,
+        policy: &ReceiveRefPolicy,
+    ) -> Result<tokio::process::Command> {
+        let _ = policy;
+        service_command(GitService::ReceivePack, repository, remote)
+    }
+
+    /// Build the `git upload-pack` command serving a forge session from
+    /// `repository`.
+    fn forge_upload_pack_command(&self, repository: &std::path::Path) -> tokio::process::Command {
+        intent_git::node_git::forge::upload_pack_command(repository)
+    }
 }
 
 struct HeadSession {
@@ -409,7 +444,7 @@ async fn run_service(
             .unwrap_or_default()
         });
         (
-            intent_git::node_git::forge::upload_pack_command(&served.repository),
+            access.forge_upload_pack_command(&served.repository),
             accept.unwrap_or_default(),
         )
     } else {
@@ -417,7 +452,7 @@ async fn run_service(
             .repository(binding, &remote, service)
             .await
             .map_err(|error| access_code(&error))?;
-        if service == GitService::ReceivePack {
+        let command = if service == GitService::ReceivePack {
             hold = access
                 .before_receive(binding, &remote, &repository)
                 .await
@@ -431,15 +466,24 @@ async fn run_service(
             if hold.pins_only {
                 remote = remote.pins_only();
             }
-        }
-        (
-            service_command(service, &repository, &remote).map_err(|error| {
-                // The machine sees only the code; say why here.
-                tracing::warn!(%error, ?service, "node git: refused the session");
-                codes::FAILED
-            })?,
-            Vec::new(),
-        )
+            let policy = remote.receive_policy();
+            access
+                .receive_pack_command(&repository, &remote, &policy)
+                .map_err(|error| {
+                    // The machine sees only the code; say why here.
+                    tracing::warn!(%error, ?service, "node git: refused the session");
+                    codes::FAILED
+                })?
+        } else {
+            access
+                .upload_pack_command(&repository, &remote)
+                .map_err(|error| {
+                    // The machine sees only the code; say why here.
+                    tracing::warn!(%error, ?service, "node git: refused the session");
+                    codes::FAILED
+                })?
+        };
+        (command, Vec::new())
     };
     // A push is not killed with its session: see [`Service`]. A fetch
     // writes no ref, so it is.

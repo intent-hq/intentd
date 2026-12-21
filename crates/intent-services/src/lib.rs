@@ -188,6 +188,7 @@ mod pending_delete_sweep;
 pub mod pr_monitor_job;
 pub mod pr_refresh_job;
 pub mod replica;
+pub mod repository_host;
 pub mod self_fence;
 pub mod settings_store_follower;
 mod storage_guard;
@@ -2718,11 +2719,19 @@ impl Services {
             features: feature_ports::FeatureSet::default(),
         };
         let services = agent_wake::register(services);
+        let services =
+            services.with_repository_host(Arc::new(repository_host::LocalRepositoryHost));
         services
             .gitlab_credential_gate
             .attach_repository(services.repository_connection_directory(), descriptor)
             .expect("a new credential gate has no prior repository attachment");
         services
+    }
+
+    /// The registered repository host port (hub and mirror operations).
+    #[must_use]
+    pub fn repository_host(&self) -> Arc<dyn repository_host::RepositoryHost> {
+        self.ports.repository_host_port()
     }
 
     /// Pin how old a cached PR read may be and still be served on demand,
@@ -21111,8 +21120,9 @@ impl Services {
                             }
                             let ws_id_str = ws_id.0.clone();
                             let ws_id_for_log = ws_id.0;
+                            let repo_host = services_bg.repository_host();
                             let res = tokio::task::spawn_blocking(move || {
-                                intent_git::node_git::delete_workspace_refs(&repo, &ws_id_str)
+                                repo_host.delete_workspace_refs(&repo, &ws_id_str)
                             })
                             .await;
                             if let Ok(Err(error)) = res {
@@ -21263,6 +21273,11 @@ impl WorkspaceApi for Services {
 
     fn node_mode(&self) -> bool {
         self.node_mode
+    }
+
+    fn watches_checkout_here(&self, _id: WorkspaceId) -> BoxFuture<'_, bool> {
+        let local = self.ports.repository_host().holds_local_mirror();
+        Box::pin(async move { local })
     }
 
     fn tenant_kind(&self) -> intent_core::TenantKind {
@@ -25339,9 +25354,10 @@ impl WorkspaceApi for Services {
                                     }
                                     None => (None, None),
                                 };
+                                let repo_host = services.repository_host();
                                 let ensure_result =
                                     boxed_await(|| {
-                                        intent_git::repo_cache::ensure_cached_repo_with_options(
+                                        repo_host.ensure_cached_repo(
                                             &cache_root,
                                             url,
                                             &owner,
@@ -26139,6 +26155,7 @@ impl WorkspaceApi for Services {
                                 None
                             };
                             let provision_progress = progress.clone();
+                            let provision_repo_host = services.repository_host();
                             let provision = |mode: intent_core::CheckoutMode| {
                                 let cache = cache_path.clone();
                                 let pr_checkout = pr_checkout.clone();
@@ -26148,6 +26165,7 @@ impl WorkspaceApi for Services {
                                 let base_ref = base_ref.clone();
                                 let url = hydration_url.clone();
                                 let progress = provision_progress.clone();
+                                let repo_host = provision_repo_host.clone();
                                 async move {
                                     let lock_cache = cache.clone();
                                     // Direct hydration streams its submodule
@@ -26187,7 +26205,7 @@ impl WorkspaceApi for Services {
                                             }
                                             let result = match mode {
                                                 intent_core::CheckoutMode::Cow => {
-                                                    let sha = intent_git::cow_checkout::provision_cow_checkout(
+                                                    let sha = repo_host.provision_cow_checkout(
                                                         &cache,
                                                         &checkout,
                                                         &branch,
@@ -26205,7 +26223,7 @@ impl WorkspaceApi for Services {
                                                     Ok(sha)
                                                 }
                                                 intent_core::CheckoutMode::Direct => {
-                                                    intent_git::repo_cache::provision_direct_checkout_with_progress(
+                                                    repo_host.provision_direct_checkout(
                                                         &cache,
                                                         &checkout,
                                                         &url,
@@ -26537,6 +26555,7 @@ impl WorkspaceApi for Services {
                                         boxed_await(|| reporter.checkout_milestone(mode)).await;
                                     }
                                 }
+                                let provision_repo_host = services.repository_host();
                                 let provision = || {
                                     let name = name.clone();
                                     let refresh_message = refresh_message.clone();
@@ -26550,6 +26569,7 @@ impl WorkspaceApi for Services {
                                     let locks = worktree_locks.clone();
                                     let lock_key = repo_dir.clone();
                                     let progress = progress.clone();
+                                    let repo_host = provision_repo_host.clone();
                                     async move {
                                         let lock_requested = std::time::Instant::now();
                                         locks
@@ -26613,7 +26633,7 @@ impl WorkspaceApi for Services {
                                                 match tokio::task::spawn_blocking(
                                                     move || {
                                                         let result = match mode {
-                                                            intent_core::CheckoutMode::Worktree => intent_git::worktree::provision_worktree(
+                                                            intent_core::CheckoutMode::Worktree => repo_host.provision_worktree(
                                                                 &repo,
                                                                 &name,
                                                                 &wt,
@@ -32522,73 +32542,7 @@ impl WorkspaceApi for Services {
             let Some(path) = git_ops::worktree_path(&ws) else {
                 return Ok(String::new());
             };
-            // Read `.git/config` from the worktree's git directory. For linked
-            // worktrees, `.git` is a file containing `gitdir: <path>`. Resolve the
-            // pointer, then look for `commondir` (which points to the main repo's
-            // `.git` if present). Fallback to parent-walk for nested repo parity.
-            let git_path = path.join(".git");
-            let config_path = if git_path.is_file() {
-                // Linked worktree: read the gitdir pointer file.
-                match tokio::fs::read_to_string(&git_path).await {
-                    Ok(content) => {
-                        // Strip `gitdir:` prefix (tolerant of varied whitespace), quotes, and trim.
-                        let trimmed = content.trim();
-                        let gitdir =
-                            trimmed
-                                .strip_prefix("gitdir:")
-                                .map(str::trim)
-                                .map_or(trimmed, |s| {
-                                    // If quoted, strip the quotes.
-                                    if s.starts_with('"') && s.ends_with('"') && s.len() > 1 {
-                                        &s[1..s.len() - 1]
-                                    } else {
-                                        s
-                                    }
-                                });
-                        // Resolve relative gitdir paths against the worktree directory.
-                        let gitdir_path = if std::path::Path::new(gitdir).is_relative() {
-                            path.join(gitdir)
-                        } else {
-                            std::path::PathBuf::from(gitdir)
-                        };
-                        // Check for commondir (points to main repo .git for linked worktrees).
-                        let commondir_path = gitdir_path.join("commondir");
-                        if let Ok(commondir_content) =
-                            tokio::fs::read_to_string(&commondir_path).await
-                        {
-                            let commondir = commondir_content.trim();
-                            gitdir_path.join(commondir).join("config")
-                        } else {
-                            gitdir_path.join("config")
-                        }
-                    }
-                    Err(_) => git_path.join("config"),
-                }
-            } else {
-                git_path.join("config")
-            };
-            if let Ok(content) = tokio::fs::read_to_string(&config_path).await {
-                Ok(content)
-            } else {
-                // If direct read fails, try parent directories (mirroring the FE
-                // `readGitConfig` fallback logic for nested repos). Limit the walk
-                // to prevent data exposure from climbing too far.
-                const MAX_PARENT_LEVELS: usize = 5;
-                let mut current = path.as_path();
-                for _ in 0..MAX_PARENT_LEVELS {
-                    if let Some(parent) = current.parent() {
-                        let parent_git_config = parent.join(".git").join("config");
-                        if let Ok(content) = tokio::fs::read_to_string(&parent_git_config).await {
-                            return Ok(content);
-                        }
-                        current = parent;
-                    } else {
-                        break;
-                    }
-                }
-                // No config found in the parent chain (or hit depth limit).
-                Ok(String::new())
-            }
+            self.repository_host().read_git_config(&path).await
         })
     }
 
@@ -32843,6 +32797,7 @@ impl WorkspaceApi for Services {
                 .with_lock(&worktree, || async {
                     let wt = worktree.clone();
                     let push_token = token.clone();
+                    let repo_host = self.repository_host();
                     let push_result = tokio::task::spawn_blocking(move || {
                         let branch =
                             intent_git::status::current_branch_at(&wt).ok_or_else(|| {
@@ -32854,8 +32809,9 @@ impl WorkspaceApi for Services {
                                     None,
                                 )
                             })?;
-                        intent_git::push::push(&wt, "origin", &branch, force, push_token.as_deref())
-                            .map_err(|e| (e, intent_git::remote::origin_url(&wt).ok().flatten()))
+                        repo_host
+                            .push_to_forge(&wt, "origin", &branch, force, push_token.as_deref())
+                            .map_err(|e| (e, repo_host.remote_url(&wt, "origin").ok().flatten()))
                     })
                     .await
                     .map_err(|e| Error::Internal(format!("git.push task failed: {e}")))?;
@@ -33151,8 +33107,9 @@ impl WorkspaceApi for Services {
             let removed = locks
                 .with_lock(&worktree, || async {
                     let wt = worktree.clone();
+                    let repo_host = self.repository_host();
                     run_git_blocking("git.removeLockFile", move || {
-                        intent_git::worktree::remove_index_lock(&wt)
+                        repo_host.remove_lock_file(&wt)
                     })
                     .await
                 })
@@ -33510,20 +33467,24 @@ impl WorkspaceApi for Services {
             // serializes behind this ensure on the per-repo cache lock.
             let task_owner = owner.clone();
             let task_repo = repo.clone();
+            let repo_host = self.repository_host();
             let _ = self.store_tasks.spawn_draining(execution_call::background_execution(
                 self.clone(),
                 None,
                 async move {
                     let _clear_on_drop = clear_on_drop;
                     let token = github_git_token_for_url(registry.as_deref(), &url, secrets.clone()).await;
-                    let result = intent_git::repo_cache::ensure_cached_repo(
-                        &cache_root,
-                        &url,
-                        &task_owner,
-                        &task_repo,
-                        token.as_deref(),
-                    )
-                    .await;
+                    let result = repo_host
+                        .ensure_cached_repo(
+                            &cache_root,
+                            &url,
+                            &task_owner,
+                            &task_repo,
+                            token.as_deref(),
+                            None,
+                            true,
+                        )
+                        .await;
                     match result {
                         Ok(path) => tracing::info!(
                             owner = %task_owner,
@@ -34528,9 +34489,10 @@ impl WorkspaceApi for Services {
             let name = remote_name
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "origin".to_string());
+            let repo_host = self.repository_host();
             let url = run_git_blocking("git.getRemoteUrl", move || {
                 git_ops::validate_repo_path(&repo_path)?;
-                intent_git::remote::remote_url(std::path::Path::new(&repo_path), &name)
+                repo_host.remote_url(std::path::Path::new(&repo_path), &name)
             })
             .await?;
             Ok(serde_json::json!({ "url": url }))
@@ -41691,8 +41653,9 @@ impl Services {
         branch: &str,
     ) -> Result<String> {
         let wt = worktree.to_path_buf();
+        let repo_host = self.repository_host();
         if run_git_blocking("accept-changes.push.origin", move || {
-            intent_git::remote::origin_url(&wt)
+            repo_host.remote_url(&wt, "origin")
         })
         .await?
         .is_none()
@@ -41704,8 +41667,9 @@ impl Services {
         let token = self.ac_git_token(worktree).await;
         let wt = worktree.to_path_buf();
         let branch_owned = branch.to_string();
+        let repo_host = self.repository_host();
         let outcome = run_git_blocking("accept-changes.push", move || {
-            intent_git::push::push(&wt, "origin", &branch_owned, false, token.as_deref())
+            repo_host.push_to_forge(&wt, "origin", &branch_owned, false, token.as_deref())
         })
         .await?;
         self.ac_move_stage(workspace_id, "committed", "pushed")
@@ -42073,8 +42037,9 @@ impl Services {
         let hash_owned = hash.to_string();
         let branch_owned = branch.to_string();
         let push_token = token.clone();
+        let repo_host = self.repository_host();
         if let Err(e) = run_git_blocking("accept-changes.undoPush", move || {
-            intent_git::push::push_refspec(
+            repo_host.push_refspec_to_forge(
                 &wt,
                 "origin",
                 &hash_owned,
@@ -42497,8 +42462,9 @@ impl Services {
             let wt = worktree.to_path_buf();
             let branch_owned = branch.to_string();
             let push_token = token.clone();
+            let repo_host = self.repository_host();
             if let Err(e) = run_git_blocking("accept-changes.merge.pushBranch", move || {
-                intent_git::push::push_refspec(
+                repo_host.push_refspec_to_forge(
                     &wt,
                     "origin",
                     "HEAD",
@@ -42589,8 +42555,9 @@ impl Services {
                 let wt = worktree.to_path_buf();
                 let branch_owned = branch.to_string();
                 let push_token = token.clone();
+                let repo_host = self.repository_host();
                 if run_git_blocking("accept-changes.merge.pushAfterRebase", move || {
-                    intent_git::push::push_refspec(
+                    repo_host.push_refspec_to_forge(
                         &wt,
                         "origin",
                         "HEAD",
@@ -42734,9 +42701,10 @@ impl Services {
         let trunk_owned = trunk.to_string();
         let sha_owned = sha.to_string();
         let token_owned = token.map(str::to_owned);
+        let repo_host = self.repository_host();
         run_git_blocking("accept-changes.advanceTrunk", move || {
             if has_remote_trunk {
-                intent_git::push::push_refspec(
+                repo_host.push_refspec_to_forge(
                     &wt,
                     "origin",
                     &sha_owned,

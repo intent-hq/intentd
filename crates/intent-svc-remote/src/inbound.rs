@@ -1,10 +1,12 @@
 //! The head's domain as the node-connection service calls it: every call a
 //! machine link makes back into [`Services`].
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use intent_core::node_link::{HomeEvents, HomeRef, HomeStopAck, JournalRecord, LinkFrame};
-use intent_core::{AgentId, BoxFuture, WorkspaceId};
+use intent_core::{AgentId, BoxFuture, Result, WorkspaceId};
+use intent_git::node_git::{AgentRemote, ReceiveRefPolicy};
 use intent_git::ref_storage::GitStorage;
 use intent_node_connections::{LinkView, NodeInbound};
 use intent_services::feature_api::Services;
@@ -319,6 +321,59 @@ impl NodeInbound for ServicesInbound {
     }
 
     fn git_storage(&self) -> Arc<dyn GitStorage> {
-        crate::git_storage(&self.services)
+        self.services.repository_host().git_storage()
+    }
+
+    fn create_home_push_sink(&self) -> Result<PathBuf> {
+        self.services.repository_host().create_home_push_sink()
+    }
+
+    fn forge_fetch<'a>(
+        &'a self,
+        repository: &'a Path,
+        url: &'a str,
+        token: Option<&'a str>,
+    ) -> BoxFuture<'a, bool> {
+        let host = self.services.repository_host();
+        Box::pin(async move { host.forge_fetch(repository, url, token).await })
+    }
+
+    fn follow_mirror(&self, checkout: &Path, head: git2::Oid) -> Result<()> {
+        self.services
+            .repository_host()
+            .follow_mirror(checkout, head)
+    }
+
+    fn remote_url(&self, repo_path: &Path, remote_name: &str) -> Result<Option<String>> {
+        self.services
+            .repository_host()
+            .remote_url(repo_path, remote_name)
+    }
+
+    fn upload_pack_command(
+        &self,
+        repository: &Path,
+        remote: &AgentRemote,
+    ) -> Result<tokio::process::Command> {
+        self.services
+            .repository_host()
+            .upload_pack_session(repository, remote)
+    }
+
+    fn receive_pack_command(
+        &self,
+        repository: &Path,
+        remote: &AgentRemote,
+        policy: &ReceiveRefPolicy,
+    ) -> Result<tokio::process::Command> {
+        self.services
+            .repository_host()
+            .receive_pack_session(repository, remote, policy)
+    }
+
+    fn forge_upload_pack_command(&self, repository: &Path) -> tokio::process::Command {
+        self.services
+            .repository_host()
+            .forge_upload_pack_session(repository)
     }
 }

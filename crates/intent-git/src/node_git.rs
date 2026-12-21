@@ -400,6 +400,143 @@ impl AgentRemote {
     pub fn unapplied_ref(&self, commit: &str) -> String {
         format!("{}{UNAPPLIED}{commit}", self.ref_prefix())
     }
+
+    /// Typed receive-pack ref policy derived from this remote's scope,
+    /// matching [`UPDATE_HOOK`].
+    #[must_use]
+    pub fn receive_policy(&self) -> ReceiveRefPolicy {
+        ReceiveRefPolicy::from_remote(self)
+    }
+}
+
+/// Which refs inside [`ReceiveRefPolicy::prefix`] a `git receive-pack`
+/// session may create or update (the rules of [`UPDATE_HOOK`] expressed as
+/// data).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReceiveRefAllow {
+    /// Normal agent or current home session: `head`, `wip`, and create-only
+    /// `unapplied/<full lowercase hex sha>` named by its commit.
+    Standard,
+    /// Move-target home before its switch (`PINS_ONLY_ENV`): create-only
+    /// `unapplied/<full lowercase hex sha>` named by its commit.
+    PinsOnly,
+    /// Moved home's one last push (`ORPHANED_ENV`): create-only
+    /// `orphaned/<orphaned_at>/{head,wip}`.
+    Orphaned { orphaned_at: String },
+}
+
+/// Typed ref policy for a `git receive-pack` session (A3d design §3.2):
+/// expresses [`UPDATE_HOOK`]'s rules as data so both the local shell hook
+/// and the central repository service enforce the same contract.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiveRefPolicy {
+    /// Session ref prefix (`refs/intent/ws/<ws>/home/` or
+    /// `refs/intent/ws/<ws>/agents/<agent>/`).
+    pub prefix: String,
+    /// Which refs inside `prefix` may be created or updated.
+    pub allow: ReceiveRefAllow,
+    /// Whether the receiver pins the previous `home/head` as
+    /// `home/rewritten/<old sha>` before applying updates (superproject home
+    /// pushes only).
+    pub pin_rewritten: bool,
+    /// Largest pack the session may push in bytes ([`MAX_RECEIVE_BYTES`]).
+    pub max_receive_bytes: u64,
+}
+
+fn is_zero_oid(oid: &str) -> bool {
+    !oid.is_empty() && oid.bytes().all(|b| b == b'0')
+}
+
+fn is_full_lower_hex_oid(sha: &str) -> bool {
+    (sha.len() == 40 || sha.len() == 64)
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl ReceiveRefPolicy {
+    /// Build the typed receive policy for `remote`.
+    #[must_use]
+    pub fn from_remote(remote: &AgentRemote) -> Self {
+        let allow = if let Some(orphaned_at) = remote.orphaned_at() {
+            ReceiveRefAllow::Orphaned {
+                orphaned_at: orphaned_at.to_owned(),
+            }
+        } else if remote.is_pins_only() {
+            ReceiveRefAllow::PinsOnly
+        } else {
+            ReceiveRefAllow::Standard
+        };
+        let pin_rewritten = remote.is_home()
+            && remote.module_key().is_none()
+            && matches!(allow, ReceiveRefAllow::Standard);
+        Self {
+            prefix: remote.ref_prefix(),
+            allow,
+            pin_rewritten,
+            max_receive_bytes: MAX_RECEIVE_BYTES,
+        }
+    }
+
+    /// Evaluate one ref update (`ref_name`, `old_oid`, `new_oid`) against
+    /// this policy, matching [`UPDATE_HOOK`] rule-for-rule.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal reason string when the update is not permitted.
+    pub fn check_update(
+        &self,
+        ref_name: &str,
+        old_oid: &str,
+        new_oid: &str,
+    ) -> std::result::Result<(), &'static str> {
+        if self
+            .prefix
+            .strip_prefix("refs/intent/ws/")
+            .is_none_or(|rest| !rest.ends_with('/'))
+        {
+            return Err("no session prefix");
+        }
+        let Some(name) = ref_name.strip_prefix(&self.prefix) else {
+            return Err("not this session's ref");
+        };
+        match &self.allow {
+            ReceiveRefAllow::Orphaned { orphaned_at } if !orphaned_at.is_empty() => {
+                let head = format!("orphaned/{orphaned_at}/head");
+                let wip = format!("orphaned/{orphaned_at}/wip");
+                if name != head && name != wip {
+                    return Err("only the home's orphaned refs may be pushed");
+                }
+                if old_oid != new_oid && !is_zero_oid(old_oid) {
+                    return Err("is create-only");
+                }
+                Ok(())
+            }
+            ReceiveRefAllow::Orphaned { .. } => Err("only the home's orphaned refs may be pushed"),
+            ReceiveRefAllow::Standard | ReceiveRefAllow::PinsOnly => match name {
+                "head" | "wip" => {
+                    if matches!(self.allow, ReceiveRefAllow::PinsOnly) {
+                        return Err("only unapplied pins until this home is current");
+                    }
+                    Ok(())
+                }
+                _ if name.starts_with(UNAPPLIED) => {
+                    let sha = &name[UNAPPLIED.len()..];
+                    if !is_full_lower_hex_oid(sha) {
+                        return Err("not a full lowercase commit id");
+                    }
+                    if sha != new_oid {
+                        return Err("must be named by its commit");
+                    }
+                    if old_oid != new_oid && !is_zero_oid(old_oid) {
+                        return Err("is create-only");
+                    }
+                    Ok(())
+                }
+                _ => Err("not a ref a node may push"),
+            },
+        }
+    }
 }
 
 /// The git service a session runs on head.

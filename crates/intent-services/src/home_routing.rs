@@ -1022,6 +1022,9 @@ impl Services {
         method: &str,
         params: &Map<String, Value>,
     ) -> bool {
+        if !self.repository_host().holds_local_mirror() {
+            return false;
+        }
         if method == "file.getAttachmentInfo" {
             let Some(id) = params
                 .get("attachmentId")
