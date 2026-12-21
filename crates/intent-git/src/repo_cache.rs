@@ -1826,8 +1826,7 @@ impl Drop for FollowRedirects {
 /// `git -C <dir>` with the optional token helper. Progress parsing and error
 /// attribution read git's English text, so messages are never localized.
 fn cache_git_command(dir: &Path, token: Option<&str>) -> Command {
-    let mut cmd = Command::new("git");
-    crate::apply_enhanced_git_path(&mut cmd);
+    let mut cmd = crate::git_command();
     cmd.arg("-C").arg(dir).env("LC_ALL", "C");
     if !FOLLOW_REDIRECTS.with(std::cell::Cell::get) {
         cmd.arg("-c").arg("http.followRedirects=false");

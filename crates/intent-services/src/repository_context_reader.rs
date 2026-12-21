@@ -15,7 +15,6 @@ pub(crate) mod known;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use base64::Engine as _;
 use intent_core::{
@@ -299,8 +298,7 @@ struct GitRead<'a> {
 
 impl GitRead<'_> {
     fn run(&self, args: &[&str], allow_absent: bool) -> Result<String> {
-        let mut command = Command::new("git");
-        intent_git::apply_enhanced_git_path(&mut command);
+        let mut command = intent_git::git_command();
         command.arg("-C").arg(self.path).args(args);
         // A caller's cwd/GIT_DIR must never redirect an admitted root read.
         for key in [

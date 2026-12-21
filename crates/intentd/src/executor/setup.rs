@@ -962,8 +962,7 @@ async fn untracked(worktree: &Path, pins: &[SubmodulePin]) -> Vec<(Option<usize>
     let mut listed = Vec::new();
     for (repo, dir) in repos {
         // workload-spawn: allow — git ls-files, the daemon's own helper
-        let mut cmd = tokio::process::Command::new("git");
-        intent_git::apply_enhanced_git_path_tokio(&mut cmd);
+        let mut cmd = intent_git::git_command_tokio();
         let out = cmd
             .arg("-C")
             .arg(&dir)
@@ -1051,8 +1050,7 @@ fn write_excludes(
 /// `$XDG_CONFIG_HOME` (or `~/.config`).
 fn global_excludes(worktree: &Path) -> String {
     // workload-spawn: allow — git config read, the daemon's own helper
-    let mut cmd = std::process::Command::new("git");
-    intent_git::apply_enhanced_git_path(&mut cmd);
+    let mut cmd = intent_git::git_command();
     let configured = cmd
         .arg("-C")
         .arg(worktree)

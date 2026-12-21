@@ -14647,7 +14647,6 @@ fn scan_for_repositories(dir: &Path, depth: usize, out: &mut Vec<String>) {
 /// global identity is configured. Every failure surfaces as
 /// [`Error::Internal`].
 fn initialize_repository_blocking(repo_path: &Path) -> Result<()> {
-    use std::process::Command;
     std::fs::create_dir_all(repo_path).map_err(|e| {
         Error::Internal(format!(
             "workspace.initializeRepository: mkdir {} failed: {e}",
@@ -14656,8 +14655,7 @@ fn initialize_repository_blocking(repo_path: &Path) -> Result<()> {
     })?;
     let git_dir = repo_path.join(".git");
     if git_dir.exists() {
-        let mut head_cmd = Command::new("git");
-        intent_git::apply_enhanced_git_path(&mut head_cmd);
+        let mut head_cmd = intent_git::git_command();
         let head = head_cmd
             .args(["rev-parse", "HEAD"])
             .current_dir(repo_path)
@@ -14669,8 +14667,7 @@ fn initialize_repository_blocking(repo_path: &Path) -> Result<()> {
         }
     }
     let run = |args: &[&str]| -> Result<()> {
-        let mut cmd = Command::new("git");
-        intent_git::apply_enhanced_git_path(&mut cmd);
+        let mut cmd = intent_git::git_command();
         let out = cmd
             .args(args)
             .current_dir(repo_path)
@@ -14692,8 +14689,7 @@ fn initialize_repository_blocking(repo_path: &Path) -> Result<()> {
     };
     run(&["init", "-b", "main"])?;
     let read_global = |key: &str| -> Option<String> {
-        let mut cmd = Command::new("git");
-        intent_git::apply_enhanced_git_path(&mut cmd);
+        let mut cmd = intent_git::git_command();
         let out = cmd
             .args(["config", "--global", key])
             .current_dir(repo_path)
@@ -14742,8 +14738,7 @@ fn initialize_repository_blocking(repo_path: &Path) -> Result<()> {
     run(&["add", "."])?;
     // Initial commit tolerates "nothing to commit" (reruns after a manual
     // seed), matching the FE reference. Every other non-zero exit propagates.
-    let mut commit_cmd = Command::new("git");
-    intent_git::apply_enhanced_git_path(&mut commit_cmd);
+    let mut commit_cmd = intent_git::git_command();
     let commit = commit_cmd
         .args(["commit", "-m", "Initial commit"])
         .current_dir(repo_path)
@@ -27956,8 +27951,7 @@ impl WorkspaceApi for Services {
             {
                 if wt.exists() {
                     let gc = tokio::task::spawn_blocking(move || {
-                        let mut cmd = std::process::Command::new("git");
-                        intent_git::apply_enhanced_git_path(&mut cmd);
+                        let mut cmd = intent_git::git_command();
                         cmd.arg("gc").arg("--auto").current_dir(&wt).output()
                     })
                     .await;

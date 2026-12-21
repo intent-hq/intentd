@@ -385,8 +385,7 @@ fn fetch_refspec_with_timeout(
 /// reference TS handler) with the optional token helper. `LC_ALL=C` keeps
 /// git's messages English for [`classify_fetch_error`].
 fn fetch_command(worktree_path: &Path, token: Option<&str>) -> Command {
-    let mut cmd = Command::new("git");
-    crate::apply_enhanced_git_path(&mut cmd);
+    let mut cmd = crate::git_command();
     cmd.arg("-C").arg(worktree_path).env("LC_ALL", "C");
     // Offer the resolved token as an extra credential helper scoped to
     // github.com HTTPS only, consulted *ahead* of the configured helpers

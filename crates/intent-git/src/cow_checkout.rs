@@ -605,8 +605,7 @@ fn fast_hard_reset_with(
 /// they would override `-C`-based repo discovery, aiming a destructive
 /// command that exits 0 at the wrong repository, bypassing the fallback.
 fn cli_stat_trusting_reset(checkout_path: &Path, sha: &str) -> Result<()> {
-    let mut cmd = std::process::Command::new("git");
-    crate::apply_enhanced_git_path(&mut cmd);
+    let mut cmd = crate::git_command();
     let output = cmd
         .arg("-C")
         .arg(checkout_path)

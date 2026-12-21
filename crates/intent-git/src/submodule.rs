@@ -6,7 +6,7 @@
 //! approach as `fetch.rs` (timeout + kill, `GIT_TERMINAL_PROMPT=0`, piped stderr).
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use git2::{FileMode, Repository, TreeWalkMode, TreeWalkResult};
@@ -38,8 +38,7 @@ pub(crate) fn update_submodules_with_timeout(
     worktree_path: &Path,
     timeout: Duration,
 ) -> Result<()> {
-    let mut cmd = Command::new("git");
-    crate::apply_enhanced_git_path(&mut cmd);
+    let mut cmd = crate::git_command();
     let mut child = cmd
         .arg("-C")
         .arg(worktree_path)

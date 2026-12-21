@@ -114,18 +114,60 @@ fn join_enhanced_path(dirs: Vec<std::path::PathBuf>) -> Option<std::ffi::OsStrin
         .flatten()
 }
 
-/// Apply [`enhanced_git_path`] to a `std::process::Command` spawning `git`.
-pub fn apply_enhanced_git_path(cmd: &mut std::process::Command) {
-    if let Some(path) = enhanced_git_path() {
+/// A `git` command whose child sees [`enhanced_git_path`] as its `PATH`.
+///
+/// The program is the absolute `git` found in that `PATH`, not the bare name.
+/// Rust's std can only use `posix_spawn` for a bare program name when the
+/// child's `PATH` is unchanged; overriding `PATH` makes it `fork` instead.
+/// A fork copies the page tables of the whole daemon and holds its memory-map
+/// lock while it does, stalling every other thread: about 45 ms a spawn at
+/// 2 GiB resident instead of 0.4 ms, and 13 parallel tests of one process
+/// spawning ~250 git reads each took 6 s a read instead of 0.4 s. When no
+/// absolute `PATH` entry holds `git`, the bare name keeps the old lookup.
+#[must_use]
+pub fn git_command() -> std::process::Command {
+    let path = enhanced_git_path();
+    let mut cmd = std::process::Command::new(git_program(path.as_deref()));
+    if let Some(path) = path {
         cmd.env("PATH", path);
     }
+    cmd
 }
 
-/// Apply [`enhanced_git_path`] to a `tokio::process::Command` spawning `git`.
-pub fn apply_enhanced_git_path_tokio(cmd: &mut tokio::process::Command) {
-    if let Some(path) = enhanced_git_path() {
-        cmd.env("PATH", path);
+/// [`git_command`] as a `tokio::process::Command`.
+#[must_use]
+pub fn git_command_tokio() -> tokio::process::Command {
+    tokio::process::Command::from(git_command())
+}
+
+/// The `git` a child with this `PATH` would run, as `execvp` searches it:
+/// the first `PATH` entry holding an executable `git` file. A relative entry
+/// before it resolves against the child's working directory, so the search
+/// stops there and keeps the bare name (as does a missing `git` or `PATH`).
+#[cfg(unix)]
+fn git_program(path: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt;
+    let bare = std::ffi::OsString::from("git");
+    let Some(path) = path else { return bare };
+    for dir in std::env::split_paths(path) {
+        if !dir.is_absolute() {
+            return bare;
+        }
+        let candidate = dir.join("git");
+        if std::fs::metadata(&candidate)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        {
+            return candidate.into_os_string();
+        }
     }
+    bare
+}
+
+/// Windows never forks, and its program search has its own rules (`PATHEXT`,
+/// the application directory): keep the bare name.
+#[cfg(not(unix))]
+fn git_program(_path: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+    "git".into()
 }
 
 /// Dead local proxy for every lib test: see
@@ -140,10 +182,7 @@ fn block_test_egress() {
 mod path_tests {
     use std::path::PathBuf;
 
-    use super::{
-        apply_enhanced_git_path, apply_enhanced_git_path_tokio, enhanced_git_path,
-        join_enhanced_path,
-    };
+    use super::{enhanced_git_path, git_command, git_command_tokio, join_enhanced_path};
 
     #[test]
     fn join_enhanced_path_handles_empty_and_filters_unjoinable_entries() {
@@ -187,25 +226,81 @@ mod path_tests {
         }
     }
 
+    fn child_path(cmd: &std::process::Command) -> Option<std::ffi::OsString> {
+        cmd.get_envs()
+            .find(|(k, _)| k.to_str() == Some("PATH"))
+            .and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string))
+    }
+
     #[test]
-    fn apply_enhanced_git_path_sets_path_on_std_and_tokio_commands() {
+    fn git_command_sets_enhanced_path_on_std_and_tokio_commands() {
         let expected = enhanced_git_path();
+        assert_eq!(child_path(&git_command()), expected);
+        assert_eq!(child_path(git_command_tokio().as_std()), expected);
+    }
 
-        let mut std_cmd = std::process::Command::new("git");
-        apply_enhanced_git_path(&mut std_cmd);
-        let std_path = std_cmd
-            .get_envs()
-            .find(|(k, _)| k.to_str() == Some("PATH"))
-            .and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string));
-        assert_eq!(std_path, expected);
+    /// With the child's `PATH` overridden, std spawns a bare program name by
+    /// forking the whole process; an absolute program keeps `posix_spawn`.
+    #[cfg(unix)]
+    #[test]
+    fn git_command_names_the_absolute_git_its_path_resolves() {
+        let cmd = git_command();
+        let program = PathBuf::from(cmd.get_program());
+        // The suite's git reads need a git on PATH, so this is never the
+        // bare-name fallback on a host that runs them.
+        assert!(program.is_absolute(), "{program:?}");
+        assert_eq!(program.file_name(), Some(std::ffi::OsStr::new("git")));
+        assert_eq!(
+            cmd.get_program(),
+            super::git_program(enhanced_git_path().as_deref())
+        );
+        assert_eq!(
+            git_command_tokio().as_std().get_program(),
+            cmd.get_program()
+        );
+    }
 
-        let mut tokio_cmd = tokio::process::Command::new("git");
-        apply_enhanced_git_path_tokio(&mut tokio_cmd);
-        let tokio_path = tokio_cmd
-            .as_std()
-            .get_envs()
-            .find(|(k, _)| k.to_str() == Some("PATH"))
-            .and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string));
-        assert_eq!(tokio_path, expected);
+    #[cfg(unix)]
+    #[test]
+    fn git_program_follows_execvp_search_order() {
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let [empty, plain, first, second] =
+            ["empty", "plain", "first", "second"].map(|name| root.path().join(name));
+        for dir in [&empty, &plain, &first, &second] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let write = |dir: &std::path::Path, mode: u32| {
+            let file = dir.join("git");
+            std::fs::write(&file, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // Not executable: execvp skips it.
+        write(&plain, 0o644);
+        write(&first, 0o755);
+        write(&second, 0o755);
+        // A directory named git: execvp skips it too.
+        std::fs::create_dir(empty.join("git")).unwrap();
+        let path = |dirs: &[&std::path::Path]| std::env::join_paths(dirs).unwrap();
+
+        assert_eq!(
+            super::git_program(Some(&path(&[&empty, &plain, &first, &second]))),
+            first.join("git").into_os_string()
+        );
+        assert_eq!(
+            super::git_program(Some(&path(&[&empty]))),
+            OsString::from("git")
+        );
+        assert_eq!(super::git_program(None), OsString::from("git"));
+        // A relative entry before any hit depends on the child's cwd.
+        assert_eq!(
+            super::git_program(Some(&path(&[
+                &empty,
+                std::path::Path::new("relative"),
+                &first
+            ]))),
+            OsString::from("git")
+        );
     }
 }
