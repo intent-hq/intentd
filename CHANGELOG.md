@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.529] - 2026-12-21
+
+### 🚀 Features
+
+- *(repos)* Add intentd-repos service binary, internal HTTP/2 mTLS API, limits, and image packaging ([#4660](https://github.com/intent-hq/intentd/pull/4660))
+
+
 ## [0.11.528] - 2026-12-21
 
 ### 🚀 Features
