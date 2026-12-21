@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.528] - 2026-12-21
+
+### 🚀 Features
+
+- *(repos)* Add central repository service git engine (intent-repo-engine) ([#4657](https://github.com/intent-hq/intentd/pull/4657))
+
+### 🐛 Bug Fixes
+
+- *(server)* Give each tenant its own user specialists ([#4656](https://github.com/intent-hq/intentd/pull/4656))
+
+
 ## [0.11.527] - 2026-12-21
 
 ### 🚀 Features
