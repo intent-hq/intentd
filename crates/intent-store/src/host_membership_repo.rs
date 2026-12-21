@@ -120,6 +120,55 @@ pub struct MirroredMemberRow {
     /// The directory's user id (`principal.external_user_id`).
     pub external_user_id: String,
     pub role: HostMemberRole,
+    /// The directory generation the member was last written at
+    /// ([`Store::mirror_host_member_at`]); `None` when never given.
+    pub generation: Option<i64>,
+}
+
+/// What a directory write does to a stored host member: a member last
+/// written at a newer directory generation keeps its role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MirrorDecision {
+    /// The role the member ends with.
+    pub(crate) role: HostMemberRole,
+    /// An existing member's role changes.
+    pub(crate) role_changed: bool,
+    /// An existing member records the write's generation.
+    pub(crate) record_generation: bool,
+}
+
+impl MirrorDecision {
+    /// `current` / `stored` are the member's role and generation (`None`
+    /// when not a member); `role` / `at` are what the directory says and
+    /// the generation it says it at.
+    pub(crate) fn new(
+        current: Option<HostMemberRole>,
+        stored: Option<i64>,
+        role: HostMemberRole,
+        at: Option<i64>,
+    ) -> Self {
+        let Some(current) = current else {
+            return Self {
+                role,
+                role_changed: false,
+                record_generation: false,
+            };
+        };
+        if let (Some(at), Some(stored)) = (at, stored) {
+            if stored > at {
+                return Self {
+                    role: current,
+                    role_changed: false,
+                    record_generation: false,
+                };
+            }
+        }
+        Self {
+            role,
+            role_changed: current != role,
+            record_generation: at.is_some() && at != stored,
+        }
+    }
 }
 
 #[expect(
@@ -316,7 +365,38 @@ impl Store {
         identity: &Principal,
         role: HostMemberRole,
     ) -> Result<MirroredHostMember> {
-        dispatch!(self, backend => backend.mirror_host_member(identity, role).await)
+        dispatch!(self, backend => backend.mirror_host_member(identity, role, None).await)
+    }
+
+    /// [`Store::mirror_host_member`] with what the directory said at its
+    /// member `generation`. A member last written at a newer generation
+    /// keeps its role (the returned role is the stored one); otherwise the
+    /// role is written and the member records `generation`.
+    ///
+    /// # Errors
+    /// As [`Store::mirror_host_member`].
+    pub async fn mirror_host_member_at(
+        &self,
+        identity: &Principal,
+        role: HostMemberRole,
+        generation: i64,
+    ) -> Result<MirroredHostMember> {
+        dispatch!(self, backend => backend.mirror_host_member(identity, role, Some(generation)).await)
+    }
+
+    /// [`Store::remove_host_member`] for a directory's member list at
+    /// `generation`: a member last written at a newer generation (a sign-in
+    /// after the list was read) is left in place, checked in the same
+    /// transaction as the removal.
+    ///
+    /// # Errors
+    /// As [`Store::remove_host_member`].
+    pub async fn remove_host_member_unless_newer(
+        &self,
+        principal_id: &PrincipalId,
+        generation: i64,
+    ) -> Result<HostMemberRemoval> {
+        dispatch!(self, backend => backend.remove_host_member_unless_newer(principal_id, generation).await)
     }
 
     /// The host members whose identity is on `(provider, host)`, by
@@ -696,6 +776,7 @@ impl crate::SqliteStore {
         &self,
         identity: &Principal,
         role: HostMemberRole,
+        generation: Option<i64>,
     ) -> Result<MirroredHostMember> {
         let key = identity.identity_key().ok_or_else(|| {
             Error::InvalidInput("a mirrored host member needs an identity".into())
@@ -739,18 +820,22 @@ impl crate::SqliteStore {
         if profile_changed && was_existing {
             principal.updated_at.clone_from(&now);
         }
-        let current: Option<String> =
-            sqlx::query_scalar("SELECT role FROM host_member WHERE principal_id = ?")
-                .bind(&principal.id.0)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_error)?;
+        let current: Option<(String, Option<i64>)> = sqlx::query_as(
+            "SELECT role, directory_generation FROM host_member WHERE principal_id = ?",
+        )
+        .bind(&principal.id.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        let stored_generation = current.as_ref().and_then(|(_, g)| *g);
         let current = current
-            .as_deref()
-            .map(HostMemberRole::from_db)
+            .as_ref()
+            .map(|(role, _)| HostMemberRole::from_db(role))
             .transpose()?;
+        let decision = MirrorDecision::new(current, stored_generation, role, generation);
+        let role = decision.role;
         let membership_added = current.is_none();
-        let role_changed = current.is_some_and(|c| c != role);
+        let role_changed = decision.role_changed;
         if principal_authority_changes(&mut tx, &principal).await?
             || membership_added
             || role_changed
@@ -775,13 +860,17 @@ impl crate::SqliteStore {
             .map_err(db_error)?;
         }
         if membership_added {
-            sqlx::query("INSERT INTO host_member (principal_id, added_at, role) VALUES (?,?,?)")
-                .bind(&principal.id.0)
-                .bind(&now)
-                .bind(role.as_str())
-                .execute(&mut *tx)
-                .await
-                .map_err(db_error)?;
+            sqlx::query(
+                "INSERT INTO host_member (principal_id, added_at, role, directory_generation) \
+                 VALUES (?,?,?,?)",
+            )
+            .bind(&principal.id.0)
+            .bind(&now)
+            .bind(role.as_str())
+            .bind(generation)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
             sqlx::query("DELETE FROM principal_revocation WHERE principal_id = ?")
                 .bind(&principal.id.0)
                 .execute(&mut *tx)
@@ -802,6 +891,14 @@ impl crate::SqliteStore {
             .await
             .map_err(db_error)?;
         }
+        if !membership_added && decision.record_generation {
+            sqlx::query("UPDATE host_member SET directory_generation = ? WHERE principal_id = ?")
+                .bind(generation)
+                .bind(&principal.id.0)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+        }
         tx.commit().await.map_err(db_error)?;
         if profile_changed || membership_added || role_changed {
             self.bump_auth_epoch();
@@ -821,7 +918,7 @@ impl crate::SqliteStore {
         host: &str,
     ) -> Result<Vec<MirroredMemberRow>> {
         let rows = sqlx::query(
-            "SELECT p.id, p.external_user_id, h.role FROM host_member h \
+            "SELECT p.id, p.external_user_id, h.role, h.directory_generation FROM host_member h \
              JOIN principal p ON p.id = h.principal_id \
              WHERE p.identity_provider = ? AND p.instance_host = ? ORDER BY p.id",
         )
@@ -836,6 +933,7 @@ impl crate::SqliteStore {
                     principal_id: PrincipalId(row.get("id")),
                     external_user_id: row.get("external_user_id"),
                     role: HostMemberRole::from_db(&row.get::<String, _>("role"))?,
+                    generation: row.get("directory_generation"),
                 })
             })
             .collect()
@@ -845,7 +943,16 @@ impl crate::SqliteStore {
         &self,
         principal_id: &PrincipalId,
     ) -> Result<HostMemberRemoval> {
-        self.remove_host_member_inner(principal_id, None, false)
+        self.remove_host_member_inner(principal_id, None, false, None)
+            .await
+    }
+
+    pub async fn remove_host_member_unless_newer(
+        &self,
+        principal_id: &PrincipalId,
+        generation: i64,
+    ) -> Result<HostMemberRemoval> {
+        self.remove_host_member_inner(principal_id, None, false, Some(generation))
             .await
     }
 
@@ -854,7 +961,7 @@ impl crate::SqliteStore {
         actor: &PrincipalId,
         principal_id: &PrincipalId,
     ) -> Result<HostMemberRemoval> {
-        self.remove_host_member_inner(principal_id, Some(actor), false)
+        self.remove_host_member_inner(principal_id, Some(actor), false, None)
             .await
     }
 
@@ -862,7 +969,7 @@ impl crate::SqliteStore {
         &self,
         principal_id: &PrincipalId,
     ) -> Result<HostMemberRemoval> {
-        self.remove_host_member_inner(principal_id, None, true)
+        self.remove_host_member_inner(principal_id, None, true, None)
             .await
     }
 
@@ -871,6 +978,7 @@ impl crate::SqliteStore {
         principal_id: &PrincipalId,
         owner: Option<&PrincipalId>,
         revoke_guest: bool,
+        unless_newer_than: Option<i64>,
     ) -> Result<HostMemberRemoval> {
         let mut lifecycle = self.repository_lifecycle_write().await?;
         let mut tx = self
@@ -904,24 +1012,30 @@ impl crate::SqliteStore {
                 "the host owner cannot be removed".into(),
             ));
         }
-        let active: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM host_member WHERE principal_id = ?)")
-                .bind(&principal_id.0)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(db_error)?;
+        // A directory removal leaves a member written at a newer directory
+        // generation (signed in after the list was read) in place.
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM host_member WHERE principal_id = ? \
+             AND (?2 IS NULL OR directory_generation IS NULL OR directory_generation <= ?2))",
+        )
+        .bind(&principal_id.0)
+        .bind(unless_newer_than)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
         // Self-revocation advances durable authorization even with no rows to
         // delete. A missing ordinary host member remains a genuine no-op.
         if active || revoke_guest {
             lifecycle.begin(&[crate::RepositoryLifecycleKey::WireAuthority])?;
         }
-        let removed = sqlx::query("DELETE FROM host_member WHERE principal_id = ?")
-            .bind(&principal_id.0)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?
-            .rows_affected()
-            != 0;
+        let removed = active
+            && sqlx::query("DELETE FROM host_member WHERE principal_id = ?")
+                .bind(&principal_id.0)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?
+                .rows_affected()
+                != 0;
         let mut result = HostMemberRemoval {
             removed,
             revision: state_in_tx(&mut tx).await?.revision,

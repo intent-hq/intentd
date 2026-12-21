@@ -135,8 +135,8 @@ fn fast_jobs() -> intent_services::retention::TenantSweepTiming {
 /// sweep and the primary identity refresh (backend upkeep, so node mode
 /// runs them too), the token-usage scan, the auto-archive and the
 /// auto-retire sweeps, the git-root maintenance, the keyed-job reconcile,
-/// the background PR refresh (keyed, forge class) and the hooks
-/// (orchestration work, which node mode does not run).
+/// the background PR refresh (keyed, forge class), the hooks and the cloud
+/// membership reconcile (orchestration work, which node mode does not run).
 #[test]
 fn the_shared_jobs_are_upkeep_and_orchestration_work() {
     let timing = intent_services::retention::TenantSweepTiming::default();
@@ -166,6 +166,7 @@ fn the_shared_jobs_are_upkeep_and_orchestration_work() {
             intent_store::COMPLETION_GROUP_JOB_KIND,
             intent_store::HOOK_JOB_KIND,
             intent_svc_runtime::hook_jobs::HOOK_WAKE_OUTBOX_JOB,
+            intent_services::cloud_membership_job::CLOUD_MEMBERSHIP_RECONCILE_JOB,
         ]
     );
     assert_eq!(

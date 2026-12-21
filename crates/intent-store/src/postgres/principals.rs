@@ -2259,6 +2259,7 @@ impl PgStore {
         &self,
         identity: &Principal,
         role: HostMemberRole,
+        generation: Option<i64>,
     ) -> Result<crate::MirroredHostMember> {
         let key = identity.identity_key().ok_or_else(|| {
             Error::InvalidInput("a mirrored host member needs an identity".into())
@@ -2291,32 +2292,42 @@ impl PgStore {
         if profile_changed && was_existing {
             principal.updated_at.clone_from(&now);
         }
-        let current: Option<String> = sqlx::query_scalar(
-            "SELECT role FROM host_member WHERE tenant_id = $1 AND principal_id = $2",
+        let current: Option<(String, Option<i64>)> = sqlx::query_as(
+            "SELECT role, directory_generation FROM host_member \
+             WHERE tenant_id = $1 AND principal_id = $2",
         )
         .bind(tenant)
         .bind(&principal.id.0)
         .fetch_optional(&mut *tx)
         .await
         .map_err(db)?;
+        let stored_generation = current.as_ref().and_then(|(_, g)| *g);
         let current = current
-            .as_deref()
-            .map(HostMemberRole::from_db)
+            .as_ref()
+            .map(|(role, _)| HostMemberRole::from_db(role))
             .transpose()?;
+        let decision = crate::host_membership_repo::MirrorDecision::new(
+            current,
+            stored_generation,
+            role,
+            generation,
+        );
+        let role = decision.role;
         let membership_added = current.is_none();
-        let role_changed = current.is_some_and(|c| c != role);
+        let role_changed = decision.role_changed;
         if profile_changed {
             write_principal(&mut tx, tenant, &principal, was_existing).await?;
         }
         if membership_added {
             sqlx::query(
-                "INSERT INTO host_member (tenant_id, principal_id, added_at, role) \
-                 VALUES ($1, $2, $3, $4)",
+                "INSERT INTO host_member (tenant_id, principal_id, added_at, role, \
+                 directory_generation) VALUES ($1, $2, $3, $4, $5)",
             )
             .bind(tenant)
             .bind(&principal.id.0)
             .bind(&now)
             .bind(role.as_str())
+            .bind(generation)
             .execute(&mut *tx)
             .await
             .map_err(db)?;
@@ -2348,6 +2359,18 @@ impl PgStore {
             .await
             .map_err(db)?;
         }
+        if !membership_added && decision.record_generation {
+            sqlx::query(
+                "UPDATE host_member SET directory_generation = $3 \
+                 WHERE tenant_id = $1 AND principal_id = $2",
+            )
+            .bind(tenant)
+            .bind(&principal.id.0)
+            .bind(generation)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        }
         tx.commit().await.map_err(db)?;
         Ok(crate::MirroredHostMember {
             principal,
@@ -2364,7 +2387,7 @@ impl PgStore {
     ) -> Result<Vec<crate::MirroredMemberRow>> {
         let mut tx = self.begin().await?;
         let rows = sqlx::query(
-            "SELECT p.id, p.external_user_id, h.role FROM host_member h \
+            "SELECT p.id, p.external_user_id, h.role, h.directory_generation FROM host_member h \
              JOIN principal p ON p.tenant_id = $1 AND p.id = h.principal_id \
              WHERE h.tenant_id = $1 AND p.identity_provider = $2 AND p.instance_host = $3 \
              ORDER BY p.id COLLATE \"C\"",
@@ -2382,6 +2405,7 @@ impl PgStore {
                     principal_id: PrincipalId(col(row, "id")?),
                     external_user_id: col(row, "external_user_id")?,
                     role: HostMemberRole::from_db(&col::<String>(row, "role")?)?,
+                    generation: col(row, "directory_generation")?,
                 })
             })
             .collect()
@@ -2391,7 +2415,16 @@ impl PgStore {
         &self,
         principal_id: &PrincipalId,
     ) -> Result<HostMemberRemoval> {
-        self.remove_host_member_inner(principal_id, None, false)
+        self.remove_host_member_inner(principal_id, None, false, None)
+            .await
+    }
+
+    pub async fn remove_host_member_unless_newer(
+        &self,
+        principal_id: &PrincipalId,
+        generation: i64,
+    ) -> Result<HostMemberRemoval> {
+        self.remove_host_member_inner(principal_id, None, false, Some(generation))
             .await
     }
 
@@ -2400,7 +2433,7 @@ impl PgStore {
         actor: &PrincipalId,
         principal_id: &PrincipalId,
     ) -> Result<HostMemberRemoval> {
-        self.remove_host_member_inner(principal_id, Some(actor), false)
+        self.remove_host_member_inner(principal_id, Some(actor), false, None)
             .await
     }
 
@@ -2408,7 +2441,7 @@ impl PgStore {
         &self,
         principal_id: &PrincipalId,
     ) -> Result<HostMemberRemoval> {
-        self.remove_host_member_inner(principal_id, None, true)
+        self.remove_host_member_inner(principal_id, None, true, None)
             .await
     }
 
@@ -2417,6 +2450,7 @@ impl PgStore {
         principal_id: &PrincipalId,
         owner: Option<&PrincipalId>,
         revoke_guest: bool,
+        unless_newer_than: Option<i64>,
     ) -> Result<HostMemberRemoval> {
         let tenant = self.tenant();
         // The removal deletes queued instructions and bumps queue versions:
@@ -2437,15 +2471,21 @@ impl PgStore {
                 "the host owner cannot be removed".into(),
             ));
         }
-        let removed =
-            sqlx::query("DELETE FROM host_member WHERE tenant_id = $1 AND principal_id = $2")
-                .bind(tenant)
-                .bind(&principal_id.0)
-                .execute(&mut *tx)
-                .await
-                .map_err(db)?
-                .rows_affected()
-                != 0;
+        // A directory removal leaves a member written at a newer directory
+        // generation (signed in after the list was read) in place.
+        let removed = sqlx::query(
+            "DELETE FROM host_member WHERE tenant_id = $1 AND principal_id = $2 \
+             AND ($3::bigint IS NULL OR directory_generation IS NULL \
+             OR directory_generation <= $3::bigint)",
+        )
+        .bind(tenant)
+        .bind(&principal_id.0)
+        .bind(unless_newer_than)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected()
+            != 0;
         let mut result = HostMemberRemoval {
             removed,
             revision: host_state(&mut tx, tenant).await?.revision,

@@ -93,6 +93,7 @@ const COVERED_JOB_KINDS: &[&str] = &[
     "completion.child",
     "completion.group",
     "agent.resume",
+    "cloud.membership.reconcile",
 ];
 
 #[test]
@@ -1629,6 +1630,129 @@ async fn cancel_safety_agent_resume() {
                     .unwrap()
                     .is_none(),
                 "agent.resume one-shot job row removed after recovery at #{point}"
+            );
+        },
+    )
+    .await;
+}
+
+/// The account API as `cloud.membership.reconcile` reads it: it lists only
+/// `u-kept`.
+struct ListsOnlyKept;
+
+impl intent_core::cloud_session::CloudAuthority for ListsOnlyKept {
+    fn verify(
+        &self,
+        _token: &str,
+        _tenant: &str,
+    ) -> intent_core::BoxFuture<
+        '_,
+        Result<intent_core::cloud_session::CloudIdentity, intent_core::cloud_session::CloudRefusal>,
+    > {
+        Box::pin(async { Err(intent_core::cloud_session::CloudRefusal::Unauthorized) })
+    }
+
+    fn is_revoked(&self, _session: &intent_core::cloud_session::CloudSession) -> bool {
+        false
+    }
+
+    fn tenant_members(
+        &self,
+        _tenant: &str,
+    ) -> intent_core::BoxFuture<
+        '_,
+        Result<
+            Option<intent_core::cloud_session::CloudMemberList>,
+            intent_core::cloud_session::CloudRefusal,
+        >,
+    > {
+        Box::pin(async {
+            Ok(Some(intent_core::cloud_session::CloudMemberList {
+                generation: 1,
+                members: vec![intent_core::cloud_session::CloudMember {
+                    user: "u-kept".to_owned(),
+                    role: intent_core::HostMemberRole::Member,
+                }],
+            }))
+        })
+    }
+}
+
+fn cloud_tenant(services: Services) -> Services {
+    services
+        .with_tenant_kind(intent_core::TenantKind::Cloud)
+        .with_cloud_authority(Arc::new(ListsOnlyKept), "cloud")
+}
+
+async fn mirrored_users(store: &Store) -> Vec<String> {
+    let mut users: Vec<String> = store
+        .list_mirrored_host_members("intent", "cloud.intentapp.dev")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.external_user_id)
+        .collect();
+    users.sort();
+    users
+}
+
+/// `cloud.membership.reconcile` (`CloudMembershipReconcileJob`).
+#[tokio::test]
+async fn cancel_safety_cloud_membership_reconcile() {
+    use intent_services::cloud_membership_job::{
+        CloudMembershipReconcileJob, CLOUD_MEMBERSHIP_RECONCILE_PERIOD,
+    };
+    sweep_job_handler_cancellations(
+        JobCancelConfig::default(),
+        |_| async {
+            let (tmp, store, base) = open_composed().await;
+            for user in ["u-gone", "u-kept"] {
+                let now = now_iso();
+                let principal = intent_core::Principal {
+                    id: intent_core::PrincipalId::from(format!("p-{user}")),
+                    github_user_id: None,
+                    identity: Some(intent_core::PrincipalIdentity {
+                        provider: "intent".to_owned(),
+                        host: "cloud.intentapp.dev".to_owned(),
+                        external_user_id: user.to_owned(),
+                    }),
+                    login: None,
+                    display_name: None,
+                    avatar_url: None,
+                    is_primary: false,
+                    created_at: now.clone(),
+                    updated_at: now,
+                };
+                store
+                    .mirror_host_member(&principal, intent_core::HostMemberRole::Member)
+                    .await
+                    .unwrap();
+            }
+            JobCancelCase {
+                services: cloud_tenant(base),
+                make_successor: sync_successor(|s| {
+                    let bus = EventBus::new(s.clone());
+                    cloud_tenant(compose(Services::new_isolated(s).with_event_bus(bus)))
+                }),
+                handler: Arc::new(CloudMembershipReconcileJob::new(
+                    CLOUD_MEMBERSHIP_RECONCILE_PERIOD,
+                )),
+                key: String::new(),
+                context: tmp,
+            }
+        },
+        |services, _ctx, point, _status| async move {
+            let users = mirrored_users(services.store()).await;
+            assert!(
+                users.contains(&"u-kept".to_owned()),
+                "a listed member stays after cancel at #{point}: {users:?}"
+            );
+        },
+        |services, _ctx, point| async move {
+            assert_eq!(
+                mirrored_users(services.store()).await,
+                vec!["u-kept".to_owned()],
+                "the unlisted member is removed after recovery at #{point}"
             );
         },
     )

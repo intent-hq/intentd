@@ -39,6 +39,9 @@ const EXPECTED_PLACEMENTS: &[(&str, JobPlacement)] = &[
     ("completion.child", JobPlacement::RuntimeHost),
     ("completion.group", JobPlacement::RuntimeHost),
     ("agent.resume", JobPlacement::RuntimeHost),
+    // Reads the account API and the store only; runs on the tenant's
+    // owner process, never a runtime host.
+    ("cloud.membership.reconcile", JobPlacement::Any),
 ];
 
 /// Every production `JobHandler` struct name across all crates' `src/`.
@@ -48,6 +51,7 @@ const EXPECTED_HANDLER_TYPES: &[&str] = &[
     "AutoArchiveJob",
     "AutoCommitJob",
     "AutoRetireJob",
+    "CloudMembershipReconcileJob",
     "CompletionChildJob",
     "CompletionGroupJob",
     "EventRetentionJob",

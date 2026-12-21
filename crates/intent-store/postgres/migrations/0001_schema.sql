@@ -1229,12 +1229,14 @@ CREATE TABLE IF NOT EXISTS host_invite (
 );
 
 -- sqlite: 0227_host_member_role.sql
+-- sqlite: 0228_host_member_directory_generation.sql
 CREATE TABLE IF NOT EXISTS host_member (
     tenant_id text NOT NULL,
     principal_id text NOT NULL,
     added_at text NOT NULL,
     row_seq bigint NOT NULL,
     role text NOT NULL DEFAULT 'member',
+    directory_generation bigint,
     PRIMARY KEY (tenant_id, principal_id),
     CHECK (role IN ('member', 'admin'))
 );

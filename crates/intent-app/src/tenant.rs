@@ -429,6 +429,11 @@ pub fn start_background(
 ///   kind (class hook, one row per active hook) and the five-minute wake
 ///   outbox redelivery (`hook.wake-outbox`, upkeep, first at once):
 ///   orchestration work, as the rehydrate step they replace was.
+/// - The cloud membership reconcile
+///   ([`CloudMembershipReconcileJob`](intent_services::cloud_membership_job::CloudMembershipReconcileJob),
+///   every ten minutes, first at once): a cloud tenant's host members
+///   follow the account API. Orchestration work, wanted on a cloud tenant
+///   only.
 #[must_use]
 pub fn shared_jobs(
     orchestration: &impl Admission,
@@ -473,6 +478,12 @@ pub fn shared_jobs(
         jobs.push(Arc::new(AgentResumeJob));
         jobs.extend(intent_services::completion_jobs::completion_job_handlers());
         jobs.extend(intent_svc_runtime::hook_job_handlers());
+        // Wanted on a cloud tenant only (its handler says so).
+        jobs.push(Arc::new(
+            intent_services::cloud_membership_job::CloudMembershipReconcileJob::new(
+                intent_services::cloud_membership_job::CLOUD_MEMBERSHIP_RECONCILE_PERIOD,
+            ),
+        ));
     }
     jobs
 }

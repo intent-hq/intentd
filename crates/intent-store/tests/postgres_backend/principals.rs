@@ -2075,3 +2075,76 @@ parity_test!(mirrored_cloud_members_and_roles, |store, tenant| {
     ));
     assert!(store.get_principal(&pid("cm-nobody")).await.is_err());
 });
+
+// A directory write at an older member generation than the member was last
+// written at (a sign-in after the list was read) changes nothing: neither
+// the role nor the membership.
+parity_test!(
+    directory_generation_guards_mirror_writes,
+    |store, tenant| {
+        use intent_core::HostMemberRole::{Admin, Member};
+
+        let ann = person("dg-ann", cloud("u-dg-ann"), tenant, T1);
+        let added = store.mirror_host_member_at(&ann, Admin, 5).await.unwrap();
+        assert!(added.membership_added);
+        let generation = |rows: Vec<intent_store::MirroredMemberRow>| {
+            rows.into_iter()
+                .find(|row| row.external_user_id == "u-dg-ann")
+                .map(|row| (row.role, row.generation))
+        };
+        let listed = || store.list_mirrored_host_members("intent", "cloud.intentapp.dev");
+        assert_eq!(generation(listed().await.unwrap()), Some((Admin, Some(5))));
+
+        // Older: the stored role stays and is what the write reports.
+        let stale = store.mirror_host_member_at(&ann, Member, 4).await.unwrap();
+        assert_eq!(stale.role, Admin);
+        assert!(!stale.role_changed);
+        assert_eq!(generation(listed().await.unwrap()), Some((Admin, Some(5))));
+        let kept = store
+            .remove_host_member_unless_newer(&pid("dg-ann"), 4)
+            .await
+            .unwrap();
+        assert!(!kept.removed);
+        assert_eq!(
+            store.get_host_role(&pid("dg-ann")).await.unwrap(),
+            HostRole::Owner
+        );
+
+        // Same generation, same role: the generation is recorded once.
+        let same = store.mirror_host_member_at(&ann, Admin, 5).await.unwrap();
+        assert!(!same.role_changed);
+
+        // Newer: the role and generation move.
+        let newer = store.mirror_host_member_at(&ann, Member, 6).await.unwrap();
+        assert!(newer.role_changed);
+        assert_eq!(generation(listed().await.unwrap()), Some((Member, Some(6))));
+
+        // A write with no generation (an invite-style mirror) keeps the
+        // recorded one.
+        store.mirror_host_member(&ann, Member).await.unwrap();
+        assert_eq!(generation(listed().await.unwrap()), Some((Member, Some(6))));
+
+        // A list at the recorded generation or newer removes the member.
+        let removed = store
+            .remove_host_member_unless_newer(&pid("dg-ann"), 6)
+            .await
+            .unwrap();
+        assert!(removed.removed);
+        assert_eq!(
+            store.get_host_role(&pid("dg-ann")).await.unwrap(),
+            HostRole::Guest
+        );
+
+        // A member no directory generation was recorded for is removed by any
+        // list.
+        let bob = person("dg-bob", cloud("u-dg-bob"), tenant, T1);
+        store.mirror_host_member(&bob, Member).await.unwrap();
+        assert!(
+            store
+                .remove_host_member_unless_newer(&pid("dg-bob"), 0)
+                .await
+                .unwrap()
+                .removed
+        );
+    }
+);
