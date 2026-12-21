@@ -1451,6 +1451,20 @@ pub(crate) fn warm(
             };
             let selection = create::checked_selection(&lease, &q)?;
             r.private_projects(vec![q.project_path.clone()])?;
+            // A cloud tenant fills no repository cache on the server
+            // (monorepo cloud accounts design §6.8): the selection is
+            // checked, and the checkout is made on the workspace's home.
+            if services.tenant_kind().is_cloud() {
+                r.validate(&lease).await?;
+                return Ok(CheckoutResult::Ready {
+                    value: CheckoutWarm {
+                        project_path: q.project_path,
+                        branch: q.branch,
+                        commit_sha: q.commit_sha,
+                        cached: false,
+                    },
+                });
+            }
             let root = services
                 .configured_worktrees_location()
                 .or_else(|| services.workspaces_root.clone())

@@ -1,9 +1,9 @@
 //! Clone-URL admission for a cloud tenant's server-side checkout.
 //!
-//! A cloud tenant's `workspace.create` with a `githubUrl` and no machine
-//! home clones on the server (until checkouts move off it). The URL is
-//! the tenant's input, so the clone must not reach the server's own
-//! network: only `https` is accepted, and a host that is, or resolves to,
+//! A cloud tenant's `workspace.create` with a `githubUrl` needs a machine
+//! or sandbox home, but the server still clones the hub repository the
+//! home pushes to. The URL is the tenant's input, so that clone must not
+//! reach the server's own network: only `https` is accepted, and a host that is, or resolves to,
 //! a loopback, private, link-local or otherwise blocked address is
 //! refused, with the same address rules as `app.network.fetch`
 //! ([`crate::app_ops::network::is_blocked_ip`]). Self-hosted tenants are
