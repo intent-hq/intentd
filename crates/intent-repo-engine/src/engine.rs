@@ -1,0 +1,1314 @@
+//! Central repository service git engine (`ensure`, `upload_pack`,
+//! `receive_pack`, `fetch`, `push_to_forge`).
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use intent_git::node_git::ReceiveRefPolicy;
+use intent_object_store::packs::put_pack;
+use intent_object_store::{PutBody, TenantStore};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
+use tokio::time::Instant;
+use zeroize::Zeroizing;
+
+use crate::cache::RepoCache;
+use crate::error::{EngineError, Result};
+use crate::git_exec::{
+    ensure_empty_hooks_dir, forge_git, run_git_output, run_git_with_timeout, sanitized_git,
+    validate_remote_url,
+};
+use crate::pre_receive::{
+    PreReceiveRequest, PreReceiveResponse, PreReceiveServer, ENDPOINT_ENV, TOKEN_ENV,
+};
+use crate::ref_store::{
+    CommitPushOutcome, EnsureRepository, EnsureRepositoryOutcome, InsertPackOutcome,
+    NewRepositoryPack, RefExpectation, RefStore, RefUpdate, RefUpdateOutcome,
+};
+use crate::scratch::{collect_packs, CollectedPack, ScratchRepo};
+
+/// Default clone timeout (10 minutes, A3d design §8).
+pub const DEFAULT_CLONE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Default forge fetch/push timeout (5 minutes, A3d design §8).
+pub const DEFAULT_FORGE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// Default forge fetch coalescing window (5 seconds, A3d design §3.3).
+pub const DEFAULT_FETCH_COALESCE_WINDOW: Duration = Duration::from_secs(5);
+
+/// Default maximum repositories per tenant (A3d design §8).
+pub const DEFAULT_MAX_REPOS_PER_TENANT: u64 = 100;
+
+/// Default maximum stored pack bytes per tenant (20 GiB, A3d design §8).
+pub const DEFAULT_MAX_BYTES_PER_TENANT: u64 = 20 * 1024 * 1024 * 1024;
+
+/// Configuration for [`RepoEngine`].
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub cache_root: PathBuf,
+    pub cache_budget_bytes: u64,
+    pub pre_receive_bin: PathBuf,
+    pub clone_timeout: Duration,
+    pub forge_timeout: Duration,
+    pub fetch_coalesce_window: Duration,
+    pub max_repos_per_tenant: Option<u64>,
+    pub max_bytes_per_tenant: Option<u64>,
+    /// Allow `file://` / local bare paths in `ensure`, `fetch`, and `push_to_forge`.
+    /// Must remain `false` in production (where only `https://` is permitted).
+    pub allow_file_protocol_for_tests: bool,
+}
+
+impl EngineConfig {
+    #[must_use]
+    pub fn new(cache_root: PathBuf, pre_receive_bin: PathBuf) -> Self {
+        Self {
+            cache_root,
+            cache_budget_bytes: 50 * 1024 * 1024 * 1024,
+            pre_receive_bin,
+            clone_timeout: DEFAULT_CLONE_TIMEOUT,
+            forge_timeout: DEFAULT_FORGE_TIMEOUT,
+            fetch_coalesce_window: DEFAULT_FETCH_COALESCE_WINDOW,
+            max_repos_per_tenant: Some(DEFAULT_MAX_REPOS_PER_TENANT),
+            max_bytes_per_tenant: Some(DEFAULT_MAX_BYTES_PER_TENANT),
+            allow_file_protocol_for_tests: false,
+        }
+    }
+}
+
+/// Input to [`RepoEngine::ensure`].
+#[derive(Debug, Clone)]
+pub struct EnsureRequest {
+    pub provider: String,
+    pub host: String,
+    pub owner: String,
+    pub name: String,
+    pub hub_key: String,
+    pub remote_url: String,
+    pub tenant_lease_epoch: i64,
+}
+
+/// Output of [`RepoEngine::ensure`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnsureResponse {
+    pub repo_id: String,
+    pub default_branch: Option<String>,
+    pub bytes: i64,
+    pub created: bool,
+}
+
+/// Input to [`RepoEngine::upload_pack`].
+#[derive(Debug, Clone)]
+pub struct UploadPackRequest {
+    pub repo_id: String,
+    /// Ref prefixes whose refs are visible to this session (e.g. `refs/intent/ws/w1/agents/a1/`).
+    pub visible_prefixes: Vec<String>,
+    /// Optional explicit ref names visible to this session in addition to `visible_prefixes`.
+    pub visible_refs: Vec<String>,
+}
+
+/// Input to [`RepoEngine::receive_pack`].
+#[derive(Debug, Clone)]
+pub struct ReceivePackRequest {
+    pub repo_id: String,
+    pub tenant_lease_epoch: i64,
+    pub policy: ReceiveRefPolicy,
+}
+
+/// Outcome summary of [`RepoEngine::receive_pack`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceivePackResult {
+    pub exit_success: bool,
+    pub pack_sha: Option<String>,
+    pub updated_refs: Vec<String>,
+}
+
+/// Input to [`RepoEngine::fetch`].
+#[derive(Debug, Clone)]
+pub struct FetchRequest {
+    pub repo_id: String,
+    pub remote_url: String,
+    /// Refspecs to fetch (empty defaults to `+refs/heads/*:refs/remotes/origin/*` and tags).
+    pub refspecs: Vec<String>,
+    pub tenant_lease_epoch: i64,
+    /// If `true`, bypass the 5 s coalescing window and force a fresh fetch.
+    pub force: bool,
+}
+
+/// Outcome of [`RepoEngine::fetch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchResult {
+    /// Whether this call reused a recent/in-flight fetch instead of spawning `git fetch`.
+    pub coalesced: bool,
+    pub pack_sha: Option<String>,
+    pub refs_updated: usize,
+}
+
+/// Expected remote head precondition for [`RepoEngine::push_to_forge`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpectedRemoteHead {
+    /// Remote branch must not exist yet (create-only).
+    Absent,
+    /// Remote branch must currently point to this exact commit OID.
+    Exact(String),
+    /// Do not enforce a remote-head lease precondition.
+    Any,
+}
+
+/// Input to [`RepoEngine::push_to_forge`].
+#[derive(Debug, Clone)]
+pub struct PushToForgeRequest {
+    pub repo_id: String,
+    pub remote_url: String,
+    /// Target branch name on the forge (without `refs/heads/`).
+    pub branch: String,
+    /// Source ref name in `RefStore` (e.g. `refs/intent/ws/w1/home/head`) or a raw commit OID.
+    pub from_ref_or_commit: String,
+    pub expected_remote_head: ExpectedRemoteHead,
+}
+
+/// Output of [`RepoEngine::push_to_forge`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushToForgeResult {
+    pub commit_oid: String,
+    pub branch: String,
+}
+
+#[derive(Default)]
+struct FetchCoalesceState {
+    succeeded: Option<Instant>,
+    ended: Option<(Instant, bool)>,
+}
+
+type FetchSlot = Arc<tokio::sync::Mutex<FetchCoalesceState>>;
+
+fn is_zero_oid(oid: &str) -> bool {
+    !oid.is_empty() && oid.bytes().all(|b| b == b'0')
+}
+
+fn is_hex_oid(s: &str) -> bool {
+    matches!(s.len(), 40 | 64)
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn install_pre_receive_hook(hooks_dir: &Path, pre_receive_bin: &Path) -> Result<()> {
+    std::fs::create_dir_all(hooks_dir)?;
+    let dest = hooks_dir.join("pre-receive");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(pre_receive_bin, &dest)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::copy(pre_receive_bin, &dest)?;
+    }
+    Ok(())
+}
+
+async fn list_scratch_refs(
+    repo_dir: &Path,
+    empty_hooks_dir: &Path,
+) -> Result<Vec<(String, String)>> {
+    let mut cmd = sanitized_git(empty_hooks_dir);
+    cmd.arg("-C")
+        .arg(repo_dir)
+        .args(["for-each-ref", "--format=%(objectname) %(refname)"]);
+    let out = run_git_output(cmd, None).await?;
+    let mut refs = Vec::new();
+    for line in out.lines() {
+        let Some((oid, name)) = line.split_once(' ') else {
+            continue;
+        };
+        refs.push((name.to_owned(), oid.to_owned()));
+    }
+    Ok(refs)
+}
+
+async fn upload_and_cache_packs(
+    tenant: &TenantStore,
+    cache: &RepoCache,
+    repo_id: &str,
+    packs: &[CollectedPack],
+) -> Result<()> {
+    for pack in packs {
+        put_pack(
+            tenant,
+            repo_id,
+            &pack.pack_sha,
+            PutBody::from_file(&pack.pack_path),
+            PutBody::from_file(&pack.idx_path),
+        )
+        .await?;
+        cache
+            .install_local_pack(
+                tenant.tenant().as_str(),
+                repo_id,
+                &pack.pack_sha,
+                &pack.pack_path,
+                &pack.idx_path,
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+async fn pump_git_process<S>(mut child: tokio::process::Child, stream: S) -> Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let mut child_stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| EngineError::Internal("missing git child stdin".into()))?;
+    let mut child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| EngineError::Internal("missing git child stdout".into()))?;
+
+    let (mut reader, mut writer) = tokio::io::split(stream);
+
+    let in_fut = async move {
+        let _ = tokio::io::copy(&mut reader, &mut child_stdin).await;
+        let _ = child_stdin.shutdown().await;
+    };
+    let out_fut = async move {
+        let _ = tokio::io::copy(&mut child_stdout, &mut writer).await;
+        let _ = writer.shutdown().await;
+    };
+
+    tokio::pin!(in_fut);
+    tokio::pin!(out_fut);
+
+    let mut out_done = false;
+    let mut in_done = false;
+    while !out_done {
+        tokio::select! {
+            () = &mut out_fut => {
+                out_done = true;
+            }
+            () = &mut in_fut, if !in_done => {
+                in_done = true;
+            }
+        }
+    }
+
+    let status = child.wait().await?;
+    Ok(status.success())
+}
+
+/// Central repository service git engine.
+pub struct RepoEngine<R: RefStore> {
+    ref_store: Arc<R>,
+    cache: Arc<RepoCache>,
+    empty_hooks_dir: PathBuf,
+    config: EngineConfig,
+    fetch_slots: Mutex<HashMap<(String, String), FetchSlot>>,
+}
+
+impl<R: RefStore + 'static> RepoEngine<R> {
+    /// Construct a new [`RepoEngine`].
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Io`] if engine working directories cannot be initialized.
+    pub fn new(ref_store: Arc<R>, config: EngineConfig) -> Result<Self> {
+        let empty_hooks_dir = ensure_empty_hooks_dir(&config.cache_root)?;
+        let cache = Arc::new(RepoCache::new(
+            config.cache_root.clone(),
+            config.cache_budget_bytes,
+        ));
+        Ok(Self {
+            ref_store,
+            cache,
+            empty_hooks_dir,
+            config,
+            fetch_slots: Mutex::new(HashMap::new()),
+        })
+    }
+
+    #[must_use]
+    pub fn cache(&self) -> &Arc<RepoCache> {
+        &self.cache
+    }
+
+    #[must_use]
+    pub fn ref_store(&self) -> &Arc<R> {
+        &self.ref_store
+    }
+
+    fn fetch_slot(&self, tenant: &str, repo_id: &str) -> FetchSlot {
+        let mut guard = self
+            .fetch_slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .entry((tenant.to_owned(), repo_id.to_owned()))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(FetchCoalesceState::default())))
+            .clone()
+    }
+
+    /// Register a repository for `tenant` (reusing an existing `(tenant, hub_key)`
+    /// copy without cloning). On first registration, runs `git clone --mirror`
+    /// under `clone_timeout`, uploads packs to `tenant`, caches them locally,
+    /// and records the repository, packs, and initial refs in [`RefStore`].
+    ///
+    /// # Errors
+    /// Returns [`EngineError::CloneTimeout`], [`EngineError::QuotaExceeded`],
+    /// [`EngineError::Fenced`], or underlying git/store errors.
+    pub async fn ensure(
+        &self,
+        tenant: &TenantStore,
+        req: EnsureRequest,
+        token: Option<Zeroizing<String>>,
+    ) -> Result<EnsureResponse> {
+        if let Some(existing) = self
+            .ref_store
+            .get_repository_by_hub_key(tenant.tenant(), &req.hub_key)
+            .await?
+        {
+            return Ok(EnsureResponse {
+                repo_id: existing.repo_id,
+                default_branch: existing.default_branch,
+                bytes: existing.bytes_stored,
+                created: false,
+            });
+        }
+
+        validate_remote_url(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
+
+        let scratch = ScratchRepo::new_temp()?;
+        let mirror_dir = scratch.path().join("mirror.git");
+
+        let mut clone_cmd = forge_git(
+            &self.empty_hooks_dir,
+            self.config.allow_file_protocol_for_tests,
+            token.as_ref(),
+        );
+        clone_cmd
+            .args(["clone", "--mirror", "--quiet", "--"])
+            .arg(&req.remote_url)
+            .arg(&mirror_dir);
+
+        run_git_with_timeout(clone_cmd, self.config.clone_timeout, token.as_ref(), || {
+            EngineError::CloneTimeout(format!(
+                "clone timed out after {:?}",
+                self.config.clone_timeout
+            ))
+        })
+        .await?;
+
+        // Detect default branch from HEAD symref.
+        let mut head_cmd = sanitized_git(&self.empty_hooks_dir);
+        head_cmd
+            .arg("-C")
+            .arg(&mirror_dir)
+            .args(["symbolic-ref", "--short", "HEAD"]);
+        let default_branch = run_git_output(head_cmd, None)
+            .await
+            .ok()
+            .filter(|s| !s.is_empty());
+
+        let initial_refs = list_scratch_refs(&mirror_dir, &self.empty_hooks_dir).await?;
+        let packs = collect_packs(
+            &mirror_dir,
+            &mirror_dir.join("objects"),
+            &self.empty_hooks_dir,
+            None,
+        )
+        .await?;
+
+        let repo_id = uuid::Uuid::new_v4().to_string();
+        let ensure_outcome = self
+            .ref_store
+            .ensure_repository(
+                tenant.tenant(),
+                &EnsureRepository {
+                    repo_id: repo_id.clone(),
+                    provider: req.provider,
+                    host: req.host,
+                    owner: req.owner,
+                    name: req.name,
+                    hub_key: req.hub_key,
+                    remote_url: req.remote_url,
+                    default_branch: default_branch.clone(),
+                },
+                self.config.max_repos_per_tenant,
+            )
+            .await?;
+
+        let record = match ensure_outcome {
+            EnsureRepositoryOutcome::Existing(existing) => {
+                return Ok(EnsureResponse {
+                    repo_id: existing.repo_id,
+                    default_branch: existing.default_branch,
+                    bytes: existing.bytes_stored,
+                    created: false,
+                });
+            }
+            EnsureRepositoryOutcome::QuotaExceeded { active_repos } => {
+                return Err(EngineError::QuotaExceeded(format!(
+                    "active repositories ({active_repos}) reached tenant limit"
+                )));
+            }
+            EnsureRepositoryOutcome::Created(rec) => rec,
+        };
+
+        // Upload packs to object store and populate local cache.
+        upload_and_cache_packs(tenant, &self.cache, &record.repo_id, &packs).await?;
+
+        let mut total_bytes: i64 = 0;
+        for pack in &packs {
+            match self
+                .ref_store
+                .insert_pack(
+                    tenant.tenant(),
+                    &record.repo_id,
+                    &NewRepositoryPack {
+                        pack_sha: pack.pack_sha.clone(),
+                        bytes: pack.bytes,
+                        objects: pack.objects,
+                        generation: 0,
+                    },
+                    self.config.max_bytes_per_tenant,
+                )
+                .await?
+            {
+                InsertPackOutcome::Inserted(p) | InsertPackOutcome::AlreadyExists(p) => {
+                    total_bytes = total_bytes.saturating_add(p.bytes);
+                }
+                InsertPackOutcome::QuotaExceeded { used_bytes } => {
+                    return Err(EngineError::QuotaExceeded(format!(
+                        "stored bytes ({used_bytes}) exceeded tenant limit"
+                    )));
+                }
+            }
+        }
+
+        if !initial_refs.is_empty() {
+            let updates: Vec<RefUpdate> = initial_refs
+                .into_iter()
+                .map(|(name, target)| RefUpdate {
+                    name,
+                    expected: RefExpectation::Any,
+                    new_target: Some(target),
+                })
+                .collect();
+            match self
+                .ref_store
+                .update_refs(
+                    tenant.tenant(),
+                    &record.repo_id,
+                    req.tenant_lease_epoch,
+                    &updates,
+                )
+                .await?
+            {
+                RefUpdateOutcome::Applied => {}
+                RefUpdateOutcome::Conflict(c) => return Err(EngineError::RefConflict(c)),
+            }
+        }
+
+        Ok(EnsureResponse {
+            repo_id: record.repo_id,
+            default_branch,
+            bytes: total_bytes,
+            created: true,
+        })
+    }
+
+    /// Serve `git upload-pack` from a per-session scratch repository backed by
+    /// the replica cache and containing ONLY the session's visible refs.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if hydration, scratch setup, or git execution fails.
+    pub async fn upload_pack<S>(
+        &self,
+        tenant: &TenantStore,
+        req: UploadPackRequest,
+        stream: S,
+    ) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        if self
+            .ref_store
+            .get_repository(tenant.tenant(), &req.repo_id)
+            .await?
+            .is_none()
+        {
+            return Err(EngineError::NotFound(format!(
+                "repository {} not found",
+                req.repo_id
+            )));
+        }
+
+        let live_packs = self
+            .ref_store
+            .list_live_packs(tenant.tenant(), &req.repo_id)
+            .await?;
+        let lease = self
+            .cache
+            .hydrate(tenant, &req.repo_id, &live_packs)
+            .await?;
+        let scratch = ScratchRepo::with_cache(&self.empty_hooks_dir, lease).await?;
+
+        let mut visible: BTreeMap<String, String> = BTreeMap::new();
+        for prefix in &req.visible_prefixes {
+            let refs = self
+                .ref_store
+                .list_refs_by_prefix(tenant.tenant(), &req.repo_id, prefix)
+                .await?;
+            for r in refs {
+                visible.insert(r.name, r.target);
+            }
+        }
+        for name in &req.visible_refs {
+            let refs = self
+                .ref_store
+                .list_refs_by_prefix(tenant.tenant(), &req.repo_id, name)
+                .await?;
+            for r in refs {
+                if r.name == *name {
+                    visible.insert(r.name, r.target);
+                }
+            }
+        }
+
+        let ref_pairs: Vec<(String, String)> = visible.into_iter().collect();
+        scratch
+            .populate_refs(&self.empty_hooks_dir, &ref_pairs)
+            .await?;
+
+        let mut cmd = sanitized_git(&self.empty_hooks_dir);
+        cmd.args([
+            "-c",
+            "uploadpack.allowTipSHA1InWant=false",
+            "-c",
+            "uploadpack.allowReachableSHA1InWant=false",
+            "-c",
+            "uploadpack.allowAnySHA1InWant=false",
+            "upload-pack",
+        ])
+        .arg(scratch.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+        let child = cmd.spawn()?;
+        let _ok = pump_git_process(child, stream).await?;
+        Ok(())
+    }
+
+    /// Serve `git receive-pack` in a per-session scratch repository with
+    /// `objects/info/alternates` on the replica cache and a Rust `pre-receive`
+    /// step that validates `req.policy`, packs quarantined objects, uploads
+    /// them to `tenant`, and commits refs + pack (plus `home/rewritten/<sha>`
+    /// for a superproject home rewrite) in one fenced transaction.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if hydration, scratch setup, or git spawn fails.
+    pub async fn receive_pack<S>(
+        &self,
+        tenant: &TenantStore,
+        req: ReceivePackRequest,
+        stream: S,
+    ) -> Result<ReceivePackResult>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        if self
+            .ref_store
+            .get_repository(tenant.tenant(), &req.repo_id)
+            .await?
+            .is_none()
+        {
+            return Err(EngineError::NotFound(format!(
+                "repository {} not found",
+                req.repo_id
+            )));
+        }
+
+        let live_packs = self
+            .ref_store
+            .list_live_packs(tenant.tenant(), &req.repo_id)
+            .await?;
+        let lease = self
+            .cache
+            .hydrate(tenant, &req.repo_id, &live_packs)
+            .await?;
+        let scratch = ScratchRepo::with_cache(&self.empty_hooks_dir, lease).await?;
+
+        // Populate ONLY the session's prefix refs (hidden refs absent by construction).
+        let session_refs = self
+            .ref_store
+            .list_refs_by_prefix(tenant.tenant(), &req.repo_id, &req.policy.prefix)
+            .await?;
+        let ref_pairs: Vec<(String, String)> = session_refs
+            .into_iter()
+            .map(|r| (r.name, r.target))
+            .collect();
+        scratch
+            .populate_refs(&self.empty_hooks_dir, &ref_pairs)
+            .await?;
+
+        let hooks_dir = scratch.path().join("intent-hooks");
+        install_pre_receive_hook(&hooks_dir, &self.config.pre_receive_bin)?;
+        let pre_receive_server = PreReceiveServer::bind(scratch.path()).await?;
+
+        let mut cmd = sanitized_git(&self.empty_hooks_dir);
+        cmd.arg("-c")
+            .arg(format!("core.hooksPath={}", hooks_dir.display()))
+            .args([
+                "-c",
+                "transfer.fsckObjects=true",
+                "-c",
+                "receive.fsckObjects=true",
+                "-c",
+                "transfer.unpackLimit=1",
+                "-c",
+                "receive.unpackLimit=1",
+                "-c",
+                "receive.autogc=false",
+                "-c",
+                "receive.advertisePushOptions=false",
+                "-c",
+                "receive.denyNonFastForwards=false",
+                "-c",
+                "receive.denyDeletes=false",
+            ])
+            .arg("-c")
+            .arg(format!(
+                "receive.maxInputSize={}",
+                req.policy.max_receive_bytes
+            ))
+            .env(ENDPOINT_ENV, pre_receive_server.endpoint())
+            .env(TOKEN_ENV, pre_receive_server.token())
+            .arg("receive-pack")
+            .arg(scratch.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let child = cmd.spawn()?;
+
+        let committed_pack: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let committed_refs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let handler_ref_store = Arc::clone(&self.ref_store);
+        let handler_cache = Arc::clone(&self.cache);
+        let handler_tenant = tenant.clone();
+        let handler_repo_id = req.repo_id.clone();
+        let handler_epoch = req.tenant_lease_epoch;
+        let handler_policy = req.policy.clone();
+        let handler_max_bytes = self.config.max_bytes_per_tenant;
+        let handler_empty_hooks = self.empty_hooks_dir.clone();
+        let handler_scratch_path = scratch.path().to_path_buf();
+        let handler_pack_out = Arc::clone(&committed_pack);
+        let handler_refs_out = Arc::clone(&committed_refs);
+
+        let pre_receive_task = tokio::spawn(async move {
+            pre_receive_server
+                .serve_one(|pre_req| async move {
+                    handle_pre_receive(
+                        handler_ref_store.as_ref(),
+                        &handler_cache,
+                        &handler_tenant,
+                        &handler_repo_id,
+                        handler_epoch,
+                        &handler_policy,
+                        handler_max_bytes,
+                        &handler_empty_hooks,
+                        &handler_scratch_path,
+                        pre_req,
+                        &handler_pack_out,
+                        &handler_refs_out,
+                    )
+                    .await
+                })
+                .await
+        });
+
+        let exit_success = pump_git_process(child, stream).await?;
+        // If receive-pack finished without invoking pre-receive (e.g. up-to-date
+        // push or fsck failure), cancel the listener cleanly.
+        pre_receive_task.abort();
+        let _ = pre_receive_task.await;
+
+        let pack_sha = committed_pack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let updated_refs = committed_refs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+
+        Ok(ReceivePackResult {
+            exit_success,
+            pack_sha,
+            updated_refs,
+        })
+    }
+
+    /// Fetch from the forge into a scratch repository with 5 s per-repository
+    /// coalescing (`forge_refresh` semantics), upload new packs, and commit
+    /// updated refs in [`RefStore`].
+    ///
+    /// # Errors
+    /// Returns [`EngineError::ForgeTimeout`], [`EngineError::Fenced`],
+    /// [`EngineError::NotFound`], or git/store errors.
+    pub async fn fetch(
+        &self,
+        tenant: &TenantStore,
+        req: FetchRequest,
+        token: Option<Zeroizing<String>>,
+    ) -> Result<FetchResult> {
+        if self
+            .ref_store
+            .get_repository(tenant.tenant(), &req.repo_id)
+            .await?
+            .is_none()
+        {
+            return Err(EngineError::NotFound(format!(
+                "repository {} not found",
+                req.repo_id
+            )));
+        }
+
+        let slot = self.fetch_slot(tenant.tenant().as_str(), &req.repo_id);
+        let arrived = Instant::now();
+        let mut state = slot.lock().await;
+
+        if !req.force {
+            if let Some((ended, ok)) = state.ended {
+                if ended > arrived && ok {
+                    return Ok(FetchResult {
+                        coalesced: true,
+                        pack_sha: None,
+                        refs_updated: 0,
+                    });
+                }
+            }
+            if state.succeeded.is_some_and(|done| {
+                arrived.duration_since(done) <= self.config.fetch_coalesce_window
+            }) {
+                return Ok(FetchResult {
+                    coalesced: true,
+                    pack_sha: None,
+                    refs_updated: 0,
+                });
+            }
+        }
+
+        let outcome = self.fetch_uncached(tenant, &req, token.as_ref()).await;
+        let now = Instant::now();
+        match outcome {
+            Ok(result) => {
+                state.ended = Some((now, true));
+                state.succeeded = Some(now);
+                Ok(result)
+            }
+            Err(err) => {
+                state.ended = Some((now, false));
+                Err(err)
+            }
+        }
+    }
+
+    async fn fetch_uncached(
+        &self,
+        tenant: &TenantStore,
+        req: &FetchRequest,
+        token: Option<&Zeroizing<String>>,
+    ) -> Result<FetchResult> {
+        validate_remote_url(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
+
+        let live_packs = self
+            .ref_store
+            .list_live_packs(tenant.tenant(), &req.repo_id)
+            .await?;
+        let lease = self
+            .cache
+            .hydrate(tenant, &req.repo_id, &live_packs)
+            .await?;
+        let scratch = ScratchRepo::with_cache(&self.empty_hooks_dir, lease).await?;
+
+        let existing_origin = self
+            .ref_store
+            .list_refs_by_prefix(tenant.tenant(), &req.repo_id, "refs/remotes/origin/")
+            .await?;
+        let existing_tags = self
+            .ref_store
+            .list_refs_by_prefix(tenant.tenant(), &req.repo_id, "refs/tags/")
+            .await?;
+        let mut before_map: BTreeMap<String, String> = BTreeMap::new();
+        for r in existing_origin.into_iter().chain(existing_tags) {
+            before_map.insert(r.name, r.target);
+        }
+        let before_pairs: Vec<(String, String)> = before_map
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        scratch
+            .populate_refs(&self.empty_hooks_dir, &before_pairs)
+            .await?;
+
+        let mut cmd = forge_git(
+            &self.empty_hooks_dir,
+            self.config.allow_file_protocol_for_tests,
+            token,
+        );
+        cmd.arg("-C").arg(scratch.path()).args([
+            "fetch",
+            "--quiet",
+            "--prune",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            "--no-auto-gc",
+            "--",
+        ]);
+        cmd.arg(&req.remote_url);
+        if req.refspecs.is_empty() {
+            cmd.arg("+refs/heads/*:refs/remotes/origin/*")
+                .arg("+refs/tags/*:refs/tags/*");
+        } else {
+            for spec in &req.refspecs {
+                cmd.arg(spec);
+            }
+        }
+
+        run_git_with_timeout(cmd, self.config.forge_timeout, token, || {
+            EngineError::ForgeTimeout(format!(
+                "fetch timed out after {:?}",
+                self.config.forge_timeout
+            ))
+        })
+        .await?;
+
+        let packs = collect_packs(
+            scratch.path(),
+            &scratch.path().join("objects"),
+            &self.empty_hooks_dir,
+            None,
+        )
+        .await?;
+        upload_and_cache_packs(tenant, &self.cache, &req.repo_id, &packs).await?;
+
+        let after_refs = list_scratch_refs(scratch.path(), &self.empty_hooks_dir).await?;
+        let after_map: BTreeMap<String, String> = after_refs.into_iter().collect();
+
+        let mut updates = Vec::new();
+        for (name, new_target) in &after_map {
+            if before_map.get(name) != Some(new_target) {
+                updates.push(RefUpdate {
+                    name: name.clone(),
+                    expected: RefExpectation::Any,
+                    new_target: Some(new_target.clone()),
+                });
+            }
+        }
+        for name in before_map.keys() {
+            if !after_map.contains_key(name) {
+                updates.push(RefUpdate {
+                    name: name.clone(),
+                    expected: RefExpectation::Any,
+                    new_target: None,
+                });
+            }
+        }
+
+        // Insert any extra packs beyond the primary one, then commit primary pack + refs atomically.
+        let (first_pack, rest_packs) = match packs.split_first() {
+            Some((first, rest)) => (Some(first), rest),
+            None => (None, &[][..]),
+        };
+        for extra in rest_packs {
+            if let InsertPackOutcome::QuotaExceeded { used_bytes } = self
+                .ref_store
+                .insert_pack(
+                    tenant.tenant(),
+                    &req.repo_id,
+                    &NewRepositoryPack {
+                        pack_sha: extra.pack_sha.clone(),
+                        bytes: extra.bytes,
+                        objects: extra.objects,
+                        generation: 0,
+                    },
+                    self.config.max_bytes_per_tenant,
+                )
+                .await?
+            {
+                return Err(EngineError::QuotaExceeded(format!(
+                    "stored bytes ({used_bytes}) exceeded tenant limit"
+                )));
+            }
+        }
+
+        let pack_meta = first_pack.map(|p| NewRepositoryPack {
+            pack_sha: p.pack_sha.clone(),
+            bytes: p.bytes,
+            objects: p.objects,
+            generation: 0,
+        });
+        let pack_sha = first_pack.map(|p| p.pack_sha.clone());
+        let refs_updated = updates.len();
+
+        if pack_meta.is_some() || !updates.is_empty() {
+            match self
+                .ref_store
+                .commit_push(
+                    tenant.tenant(),
+                    &req.repo_id,
+                    req.tenant_lease_epoch,
+                    pack_meta.as_ref(),
+                    self.config.max_bytes_per_tenant,
+                    &updates,
+                )
+                .await?
+            {
+                CommitPushOutcome::Applied => {}
+                CommitPushOutcome::Conflict(c) => return Err(EngineError::RefConflict(c)),
+                CommitPushOutcome::QuotaExceeded { used_bytes } => {
+                    return Err(EngineError::QuotaExceeded(format!(
+                        "stored bytes ({used_bytes}) exceeded tenant limit"
+                    )));
+                }
+            }
+        }
+
+        Ok(FetchResult {
+            coalesced: false,
+            pack_sha,
+            refs_updated,
+        })
+    }
+
+    /// Push a commit (resolved from a ref in [`RefStore`] or a raw OID) to
+    /// `refs/heads/<branch>` on the forge, enforcing `expected_remote_head`
+    /// via `--force-with-lease`. Preserves exact commit SHAs.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::ForgeTimeout`], [`EngineError::NotFound`],
+    /// [`EngineError::InvalidInput`], or [`EngineError::GitFailed`].
+    pub async fn push_to_forge(
+        &self,
+        tenant: &TenantStore,
+        req: PushToForgeRequest,
+        token: Option<Zeroizing<String>>,
+    ) -> Result<PushToForgeResult> {
+        validate_remote_url(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
+        if req.branch.is_empty()
+            || req.branch.starts_with('-')
+            || req
+                .branch
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(EngineError::InvalidInput(format!(
+                "invalid branch name: {:?}",
+                req.branch
+            )));
+        }
+
+        if self
+            .ref_store
+            .get_repository(tenant.tenant(), &req.repo_id)
+            .await?
+            .is_none()
+        {
+            return Err(EngineError::NotFound(format!(
+                "repository {} not found",
+                req.repo_id
+            )));
+        }
+
+        let commit_oid = if req.from_ref_or_commit.starts_with("refs/") {
+            let refs = self
+                .ref_store
+                .list_refs_by_prefix(tenant.tenant(), &req.repo_id, &req.from_ref_or_commit)
+                .await?;
+            refs.into_iter()
+                .find(|r| r.name == req.from_ref_or_commit)
+                .map(|r| r.target)
+                .ok_or_else(|| {
+                    EngineError::NotFound(format!("ref {} not found", req.from_ref_or_commit))
+                })?
+        } else if is_hex_oid(&req.from_ref_or_commit) {
+            req.from_ref_or_commit.clone()
+        } else {
+            return Err(EngineError::InvalidInput(format!(
+                "invalid source ref or commit: {:?}",
+                req.from_ref_or_commit
+            )));
+        };
+
+        let live_packs = self
+            .ref_store
+            .list_live_packs(tenant.tenant(), &req.repo_id)
+            .await?;
+        let lease = self
+            .cache
+            .hydrate(tenant, &req.repo_id, &live_packs)
+            .await?;
+        let scratch = ScratchRepo::with_cache(&self.empty_hooks_dir, lease).await?;
+
+        let target_ref = format!("refs/heads/{}", req.branch);
+        let mut cmd = forge_git(
+            &self.empty_hooks_dir,
+            self.config.allow_file_protocol_for_tests,
+            token.as_ref(),
+        );
+        cmd.arg("-C").arg(scratch.path()).arg("push").arg("--quiet");
+        match &req.expected_remote_head {
+            ExpectedRemoteHead::Absent => {
+                cmd.arg(format!("--force-with-lease={target_ref}:"));
+            }
+            ExpectedRemoteHead::Exact(expected) => {
+                cmd.arg(format!("--force-with-lease={target_ref}:{expected}"));
+            }
+            ExpectedRemoteHead::Any => {}
+        }
+        cmd.arg("--")
+            .arg(&req.remote_url)
+            .arg(format!("{commit_oid}:{target_ref}"));
+
+        run_git_with_timeout(cmd, self.config.forge_timeout, token.as_ref(), || {
+            EngineError::ForgeTimeout(format!(
+                "push_to_forge timed out after {:?}",
+                self.config.forge_timeout
+            ))
+        })
+        .await?;
+
+        Ok(PushToForgeResult {
+            commit_oid,
+            branch: req.branch,
+        })
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pre-receive callback needs engine handles and session context"
+)]
+async fn handle_pre_receive<R: RefStore>(
+    ref_store: &R,
+    cache: &RepoCache,
+    tenant: &TenantStore,
+    repo_id: &str,
+    tenant_lease_epoch: i64,
+    policy: &ReceiveRefPolicy,
+    max_bytes: Option<u64>,
+    empty_hooks_dir: &Path,
+    scratch_path: &Path,
+    pre_req: PreReceiveRequest,
+    committed_pack_out: &Mutex<Option<String>>,
+    committed_refs_out: &Mutex<Vec<String>>,
+) -> PreReceiveResponse {
+    // 1. Validate every ref update against the typed ReceiveRefPolicy.
+    for u in &pre_req.updates {
+        if let Err(reason) = policy.check_update(&u.ref_name, &u.old_oid, &u.new_oid) {
+            return PreReceiveResponse::reject(format!("intent: {}: {reason}", u.ref_name));
+        }
+    }
+
+    // 2. Collect quarantined packs (if any new objects arrived) and upload to object store.
+    let mut collected_packs = Vec::new();
+    if let Some(obj_dir) = pre_req.git_object_directory.as_deref() {
+        match collect_packs(
+            scratch_path,
+            Path::new(obj_dir),
+            empty_hooks_dir,
+            pre_req.git_alternate_object_directories.as_deref(),
+        )
+        .await
+        {
+            Ok(packs) => collected_packs = packs,
+            Err(e) => {
+                return PreReceiveResponse::reject(format!(
+                    "intent: failed to pack quarantined objects: {e}"
+                ));
+            }
+        }
+    }
+
+    for pack in &collected_packs {
+        if let Err(e) = put_pack(
+            tenant,
+            repo_id,
+            &pack.pack_sha,
+            PutBody::from_file(&pack.pack_path),
+            PutBody::from_file(&pack.idx_path),
+        )
+        .await
+        {
+            return PreReceiveResponse::reject(format!("intent: pack upload failed: {e}"));
+        }
+    }
+
+    // 3. Build atomic CAS ref updates (+ home/rewritten/<old> if superproject home head was rewritten).
+    let mut updates = Vec::with_capacity(pre_req.updates.len() + 1);
+    let head_ref_name = format!("{}head", policy.prefix);
+    let mut maybe_rewritten_old: Option<String> = None;
+
+    for u in &pre_req.updates {
+        let expected = if is_zero_oid(&u.old_oid) {
+            RefExpectation::Absent
+        } else {
+            RefExpectation::Exact(u.old_oid.clone())
+        };
+        let new_target = if is_zero_oid(&u.new_oid) {
+            None
+        } else {
+            Some(u.new_oid.clone())
+        };
+
+        if policy.pin_rewritten
+            && u.ref_name == head_ref_name
+            && !is_zero_oid(&u.old_oid)
+            && u.old_oid != u.new_oid
+        {
+            let is_fast_forward = if is_zero_oid(&u.new_oid) {
+                false
+            } else {
+                is_ancestor(
+                    scratch_path,
+                    empty_hooks_dir,
+                    pre_req.git_object_directory.as_deref(),
+                    pre_req.git_alternate_object_directories.as_deref(),
+                    &u.old_oid,
+                    &u.new_oid,
+                )
+                .await
+            };
+            if !is_fast_forward {
+                maybe_rewritten_old = Some(u.old_oid.clone());
+            }
+        }
+
+        updates.push(RefUpdate {
+            name: u.ref_name.clone(),
+            expected,
+            new_target,
+        });
+    }
+
+    if let Some(old_sha) = maybe_rewritten_old {
+        let pin_name = format!("{}rewritten/{old_sha}", policy.prefix);
+        let already_pinned = ref_store
+            .list_refs_by_prefix(tenant.tenant(), repo_id, &pin_name)
+            .await
+            .is_ok_and(|list| list.iter().any(|r| r.name == pin_name));
+        if !already_pinned {
+            updates.push(RefUpdate {
+                name: pin_name,
+                expected: RefExpectation::Absent,
+                new_target: Some(old_sha),
+            });
+        }
+    }
+
+    // 4. Commit pack(s) + refs in one fenced CAS transaction.
+    let (first_pack, rest_packs) = match collected_packs.split_first() {
+        Some((first, rest)) => (Some(first), rest),
+        None => (None, &[][..]),
+    };
+    for extra in rest_packs {
+        match ref_store
+            .insert_pack(
+                tenant.tenant(),
+                repo_id,
+                &NewRepositoryPack {
+                    pack_sha: extra.pack_sha.clone(),
+                    bytes: extra.bytes,
+                    objects: extra.objects,
+                    generation: 0,
+                },
+                max_bytes,
+            )
+            .await
+        {
+            Ok(InsertPackOutcome::Inserted(_) | InsertPackOutcome::AlreadyExists(_)) => {}
+            Ok(InsertPackOutcome::QuotaExceeded { .. }) => {
+                return PreReceiveResponse::reject("intent: repository quota exceeded");
+            }
+            Err(e) => return PreReceiveResponse::reject(format!("intent: {e}")),
+        }
+    }
+
+    let primary_pack = first_pack.map(|p| NewRepositoryPack {
+        pack_sha: p.pack_sha.clone(),
+        bytes: p.bytes,
+        objects: p.objects,
+        generation: 0,
+    });
+
+    match ref_store
+        .commit_push(
+            tenant.tenant(),
+            repo_id,
+            tenant_lease_epoch,
+            primary_pack.as_ref(),
+            max_bytes,
+            &updates,
+        )
+        .await
+    {
+        Ok(CommitPushOutcome::Applied) => {
+            // 5. Move/install new pack(s) into local replica cache for immediate hits.
+            for pack in &collected_packs {
+                let _ = cache
+                    .install_local_pack(
+                        tenant.tenant().as_str(),
+                        repo_id,
+                        &pack.pack_sha,
+                        &pack.pack_path,
+                        &pack.idx_path,
+                    )
+                    .await;
+            }
+            if let Some(p) = first_pack {
+                *committed_pack_out
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(p.pack_sha.clone());
+            }
+            *committed_refs_out
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                updates.into_iter().map(|u| u.name).collect();
+            PreReceiveResponse::accept()
+        }
+        Ok(CommitPushOutcome::Conflict(c)) => {
+            PreReceiveResponse::reject(format!("intent: ref conflict on {}", c.name))
+        }
+        Ok(CommitPushOutcome::QuotaExceeded { .. }) => {
+            PreReceiveResponse::reject("intent: repository quota exceeded")
+        }
+        Err(EngineError::Fenced(msg)) => {
+            PreReceiveResponse::reject(format!("intent: fenced: {msg}"))
+        }
+        Err(e) => PreReceiveResponse::reject(format!("intent: {e}")),
+    }
+}
+
+async fn is_ancestor(
+    scratch_path: &Path,
+    empty_hooks_dir: &Path,
+    object_dir: Option<&str>,
+    alternate_dirs: Option<&str>,
+    ancestor: &str,
+    descendant: &str,
+) -> bool {
+    let mut cmd = sanitized_git(empty_hooks_dir);
+    cmd.arg("--git-dir").arg(scratch_path);
+    if let Some(dir) = object_dir {
+        cmd.env("GIT_OBJECT_DIRECTORY", dir);
+    }
+    if let Some(alts) = alternate_dirs {
+        cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alts);
+    }
+    cmd.args(["merge-base", "--is-ancestor", ancestor, descendant]);
+    cmd.output().await.is_ok_and(|out| out.status.success())
+}

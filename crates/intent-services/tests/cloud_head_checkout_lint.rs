@@ -118,6 +118,14 @@ const SITES: &[(&str, Cloud)] = &[
         ),
     ),
     (
+        "crates/intent-repo-engine/src/engine.rs",
+        Cloud::Open(
+            "the central repository service engine (`intentd-repos`) runs `git clone --mirror` \
+             into a disposable scratch directory inside the isolated repository service pod, \
+             never on `intentd-server`",
+        ),
+    ),
+    (
         "crates/intent-services/src/checkout_ownership.rs",
         Cloud::Hub(&[CREATE]),
     ),

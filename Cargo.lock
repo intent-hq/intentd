@@ -2928,6 +2928,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "intent-repo-engine"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "intent-git",
+ "intent-object-store",
+ "intentd-test-support",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "intent-search"
 version = "0.11.526"
 dependencies = [

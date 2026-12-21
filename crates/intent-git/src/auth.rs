@@ -64,7 +64,8 @@ const GITHUB_HELPER_RESET: &str = "credential.https://github.com.helper=";
 /// `"$INTENT_GIT_GITHUB_TOKEN"` expansion (no token bytes in the string
 /// itself). `|| exit 0` keeps the helper silent-but-successful for the
 /// `store`/`erase` ops git may also invoke.
-pub(crate) fn token_helper_config() -> String {
+#[must_use]
+pub fn token_helper_config() -> String {
     format!(
         "{GITHUB_HELPER_KEY}=!f() {{ test \"$1\" = get || exit 0; printf 'username={TOKEN_USERNAME}\\npassword=%s\\n' \"${TOKEN_ENV}\"; }}; f"
     )

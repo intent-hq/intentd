@@ -51,6 +51,7 @@ crates/
 ├── intent-providers/      # provider catalog / config
 ├── intent-pty/            # PTY / terminal helpers
 ├── intent-object-store/   # per-tenant object store trait + filesystem and S3 backends (server-only, never shipped)
+├── intent-repo-engine/    # central repository service git engine (server-only, never shipped)
 ├── intent-search/         # search
 ├── intent-sentry/         # Sentry wiring
 ├── intent-sourcecontrol/  # source-control helpers
