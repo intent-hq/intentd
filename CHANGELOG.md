@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.526] - 2026-12-21
+
+### 🚀 Features
+
+- *(cloud)* A cloud tenant reads no plugins or skills from the server's disk ([#4647](https://github.com/intent-hq/intentd/pull/4647))
+
+
 ## [0.11.525] - 2026-12-21
 
 ### 🔧 Refactor
