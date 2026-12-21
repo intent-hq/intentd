@@ -18,7 +18,8 @@
 //!
 //! Limit: the count is per file, not per call site, and a spawn through a
 //! builder in another file (e.g. `host_exec::build_command`) is seen only
-//! where the builder lives.
+//! where the builder lives. Every git process starts through
+//! `intent_git::git_command`, so git counts once, in `intent-git/src/lib.rs`.
 
 use intentd_test_support::source_lint::{
     markers_by_line, test_code_files, tokenize, workspace_root, Marker, TestCodeText,

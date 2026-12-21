@@ -141,12 +141,13 @@ pub fn git_command_tokio() -> tokio::process::Command {
 }
 
 /// The `git` a child with this `PATH` would run, as `execvp` searches it:
-/// the first `PATH` entry holding an executable `git` file. A relative entry
-/// before it resolves against the child's working directory, so the search
-/// stops there and keeps the bare name (as does a missing `git` or `PATH`).
+/// the first `PATH` entry holding a `git` file this process may execute
+/// (`execvp` moves past one it is denied). A relative entry before it
+/// resolves against the child's working directory, so the search stops there
+/// and keeps the bare name, as does a missing `git` or `PATH`, or a candidate
+/// whose permission cannot be checked.
 #[cfg(unix)]
 fn git_program(path: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
-    use std::os::unix::fs::PermissionsExt;
     let bare = std::ffi::OsString::from("git");
     let Some(path) = path else { return bare };
     for dir in std::env::split_paths(path) {
@@ -154,13 +155,30 @@ fn git_program(path: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
             return bare;
         }
         let candidate = dir.join("git");
-        if std::fs::metadata(&candidate)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        {
-            return candidate.into_os_string();
+        if !std::fs::metadata(&candidate).is_ok_and(|meta| meta.is_file()) {
+            continue;
+        }
+        match may_execute(&candidate) {
+            Some(true) => return candidate.into_os_string(),
+            Some(false) => {}
+            None => return bare,
         }
     }
     bare
+}
+
+/// Whether this process, with its effective user and groups, may execute
+/// `file` (`faccessat(.., X_OK, AT_EACCESS)`, the check `execve` makes);
+/// `None` when the path cannot be passed to the kernel.
+#[cfg(unix)]
+fn may_execute(file: &std::path::Path) -> Option<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let file = std::ffi::CString::new(file.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `file` is a NUL-terminated path that outlives the call, which
+    // only reads it.
+    let rc =
+        unsafe { libc::faccessat(libc::AT_FDCWD, file.as_ptr(), libc::X_OK, libc::AT_EACCESS) };
+    Some(rc == 0)
 }
 
 /// Windows never forks, and its program search has its own rules (`PATHEXT`,
@@ -266,9 +284,9 @@ mod path_tests {
         use std::ffi::OsString;
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
-        let [empty, plain, first, second] =
-            ["empty", "plain", "first", "second"].map(|name| root.path().join(name));
-        for dir in [&empty, &plain, &first, &second] {
+        let [empty, plain, others, first, second] =
+            ["empty", "plain", "others", "first", "second"].map(|name| root.path().join(name));
+        for dir in [&empty, &plain, &others, &first, &second] {
             std::fs::create_dir(dir).unwrap();
         }
         let write = |dir: &std::path::Path, mode: u32| {
@@ -278,6 +296,10 @@ mod path_tests {
         };
         // Not executable: execvp skips it.
         write(&plain, 0o644);
+        // Executable by its group only. This process owns it, so the owner
+        // bits apply and execve refuses it; execvp moves on. Root may
+        // execute any file with an execute bit, and so may execvp.
+        write(&others, 0o010);
         write(&first, 0o755);
         write(&second, 0o755);
         // A directory named git: execvp skips it too.
@@ -288,19 +310,31 @@ mod path_tests {
             super::git_program(Some(&path(&[&empty, &plain, &first, &second]))),
             first.join("git").into_os_string()
         );
+        // SAFETY: geteuid only reads this process's credentials.
+        let root_user = unsafe { libc::geteuid() } == 0;
+        assert_eq!(
+            super::git_program(Some(&path(&[&others, &first]))),
+            if root_user { &others } else { &first }
+                .join("git")
+                .into_os_string()
+        );
         assert_eq!(
             super::git_program(Some(&path(&[&empty]))),
             OsString::from("git")
         );
         assert_eq!(super::git_program(None), OsString::from("git"));
-        // A relative entry before any hit depends on the child's cwd.
-        assert_eq!(
-            super::git_program(Some(&path(&[
-                &empty,
-                std::path::Path::new("relative"),
-                &first
-            ]))),
-            OsString::from("git")
-        );
+        // A relative entry before any hit depends on the child's cwd; an
+        // empty entry is the cwd too.
+        for relative in ["relative", ""] {
+            assert_eq!(
+                super::git_program(Some(&path(&[
+                    &empty,
+                    std::path::Path::new(relative),
+                    &first
+                ]))),
+                OsString::from("git"),
+                "{relative:?}"
+            );
+        }
     }
 }
