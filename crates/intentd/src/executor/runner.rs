@@ -2742,6 +2742,7 @@ impl Runner {
             listed,
         } = *pending;
         let since = listed.since();
+        drop(listed);
         if let Some(failed) = failed {
             self.append(failed).await;
             return LaunchStep::Done;

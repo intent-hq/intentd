@@ -1838,6 +1838,30 @@ async fn node_runner_waits_name_the_home_lock_holder_and_the_waiting_launch() {
     .await;
 }
 
+/// A launch that moves from one pending wait to the next (a checkout
+/// removal, then a reclaim) keeps its arrival for `waitedMs`, while
+/// `stageMs` counts only the current wait.
+#[tokio::test]
+async fn node_runner_waits_count_a_pending_stage_from_its_own_start() {
+    let Some(h) = harness(2, &[]) else { return };
+    let arrived = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(300))
+        .expect("the clock is past five minutes");
+    let _reclaim = h.runner.inner.pending_launches.enter(
+        &AgentId::from("a1"),
+        &WorkspaceId::from("ws-1"),
+        super::waits::LaunchStage::Reclaim,
+        arrived,
+    );
+    let waits = h.runner.waits("backend");
+    let [launch] = waits.launches.as_slice() else {
+        panic!("one launch waits: {waits:?}");
+    };
+    assert_eq!(launch.stage, "reclaim");
+    assert!(launch.waited_ms >= 300_000, "{launch:?}");
+    assert!(launch.stage_ms < launch.waited_ms, "{launch:?}");
+}
+
 async fn wait_for_waits(
     runner: &Runner,
     what: &str,

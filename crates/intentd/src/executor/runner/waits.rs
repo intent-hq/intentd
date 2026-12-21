@@ -72,6 +72,7 @@ struct Pending {
     workspace_id: WorkspaceId,
     stage: LaunchStage,
     since: Instant,
+    stage_since: Instant,
 }
 
 /// Launches waiting before their agent exists.
@@ -117,6 +118,7 @@ impl PendingLaunches {
                 workspace_id: workspace_id.clone(),
                 stage,
                 since,
+                stage_since: Instant::now(),
             },
         );
         PendingEntry {
@@ -153,7 +155,7 @@ impl Runner {
                     &pending.workspace_id,
                     None,
                     pending.stage,
-                    (pending.since, pending.since),
+                    (pending.since, pending.stage_since),
                 )
             })
             .collect();

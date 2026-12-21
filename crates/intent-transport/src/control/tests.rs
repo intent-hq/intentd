@@ -447,6 +447,112 @@ fn status_json_carries_the_remote_link_counts() {
     );
 }
 
+/// `runnerWaits` keeps the documented wire shape (monorepo §5.7 "runner
+/// waits"): lock state flattened into each home lock, `holder` and
+/// `cacheLock` omitted when absent, and administrator-only.
+#[test]
+fn status_json_carries_the_runner_waits_in_the_documented_shape() {
+    use crate::{HomeLockWait, LaunchWait, LockHolder, LockWait, LockWaiter, RunnerWaits};
+    let mut status = FakeControl::new().status;
+    assert!(!status_json(&status, true)
+        .as_object()
+        .unwrap()
+        .contains_key("runnerWaits"));
+    let waiter = |op: &str, waited_ms| LockWaiter {
+        op: op.to_owned(),
+        waited_ms,
+    };
+    status.runner_waits = Some(vec![
+        RunnerWaits {
+            backend: "Studio".to_owned(),
+            launches: vec![LaunchWait {
+                agent_id: "agent-1".to_owned(),
+                workspace_id: "ws-1".to_owned(),
+                stage: "homeLock".to_owned(),
+                home_id: Some("home-1".to_owned()),
+                waited_ms: 840_000,
+                stage_ms: 830_000,
+            }],
+            home_locks: vec![
+                HomeLockWait {
+                    home_id: "home-1".to_owned(),
+                    lock: "home".to_owned(),
+                    state: LockWait {
+                        holder: Some(LockHolder {
+                            op: "open".to_owned(),
+                            held_ms: 842_000,
+                        }),
+                        waiters: vec![waiter("reopen", 830_000)],
+                    },
+                },
+                HomeLockWait {
+                    home_id: "home-2".to_owned(),
+                    lock: "stop".to_owned(),
+                    state: LockWait {
+                        holder: None,
+                        waiters: vec![waiter("stop", 5)],
+                    },
+                },
+            ],
+            cache_lock: None,
+        },
+        RunnerWaits {
+            backend: "Work".to_owned(),
+            cache_lock: Some(LockWait {
+                holder: Some(LockHolder {
+                    op: "seed".to_owned(),
+                    held_ms: 1_200,
+                }),
+                waiters: Vec::new(),
+            }),
+            ..RunnerWaits::default()
+        },
+    ]);
+    let v = status_json(&status, true);
+    assert_eq!(
+        v["runnerWaits"],
+        json!([
+            {
+                "backend": "Studio",
+                "launches": [{
+                    "agentId": "agent-1",
+                    "workspaceId": "ws-1",
+                    "stage": "homeLock",
+                    "homeId": "home-1",
+                    "waitedMs": 840_000,
+                    "stageMs": 830_000
+                }],
+                "homeLocks": [
+                    {
+                        "homeId": "home-1",
+                        "lock": "home",
+                        "holder": { "op": "open", "heldMs": 842_000 },
+                        "waiters": [{ "op": "reopen", "waitedMs": 830_000 }]
+                    },
+                    {
+                        "homeId": "home-2",
+                        "lock": "stop",
+                        "waiters": [{ "op": "stop", "waitedMs": 5 }]
+                    }
+                ]
+            },
+            {
+                "backend": "Work",
+                "launches": [],
+                "homeLocks": [],
+                "cacheLock": { "holder": { "op": "seed", "heldMs": 1_200 }, "waiters": [] }
+            }
+        ])
+    );
+    assert!(
+        !collaborator_status_json(&status, true)
+            .as_object()
+            .unwrap()
+            .contains_key("runnerWaits"),
+        "runner waits stay administrator-only"
+    );
+}
+
 /// The fileWatch object rides `system.status` once the watcher registry is
 /// live (intent-hq/intent#3708), so a client — and a debug bundle — can see
 /// whether the daemon's watch coverage is degraded (`failedRoots > 0` means
