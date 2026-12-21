@@ -64,14 +64,9 @@ const SITES: &[(&str, Class)] = &[
         "crates/intent-core/src/workload/leaf.rs",
         Internal("the cgroup-exec shim execs a workload that already joined its leaf"),
     ),
-    ("crates/intent-git/src/auth.rs", GIT),
-    ("crates/intent-git/src/cow_checkout.rs", GIT),
-    ("crates/intent-git/src/fetch.rs", GIT),
-    ("crates/intent-git/src/ls_remote.rs", GIT),
-    ("crates/intent-git/src/node_git.rs", GIT),
-    ("crates/intent-git/src/repo_cache.rs", GIT),
-    ("crates/intent-git/src/stage.rs", GIT),
-    ("crates/intent-git/src/submodule.rs", GIT),
+    // Every git spawn goes through git_command (an absolute program, so std
+    // never forks the daemon for it).
+    ("crates/intent-git/src/lib.rs", GIT),
     (
         "crates/intent-node-link/src/dial.rs",
         Internal("the node link dialer"),
@@ -85,7 +80,6 @@ const SITES: &[(&str, Class)] = &[
         "crates/intent-services/src/claude_auth_flow.rs",
         Internal("a provider sign-in or status CLI"),
     ),
-    ("crates/intent-services/src/clone_ops.rs", GIT),
     (
         "crates/intent-services/src/codex_diagnostics/catalog.rs",
         PROBE,
@@ -105,11 +99,9 @@ const SITES: &[(&str, Class)] = &[
     ("crates/intent-services/src/app_ops/exec.rs", Workload),
     ("crates/intent-services/src/host_exec.rs", Workload),
     ("crates/intent-services/src/installed_cli.rs", PROBE),
-    ("crates/intent-services/src/lib.rs", GIT),
     ("crates/intent-services/src/mcp_servers.rs", Workload),
     ("crates/intent-services/src/npx_cli.rs", PROBE),
     ("crates/intent-services/src/pi_cli.rs", PROBE),
-    ("crates/intent-services/src/plugins/ops.rs", GIT),
     (
         "crates/intent-services/src/provider_auth.rs",
         Internal("a provider sign-in or status CLI"),
@@ -117,13 +109,7 @@ const SITES: &[(&str, Class)] = &[
     ("crates/intent-services/src/provider_cli.rs", PROBE),
     ("crates/intent-services/src/provider_cli_launch.rs", PROBE),
     ("crates/intent-services/src/provider_version.rs", PROBE),
-    (
-        "crates/intent-services/src/repository_context_reader.rs",
-        GIT,
-    ),
     ("crates/intent-services/src/rtk.rs", PROBE),
-    ("crates/intent-services/src/session_import.rs", GIT),
-    ("crates/intent-services/src/storage_guard.rs", GIT),
     ("crates/intent-services/src/unsloth_server.rs", Workload),
     (
         "crates/intent-sourcecontrol/src/gh_sync.rs",
@@ -133,7 +119,6 @@ const SITES: &[(&str, Class)] = &[
         "crates/intent-sourcecontrol/src/token.rs",
         Internal("the gh CLI"),
     ),
-    ("crates/intent-svc-remote/src/launch.rs", GIT),
     (
         "crates/intent-svc-remote/src/local_runner.rs",
         Internal("the local runner intentd and its CLI calls"),
@@ -146,13 +131,6 @@ const SITES: &[(&str, Class)] = &[
     ("crates/intent-svc-runtime/src/runtime.rs", Workload),
     ("crates/intent-svc-runtime/src/script_ops.rs", Workload),
     ("crates/intent-svc-runtime/src/terminal_ops.rs", Workload),
-    ("crates/intent-svc-transfer/src/transfer.rs", GIT),
-    ("crates/intent-svc-transfer/src/transfer_git.rs", GIT),
-    (
-        "crates/intent-svc-transfer/src/transfer_materialize.rs",
-        GIT,
-    ),
-    ("crates/intent-svc-transfer/src/transfer_submodules.rs", GIT),
     (
         "crates/intent-transport/src/host.rs",
         Internal("opens a URL or file for the desktop"),
@@ -182,12 +160,9 @@ const SITES: &[(&str, Class)] = &[
         "crates/intentd/src/command_evidence.rs",
         Internal("an evidence run, already inside its caller's box"),
     ),
-    ("crates/intentd/src/executor.rs", GIT),
-    ("crates/intentd/src/executor/checkout.rs", GIT),
     ("crates/intentd/src/executor/scripts.rs", Workload),
     ("crates/intentd/src/executor/setup.rs", Workload),
     ("crates/intentd/src/executor/terminals.rs", Workload),
-    ("crates/intentd/src/executor/workspace_api.rs", GIT),
     (
         "crates/intentd/src/plugin_exec.rs",
         Internal("a plugin helper, already inside its caller's box"),
