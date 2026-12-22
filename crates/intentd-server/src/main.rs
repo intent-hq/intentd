@@ -465,12 +465,12 @@ async fn serve(
     .await?;
     #[cfg(unix)]
     intentd_server::repos::install_from_env(|name| std::env::var(name).ok())?;
-    if let Some(obj_cfg) =
-        intentd_server::object_storage::ObjectStorageConfig::from_env(|name| std::env::var(name).ok())?
-    {
+    if let Some(obj_cfg) = intentd_server::object_storage::ObjectStorageConfig::from_env(|name| {
+        std::env::var(name).ok()
+    })? {
         // SAFETY: startup is still single-threaded before worker listeners/tenants open;
         // matches POSTGRES_URL / secret env scrubbing.
-        #[allow(unsafe_code)]
+        #[expect(unsafe_code)]
         unsafe {
             std::env::remove_var(intentd_server::object_storage::S3_SECRET_KEY_ENV);
         }

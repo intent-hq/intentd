@@ -41,9 +41,7 @@ pub(crate) fn normalize_attachment_rel_path(raw: &str) -> Option<String> {
         return None;
     }
     let stripped = trimmed.strip_prefix("./").unwrap_or(trimmed);
-    let rest = stripped
-        .strip_prefix(ATTACHMENTS_DIR)?
-        .strip_prefix('/')?;
+    let rest = stripped.strip_prefix(ATTACHMENTS_DIR)?.strip_prefix('/')?;
     if rest.is_empty() || rest.contains('/') || rest == "." || rest == ".." {
         return None;
     }

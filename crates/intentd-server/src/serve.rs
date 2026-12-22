@@ -881,7 +881,8 @@ fn apply_tenant_storage_ports(
         TenantKind::Cloud => {
             let services = match object_storage {
                 Some(backend) => {
-                    let obj_store = intent_store::postgres::TenantObjectStore::new(services.store())?;
+                    let obj_store =
+                        intent_store::postgres::TenantObjectStore::new(services.store())?;
                     let att = backend.attachment_blobs(
                         tenant,
                         services.store().clone(),
@@ -897,9 +898,7 @@ fn apply_tenant_storage_ports(
                     .with_attachment_blobs(Arc::new(
                         crate::object_storage::UnconfiguredCloudAttachmentBlobs,
                     ))
-                    .with_asset_blobs(Arc::new(
-                        crate::object_storage::UnconfiguredCloudAssetBlobs,
-                    )),
+                    .with_asset_blobs(Arc::new(crate::object_storage::UnconfiguredCloudAssetBlobs)),
             };
             Ok(services
                 .with_app_bundles(Arc::new(

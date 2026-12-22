@@ -77,11 +77,7 @@ impl ProbeContext {
         if trimmed.is_empty() {
             return None;
         }
-        if let Some(asset_blobs) = self
-            .asset_blobs
-            .as_ref()
-            .filter(|b| b.is_object_backed())
-        {
+        if let Some(asset_blobs) = self.asset_blobs.as_ref().filter(|b| b.is_object_backed()) {
             if let Some(asset_id) = self.parse_workspace_asset_id(trimmed) {
                 let ws_id = WorkspaceId::from_string(self.workspace_id.clone());
                 let chunk = asset_blobs

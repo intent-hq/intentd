@@ -1151,7 +1151,8 @@ async fn host_exec_and_home_events_invalidate_attached_attachment_mirror() {
         "size": 5,
         "uploadedAt": intent_core::now_iso(),
     });
-    let _ = h.services
+    let _ = h
+        .services
         .keep_home_placement(
             &h.ws,
             &h.home_id,

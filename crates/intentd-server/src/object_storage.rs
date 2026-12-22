@@ -17,9 +17,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use intent_core::{BoxFuture, Error, Result, WorkspaceId};
+#[cfg(feature = "postgres")]
 use intent_object_store::{
-    ByteRange, ObjectKind, ObjectStore, ObjectStoreError, PutBody, PutOptions, S3ObjectStore,
-    S3ObjectStoreConfig, StaticCredentials, TenantId as ObjTenantId, TenantRoleConfig, TenantStore,
+    ByteRange, ObjectKind, ObjectStoreError, PutBody, PutOptions, TenantId as ObjTenantId,
+    TenantStore,
+};
+use intent_object_store::{
+    ObjectStore, S3ObjectStore, S3ObjectStoreConfig, StaticCredentials, TenantRoleConfig,
 };
 use intent_services::feature_api::{
     AssetBlobChunk, AssetBlobData, AssetBlobSummary, AssetBlobs, AttachmentBlobBytes,
@@ -73,7 +77,10 @@ fn non_empty(get: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String>
         .filter(|v| !v.is_empty())
 }
 
-fn parse_bool(get: &impl Fn(&str) -> Option<String>, key: &str) -> std::result::Result<bool, String> {
+fn parse_bool(
+    get: &impl Fn(&str) -> Option<String>,
+    key: &str,
+) -> std::result::Result<bool, String> {
     match non_empty(get, key) {
         None => Ok(false),
         Some(raw) => match raw.to_ascii_lowercase().as_str() {
@@ -139,11 +146,8 @@ impl ObjectStorageConfig {
         }
         let kms_key_arn = non_empty(&get, KMS_KEY_ARN_ENV);
         let quota_bytes = parse_u64(&get, QUOTA_BYTES_ENV, DEFAULT_QUOTA_BYTES)?;
-        let staging_budget_bytes = parse_u64(
-            &get,
-            STAGING_BUDGET_BYTES_ENV,
-            DEFAULT_STAGING_BUDGET_BYTES,
-        )?;
+        let staging_budget_bytes =
+            parse_u64(&get, STAGING_BUDGET_BYTES_ENV, DEFAULT_STAGING_BUDGET_BYTES)?;
         Ok(Some(Self {
             s3,
             kms_key_arn,
@@ -156,6 +160,10 @@ impl ObjectStorageConfig {
 /// Process-wide object storage backend shared by all cloud tenants on one
 /// `intentd-server` instance.
 pub struct ObjectStorageBackend {
+    #[cfg_attr(
+        not(feature = "postgres"),
+        expect(dead_code, reason = "used by postgres-backed tenant blob ports")
+    )]
     store: Arc<dyn ObjectStore>,
     quota_bytes: u64,
     staging_budget: Arc<UploadStagingBudget>,
@@ -175,11 +183,7 @@ impl std::fmt::Debug for ObjectStorageBackend {
 impl ObjectStorageBackend {
     /// Wrap an initialized [`ObjectStore`] with quota and upload staging limits.
     #[must_use]
-    pub fn new(
-        store: Arc<dyn ObjectStore>,
-        quota_bytes: u64,
-        staging_budget_bytes: u64,
-    ) -> Self {
+    pub fn new(store: Arc<dyn ObjectStore>, quota_bytes: u64, staging_budget_bytes: u64) -> Self {
         Self {
             store,
             quota_bytes,
@@ -194,7 +198,9 @@ impl ObjectStorageBackend {
     /// When the S3 client cannot be constructed.
     pub async fn from_config(config: ObjectStorageConfig) -> std::result::Result<Self, String> {
         if config.kms_key_arn.is_some() {
-            tracing::info!("object storage KMS key ARN configured (bucket default SSE-KMS enforced)");
+            tracing::info!(
+                "object storage KMS key ARN configured (bucket default SSE-KMS enforced)"
+            );
         }
         let s3 = S3ObjectStore::new(config.s3)
             .await
@@ -297,6 +303,7 @@ fn unconfigured_err() -> Error {
     Error::CloudManaged("object storage is not configured on this server".to_owned())
 }
 
+#[cfg(feature = "postgres")]
 fn map_store_error(backend: &ObjectStorageBackend, err: ObjectStoreError, op: &str) -> Error {
     match err {
         ObjectStoreError::NotFound { .. } => Error::NotFound(format!("{op}: object not found")),
@@ -476,7 +483,7 @@ async fn compute_source_sha256(
                 use std::io::Read as _;
                 let mut file = std::fs::File::open(path)?;
                 let mut hasher = sha2::Sha256::new();
-                let mut buf = [0u8; 64 * 1024];
+                let mut buf = vec![0u8; 64 * 1024];
                 loop {
                     let n = file.read(&mut buf)?;
                     if n == 0 {
@@ -638,11 +645,10 @@ impl ObjectAttachmentBlobs {
                 // earlier attempt. Release the duplicate quota reservation and
                 // verify the stored length matches before treating as success.
                 let _ = self.object_store.release_object_usage(size).await;
-                let meta = self
-                    .tenant_store
-                    .head(&key)
-                    .await
-                    .map_err(|e| map_store_error(&self.backend, e, "head existing attachment"))?;
+                let meta =
+                    self.tenant_store.head(&key).await.map_err(|e| {
+                        map_store_error(&self.backend, e, "head existing attachment")
+                    })?;
                 self.backend.set_healthy(true);
                 if meta.size != size {
                     return Err(Error::Internal(format!(
@@ -934,6 +940,7 @@ impl ObjectAssetBlobs {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     async fn put_and_insert(
         &self,
         workspace_id: &WorkspaceId,
@@ -969,7 +976,11 @@ impl ObjectAssetBlobs {
             };
             let put = match self
                 .tenant_store
-                .put(&key, PutBody::from_bytes(bytes.clone()), PutOptions::default())
+                .put(
+                    &key,
+                    PutBody::from_bytes(bytes.clone()),
+                    PutOptions::default(),
+                )
                 .await
             {
                 Ok(res) => {

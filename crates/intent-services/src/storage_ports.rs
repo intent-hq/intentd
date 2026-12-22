@@ -105,7 +105,9 @@ impl UploadStagingBudget {
 
 impl Drop for UploadStagingLease {
     fn drop(&mut self) {
-        self.budget.used_bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.budget
+            .used_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
     }
 }
 
@@ -565,7 +567,10 @@ pub trait AssetBlobs: Send + Sync + 'static {
     ///
     /// # Errors
     /// When listing fails on object storage.
-    fn list<'a>(&'a self, workspace_id: &'a WorkspaceId) -> BoxFuture<'a, Result<Vec<AssetBlobSummary>>>;
+    fn list<'a>(
+        &'a self,
+        workspace_id: &'a WorkspaceId,
+    ) -> BoxFuture<'a, Result<Vec<AssetBlobSummary>>>;
 }
 
 /// Local-disk [`AssetBlobs`] wrapping `note_ops` under `<assets_root>/<ws>/`.
@@ -1113,17 +1118,19 @@ mod tests {
             b"home-bytes"
         );
 
-        assert!(!blobs
-            .keep_home_copy(
-                &ws,
-                "att-2",
-                None,
-                ".intent/attachments/ignored.txt",
-                &crate::file_ops::AttachmentSource::Bytes(b"x"),
-            )
-            .await
-            .unwrap()
-            .kept);
+        assert!(
+            !blobs
+                .keep_home_copy(
+                    &ws,
+                    "att-2",
+                    None,
+                    ".intent/attachments/ignored.txt",
+                    &crate::file_ops::AttachmentSource::Bytes(b"x"),
+                )
+                .await
+                .unwrap()
+                .kept
+        );
     }
 
     #[tokio::test]

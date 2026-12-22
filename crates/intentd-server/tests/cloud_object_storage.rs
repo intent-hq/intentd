@@ -1,6 +1,6 @@
 //! Integration tests for A7-O6: tenant object storage implementations for
 //! attachments, note assets, workspace status images, published files, and
-//! workspace import/export on cloud tenants (Postgres + MinIO).
+//! workspace import/export on cloud tenants (Postgres + `MinIO`).
 //!
 //! Needs `--features postgres` and `INTENT_STORE_TEST_PG_URL` (skipped without
 //! the URL unless `INTENT_STORE_REQUIRE_PG=1`). S3 tests run against real
@@ -25,8 +25,8 @@ use intent_object_store::{
     ObjectStoreError, PresignedUrl, PutBody, PutOptions, PutResult, S3ObjectStore,
     S3ObjectStoreConfig, StaticCredentials,
 };
-use intent_services::storage_ports::AttachmentSource;
 use intent_services::retention::TenantSweepTiming;
+use intent_services::storage_ports::AttachmentSource;
 use intent_store::postgres::{self as pg, SecretKeyring};
 use intent_store::OrchestratorOnly;
 use intentd_server::object_storage::{
@@ -112,7 +112,10 @@ fn object_storage_config_parses_server_env_and_sts_role() {
     assert_eq!(cfg.s3.bucket, "intent-prod-objects");
     assert_eq!(cfg.s3.region.as_deref(), Some("us-east-2"));
     let role = cfg.s3.tenant_role.as_ref().expect("tenant role configured");
-    assert_eq!(role.role_arn, "arn:aws:iam::123456789012:role/server-tenant");
+    assert_eq!(
+        role.role_arn,
+        "arn:aws:iam::123456789012:role/server-tenant"
+    );
     assert_eq!(role.session_name_prefix, "intentd-server");
     assert_eq!(
         cfg.kms_key_arn.as_deref(),
@@ -217,7 +220,9 @@ async fn cloud_attachments_assets_staged_upload_and_quota_work_on_minio() {
         secret_access_key: minio.secret_key().to_owned(),
         session_token: None,
     });
-    let s3 = S3ObjectStore::new(s3_cfg).await.expect("init S3ObjectStore");
+    let s3 = S3ObjectStore::new(s3_cfg)
+        .await
+        .expect("init S3ObjectStore");
     s3.ensure_bucket().await.expect("ensure MinIO bucket");
 
     // Small quota (1 KiB) and staging budget (256 bytes) so we can verify
@@ -322,9 +327,12 @@ async fn cloud_attachments_assets_staged_upload_and_quota_work_on_minio() {
         b"attachment"
     );
 
-    let exists = with_caller(Caller::Daemon, svc.file_exists(ws.clone(), att_path.clone()))
-        .await
-        .expect("file.exists from S3");
+    let exists = with_caller(
+        Caller::Daemon,
+        svc.file_exists(ws.clone(), att_path.clone()),
+    )
+    .await
+    .expect("file.exists from S3");
     assert_eq!(exists["exists"], true);
     assert_eq!(exists["isFile"], true);
 
@@ -415,9 +423,12 @@ async fn cloud_attachments_assets_staged_upload_and_quota_work_on_minio() {
     assert_eq!(saved.path, saved.url);
     assert!(saved.path.starts_with("workspace-asset://"));
 
-    let read_asset = with_caller(Caller::Daemon, svc.read_asset(ws.clone(), saved.asset_id.clone()))
-        .await
-        .expect("read_asset from S3");
+    let read_asset = with_caller(
+        Caller::Daemon,
+        svc.read_asset(ws.clone(), saved.asset_id.clone()),
+    )
+    .await
+    .expect("read_asset from S3");
     let read_bytes = base64::engine::general_purpose::STANDARD
         .decode(&read_asset.data)
         .unwrap();
@@ -458,7 +469,10 @@ async fn cloud_attachments_assets_staged_upload_and_quota_work_on_minio() {
         stray.is_empty(),
         "cloud tenant wrote durable files outside scratch/: {stray:?}"
     );
-    assert!(backend.is_healthy(), "object storage backend must report healthy");
+    assert!(
+        backend.is_healthy(),
+        "object storage backend must report healthy"
+    );
 
     served.drain(None).await;
 }
@@ -536,7 +550,9 @@ async fn cloud_home_detached_reads_idempotent_copy_and_storage_unavailable_on_mi
         secret_access_key: minio.secret_key().to_owned(),
         session_token: None,
     });
-    let s3 = S3ObjectStore::new(s3_cfg).await.expect("init S3ObjectStore");
+    let s3 = S3ObjectStore::new(s3_cfg)
+        .await
+        .expect("init S3ObjectStore");
     s3.ensure_bucket().await.expect("ensure MinIO bucket");
     let backend = Arc::new(ObjectStorageBackend::new(
         Arc::new(s3) as Arc<dyn ObjectStore>,
@@ -615,7 +631,7 @@ async fn cloud_home_detached_reads_idempotent_copy_and_storage_unavailable_on_mi
             workspace_id: ws.clone(),
             file_name: "home-doc.txt".into(),
             mime_type: Some("text/plain".into()),
-            size: body.len() as i64,
+            size: i64::try_from(body.len()).unwrap(),
             uploaded_at: intent_core::now_iso(),
             stored_path: ".intent/attachments/home-doc.txt".into(),
             object_key: first.object_key.clone(),

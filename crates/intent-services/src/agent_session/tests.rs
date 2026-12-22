@@ -12343,10 +12343,7 @@ async fn media_sidecar_caps_references_per_block() {
 
     t.push_block(json!({ "type": "tool_use", "name": "t", "input": {} }));
     t.push_chunk(&format!("![late](i{cap}.png)"), false);
-    assert!(
-        t.probe_new_images().await.is_some(),
-        "the cap is per block"
-    );
+    assert!(t.probe_new_images().await.is_some(), "the cap is per block");
 }
 
 /// Reasoning never resolves entries, and a probe-less transcript (no

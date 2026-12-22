@@ -801,7 +801,14 @@ impl TransferImportExt for Services {
                 });
                 let created_at = created_at.unwrap_or_else(intent_core::now_iso);
                 asset_blobs
-                    .save_imported(workspace_id, &name, bytes, original_name, mime_type, created_at)
+                    .save_imported(
+                        workspace_id,
+                        &name,
+                        bytes,
+                        original_name,
+                        mime_type,
+                        created_at,
+                    )
                     .await?;
             }
             return Ok(());
@@ -1126,9 +1133,11 @@ async fn materialize_imported_attachments_object(
         }
     };
     let mut staged_files: Vec<(String, PathBuf)> = Vec::new();
-    while let Some(entry) = entries.next_entry().await.map_err(|e| {
-        Error::Internal(format!("read staged attachments dir failed: {e}"))
-    })? {
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|e| Error::Internal(format!("read staged attachments dir failed: {e}")))?
+    {
         let id = entry.file_name().to_string_lossy().into_owned();
         staged_files.push((id, entry.path()));
     }
@@ -1143,9 +1152,10 @@ async fn materialize_imported_attachments_object(
             };
             uploaded.push((imported.object_key.clone(), imported.size));
             if let Some((_, att_rows)) = rows.iter_mut().find(|(t, _)| t == "attachments") {
-                if let Some(row) = att_rows.iter_mut().find(|r| {
-                    r.get("id").and_then(serde_json::Value::as_str) == Some(id.as_str())
-                }) {
+                if let Some(row) = att_rows
+                    .iter_mut()
+                    .find(|r| r.get("id").and_then(serde_json::Value::as_str) == Some(id.as_str()))
+                {
                     if let Some(obj) = row.as_object_mut() {
                         obj.insert(
                             "object_key".to_owned(),
