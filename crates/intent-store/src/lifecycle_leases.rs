@@ -51,6 +51,9 @@ pub const ARCHIVE_FENCE_SCOPE: &str = "archive-fence";
 /// An incremental workspace deletion (key: workspace id); see the module
 /// docs.
 pub const WORKSPACE_DELETION_SCOPE: &str = "workspace-deletion";
+/// Per-`(workspace, parent)` sub-agent creation cap enforcement (key:
+/// `<workspace_id>:<parent_agent_id>`).
+pub const SUB_AGENT_CREATE_SCOPE: &str = "sub-agent-create";
 
 /// TTL of a lifecycle lease. The keeper renews it at half the TTL; a
 /// crashed holder blocks its key for at most this long.

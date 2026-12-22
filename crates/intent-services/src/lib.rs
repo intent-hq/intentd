@@ -438,7 +438,7 @@ pub use provider_profiles::{
 };
 pub use settings::{
     agent_memory_budget_bytes, history_replay_tool_content_chars, host_total_memory_bytes,
-    max_concurrent_adapters, max_concurrent_agents, max_delegation_depth,
+    max_concurrent_adapters, max_concurrent_agents, max_delegation_depth, max_sub_agents,
     remote_agents_purge_idle_after_days, report_to_parent_debounce_seconds,
     tool_payload_retention_days, workload_memory_ceiling, InMemorySecretStore, SecretStore,
 };
@@ -9804,22 +9804,14 @@ impl Services {
     /// The waiting classification is exposed as a reusable predicate so the
     /// reconciliation paths can share it with the live delivery path.
     pub(crate) fn agent_is_waiting_on_agents(&self, agent_id: &AgentId) -> bool {
-        let outgoing: Vec<AgentId> = self
-            .waiting_watches_for_parent(agent_id)
-            .into_iter()
-            .map(|w| w.child_agent_id)
-            .collect();
+        let (has_complete_undelivered_group, outgoing, edges) =
+            self.waiting_graph_snapshot(agent_id);
+        if has_complete_undelivered_group {
+            return true;
+        }
         if outgoing.is_empty() {
             return false;
         }
-        let edges: Vec<(AgentId, AgentId)> = self
-            .agent_subscriptions
-            .lock()
-            .expect("agent subscription registry poisoned")
-            .subscriptions
-            .iter()
-            .map(|w| (w.parent_agent_id.clone(), w.child_agent_id.clone()))
-            .collect();
         self.classify_agent_waiting(agent_id, &outgoing, &edges)
     }
 
@@ -9846,18 +9838,10 @@ impl Services {
                 return false;
             }
         };
-        let outgoing: Vec<AgentId> = rows
-            .iter()
-            .filter(|r| &r.parent_agent_id == agent_id && !r.report_delivered)
-            .map(|r| r.child_agent_id.clone())
-            .collect();
+        let (outgoing, edges) = self.filter_persisted_waiting_graph(agent_id, &rows);
         if outgoing.is_empty() {
             return false;
         }
-        let edges: Vec<(AgentId, AgentId)> = rows
-            .iter()
-            .map(|r| (r.parent_agent_id.clone(), r.child_agent_id.clone()))
-            .collect();
         self.classify_agent_waiting(agent_id, &outgoing, &edges)
     }
 
@@ -11066,6 +11050,8 @@ impl Services {
                             "failed to clear advisory-wake period marker"
                         );
                     }
+                    self.publish_subscriptions_changed(&parent_ws, &watch.parent_agent_id)
+                        .await;
                 }
                 // STAB-160: a grouped child's failure must wake the parent
                 // immediately — a failed child is parked in Error and never

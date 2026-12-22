@@ -3045,6 +3045,15 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             f64::from(intent_core::config::DEFAULT_MAX_TOP_LEVEL_AGENTS),
         ),
         number(
+            "agents.maxSubAgents",
+            "Max sub-agents per parent",
+            "Cap on live (non-deleted, non-retired) direct sub-agents per parent agent in a workspace, enforced on delegation and sub-agent creation as a runaway-spawn guard (minimum 1; no unlimited value; applies live, no restart required)",
+            "agents",
+            Some(1.0),
+            None,
+            f64::from(intent_core::config::DEFAULT_MAX_SUB_AGENTS),
+        ),
+        number(
             "agents.maxDelegationDepth",
             "Max delegation depth",
             "Maximum sub-agent delegation depth (0 disables sub-agent delegation, 1 allows children only, 2 allows grandchildren; range 0-10; applies live, no restart required)",
@@ -3554,6 +3563,19 @@ pub fn max_concurrent_adapters(settings: &SettingsFile) -> u32 {
         intent_core::config::DEFAULT_MAX_CONCURRENT_ADAPTERS
     } else {
         n
+    }
+}
+
+/// The effective `agents.maxSubAgents` setting: cap on live (non-deleted,
+/// non-retired) direct sub-agents per parent agent in a workspace (minimum 1,
+/// no unlimited value; read live from the settings snapshot at each call).
+#[must_use]
+pub fn max_sub_agents(settings: &SettingsFile) -> usize {
+    let n = settings.agents.max_sub_agents;
+    if n == 0 {
+        intent_core::config::DEFAULT_MAX_SUB_AGENTS as usize
+    } else {
+        n as usize
     }
 }
 
@@ -5577,6 +5599,7 @@ mod tests {
             "agents.acpNodeMaxOldSpaceMb",
             "agents.maxConcurrentAdapters",
             "agents.maxTopLevelAgents",
+            "agents.maxSubAgents",
             "agents.maxDelegationDepth",
             "agents.idleReapMinutes",
             "agents.reportToParentDebounceSeconds",
@@ -8214,6 +8237,38 @@ mod tests {
             .expect("the minimum itself is legal");
         def.validate(&json!(0))
             .expect_err("0 must be rejected — there is no unlimited value");
+    }
+
+    #[test]
+    fn max_sub_agents_catalog_entry_is_toml_backed() {
+        let def = find_definition("agents.maxSubAgents")
+            .expect("agents.maxSubAgents missing from catalog");
+        assert!(!def.sensitive);
+        assert!(!def.read_only);
+        assert_eq!(def.category, "agents");
+        assert!(matches!(
+            def.ty,
+            SettingType::Number {
+                min: Some(1.0),
+                max: None
+            }
+        ));
+        assert_eq!(def.default_value, Some(json!(50.0)));
+        assert_eq!(intent_core::config::DEFAULT_MAX_SUB_AGENTS, 50);
+        assert_eq!(
+            SettingsFile::default().agents.max_sub_agents,
+            intent_core::config::DEFAULT_MAX_SUB_AGENTS,
+        );
+        assert!(KNOWN_PATHS.contains(&"agents.maxSubAgents"));
+        def.validate(&json!(1))
+            .expect("the minimum itself is legal");
+        def.validate(&json!(0))
+            .expect_err("0 must be rejected — there is no unlimited value");
+
+        let mut settings = SettingsFile::default();
+        assert_eq!(max_sub_agents(&settings), 50);
+        settings.agents.max_sub_agents = 12;
+        assert_eq!(max_sub_agents(&settings), 12);
     }
 
     #[test]
