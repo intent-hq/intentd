@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.530] - 2026-12-22
+
+### 🚀 Features
+
+- *(server)* Route cloud workspaces and git sessions to intentd-repos ([#4664](https://github.com/intent-hq/intentd/pull/4664))
+
+
 ## [0.11.529] - 2026-12-21
 
 ### 🚀 Features
