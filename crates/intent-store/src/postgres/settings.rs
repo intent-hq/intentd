@@ -67,6 +67,25 @@ impl PgStore {
         Ok(removed > 0)
     }
 
+    pub async fn reserve_setting_counter(&self, key: &str, count: i64) -> Result<i64> {
+        let mut tx = self.begin_write().await?;
+        // A value that is not an integer fails the cast and the statement.
+        let value: String = sqlx::query_scalar(
+            "INSERT INTO settings (tenant_id, key, value) VALUES ($1, $2, $3::text) \
+             ON CONFLICT (tenant_id, key) \
+             DO UPDATE SET value = (settings.value::bigint + $3)::text \
+             RETURNING value",
+        )
+        .bind(self.tenant())
+        .bind(key)
+        .bind(count)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        value.parse().map_err(db)
+    }
+
     pub async fn restore_setting_if_unchanged(
         &self,
         key: &str,

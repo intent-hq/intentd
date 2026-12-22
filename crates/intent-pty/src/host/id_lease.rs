@@ -16,7 +16,8 @@ pub(crate) const ID_LEASE_FILE: &str = "pty-id-floor";
 pub(crate) const ID_LEASE_BLOCK: u64 = 4096;
 
 struct Lease {
-    path: PathBuf,
+    /// `None` for a range reserved elsewhere: it cannot be extended here.
+    path: Option<PathBuf>,
     until: u64,
 }
 
@@ -38,10 +39,11 @@ impl IdAllocator {
         let mut state = self.state.lock().unwrap();
         let id = state.next;
         if let Some(lease) = state.lease.as_mut().filter(|l| id >= l.until) {
+            let path = lease.path.as_ref().ok_or_else(exhausted)?;
             let until = (id / ID_LEASE_BLOCK + 1)
                 .checked_mul(ID_LEASE_BLOCK)
                 .ok_or_else(exhausted)?;
-            write_floor(&lease.path, until)?;
+            write_floor(path, until)?;
             lease.until = until;
         }
         state.next = id.checked_add(1).ok_or_else(exhausted)?;
@@ -67,7 +69,26 @@ impl IdAllocator {
         let until = start.checked_add(ID_LEASE_BLOCK).ok_or_else(exhausted)?;
         write_floor(&path, until)?;
         state.next = start;
-        state.lease = Some(Lease { path, until });
+        state.lease = Some(Lease {
+            path: Some(path),
+            until,
+        });
+        Ok(())
+    }
+
+    /// Hand out only ids in `[start, end)`, a range the caller reserved in
+    /// shared storage, and refuse once it is used up.
+    pub(crate) fn lease_range(&self, start: u64, end: u64) -> std::io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let next = state.next.max(start);
+        if next >= end {
+            return Err(exhausted());
+        }
+        state.next = next;
+        state.lease = Some(Lease {
+            path: None,
+            until: end,
+        });
         Ok(())
     }
 }

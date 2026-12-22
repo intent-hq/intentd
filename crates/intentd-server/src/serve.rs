@@ -493,6 +493,8 @@ async fn try_serve_tenant_with(
         Some(pool_for_repos),
         repos_client,
     );
+    // Only the owner mints terminals.
+    or_give_back!(lease_tenant_pty_ids(&services).await);
     let settings_follower = follow_settings(&services, &fence);
     // A cloud tenant's owner reconciles its members when a revocation
     // names one of them.
@@ -819,7 +821,6 @@ fn tenant_services(
         secrets.clone(),
     );
     let mut services = Services::new_with_secret_file(store, gitlab_pair);
-    let owner = replica.is_none();
     // Before the feature crates see the `Services`: every clone they keep is
     // a replica's too.
     if let Some(replica) = replica {
@@ -878,14 +879,27 @@ fn tenant_services(
     // No process starts on this host for a tenant: its hub refuses stdio
     // MCP servers (`crate::mcp`).
     services.mcp_hub().refuse_stdio();
-    // Only the lease owner mints terminals; a replica sharing the dir must
-    // never rewrite the floor.
-    if owner {
-        if let Err(err) = services.pty().persist_ids_in(dir) {
-            tracing::warn!(%err, "pty ids not persisted; a restart may reuse terminal ids");
-        }
-    }
     services
+}
+
+/// The Postgres setting holding the first terminal id no owner of the tenant
+/// has been promised.
+const PTY_ID_FLOOR_SETTING: &str = "pty.idFloor";
+/// Terminal ids one owner start reserves: far more than one run mints.
+const PTY_ID_BLOCK: u64 = 1 << 24;
+
+/// Reserve this owner's terminal ids in Postgres. The tenant dir is local to
+/// one instance, so after a failover a file floor would start over and
+/// reissue ids clients still hold; the shared counter never does.
+async fn lease_tenant_pty_ids(services: &Services) -> Result<()> {
+    let end = services
+        .store()
+        .reserve_setting_counter(PTY_ID_FLOOR_SETTING, PTY_ID_BLOCK)
+        .await?;
+    services
+        .pty()
+        .lease_ids(end.saturating_sub(PTY_ID_BLOCK), end)
+        .map_err(|e| Error::Internal(format!("lease terminal ids: {e}")))
 }
 
 /// How a replica ([`serve_replica`]) follows its tenant: it re-reads the

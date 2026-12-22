@@ -195,7 +195,7 @@ const STEPS: &[(&str, Step)] = &[
         Wired("shutdown_pty_sessions"),
     ),
     ("services.host_exec_runtime", Wired("host_exec_runtime")),
-    ("services.pty().persist_ids_in", Wired("persist_ids_in")),
+    ("services.pty().persist_ids_in", Wired("lease_tenant_pty_ids")),
     (
         "manager.shutdown_with_native_outcome",
         Wired("manager.shutdown"),

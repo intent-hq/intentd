@@ -72,6 +72,21 @@ impl Store {
     ) -> Result<bool> {
         dispatch!(self, backend => backend.restore_setting_if_unchanged(key, written, prior).await)
     }
+
+    /// Atomically add `count` to the integer counter at `key` (unset counts
+    /// as 0) and return the new value: the caller owns
+    /// `new - count .. new`, which no other reservation of `key` ever gets.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails, or when
+    /// `key` holds something other than a counter (left untouched).
+    pub async fn reserve_setting_counter(&self, key: &str, count: u64) -> Result<u64> {
+        let count = i64::try_from(count)
+            .map_err(|_| Error::Internal(format!("reserve {key}: count too large")))?;
+        let end = dispatch!(self, backend => backend.reserve_setting_counter(key, count).await)?;
+        u64::try_from(end).map_err(|_| Error::Internal(format!("reserve {key}: negative counter")))
+    }
 }
 
 impl crate::SqliteStore {
@@ -116,6 +131,28 @@ impl crate::SqliteStore {
             .await
             .map_err(|e| Error::Internal(format!("delete setting failed: {e}")))?;
         Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn reserve_setting_counter(&self, key: &str, count: i64) -> Result<i64> {
+        // The guard leaves a value that is not a plain integer untouched
+        // (SQLite's CAST would read it as 0 and lower the counter).
+        let row = sqlx::query(
+            "INSERT INTO settings (key, value) VALUES (?1, CAST(?2 AS TEXT)) \
+             ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + ?2 AS TEXT) \
+             WHERE CAST(CAST(value AS INTEGER) AS TEXT) = value \
+             RETURNING value",
+        )
+        .bind(key)
+        .bind(count)
+        .fetch_optional(self.write_pool())
+        .await
+        .map_err(|e| Error::Internal(format!("reserve setting counter failed: {e}")))?;
+        let value = row
+            .map(|r| r.get::<String, _>("value"))
+            .ok_or_else(|| Error::Internal(format!("reserve {key}: not a counter")))?;
+        value
+            .parse()
+            .map_err(|_| Error::Internal(format!("reserve {key}: counter overflowed")))
     }
 
     pub async fn restore_setting_if_unchanged(

@@ -570,6 +570,17 @@ impl PtyHost {
         self.next_id.persist_in(data_dir)
     }
 
+    /// Hand out only ids in `[start, end)`, reserved in storage shared by
+    /// every instance that can serve this host's tenant. Spawns fail once the
+    /// range is used up.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the host has already handed out `end - 1`.
+    pub fn lease_ids(&self, start: u64, end: u64) -> std::io::Result<()> {
+        self.next_id.lease_range(start, end)
+    }
+
     /// The next PTY id, refused when it cannot be saved past a restart.
     fn allocate_id(&self) -> Result<PtyId> {
         self.next_id

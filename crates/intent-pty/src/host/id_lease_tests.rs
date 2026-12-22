@@ -114,3 +114,15 @@ fn a_floor_near_the_limit_is_refused_and_never_wrapped() {
     assert!(ids.persist_in(dir.path()).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), near);
 }
+
+#[test]
+fn a_leased_range_is_used_then_refused() {
+    let ids = IdAllocator::default();
+    ids.lease_range(100, 103).unwrap();
+    let got: Vec<u64> = (0..3).map(|_| ids.next().unwrap()).collect();
+    assert_eq!(got, [100, 101, 102]);
+    assert!(
+        ids.next().is_err(),
+        "handed out an id past the leased range"
+    );
+}
