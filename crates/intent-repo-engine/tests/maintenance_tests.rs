@@ -327,7 +327,21 @@ async fn full_repack_checks_connectivity_and_drops_unreachable_objects() {
     let empty_hooks = root.path().join("empty-hooks");
     std::fs::create_dir_all(&empty_hooks).unwrap();
 
-    // Push a commit that we will later orphan by resetting the ref back to init_sha.
+    // Push a reachable commit on refs/heads/main (pack 2) and an unreachable commit
+    // (pack 3, then delete its ref) so the reachable set spans two input packs and
+    // full repack always writes a fresh pack SHA retiring all three inputs.
+    let (kept_commit, _kept_sha) = push_synthetic_pack(
+        &wt,
+        &empty_hooks,
+        &tenant,
+        &store,
+        &ensured.repo_id,
+        1,
+        "refs/heads/main",
+        "kept.txt",
+        "keep me\n",
+    )
+    .await;
     let (orphan_commit, _sha) = push_synthetic_pack(
         &wt,
         &empty_hooks,
@@ -403,7 +417,7 @@ async fn full_repack_checks_connectivity_and_drops_unreachable_objects() {
         .await
         .unwrap();
     assert!(report.repacked);
-    assert_eq!(report.retired_packs, 2);
+    assert_eq!(report.retired_packs, 3);
 
     let repo_after = store
         .get_repository(&tenant_id, &ensured.repo_id)
@@ -447,6 +461,7 @@ async fn full_repack_checks_connectivity_and_drops_unreachable_objects() {
     )
     .unwrap();
     assert_eq!(git(&check_dir, &["cat-file", "-t", &init_sha]), "commit");
+    assert_eq!(git(&check_dir, &["cat-file", "-t", &kept_commit]), "commit");
     let orphan_check = Command::new("git")
         .current_dir(&check_dir)
         .args(["cat-file", "-e", &orphan_commit])
