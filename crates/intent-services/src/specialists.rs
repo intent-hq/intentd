@@ -11,9 +11,11 @@
 //! Claude user/project agent files are read-only fallbacks below Intent's
 //! definitions; unsupported execution settings block creation explicitly.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 
-use intent_core::{Error, Result};
+use intent_core::{Error, Result, UserSpecialistsSnapshot};
 use serde_json::{json, Map, Value};
 
 pub(crate) mod claude_agents;
@@ -1194,7 +1196,9 @@ fn build_def_inheriting(
     // Any non-bundled (user/project) definition is a customization.
     def.insert("isCustomized".into(), json!(source != "bundled"));
     // `bundled` is read-only and exposes no editable path (PROTOCOL §5.11).
-    if source != "bundled" {
+    // Row-backed user specialists (orchestrator tenants in Postgres) have no
+    // local file path either.
+    if source != "bundled" && !path.as_os_str().is_empty() {
         def.insert("path".into(), json!(path.to_string_lossy()));
     }
     Value::Object(def)
@@ -1360,11 +1364,309 @@ pub(crate) fn model_option_effort(
         .map(str::to_string)
 }
 
+/// Persistence port for a row-backed user specialists tier (`intentd-server`
+/// tenants store user-tier `<id>.md` contents in Postgres `specialist_definition`
+/// instead of ephemeral pod disk). Desktop daemons keep `~/.intent/specialists/`
+/// and never construct this.
+pub trait UserSpecialistsBackend: Send + Sync + std::fmt::Debug {
+    /// Load every `(id -> raw markdown content)` row for this tenant.
+    ///
+    /// # Errors
+    /// Propagates store/database failures.
+    fn load_all(&self) -> Result<BTreeMap<String, String>>;
+
+    /// Insert a new `(id, content)` row on the tenant's fenced write path.
+    /// Returns `Ok(true)` when inserted, `Ok(false)` when `id` already exists.
+    ///
+    /// # Errors
+    /// `Error::NotOwner` when the tenant lease fence rejects the write, or
+    /// `Error::Internal` on database failure.
+    fn create(&self, id: &str, content: &str) -> Result<bool>;
+
+    /// Update an existing `(id, content)` row on the tenant's fenced write path.
+    /// Returns `Ok(true)` when updated, `Ok(false)` when `id` does not exist.
+    ///
+    /// # Errors
+    /// `Error::NotOwner` when the tenant lease fence rejects the write, or
+    /// `Error::Internal` on database failure.
+    fn edit(&self, id: &str, content: &str) -> Result<bool>;
+
+    /// Delete an existing `id` row on the tenant's fenced write path.
+    /// Returns `Ok(true)` when deleted, `Ok(false)` when `id` does not exist.
+    ///
+    /// # Errors
+    /// `Error::NotOwner` when the tenant lease fence rejects the write, or
+    /// `Error::Internal` on database failure.
+    fn delete(&self, id: &str) -> Result<bool>;
+}
+
+/// In-memory [`UserSpecialistsBackend`] for unit tests without Postgres.
+#[derive(Debug, Default)]
+struct InMemoryUserSpecialistsBackend {
+    rows: Mutex<BTreeMap<String, String>>,
+}
+
+impl UserSpecialistsBackend for InMemoryUserSpecialistsBackend {
+    fn load_all(&self) -> Result<BTreeMap<String, String>> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone())
+    }
+
+    fn create(&self, id: &str, content: &str) -> Result<bool> {
+        let mut rows = self
+            .rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if rows.contains_key(id) {
+            return Ok(false);
+        }
+        rows.insert(id.to_owned(), content.to_owned());
+        Ok(true)
+    }
+
+    fn edit(&self, id: &str, content: &str) -> Result<bool> {
+        let mut rows = self
+            .rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(existing) = rows.get_mut(id) else {
+            return Ok(false);
+        };
+        content.clone_into(existing);
+        Ok(true)
+    }
+
+    fn delete(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id)
+            .is_some())
+    }
+}
+
+/// Per-tenant row-backed user specialists cache + write-through store.
+///
+/// [`SpecialistsService`] is synchronous and called across many hot paths
+/// (agent launch, prompt resolution, list/get). Keeping an in-memory snapshot
+/// loaded once at tenant open and updated atomically on every committed write
+/// avoids per-read DB round-trips while still fencing every write through the
+/// backend's tenant write path (`PgStore::begin_write`). A `watch` revision
+/// counter notifies `SpecialistsWatcher` on committed writes so
+/// `specialists:changed` fires without any filesystem watcher on the user tier.
+#[derive(Debug)]
+pub struct UserSpecialistsStore {
+    backend: Arc<dyn UserSpecialistsBackend>,
+    snapshot: RwLock<BTreeMap<String, String>>,
+    revision: tokio::sync::watch::Sender<u64>,
+    write_lock: Mutex<()>,
+}
+
+impl UserSpecialistsStore {
+    /// Load the tenant's initial user-tier snapshot from `backend`.
+    ///
+    /// # Errors
+    /// Propagates any error from [`UserSpecialistsBackend::load_all`].
+    pub fn load_from_backend(backend: Arc<dyn UserSpecialistsBackend>) -> Result<Self> {
+        let rows = backend.load_all()?;
+        let (revision, _) = tokio::sync::watch::channel(0u64);
+        Ok(Self {
+            backend,
+            snapshot: RwLock::new(rows),
+            revision,
+            write_lock: Mutex::new(()),
+        })
+    }
+
+    /// An isolated in-memory store for unit tests (never touches disk or Postgres).
+    #[must_use]
+    pub fn in_memory() -> Self {
+        let (revision, _) = tokio::sync::watch::channel(0u64);
+        Self {
+            backend: Arc::new(InMemoryUserSpecialistsBackend::default()),
+            snapshot: RwLock::new(BTreeMap::new()),
+            revision,
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    /// Create a user-tier specialist in the backend and refresh the snapshot.
+    /// Returns `Ok(false)` if `id` already exists.
+    ///
+    /// # Errors
+    /// Propagates backend errors (including `Error::NotOwner` on fence loss).
+    pub fn create(&self, id: &str, content: &str) -> Result<bool> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inserted = self.backend.create(id, content)?;
+        if inserted {
+            self.snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id.to_owned(), content.to_owned());
+            self.revision.send_modify(|v| *v = v.wrapping_add(1));
+        }
+        Ok(inserted)
+    }
+
+    /// Edit an existing user-tier specialist in the backend and refresh the
+    /// snapshot. Returns `Ok(false)` if `id` does not exist.
+    ///
+    /// # Errors
+    /// Propagates backend errors (including `Error::NotOwner` on fence loss).
+    pub fn edit(&self, id: &str, content: &str) -> Result<bool> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let updated = self.backend.edit(id, content)?;
+        if updated {
+            self.snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id.to_owned(), content.to_owned());
+            self.revision.send_modify(|v| *v = v.wrapping_add(1));
+        }
+        Ok(updated)
+    }
+
+    /// Delete an existing user-tier specialist in the backend and refresh the
+    /// snapshot. Returns `Ok(false)` if `id` does not exist.
+    ///
+    /// # Errors
+    /// Propagates backend errors (including `Error::NotOwner` on fence loss).
+    pub fn delete(&self, id: &str) -> Result<bool> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let deleted = self.backend.delete(id)?;
+        if deleted {
+            self.snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(id);
+            self.revision.send_modify(|v| *v = v.wrapping_add(1));
+        }
+        Ok(deleted)
+    }
+}
+
+impl UserSpecialistsSnapshot for UserSpecialistsStore {
+    fn list(&self) -> BTreeMap<String, String> {
+        self.snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn get(&self, id: &str) -> Option<String> {
+        self.snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .cloned()
+    }
+
+    fn revision(&self) -> u64 {
+        *self.revision.borrow()
+    }
+
+    fn wait_changed(&self, seen: u64) -> intent_core::BoxFuture<'_, bool> {
+        let mut rx = self.revision.subscribe();
+        Box::pin(async move {
+            if *rx.borrow_and_update() != seen {
+                return true;
+            }
+            rx.changed().await.is_ok()
+        })
+    }
+}
+
+/// How the user specialist tier is backed for a [`SpecialistsService`] call.
+enum UserTier {
+    /// Local filesystem directory (`~/.intent/specialists/` or test override).
+    Dir(Option<PathBuf>),
+    /// Read-write row-backed store (`intentd-server` tenants in Postgres).
+    Store(Arc<UserSpecialistsStore>),
+    /// Read-only snapshot of a row-backed store (used by `SpecialistsWatcher`
+    /// when computing fingerprints).
+    Snapshot(Arc<dyn UserSpecialistsSnapshot>),
+}
+
+impl UserTier {
+    fn load_raw(&self, id: &str) -> Option<String> {
+        match self {
+            Self::Dir(Some(dir)) => std::fs::read_to_string(dir.join(format!("{id}.md"))).ok(),
+            Self::Dir(None) => None,
+            Self::Store(store) => store.get(id),
+            Self::Snapshot(snapshot) => snapshot.get(id),
+        }
+    }
+
+    fn load_def(&self, id: &str, inherited: Option<&Value>) -> Option<Value> {
+        match self {
+            Self::Dir(Some(dir)) => SpecialistsService::load_from_dir(dir, id, "user", inherited),
+            Self::Dir(None) => None,
+            Self::Store(store) => store.get(id).map(|content| {
+                build_def_inheriting(id, &content, "user", Path::new(""), inherited)
+            }),
+            Self::Snapshot(snapshot) => snapshot.get(id).map(|content| {
+                build_def_inheriting(id, &content, "user", Path::new(""), inherited)
+            }),
+        }
+    }
+
+    fn collect(&self, acc: &mut BTreeMap<String, Value>) {
+        match self {
+            Self::Dir(Some(dir)) => SpecialistsService::collect_dir(dir, "user", acc),
+            Self::Dir(None) => {}
+            Self::Store(store) => {
+                for (id, content) in store.list() {
+                    let def =
+                        build_def_inheriting(&id, &content, "user", Path::new(""), acc.get(&id));
+                    acc.insert(id, def);
+                }
+            }
+            Self::Snapshot(snapshot) => {
+                for (id, content) in snapshot.list() {
+                    let def =
+                        build_def_inheriting(&id, &content, "user", Path::new(""), acc.get(&id));
+                    acc.insert(id, def);
+                }
+            }
+        }
+    }
+
+    fn claude_user_root(&self) -> Option<PathBuf> {
+        match self {
+            Self::Dir(dir) => claude_agents::user_root(dir.as_deref()),
+            // Row-backed server tenants never read the pod's Claude user agents
+            // (`~/.claude/agents` or `$CLAUDE_CONFIG_DIR/agents`).
+            Self::Store(_) | Self::Snapshot(_) => None,
+        }
+    }
+
+    fn home_for_skills(&self) -> Option<PathBuf> {
+        match self {
+            Self::Dir(dir) => dir.as_deref().and_then(home_for_user_dir),
+            Self::Store(_) | Self::Snapshot(_) => None,
+        }
+    }
+}
+
 /// Stateless executor for the file-backed `specialist.*` namespace. Construct
-/// one per call from the long-lived `Services`; it carries the resolved user and
-/// bundled directory roots (project comes from each call's `workspacePath`).
+/// one per call from the long-lived `Services`; it carries the resolved user
+/// tier (directory or row-backed store) and bundled directory root (project
+/// comes from each call's `workspacePath`).
 pub(crate) struct SpecialistsService {
-    user_dir: Option<PathBuf>,
+    user_tier: UserTier,
     bundled_dir: Option<PathBuf>,
     /// The embedded bundled floor (H2): the latest bundle by default;
     /// session-scoped resolution swaps in the session's pinned version's
@@ -1398,7 +1700,7 @@ impl SpecialistsService {
             }
         }
         Self {
-            user_dir: user_dir.or_else(default_user_dir),
+            user_tier: UserTier::Dir(user_dir.or_else(default_user_dir)),
             bundled_dir: bundled_dir.or_else(default_bundled_dir),
             // The current harness version's bundle (the file tiers above it are
             // user-owned and unversioned). Session-scoped resolution swaps in the
@@ -1419,12 +1721,28 @@ impl SpecialistsService {
     /// mutating process-global env.
     pub(crate) fn with_base_replacement(user_dir: Option<PathBuf>, dir: PathBuf) -> Self {
         Self {
-            user_dir: user_dir.or_else(default_user_dir),
+            user_tier: UserTier::Dir(user_dir.or_else(default_user_dir)),
             bundled_dir: Some(dir),
             embedded: EMPTY_BUNDLE,
             base_replaced: true,
             tenant: intent_core::TenantKind::SelfHosted,
         }
+    }
+
+    /// Back the user tier with a row-backed [`UserSpecialistsStore`] instead
+    /// of a local directory (used by `intentd-server` tenants).
+    #[must_use]
+    pub(crate) fn with_user_store(mut self, store: Arc<UserSpecialistsStore>) -> Self {
+        self.user_tier = UserTier::Store(store);
+        self
+    }
+
+    /// Back the user tier with a read-only [`UserSpecialistsSnapshot`] (used
+    /// by `SpecialistsWatcher` for fingerprinting).
+    #[must_use]
+    pub(crate) fn with_user_snapshot(mut self, snapshot: Arc<dyn UserSpecialistsSnapshot>) -> Self {
+        self.user_tier = UserTier::Snapshot(snapshot);
+        self
     }
 
     /// Serve a `tenant` tenant (default self-hosted).
@@ -1502,15 +1820,16 @@ impl SpecialistsService {
         // resolve_role_reminder, resolve_prompt_injection).
         validate_id(id).ok()?;
         let mut resolved = load_embedded(self.embedded, id);
-        let project = workspace_path.map(project_dir);
-        let tiers = [
-            (self.bundled_dir.as_deref(), "bundled"),
-            (self.user_dir.as_deref(), "user"),
-            (project.as_deref(), "project"),
-        ];
-        for (dir, source) in tiers {
-            let Some(dir) = dir else { continue };
-            if let Some(def) = Self::load_from_dir(dir, id, source, resolved.as_ref()) {
+        if let Some(dir) = self.bundled_dir.as_deref() {
+            if let Some(def) = Self::load_from_dir(dir, id, "bundled", resolved.as_ref()) {
+                resolved = Some(def);
+            }
+        }
+        if let Some(def) = self.user_tier.load_def(id, resolved.as_ref()) {
+            resolved = Some(def);
+        }
+        if let Some(dir) = workspace_path.map(project_dir) {
+            if let Some(def) = Self::load_from_dir(&dir, id, "project", resolved.as_ref()) {
                 resolved = Some(def);
             }
         }
@@ -1614,18 +1933,25 @@ impl SpecialistsService {
         workspace_path: Option<&Path>,
     ) -> Option<Value> {
         let mut resolved = load_embedded(self.embedded, id);
-        let project = workspace_path.map(project_dir);
-        let tiers = [
-            (self.bundled_dir.as_deref(), "bundled"),
-            (self.user_dir.as_deref(), "user"),
-            (project.as_deref(), "project"),
-        ];
-        for (dir, source) in tiers {
-            if source == scope {
-                break;
+        if scope == "bundled" {
+            return resolved;
+        }
+        if let Some(dir) = self.bundled_dir.as_deref() {
+            if let Some(def) = Self::load_from_dir(dir, id, "bundled", resolved.as_ref()) {
+                resolved = Some(def);
             }
-            let Some(dir) = dir else { continue };
-            if let Some(def) = Self::load_from_dir(dir, id, source, resolved.as_ref()) {
+        }
+        if scope == "user" {
+            return resolved;
+        }
+        if let Some(def) = self.user_tier.load_def(id, resolved.as_ref()) {
+            resolved = Some(def);
+        }
+        if scope == "project" {
+            return resolved;
+        }
+        if let Some(dir) = workspace_path.map(project_dir) {
+            if let Some(def) = Self::load_from_dir(&dir, id, "project", resolved.as_ref()) {
                 resolved = Some(def);
             }
         }
@@ -1695,13 +2021,15 @@ impl SpecialistsService {
         if let Some((_, content)) = self.embedded.iter().find(|(k, _)| *k == canonical) {
             fold_role_directive(&mut state, content);
         }
-        let project = workspace_path.map(project_dir);
-        let tiers = [
-            self.bundled_dir.as_deref(),
-            self.user_dir.as_deref(),
-            project.as_deref(),
-        ];
-        for dir in tiers.into_iter().flatten() {
+        if let Some(dir) = self.bundled_dir.as_deref() {
+            if let Ok(content) = std::fs::read_to_string(dir.join(format!("{canonical}.md"))) {
+                fold_role_directive(&mut state, &content);
+            }
+        }
+        if let Some(content) = self.user_tier.load_raw(&canonical) {
+            fold_role_directive(&mut state, &content);
+        }
+        if let Some(dir) = workspace_path.map(project_dir) {
             if let Ok(content) = std::fs::read_to_string(dir.join(format!("{canonical}.md"))) {
                 fold_role_directive(&mut state, &content);
             }
@@ -1871,9 +2199,7 @@ impl SpecialistsService {
         workspace_path: Option<&Path>,
     ) -> std::collections::BTreeMap<String, Value> {
         let mut acc = self.collect_base_catalog();
-        if let Some(dir) = &self.user_dir {
-            Self::collect_dir(dir, "user", &mut acc);
-        }
+        self.user_tier.collect(&mut acc);
         if let Some(wp) = workspace_path {
             Self::collect_dir(&project_dir(wp), "project", &mut acc);
         }
@@ -1921,7 +2247,9 @@ impl SpecialistsService {
         &self,
         workspace_path: Option<&Path>,
     ) -> claude_agents::Catalog {
-        let mut catalog = claude_agents::user_root(self.user_dir.as_deref())
+        let mut catalog = self
+            .user_tier
+            .claude_user_root()
             .map(|root| claude_agents::collect(&root, "user"))
             .unwrap_or_default();
         if let Some(workspace) = workspace_path {
@@ -1953,7 +2281,7 @@ impl SpecialistsService {
         {
             return;
         }
-        let home = self.user_dir.as_deref().and_then(home_for_user_dir);
+        let home = self.user_tier.home_for_skills();
         let available = crate::skills::for_tenant(
             self.tenant,
             crate::skills::discover_skills_sync(workspace_path, home),
@@ -2246,10 +2574,14 @@ impl SpecialistsService {
                 })?;
                 project_dir(wp)
             }
-            _ => self
-                .user_dir
-                .clone()
-                .ok_or_else(|| Error::Internal("user specialists directory unavailable".into()))?,
+            _ => match &self.user_tier {
+                UserTier::Dir(Some(dir)) => dir.clone(),
+                UserTier::Dir(None) | UserTier::Store(_) | UserTier::Snapshot(_) => {
+                    return Err(Error::Internal(
+                        "user specialists directory unavailable".into(),
+                    ));
+                }
+            },
         };
         std::fs::create_dir_all(&dir)
             .map_err(|e| Error::Internal(format!("create specialists dir failed: {e}")))?;
@@ -2282,6 +2614,26 @@ impl SpecialistsService {
         validate_aliases_spec(spec.get(ALIASES_KEY))?;
         validate_role_spec(spec.get("role"))?;
         validate_icon_spec(spec.get("icon"))?;
+        let rendered = render_file(id, spec);
+        if scope == "user" {
+            match &self.user_tier {
+                UserTier::Store(store) => {
+                    if !store.create(id, &rendered)? {
+                        return Err(Error::InvalidParams(format!(
+                            "specialist already exists in {scope} scope: {id}"
+                        )));
+                    }
+                    let inherited = self.inherited_below(id, scope, workspace_path);
+                    return Ok(json!({
+                        "specialist": build_def_inheriting(id, &rendered, scope, Path::new(""), inherited.as_ref())
+                    }));
+                }
+                UserTier::Snapshot(_) => {
+                    return Err(Error::Internal("user specialists tier is read-only".into()));
+                }
+                UserTier::Dir(_) => {}
+            }
+        }
         let dir = self.writable_dir(scope, workspace_path)?;
         let path = dir.join(format!("{id}.md"));
         if path.exists() {
@@ -2289,7 +2641,6 @@ impl SpecialistsService {
                 "specialist already exists in {scope} scope: {id}"
             )));
         }
-        let rendered = render_file(id, spec);
         std::fs::write(&path, &rendered)
             .map_err(|e| Error::Internal(format!("write specialist file failed: {e}")))?;
         let inherited = self.inherited_below(id, scope, workspace_path);
@@ -2325,6 +2676,26 @@ impl SpecialistsService {
         validate_aliases_spec(spec.get(ALIASES_KEY))?;
         validate_role_spec(spec.get("role"))?;
         validate_icon_spec(spec.get("icon"))?;
+        let rendered = render_file(id, spec);
+        if scope == "user" {
+            match &self.user_tier {
+                UserTier::Store(store) => {
+                    if !store.edit(id, &rendered)? {
+                        return Err(Error::NotFound(format!(
+                            "specialist not found in {scope} scope: {id}"
+                        )));
+                    }
+                    let inherited = self.inherited_below(id, scope, workspace_path);
+                    return Ok(json!({
+                        "specialist": build_def_inheriting(id, &rendered, scope, Path::new(""), inherited.as_ref())
+                    }));
+                }
+                UserTier::Snapshot(_) => {
+                    return Err(Error::Internal("user specialists tier is read-only".into()));
+                }
+                UserTier::Dir(_) => {}
+            }
+        }
         let dir = self.writable_dir(scope, workspace_path)?;
         let path = dir.join(format!("{id}.md"));
         if !path.exists() {
@@ -2332,7 +2703,6 @@ impl SpecialistsService {
                 "specialist not found in {scope} scope: {id}"
             )));
         }
-        let rendered = render_file(id, spec);
         std::fs::write(&path, &rendered)
             .map_err(|e| Error::Internal(format!("write specialist file failed: {e}")))?;
         let inherited = self.inherited_below(id, scope, workspace_path);
@@ -2352,6 +2722,22 @@ impl SpecialistsService {
         validate_id(id)?;
         let scope = parse_scope(scope)?;
         self.reject_imported_mutation(id, workspace_path)?;
+        if scope == "user" {
+            match &self.user_tier {
+                UserTier::Store(store) => {
+                    if !store.delete(id)? {
+                        return Err(Error::NotFound(format!(
+                            "specialist not found in {scope} scope: {id}"
+                        )));
+                    }
+                    return Ok(json!({ "success": true }));
+                }
+                UserTier::Snapshot(_) => {
+                    return Err(Error::Internal("user specialists tier is read-only".into()));
+                }
+                UserTier::Dir(_) => {}
+            }
+        }
         let dir = match scope {
             "project" => {
                 let wp = workspace_path.ok_or_else(|| {
@@ -2359,10 +2745,14 @@ impl SpecialistsService {
                 })?;
                 project_dir(wp)
             }
-            _ => self
-                .user_dir
-                .clone()
-                .ok_or_else(|| Error::Internal("user specialists directory unavailable".into()))?,
+            _ => match &self.user_tier {
+                UserTier::Dir(Some(dir)) => dir.clone(),
+                UserTier::Dir(None) | UserTier::Store(_) | UserTier::Snapshot(_) => {
+                    return Err(Error::Internal(
+                        "user specialists directory unavailable".into(),
+                    ));
+                }
+            },
         };
         let path = dir.join(format!("{id}.md"));
         if !path.exists() {
