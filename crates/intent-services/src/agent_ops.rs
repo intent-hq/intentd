@@ -334,15 +334,20 @@ impl TurnStartGates {
 /// lease after the local lock (scope `agent-retirement` per agent,
 /// `workspace-retirement` per workspace), so the same transition in another
 /// process waits too (`intent_store::lifecycle_leases`).
-#[derive(Clone, Default)]
-pub(crate) struct AgentRetirementGates {
-    gates: Arc<Mutex<HashMap<AgentId, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
+#[derive(Default)]
+struct AgentRetirementGatesInner {
+    gates: Mutex<HashMap<AgentId, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     /// Per-workspace serialization of agent self-retires of top-level
     /// sessions, so the last-top-level-agent guard in
     /// [`Services::agent_retire_op`] cannot be raced by two top-level agents
     /// retiring at once (each would otherwise see the other still active).
-    workspaces: Arc<Mutex<HashMap<WorkspaceId, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
+    workspaces: Mutex<HashMap<WorkspaceId, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     store: Option<intent_store::Store>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct AgentRetirementGates {
+    inner: Arc<AgentRetirementGatesInner>,
 }
 
 /// How long deleting a remote agent waits for its machine to acknowledge
@@ -353,8 +358,10 @@ impl AgentRetirementGates {
     /// Gates that also hold `store`'s lifecycle leases.
     pub(crate) fn with_store(store: intent_store::Store) -> Self {
         Self {
-            store: Some(store),
-            ..Self::default()
+            inner: Arc::new(AgentRetirementGatesInner {
+                store: Some(store),
+                ..AgentRetirementGatesInner::default()
+            }),
         }
     }
 
@@ -362,9 +369,9 @@ impl AgentRetirementGates {
         crate::RetirementGate::new(
             crate::OrderedGate::new(
                 crate::lock_order::Rank::RetirementGate,
-                weak_gate(&self.gates, agent_id),
+                weak_gate(&self.inner.gates, agent_id),
             ),
-            self.store.clone().map(|store| {
+            self.inner.store.clone().map(|store| {
                 (
                     store,
                     intent_store::AGENT_RETIREMENT_SCOPE,
@@ -378,9 +385,9 @@ impl AgentRetirementGates {
         crate::RetirementGate::new(
             crate::OrderedGate::new(
                 crate::lock_order::Rank::RetirementGate,
-                weak_gate(&self.workspaces, workspace_id),
+                weak_gate(&self.inner.workspaces, workspace_id),
             ),
-            self.store.clone().map(|store| {
+            self.inner.store.clone().map(|store| {
                 (
                     store,
                     intent_store::WORKSPACE_RETIREMENT_SCOPE,
