@@ -1259,7 +1259,10 @@ impl crate::Services {
         self.pulls
             .get_or_init(|| {
                 // Snapshots never outlive the daemon that made them.
-                let staging = self.script_output_config.data_dir.join("pulls");
+                let staging = self
+                    .configured_scratch_root()
+                    .unwrap_or(&self.script_output_config.data_dir)
+                    .join("pulls");
                 let _ = std::fs::remove_dir_all(&staging);
                 let source = std::sync::Arc::new(PieceSource::new(staging));
                 PieceSource::spawn_sweeper(&source);

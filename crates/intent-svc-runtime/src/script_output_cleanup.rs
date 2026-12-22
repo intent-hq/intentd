@@ -98,8 +98,10 @@ impl ScriptOutputCleanupExt for Services {
     /// whether the folder is gone, logging any failure.
     async fn delete_workspace_script_output(&self, ws: &WorkspaceId) -> bool {
         let store = self.script_output_store();
+        let archive = self.feature_script_output_archive();
         let id = ws.as_str().to_owned();
-        match tokio::task::spawn_blocking(move || store.delete_workspace(&id)).await {
+        let local_ok = match tokio::task::spawn_blocking(move || store.delete_workspace(&id)).await
+        {
             Ok(Ok(())) => true,
             Ok(Err(e)) => {
                 tracing::warn!(workspace = %ws, error = %e, "script output delete failed");
@@ -109,7 +111,15 @@ impl ScriptOutputCleanupExt for Services {
                 tracing::warn!(workspace = %ws, error = %e, "script output delete task failed");
                 false
             }
-        }
+        };
+        let archive_ok = match archive.delete_workspace(ws.as_str()).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(workspace = %ws, error = %e, "script output archive delete failed");
+                false
+            }
+        };
+        local_ok && archive_ok
     }
 
     /// Spawn the script output cleanup loop: at startup it deletes folders of

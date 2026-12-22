@@ -1299,31 +1299,18 @@ impl Services {
             self.chief_cwd_root.as_deref(),
         )
         .await;
-        if root.is_empty() {
+        let kept = self
+            .attachment_blobs()
+            .keep_home_copy(
+                workspace_id,
+                &id,
+                (!root.is_empty()).then_some(root.as_str()),
+                &path,
+                source,
+            )
+            .await?;
+        if !kept {
             return Ok(());
-        }
-        crate::repo_config::ensure_intent_dir(Path::new(&root)).await?;
-        let target = crate::file_ops::resolve_within(&root, &path)?;
-        if let Some(dir) = target.parent() {
-            tokio::fs::create_dir_all(dir)
-                .await
-                .map_err(|e| Error::Internal(format!("keep the attachment: {e}")))?;
-            let marker = dir.join(".gitignore");
-            if tokio::fs::metadata(&marker).await.is_err() {
-                tokio::fs::write(&marker, "*\n")
-                    .await
-                    .map_err(|e| Error::Internal(format!("keep the attachment: {e}")))?;
-            }
-        }
-        match source {
-            crate::file_ops::AttachmentSource::Bytes(bytes) => tokio::fs::write(&target, bytes)
-                .await
-                .map_err(|e| Error::Internal(format!("keep the attachment: {e}")))?,
-            crate::file_ops::AttachmentSource::CopyFrom(from) => {
-                tokio::fs::copy(from, &target)
-                    .await
-                    .map_err(|e| Error::Internal(format!("keep the attachment: {e}")))?;
-            }
         }
         self.store
             .insert_attachment(&intent_store::AttachmentRecord {

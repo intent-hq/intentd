@@ -477,7 +477,7 @@ fn split_name(name: &str) -> (&str, &str) {
 }
 
 /// Payload source for `place_attachment`.
-pub(crate) enum AttachmentSource<'a> {
+pub enum AttachmentSource<'a> {
     /// Decoded payload bytes (the base64 `data` arm).
     Bytes(&'a [u8]),
     /// Absolute host-local file to copy (the `sourcePath` arm) — streamed via
