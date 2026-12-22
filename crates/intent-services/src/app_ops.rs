@@ -302,8 +302,6 @@ impl Sessions {
 /// The daemon's Intent apps state. One per daemon; cloned `Services`
 /// handles share it.
 pub(crate) struct AppsState {
-    /// `<data dir>/apps`.
-    root: PathBuf,
     /// Serializes every library mutation (install, uninstall, approve,
     /// revoke) so a check and its write never interleave with another.
     library: tokio::sync::Mutex<()>,
@@ -350,8 +348,8 @@ pub(crate) struct AppsState {
 impl AppsState {
     /// `data_dir` is blocked for every app (§5.60 "Blocked paths"); without
     /// one (tests) the library root itself is.
-    pub(crate) fn new(root: PathBuf, data_dir: Option<&Path>) -> Self {
-        let policy = PathPolicy::for_daemon(Some(data_dir.unwrap_or(&root)));
+    pub(crate) fn new(root: &Path, data_dir: Option<&Path>) -> Self {
+        let policy = PathPolicy::for_daemon(Some(data_dir.unwrap_or(root)));
         Self {
             policy: std::sync::RwLock::new(Arc::new(policy)),
             secrets: Mutex::new(HashMap::new()),
@@ -366,7 +364,6 @@ impl AppsState {
             prompt_seq: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             prompt_timeout: Mutex::new(None),
-            root,
             library: tokio::sync::Mutex::new(()),
             storage_gate: tokio::sync::RwLock::new(()),
             #[cfg(test)]
@@ -456,14 +453,6 @@ impl AppsState {
         self.prompts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn app_dir(&self, app_id: &str) -> PathBuf {
-        self.root.join(app_id)
-    }
-
-    fn bundle_dir(&self, app_id: &str, hash: &str) -> PathBuf {
-        self.app_dir(app_id).join(bundle::hash_hex(hash))
     }
 
     fn is_open(&self, app_id: &str) -> bool {
@@ -1193,23 +1182,22 @@ impl Services {
         }
 
         // Write the files (from the bytes that were hashed) before the
-        // record, so a record never names a missing bundle directory.
-        let target = self.apps.bundle_dir(&record.id, &record.bundle_hash);
-        let old_dir = existing
+        // record, so a record never names a missing bundle.
+        let old_hash = existing
             .as_ref()
             .filter(|old| old.bundle_hash != record.bundle_hash)
-            .map(|old| self.apps.bundle_dir(&old.id, &old.bundle_hash));
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            // The directory is named by the hash of exactly these bytes, so
-            // an existing one (a same-hash replace) already holds them.
-            if target.is_dir() {
-                return Ok(());
-            }
-            bundle::write_bundle(&bundle, &target)
-                .map_err(|e| Error::Internal(format!("app bundle write failed: {e}")))
-        })
-        .await
-        .map_err(|e| Error::Internal(format!("bundle write task failed: {e}")))??;
+            .map(|old| (old.id.clone(), old.bundle_hash.clone()));
+        let bundle_files = bundle
+            .files
+            .into_iter()
+            .map(|f| crate::storage_ports::AppBundleFile {
+                path: f.path,
+                bytes: f.bytes,
+            })
+            .collect();
+        self.app_bundles()
+            .write_bundle(&record.id, &record.bundle_hash, bundle_files)
+            .await?;
         self.save_app(&record).await?;
         if replaced {
             self.apps
@@ -1217,8 +1205,10 @@ impl Services {
                 .end_app(&record.id, AppSessionEnd::Updated);
             self.flush_app_notices();
         }
-        if let Some(old_dir) = old_dir {
-            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(old_dir)).await;
+        if let Some((old_id, old_bundle_hash)) = old_hash {
+            self.app_bundles()
+                .delete_bundle(&old_id, &old_bundle_hash)
+                .await;
         }
         tracing::info!(app_id = %record.id, bundle_hash = %record.bundle_hash, replaced, "app installed");
         self.publish_app_event(
@@ -1274,10 +1264,7 @@ impl Services {
         if !removed {
             return Ok(json!({ "removed": false }));
         }
-        if bundle::is_app_id(&app_id) {
-            let dir = self.apps.app_dir(&app_id);
-            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;
-        }
+        self.app_bundles().delete_app(&app_id).await;
         tracing::info!(app_id = %app_id, "app uninstalled");
         self.publish_app_event(intent_core::events::APP_REMOVED, json!({ "appId": app_id }))
             .await;
@@ -1445,11 +1432,10 @@ impl Services {
         if expected.is_some_and(|h| h != record.bundle_hash) {
             return Err(hash_mismatch(&record.bundle_hash));
         }
-        let dir = self.apps.bundle_dir(&record.id, &record.bundle_hash);
-        let read_path = path.clone();
-        let bytes = tokio::task::spawn_blocking(move || bundle::read_installed(&dir, &read_path))
-            .await
-            .map_err(|e| Error::Internal(format!("bundle read task failed: {e}")))?
+        let bytes = self
+            .app_bundles()
+            .read_file(&record.id, &record.bundle_hash, &path)
+            .await?
             .ok_or_else(|| app_refusal("file-not-found", "no such file in the bundle"))?;
         Ok(json!({
             "path": path,

@@ -39,6 +39,10 @@ use intent_core::{
 };
 
 use crate::repository_host::{LocalRepositoryHost, RepositoryHost};
+use crate::storage_ports::{
+    AppBundles, AssetBlobs, AttachmentBlobs, LocalAppBundles, LocalAssetBlobs,
+    LocalAttachmentBlobs, LocalScriptOutputArchive, ScriptOutputArchive,
+};
 use crate::Services;
 
 pub use intent_core::machine_calls::{MachineSecretAnswer, MachineSecretOp, MachineSkills};
@@ -3341,7 +3345,7 @@ impl<P: ?Sized> Clone for PortSlot<P> {
 macro_rules! feature_port_registry {
     ($(
         $(#[$setter_doc:meta])*
-        $name:ident: $port:ident = $default:ty, $setter:ident;
+        $name:ident: $port:ident = $default:ty, $setter:ident $(, $($accessor_attr:meta),*)?;
     )*) => {
         /// The registered ports. Cloned with `Services`; every clone shares
         /// the same feature objects (and so the same feature state).
@@ -3354,6 +3358,7 @@ macro_rules! feature_port_registry {
         #[derive(Clone)]
         struct FeaturePortsInner {
             $($name: PortSlot<dyn $port>,)*
+            scratch_root: Option<PathBuf>,
         }
 
         impl Default for FeaturePortsInner {
@@ -3363,6 +3368,7 @@ macro_rules! feature_port_registry {
                         port: Arc::new(<$default>::default()),
                         registered: false,
                     },)*
+                    scratch_root: None,
                 }
             }
         }
@@ -3372,6 +3378,7 @@ macro_rules! feature_port_registry {
             pub(crate) const NAMES: &'static [&'static str] = &[$(stringify!($name)),*];
 
             $(
+                $($(#[ $accessor_attr ])*)?
                 pub(crate) fn $name(&self) -> &dyn $port {
                     self.0.$name.port.as_ref()
                 }
@@ -3423,6 +3430,18 @@ feature_port_registry! {
     /// Register the repository host (hub and mirror operations).
     /// [`Services::new`] registers [`LocalRepositoryHost`].
     repository_host: RepositoryHost = LocalRepositoryHost, with_repository_host;
+    /// Register the workspace attachment blob port.
+    /// [`Services::new`] registers [`LocalAttachmentBlobs`].
+    attachment_blobs: AttachmentBlobs = LocalAttachmentBlobs, with_attachment_blobs, expect(dead_code, reason = "callers take Arc via attachment_blobs_port");
+    /// Register the note/published asset blob port.
+    /// [`Services::new`] registers [`LocalAssetBlobs`].
+    asset_blobs: AssetBlobs = LocalAssetBlobs, with_asset_blobs, expect(dead_code, reason = "callers take Arc via asset_blobs_port");
+    /// Register the installed app bundle port.
+    /// [`Services::new`] registers [`LocalAppBundles`].
+    app_bundles: AppBundles = LocalAppBundles, with_app_bundles, expect(dead_code, reason = "callers take Arc via app_bundles_port");
+    /// Register the script output archive port.
+    /// [`Services::new`] registers [`LocalScriptOutputArchive`].
+    script_output_archive: ScriptOutputArchive = LocalScriptOutputArchive, with_script_output_archive, expect(dead_code, reason = "callers take Arc via script_output_archive_port");
 }
 
 /// Writes `WorkspaceApi` methods that forward to a feature port: each
@@ -3455,6 +3474,36 @@ impl FeaturePorts {
     /// cross-crate callers.
     pub(crate) fn repository_host_port(&self) -> Arc<dyn RepositoryHost> {
         Arc::clone(&self.0.repository_host.port)
+    }
+
+    /// A shared handle on the attachment blob port.
+    pub(crate) fn attachment_blobs_port(&self) -> Arc<dyn AttachmentBlobs> {
+        Arc::clone(&self.0.attachment_blobs.port)
+    }
+
+    /// A shared handle on the asset blob port.
+    pub(crate) fn asset_blobs_port(&self) -> Arc<dyn AssetBlobs> {
+        Arc::clone(&self.0.asset_blobs.port)
+    }
+
+    /// A shared handle on the app bundles port.
+    pub(crate) fn app_bundles_port(&self) -> Arc<dyn AppBundles> {
+        Arc::clone(&self.0.app_bundles.port)
+    }
+
+    /// A shared handle on the script output archive port.
+    pub(crate) fn script_output_archive_port(&self) -> Arc<dyn ScriptOutputArchive> {
+        Arc::clone(&self.0.script_output_archive.port)
+    }
+
+    /// The configured ephemeral scratch root, if any.
+    pub(crate) fn scratch_root(&self) -> Option<&std::path::Path> {
+        self.0.scratch_root.as_deref()
+    }
+
+    /// Set the ephemeral scratch root on this port bundle.
+    pub(crate) fn set_scratch_root(&mut self, root: PathBuf) {
+        Arc::make_mut(&mut self.0).scratch_root = Some(root);
     }
 }
 
@@ -3568,7 +3617,11 @@ mod tests {
                 "runtime",
                 "agent_wake",
                 "remote_launch",
-                "repository_host"
+                "repository_host",
+                "attachment_blobs",
+                "asset_blobs",
+                "app_bundles",
+                "script_output_archive",
             ]
         );
         assert_eq!(

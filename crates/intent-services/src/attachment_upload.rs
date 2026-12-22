@@ -462,47 +462,33 @@ impl Services {
             self.chief_cwd_root.as_deref(),
         )
         .await;
-        if root.is_empty() {
-            return Err(Error::Internal(
-                "workspace has no resolved filesystem root".to_string(),
-            ));
-        }
-        // The exclusion contract (monorepo#1948) rides on the default
-        // `.intent/.gitignore` (ignore everything except config.json), so
-        // make sure the directory + gitignore exist before placing.
-        // `place_attachment` additionally drops an ignore-all `.gitignore`
-        // inside `attachments/` to cover repos with a customized
-        // `.intent/.gitignore`.
-        crate::repo_config::ensure_intent_dir(std::path::Path::new(&root)).await?;
-        let mut result =
-            crate::file_ops::place_attachment(&root, file_name, source).map_err(|e| {
-                // Surface placement failures in the daemon log so field
-                // reports are diagnosable without a client-side trace
-                // (monorepo#2144).
-                tracing::warn!(
-                    workspace = %workspace_id.as_str(),
-                    file_name = %file_name,
-                    error = %e,
-                    "file.placeAttachment failed"
-                );
-                e
-            })?;
+        let root_opt = (!root.is_empty()).then_some(root.as_str());
+        let placed = self
+            .attachment_blobs()
+            .place(&workspace_id, root_opt, file_name, source)
+            .await?;
+        let mut result = serde_json::json!({
+            "ok": true,
+            "path": placed.path,
+            "fileName": placed.file_name,
+            "size": placed.size,
+        });
         // Attachment registry (PROTOCOL §5.9): record the placed file
         // under a daemon-minted UUID so agents can retrieve it later via
         // `ws.file.getAttachment`, and return the registry fields
         // additively (presence-detected; old clients unaffected).
         let record = intent_store::AttachmentRecord {
             id: crate::new_uuid(),
-            workspace_id,
-            file_name: result["fileName"].as_str().unwrap_or(file_name).to_string(),
+            workspace_id: workspace_id.clone(),
+            file_name: placed.file_name,
             mime_type: mime_type.filter(|m| !m.trim().is_empty()),
-            size: result["size"].as_i64().unwrap_or_default(),
+            size: i64::try_from(placed.size).unwrap_or(i64::MAX),
             uploaded_at: intent_core::now_iso(),
-            stored_path: result["path"].as_str().unwrap_or_default().to_string(),
+            stored_path: placed.path,
         };
         let inserted = match idempotency {
             Some((key, sha256, expired_before)) => {
-                let placed_size = result["size"].as_u64().unwrap_or_default();
+                let placed_size = placed.size;
                 let fingerprint = attachment_fingerprint(file_name, placed_size, sha256);
                 store
                     .insert_attachment_with_idempotency_key(
@@ -519,7 +505,9 @@ impl Services {
             // Don't leave a durable-but-unregistered file behind: a
             // retry would place a collision-suffixed second copy that
             // no attachmentId can ever retrieve.
-            let _ = std::fs::remove_file(std::path::Path::new(&root).join(&record.stored_path));
+            self.attachment_blobs()
+                .delete_placed(&workspace_id, root_opt, &record.stored_path)
+                .await;
             return Err(e);
         }
         result["attachmentId"] = serde_json::json!(record.id);
@@ -530,11 +518,13 @@ impl Services {
         Ok(result)
     }
 
-    /// Root directory staged attachment uploads live under. Sibling of the
-    /// workspace checkouts, mirroring the import staging root.
+    /// Root directory staged attachment uploads live under. Uses the
+    /// ephemeral tenant scratch root when configured, otherwise sits beside
+    /// the workspace checkouts.
     fn attachment_upload_staging_root(&self) -> PathBuf {
-        self.workspaces_root
-            .clone()
+        self.configured_scratch_root()
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| self.workspaces_root.clone())
             .unwrap_or_else(crate::default_workspaces_root)
             .join(".attachment-upload-staging")
     }

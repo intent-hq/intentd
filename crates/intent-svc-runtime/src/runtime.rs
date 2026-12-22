@@ -82,11 +82,12 @@ impl RuntimeStateExt for Services {
             .expect("the in-crate runtime feature is registered")
     }
 
-    /// The on-disk script output store, built from the core
-    /// [`ScriptOutputConfig`](intent_services::feature_api::runtime_config::ScriptOutputConfig).
+    /// The on-disk script output store, built from the registered
+    /// [`ScriptOutputArchive`](intent_services::feature_api::ScriptOutputArchive)
+    /// and [`ScriptOutputConfig`](intent_services::feature_api::runtime_config::ScriptOutputConfig).
     fn script_output_store(&self) -> script_output_store::ScriptOutputStore {
-        script_output_store::ScriptOutputStore::new(
-            &self.feature_script_output_config().data_dir,
+        script_output_store::ScriptOutputStore::with_storage(
+            self.feature_script_output_archive().live_storage(),
             self.feature_script_output_config().max_bytes_per_run,
         )
     }
