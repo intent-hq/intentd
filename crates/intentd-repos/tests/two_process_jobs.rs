@@ -193,7 +193,7 @@ async fn two_replicas_compaction_single_runner_and_lease_takeover() {
         let pack_tmp = tempfile::tempdir().unwrap();
         let pack_dir = pack_tmp.path().join("pack");
         std::fs::create_dir_all(&pack_dir).unwrap();
-        let base = pack_dir.join("pack");
+        let pack_prefix = pack_dir.join("pack");
         let rev = Command::new("git")
             .current_dir(&work)
             .args(["rev-list", "--objects", "-n", "1", &commit])
@@ -202,7 +202,7 @@ async fn two_replicas_compaction_single_runner_and_lease_takeover() {
         let mut packer = Command::new("git")
             .current_dir(&work)
             .args(["pack-objects", "--quiet", "--non-empty"])
-            .arg(&base)
+            .arg(&pack_prefix)
             .stdin(std::process::Stdio::piped())
             .spawn()
             .unwrap();
