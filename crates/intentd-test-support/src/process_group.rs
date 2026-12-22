@@ -42,21 +42,24 @@ struct Anchor {
     _lifeline: io::PipeWriter,
 }
 
-/// Freeze, then SIGKILL, the members of process group `$1` (not its leader,
-/// nor the leader's own children such as this sweep's tools) and every
-/// descendant of theirs, in any group. Repeats the freeze until the set
-/// stops growing, so nothing forks a child the sweep has not seen.
-const SWEEP_SCRIPT: &str = r#"g=$1
+/// Freeze, then SIGKILL, the members of process group `$1` (excluding `$2`
+/// — defaulting to `$1` — and its own children such as this sweep's tools)
+/// and every descendant of theirs, in any group. Repeats the freeze until the
+/// set stops growing, so nothing forks a child the sweep has not seen.
+pub(crate) const SWEEP_SCRIPT: &str = r#"g=$1
+w=${2:-$g}
 tree() {
-  ps -A -o pid= -o ppid= -o pgid= | awk -v g="$g" '
+  ps -A -o pid= -o ppid= -o pgid= | awk -v g="$g" -v w="$w" '
     { pid[NR] = $1; ppid[NR] = $2; pgid[NR] = $3 }
     END {
-      own[g] = 1
-      do {
-        grown = 0
-        for (i = 1; i <= NR; i++)
-          if (!(pid[i] in own) && (ppid[i] in own)) { own[pid[i]] = 1; grown = 1 }
-      } while (grown)
+      if (w > 0) {
+        own[w] = 1
+        do {
+          grown = 0
+          for (i = 1; i <= NR; i++)
+            if (!(pid[i] in own) && (ppid[i] in own)) { own[pid[i]] = 1; grown = 1 }
+        } while (grown)
+      }
       for (i = 1; i <= NR; i++)
         if (pgid[i] == g && !(pid[i] in own)) keep[pid[i]] = 1
       do {
@@ -198,7 +201,7 @@ pub fn is_running(pid: u32) -> bool {
     {
         std::fs::read_to_string(format!("/proc/{pid}/stat"))
             .ok()
-            .and_then(|stat| stat_fields(&stat).map(|(state, _)| state != "Z"))
+            .and_then(|stat| stat_fields(&stat).map(|(state, _, _)| state != "Z"))
             .unwrap_or(false)
     }
     #[cfg(not(target_os = "linux"))]
@@ -207,14 +210,56 @@ pub fn is_running(pid: u32) -> bool {
     }
 }
 
-/// `(state, pgrp)` from a `/proc/<pid>/stat` line; the command name may hold
-/// spaces and parentheses, so fields are counted after its last `)`.
+/// `(state, parent_pid, pgrp)` from a `/proc/<pid>/stat` line; the command name
+/// may hold spaces and parentheses, so fields are counted after its last `)`.
 #[cfg(target_os = "linux")]
-fn stat_fields(stat: &str) -> Option<(&str, i32)> {
+fn stat_fields(stat: &str) -> Option<(&str, i32, i32)> {
     let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
     let state = fields.next()?;
-    let pgrp = fields.nth(1)?.parse().ok()?;
-    Some((state, pgrp))
+    let parent = fields.next()?.parse().ok()?;
+    let pgrp = fields.next()?.parse().ok()?;
+    Some((state, parent, pgrp))
+}
+
+/// Snapshot all live (non-zombie) processes as `(pid, parent_pid, pgid)`.
+#[cfg(target_os = "linux")]
+pub(crate) fn process_table() -> Vec<(i32, i32, i32)> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let (state, parent, pgrp) = stat_fields(&stat)?;
+            (state != "Z").then_some((pid, parent, pgrp))
+        })
+        .collect()
+}
+
+/// Snapshot all live (non-zombie) processes as `(pid, parent_pid, pgid)`.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn process_table() -> Vec<(i32, i32, i32)> {
+    Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,pgid=,stat="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let mut parts = line.split_whitespace();
+                    let pid = parts.next()?.parse().ok()?;
+                    let parent = parts.next()?.parse().ok()?;
+                    let pgrp = parts.next()?.parse().ok()?;
+                    let stat = parts.next()?;
+                    (!stat.starts_with('Z')).then_some((pid, parent, pgrp))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(target_os = "linux")]
@@ -229,7 +274,7 @@ fn group_members(pgid: i32) -> Vec<u32> {
             std::fs::read_to_string(format!("/proc/{pid}/stat"))
                 .ok()
                 .and_then(|stat| {
-                    stat_fields(&stat).map(|(state, pgrp)| state != "Z" && pgrp == pgid)
+                    stat_fields(&stat).map(|(state, _, pgrp)| state != "Z" && pgrp == pgid)
                 })
                 .unwrap_or(false)
         })

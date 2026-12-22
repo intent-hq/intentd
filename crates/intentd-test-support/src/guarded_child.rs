@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::os::unix::process::CommandExt;
@@ -6,7 +7,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{kill, killpg, Signal};
-use nix::unistd::Pid;
+use nix::unistd::{getpgid, Pid};
+
+use crate::process_group::{is_running, process_table, SWEEP_SCRIPT};
 
 /// A `Child` spawned as the leader of its own process group and torn down
 /// with that whole group on drop. A test that parks its fake daemon on a
@@ -55,10 +58,17 @@ struct Watchdog {
 
 impl Watchdog {
     /// Spawn a watchdog into process group `group`; `None` if it cannot join.
+    /// Ignores `SIGTERM`/`SIGHUP`/`SIGINT` so a graceful stop of the group
+    /// does not drop the watchdog; on lifeline EOF it sweeps every member of
+    /// `group` AND every transitive descendant in any process group before
+    /// `kill -KILL 0`.
     fn spawn(group: u32) -> Option<Self> {
         let (reader, lifeline) = io::pipe().ok()?;
+        let script = format!(
+            "trap '' TERM HUP INT\nread -r _\nset -- {group} $$\n{SWEEP_SCRIPT}\nkill -KILL 0\n"
+        );
         let process = Command::new("/bin/sh")
-            .args(["-c", "read -r _; kill -KILL 0"])
+            .args(["-c", &script])
             .stdin(Stdio::from(reader))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -138,15 +148,17 @@ impl GuardedChild {
         killpg(self.pid(), signal)
     }
 
-    /// Force-kill the whole process tree, then reap the child: what `Drop`
-    /// does, available while the guard is still in use. A test that gives up
-    /// on its child must use this instead of `child.kill()` + `child.wait()`:
-    /// that pair kills only the leader and then reaps it, after which `Drop`
-    /// can no longer signal the group (the reaped-pid caveat), so a sitter's
-    /// fake daemon outlived every timed-out sitter test this way. Like
-    /// `Drop`, it also sweeps the group of a leader that exited but is not
-    /// reaped yet, and signals nothing once the child has been reaped (see
-    /// the crate docs for the reaped-pid caveat), just returning its status.
+    /// Force-kill the whole process tree — including descendants that moved
+    /// into foreign process groups (e.g. ACP providers spawned with
+    /// `process_group(0)`) — then reap the child: what `Drop` does, available
+    /// while the guard is still in use. A test that gives up on its child must
+    /// use this instead of `child.kill()` + `child.wait()`: that pair kills
+    /// only the leader and then reaps it, after which `Drop` can no longer
+    /// signal the group (the reaped-pid caveat), so a sitter's fake daemon
+    /// outlived every timed-out sitter test this way. Like `Drop`, it also
+    /// sweeps the group of a leader that exited but is not reaped yet, and
+    /// signals nothing once the child has been reaped (see the crate docs for
+    /// the reaped-pid caveat), just returning its status.
     ///
     /// # Errors
     ///
@@ -156,12 +168,84 @@ impl GuardedChild {
         reason = "the child is only taken by `disarm`, which consumes the guard"
     )]
     pub fn kill_tree(&mut self) -> io::Result<ExitStatus> {
+        let watchdog_pid = self.watchdog.as_ref().map(|w| w.process.id());
         let child = self.child.as_mut().expect(CHILD_TAKEN);
         if kernel_owns(child) {
-            kill_group_and_leader(child);
+            freeze_and_kill_tree(child.id(), watchdog_pid, &[]);
         }
         // Reaps it, or returns the status an earlier reap recorded.
-        child.wait()
+        let status = child.wait();
+        if let Some(watchdog) = self.watchdog.take() {
+            watchdog.stop();
+        }
+        status
+    }
+
+    /// Ask the child to shut down gracefully (`SIGCONT`, then `SIGTERM`), wait
+    /// up to `grace` for it to exit so it can tear down its own children, then
+    /// freeze-and-sweep any leftover group members or escaped descendants with
+    /// `SIGKILL` and reap the child.
+    ///
+    /// # Errors
+    ///
+    /// Any error from [`Child::wait`].
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "the child is only taken by `disarm`, which consumes the guard"
+    )]
+    pub fn terminate(&mut self, grace: Duration) -> io::Result<ExitStatus> {
+        let watchdog_pid = self.watchdog.as_ref().map(|w| w.process.id());
+        let child = self.child.as_mut().expect(CHILD_TAKEN);
+        if kernel_owns(child) {
+            let child_pid = child.id();
+            let child_i32 = child_pid.cast_signed();
+            // Snapshot descendants before SIGTERM so an escaped provider that
+            // outlives a cleanly-exiting child can still be swept afterwards.
+            let pre_descendants: Vec<i32> = collect_tree(
+                &process_table(),
+                child_i32,
+                watchdog_pid.map(u32::cast_signed),
+            )
+            .into_iter()
+            .filter(|&pid| pid != child_i32)
+            .collect();
+
+            if peek_unreaped(child_pid) == Some(false) {
+                let pid = Pid::from_raw(child_i32);
+                let _ = kill(pid, Signal::SIGCONT);
+                let _ = kill(pid, Signal::SIGTERM);
+                let deadline = Instant::now() + grace;
+                while peek_unreaped(child_pid) == Some(false) && Instant::now() < deadline {
+                    // timing-guard: poll interval while child shuts down on SIGTERM
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+
+            let still_running_pre: Vec<i32> = pre_descendants
+                .into_iter()
+                .filter(|&pid| u32::try_from(pid).is_ok_and(is_running))
+                .collect();
+            let exited = peek_unreaped(child_pid) == Some(true);
+            if !exited || !still_running_pre.is_empty() {
+                freeze_and_kill_tree(child_pid, watchdog_pid, &still_running_pre);
+            } else {
+                // Child exited cleanly and pre-snapshotted descendants are gone;
+                // still sweep any same-group straggler spawned during shutdown.
+                let group_stragglers = collect_tree(
+                    &process_table(),
+                    child_i32,
+                    watchdog_pid.map(u32::cast_signed),
+                );
+                if !group_stragglers.is_empty() {
+                    freeze_and_kill_tree(child_pid, watchdog_pid, &[]);
+                }
+            }
+        }
+        let status = child.wait();
+        if let Some(watchdog) = self.watchdog.take() {
+            watchdog.stop();
+        }
+        status
     }
 
     /// Hand the `Child` back and skip the kill on drop: the caller now owns
@@ -200,9 +284,10 @@ impl Drop for GuardedChild {
         // unreaped) does its pid still name the group and cannot have been
         // reused; a reaped child is the test's own business. `disarm` took
         // the child: nothing left to tear down but the watchdog.
+        let watchdog_pid = self.watchdog.as_ref().map(|w| w.process.id());
         if let Some(child) = self.child.as_mut() {
             if kernel_owns(child) {
-                kill_group_and_leader(child);
+                freeze_and_kill_tree(child.id(), watchdog_pid, &[]);
                 let _ = child.wait();
             }
         }
@@ -248,15 +333,113 @@ fn peek_unreaped(pid: u32) -> Option<bool> {
     Some(unsafe { info.assume_init().si_pid() } != 0)
 }
 
-/// `SIGKILL` the unreaped `child`'s process group, then the child itself.
-fn kill_group_and_leader(child: &Child) {
-    let pid = Pid::from_raw(child.id().cast_signed());
-    // A leader may have joined another group (`setpgid`), leaving its
-    // own group empty: `killpg` then fails (ESRCH) and `wait()` would
-    // block on a live child. The unreaped pid is still ours to signal,
-    // so kill it directly as well; the errors carry nothing to act on.
+/// Collect `child_pid`, every member of its process group, and every
+/// transitive descendant in any process group — excluding this test process
+/// and `watchdog_pid` (plus the watchdog's own descendants).
+fn collect_tree(table: &[(i32, i32, i32)], child_pid: i32, watchdog_pid: Option<i32>) -> Vec<i32> {
+    let self_pid = std::process::id().cast_signed();
+    let mut excluded = HashSet::new();
+    if let Some(w) = watchdog_pid {
+        excluded.insert(w);
+        loop {
+            let mut grown = false;
+            for &(pid, parent, _) in table {
+                if !excluded.contains(&pid) && excluded.contains(&parent) {
+                    excluded.insert(pid);
+                    grown = true;
+                }
+            }
+            if !grown {
+                break;
+            }
+        }
+    }
+    excluded.insert(self_pid);
+
+    let mut keep = HashSet::new();
+    for &(pid, _, pgrp) in table {
+        if pid > 1 && !excluded.contains(&pid) && (pgrp == child_pid || pid == child_pid) {
+            keep.insert(pid);
+        }
+    }
+    loop {
+        let mut grown = false;
+        for &(pid, parent, _) in table {
+            if pid > 1 && !excluded.contains(&pid) && !keep.contains(&pid) && keep.contains(&parent)
+            {
+                keep.insert(pid);
+                grown = true;
+            }
+        }
+        if !grown {
+            break;
+        }
+    }
+
+    let mut out: Vec<i32> = keep.into_iter().collect();
+    out.sort_unstable();
+    out
+}
+
+/// Freeze (`SIGSTOP`) the unreaped `child_pid`'s process group and all
+/// transitive descendants across foreign process groups until no new pid
+/// appears, then `SIGKILL` all of them along with any surviving `extra_pids`,
+/// the group, and the leader itself.
+fn freeze_and_kill_tree(child_pid: u32, watchdog_pid: Option<u32>, extra_pids: &[i32]) {
+    let child_i32 = child_pid.cast_signed();
+    let w_i32 = watchdog_pid.map(u32::cast_signed);
+    let self_pid = std::process::id().cast_signed();
+    let own_pgid = getpgid(None).ok();
+
+    let mut prev: Vec<i32> = Vec::new();
+    for _ in 0..50 {
+        let cur = collect_tree(&process_table(), child_i32, w_i32);
+        for &p in &cur {
+            let _ = kill(Pid::from_raw(p), Signal::SIGSTOP);
+        }
+        if cur == prev {
+            break;
+        }
+        prev = cur;
+    }
+
+    let mut targets: HashSet<i32> = prev.into_iter().collect();
+    for &p in extra_pids {
+        if p <= 1 || p == self_pid || Some(p) == w_i32 {
+            continue;
+        }
+        // Guard against signalling our own process group if a pre-SIGTERM pid
+        // was recycled.
+        if getpgid(Some(Pid::from_raw(p))).ok() == own_pgid {
+            continue;
+        }
+        targets.insert(p);
+    }
+
+    for &p in &targets {
+        let _ = kill(Pid::from_raw(p), Signal::SIGKILL);
+    }
+    // Also signal the process group and leader directly: covers a leader that
+    // left its group (`setpgid`) or a member that appeared if `/proc`/`ps`
+    // returned an empty table.
+    let pid = Pid::from_raw(child_i32);
     let _ = killpg(pid, Signal::SIGKILL);
     let _ = kill(pid, Signal::SIGKILL);
+
+    // Wait briefly for killed descendants to finish exiting so none can race
+    // TempDir removal right after teardown returns.
+    let descendants: Vec<u32> = targets
+        .into_iter()
+        .filter(|&p| p != child_i32)
+        .filter_map(|p| u32::try_from(p).ok())
+        .collect();
+    if !descendants.is_empty() {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while descendants.iter().any(|&p| is_running(p)) && Instant::now() < deadline {
+            // timing-guard: brief settle while SIGKILLed descendants exit
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 #[cfg(test)]

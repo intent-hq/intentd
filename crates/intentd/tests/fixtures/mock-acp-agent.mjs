@@ -20,6 +20,71 @@ import os from 'node:os';
 
 const SESSION_ID = 'mock-session-1';
 
+// Track child processes spawned by this mock (MCP bridges, `treePidFile`
+// grandchild) so parent-death and stdin-EOF teardown can kill them too.
+// Deliberately excludes `holdStderrOpenOnExit`, which tests the daemon
+// sweeping a pipe-holding descendant after this process exits normally.
+const trackedChildren = new Set();
+function trackChild(child) {
+  trackedChildren.add(child);
+  child.once('exit', () => trackedChildren.delete(child));
+  child.once('error', () => trackedChildren.delete(child));
+  return child;
+}
+let exitingOrphaned = false;
+function exitOrphaned(reason) {
+  if (exitingOrphaned) return;
+  exitingOrphaned = true;
+  log(`exiting (${reason})`);
+  for (const child of trackedChildren) {
+    try {
+      child.kill('SIGKILL');
+    } catch {}
+  }
+  process.exit(0);
+}
+
+// Parent-death watchdog: runs in every mode, including `wedgeTransport` where
+// stdin is deliberately paused and a keepalive interval holds the event loop.
+// Unref'd so it never keeps an otherwise-idle process alive on its own.
+const initialParentPid = process.ppid;
+function isParentGone() {
+  if (
+    process.platform !== 'win32' &&
+    (!Number.isInteger(initialParentPid) || initialParentPid <= 1)
+  ) {
+    return true;
+  }
+  if (process.ppid !== initialParentPid) return true;
+  try {
+    process.kill(initialParentPid, 0);
+    return false;
+  } catch (err) {
+    return !(err && err.code === 'EPERM');
+  }
+}
+if (isParentGone()) {
+  exitOrphaned(`parent ${initialParentPid} already gone`);
+}
+const parentWatchdog = setInterval(() => {
+  if (isParentGone()) {
+    exitOrphaned(`parent ${initialParentPid} died (ppid=${process.ppid})`);
+  }
+}, 500);
+parentWatchdog.unref?.();
+
+let transportWedged = false;
+let stdinClosed = false;
+function onStdinClosed(event) {
+  if (transportWedged || stdinClosed) return;
+  stdinClosed = true;
+  // Allow any synchronous stdout reply written just before EOF to flush,
+  // then exit even if a ref'd timer (releaseFile, zombieAfterCancel, delayMs)
+  // or child process would otherwise keep the event loop alive.
+  const forceExit = setTimeout(() => exitOrphaned(`stdin ${event}`), 50);
+  forceExit.unref?.();
+}
+
 // Whether the current provider session was established via `session/load`
 // (resume) rather than `session/new`. Per-process: a respawned child that the
 // daemon resumes into sees `true`; a fresh `session/new` resets it. Drives the
@@ -235,10 +300,10 @@ function callWorkspaceTool(toolCall) {
     const srv = resolveWorkspaceMcpServer();
     if (!srv) return reject(new Error('no workspace-mcp server in config'));
     log(`spawning bridge: ${srv.command} ${(srv.args || []).join(' ')}`);
-    const child = spawn(srv.command, srv.args || [], {
+    const child = trackChild(spawn(srv.command, srv.args || [], {
       env: { ...process.env, ...(srv.env || {}) },
       stdio: ['pipe', 'pipe', 'inherit'],
-    });
+    }));
     child.on('error', reject);
     const rl = readline.createInterface({ input: child.stdout });
     const pending = new Map();
@@ -289,10 +354,10 @@ function runBridgeConcurrencyProbe(probe) {
     const srv = resolveWorkspaceMcpServer();
     if (!srv) return reject(new Error('no workspace-mcp server in config'));
     log(`spawning bridge (concurrency probe): ${srv.command} ${(srv.args || []).join(' ')}`);
-    const child = spawn(srv.command, srv.args || [], {
+    const child = trackChild(spawn(srv.command, srv.args || [], {
       env: { ...process.env, ...(srv.env || {}) },
       stdio: ['pipe', 'pipe', 'inherit'],
-    });
+    }));
     child.on('error', reject);
     const rl = readline.createInterface({ input: child.stdout });
     const pending = new Map();
@@ -874,6 +939,7 @@ async function handlePrompt(id, params) {
       ? behavior.wedgeTransport.requestCount
       : 2000;
     log(`wedging transport: pausing stdin, firing ${count} unawaited fs reads`);
+    transportWedged = true;
     process.stdin.pause();
     // Pausing stdin unrefs its handle; once stdout flushes, node would exit
     // (closing stdout → a plain transport-closed, NOT the wedge). Keep the
@@ -990,6 +1056,7 @@ async function handlePrompt(id, params) {
   if (typeof active.releaseFile === 'string' && active.releaseFile.length > 0) {
     log(`releaseFile: holding turn until ${active.releaseFile} exists`);
     while (!fs.existsSync(active.releaseFile)) {
+      if (stdinClosed) return;
       await new Promise((r) => setTimeout(r, 10));
     }
   }
@@ -1037,6 +1104,7 @@ async function handlePrompt(id, params) {
         });
         const deadline = Date.now() + 10_000;
         while (!fs.existsSync(active.toolInvocationReleaseFile)) {
+          if (stdinClosed) return;
           if (Date.now() >= deadline) throw new Error('tool invocation barrier timed out');
           await new Promise((r) => setTimeout(r, 10));
         }
@@ -1285,6 +1353,7 @@ async function handlePrompt(id, params) {
   const resultGate = process.env.MOCK_AGENT_PROMPT_RESULT_GATE_FILE;
   if (resultGate && promptCount === 1) {
     while (!fs.existsSync(resultGate)) {
+      if (stdinClosed) return;
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
   }
@@ -1711,6 +1780,7 @@ async function dispatch(msg) {
         fs.writeFileSync(gate.enteredFile, String(process.pid));
         const deadline = Date.now() + 5000;
         while (!fs.existsSync(gate.releaseFile)) {
+          if (stdinClosed) return;
           if (Date.now() >= deadline) throw new Error('prompt receipt gate was not released');
           await new Promise((resolve) => setTimeout(resolve, 10));
         }
@@ -1872,7 +1942,7 @@ async function dispatch(msg) {
 // included), not just the direct child.
 const treePidFile = process.env.MOCK_AGENT_TREE_PID_FILE;
 if (treePidFile) {
-  const grandchild = spawn('sleep', ['300'], { stdio: 'ignore' });
+  const grandchild = trackChild(spawn('sleep', ['300'], { stdio: 'ignore' }));
   grandchild.on('error', (err) => log(`grandchild spawn failed: ${err.message}`));
   try {
     fs.writeFileSync(
@@ -2014,6 +2084,9 @@ if (typeof exitBehavior.exitImmediatelyAttempts === 'number' && exitBehavior.exi
 }
 
 const rl = readline.createInterface({ input: process.stdin, terminal: false });
+process.stdin.on('end', () => onStdinClosed('end'));
+process.stdin.on('close', () => onStdinClosed('close'));
+rl.on('close', () => onStdinClosed('readline close'));
 rl.on('line', async (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
