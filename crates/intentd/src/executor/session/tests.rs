@@ -751,6 +751,7 @@ fn sample_fenced_frames() -> Vec<LinkFrame> {
             mode: intent_core::ScriptMode::Command,
             cwd: None,
             env: Vec::new(),
+            secret_env: Vec::new(),
         }),
         LinkFrame::ScriptStop(ScriptProcessRef {
             owner: CheckoutOwner::Agent(agent),

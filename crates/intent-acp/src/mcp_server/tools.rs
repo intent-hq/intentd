@@ -176,7 +176,7 @@ Namespaces (index — full signatures in API below):
   ws.event.* — activity + subscriptions
   ws.script.* — build/test/service scripts
   ws.host.* — host.exec = one-shot host command exec
-  ws.secret.* — secrets for host.exec
+  ws.secret.* — secrets for host.exec / scripts
   ws.hook.* — background watchers; can call full ws.* incl. pr.snapshot and host.exec
   ws.desktop.* — desktop control
   ws.browser.* — browser automation
@@ -336,9 +336,9 @@ API:
   ws.script.run(scriptId, { maxLines?, timeoutSeconds? }) → { exitCode?, output, timedOut?, warning? }  // Run a command-mode script and wait for it to finish; `output` is plain text. Use this for SHORT builds/tests/linting that complete within one call, not long gates or services.
     `timeoutSeconds` is capped at the eval budget minus 5s (25s on the default 30s `workspace_api` budget; 55s inside a background hook, whose budget is 60s) and defaults to that ceiling when omitted or non-positive; a larger value is rejected up front (no process is spawned) because a `workspace_api` call cannot outlive its budget and the run timeout kills the process. If the timeout is hit, it returns partial output with `timedOut=true`. For anything longer, use `const {runId}=await ws.script.start(scriptId); if(!runId) throw new Error("Missing start runId"); const watch=await ws.script.monitor(scriptId,{ttlMs:600000,runId}); if(watch.ok) return {waiting:true,runId}; if(watch.reason!=="run-finished") return watch; const unavailable={waiting:false,runId,outputAvailable:false}; try { const before=await ws.script.status(scriptId); if(before.runId!==runId || watch.runId!==runId) return unavailable; const output=await ws.script.output(scriptId); const after=await ws.script.status(scriptId); return after.runId===runId ? {waiting:false,runId,outputAvailable:true,output} : unavailable; } catch { return unavailable; }` Only waiting:true means end the turn to await a wake. Require a nonempty start runId. A run-finished refusal requires immediate known-ID handling; never wait or rearm without that runId. For already-monitored follow the owner instruction. Attribute output to the refused run only when status-before.runId, refusal.runId and status-after.runId agree around the output read; missing/changed identity or any read failure means unavailable attribution. Read `ws.script.output(scriptId)` after an accepted wake. Choose TTL for the expected runtime plus margin. For service-mode scripts it returns a warning telling you to use `ws.script.start()` instead.
 
-  ws.host.exec({ command, args?, cwd?, env?, timeoutMs? }) → { stdout, stderr, exitCode, timedOut? }  // One-shot process exec on the daemon host. `command` + `args` are argv (no shell interpolation); `cwd` is resolved against and contained within the workspace root, and an omitted `cwd` defaults to the workspace root; `timeoutMs` (max 600000) kills the whole process group on expiry (`timedOut: true`). For long-running or streaming processes use `ws.script.*` / terminals instead.
+  ws.host.exec({ command, args?, cwd?, env?, timeoutMs? }) → { stdout, stderr, exitCode, timedOut? }  // One-shot process exec on the daemon host. `command` + `args` are argv (no shell interpolation); `cwd` is resolved against and contained within the workspace root, and an omitted `cwd` defaults to the workspace root; `timeoutMs` is capped at the remaining `workspace_api` eval budget minus 10s (20s on the 30s default budget; 50s in a 60s hook) and kills the whole process group on expiry (`timedOut: true`). For longer or streaming processes use `ws.script.*` / terminals instead.
 
-  ws.secret.request({ name, reason }) → { ok, requestId, message }  // Ask the user for a secret (API key, token) through a masked card shown when your turn ends; the value never reaches you or the chat, so never ask for one in chat. `name`: 1-64 characters of A-Z, 0-9 and _ starting with a letter (e.g. OPENROUTER_API_KEY); `reason`: why you need it. End your turn after asking; a message tells you when the user provides or declines. Use a provided secret ONLY as `secretEnv` on ws.host.exec — an array of names (`secretEnv: ["NAME"]` sets $NAME) or an object mapping variable to name (`secretEnv: { OPENAI_API_KEY: "NAME" }`); the command gets the value in its environment and its output shows `[secret:NAME]` instead. Secrets are yours alone, held in memory, and lost when Intent restarts: on a `secret-unavailable` error, request it again. Saved scripts and background hooks cannot request or use secrets; never print, echo or write a secret value.
+  ws.secret.request({ name, reason }) → { ok, requestId, message }  // Ask the user for a secret (API key, token) through a masked card shown when your turn ends; the value never reaches you or the chat, so never ask for one in chat. `name`: 1-64 characters of A-Z, 0-9 and _ starting with a letter (e.g. OPENROUTER_API_KEY); `reason`: why you need it. End your turn after asking; a message tells you when the user provides or declines. Use a provided secret as `secretEnv` on `ws.host.exec` (short commands, ≤20s) or on `ws.script.start(scriptId, { secretEnv })` / `ws.script.run(scriptId, { secretEnv })` for command-mode scripts (anything >20s; never stored on the script definition or allowed on services) — pass an array of names (`secretEnv: ["NAME"]` sets $NAME) or an object mapping variable to name (`secretEnv: { OPENAI_API_KEY: "NAME" }`); the command gets the value in its environment and its output shows `[secret:NAME]` instead. Secrets are yours alone, held in memory, and lost when Intent restarts: on a `secret-unavailable` error, request it again. Background hooks and service scripts cannot request or use secrets; never print, echo or write a secret value.
   ws.secret.list() → { secrets, pendingRequests }  // Names of your held secrets and your requests still waiting for the user; never values.
   ws.secret.forget(name) → { ok, forgotten }  // Drop one of your held secrets.
 
@@ -903,6 +903,12 @@ const REPORT_TO_PARENT_ATTENTION_XREF: &str = " Use `ws.agent.reportBlocker` for
 const HOOK_HOST_EXEC_INDEX_XREF: &str = " and host.exec";
 const HOOK_HOST_EXEC_DOC_XREF: &str = " and `ws.host.exec`";
 
+/// Cross-references to `ws.script.*` inside the `ws.secret.*` docs, scrubbed
+/// when `agentFeatures.scripts` is off so surviving secret docs never
+/// advertise pruned script methods.
+const SECRET_SCRIPTS_INDEX_XREF: &str = " / scripts";
+const SECRET_SCRIPTS_DOC_XREF: &str = " or on `ws.script.start(scriptId, { secretEnv })` / `ws.script.run(scriptId, { secretEnv })` for command-mode scripts (anything >20s; never stored on the script definition or allowed on services)";
+
 /// The cross-references to `ws.pr.monitor` that live OUTSIDE its own doc
 /// lines — the `ws.pr.*` Namespaces index entry, the `ws.hook.schedule`
 /// steer, and the `ws.pr.snapshot` steer (a whole continuation line, which
@@ -1051,6 +1057,11 @@ pub fn workspace_api_description(
         out =
             out.replacen(HOOK_HOST_EXEC_INDEX_XREF, "", 1)
                 .replacen(HOOK_HOST_EXEC_DOC_XREF, "", 1);
+    }
+    if !features.scripts {
+        out =
+            out.replacen(SECRET_SCRIPTS_INDEX_XREF, "", 1)
+                .replacen(SECRET_SCRIPTS_DOC_XREF, "", 1);
     }
     // Cross-reference scrub for `backgroundHooks`: the `ws.script.status`
     // completion recipe is a `ws.hook.schedule` call on its own continuation

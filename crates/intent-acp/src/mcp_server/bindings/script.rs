@@ -52,9 +52,9 @@ pub(crate) const PRELUDE: &str = r"
         create: (name, command, mode, options) =>
             host({ method: 'script.create', args: { name, command, mode, ...(options || {}) } }),
         remove: (scriptId) => host({ method: 'script.remove', args: { scriptId } }),
-        start: (scriptId) => host({ method: 'script.start', args: { scriptId } }),
+        start: (scriptId, options) => host({ method: 'script.start', args: { scriptId, ...(options || {}) } }),
         stop: (scriptId) => host({ method: 'script.stop', args: { scriptId } }),
-        restart: (scriptId) => host({ method: 'script.restart', args: { scriptId } }),
+        restart: (scriptId, options) => host({ method: 'script.restart', args: { scriptId, ...(options || {}) } }),
         output: (scriptId, maxLines, options) =>
             host({ method: 'script.output', args: { scriptId, maxLines, ...(options || {}) } }),
         status: (scriptId, options) =>
@@ -76,6 +76,7 @@ pub async fn dispatch(
     ws: &WorkspaceId,
     budget: Duration,
     caller: Option<&AgentId>,
+    secrets: bool,
     method: &str,
     args: &Value,
 ) -> Result<Value, String> {
@@ -133,7 +134,7 @@ pub async fn dispatch(
         "create" => create(api, ws, args).await,
         "remove" => remove(api, ws, args).await,
         "start" => {
-            let mut reply = start(api, ws, args).await?;
+            let mut reply = start(api, ws, caller, secrets, args).await?;
             arm_start_monitor(api, ws, caller, args, &mut reply).await;
             Ok(reply)
         }
@@ -145,7 +146,7 @@ pub async fn dispatch(
         }
         "output" => output(api, ws, args).await,
         "status" => status(api, ws, args).await,
-        "run" => run(api, ws, budget, args).await,
+        "run" => run(api, ws, budget, caller, secrets, args).await,
         other => Err(format!("host: unknown method `script.{other}`")),
     }
 }
@@ -259,11 +260,11 @@ async fn create(
             "remote-script-author-readonly: remoteAuthor is set by the backend".to_string(),
         );
     }
-    // Saved scripts never receive secrets (PROTOCOL §5.56): say so instead of
-    // silently ignoring the key and letting the script run without them.
+    // Saved script definitions never persist secrets (PROTOCOL §5.56): say so
+    // instead of silently ignoring the key and letting the script run without them.
     if args.get("secretEnv").is_some() {
         return Err(
-            "secretEnv is not supported by ws.script: secrets work only with ws.host.exec"
+            "secretEnv is not supported by ws.script.create: secrets are never saved on script definitions; pass secretEnv to ws.script.start or ws.script.run on a command-mode script, or use ws.host.exec"
                 .to_string(),
         );
     }
@@ -333,9 +334,23 @@ async fn remove(
 async fn start(
     api: &Arc<dyn WorkspaceApi>,
     ws: &WorkspaceId,
+    caller: Option<&AgentId>,
+    secrets: bool,
     args: &Value,
 ) -> Result<Value, String> {
     let script_id = req_str(args, "scriptId").map_err(|_| "scriptId is required".to_string())?;
+    if let Some(secret_env) = args.get("secretEnv").filter(|spec| !spec.is_null()) {
+        let Some(caller) = caller.filter(|_| secrets) else {
+            return Err(format!(
+                "script: secretEnv is unavailable — {}",
+                super::secret::SECRET_REQUESTS_UNAVAILABLE
+            ));
+        };
+        return api
+            .agent_script_start(ws.clone(), caller.clone(), script_id, secret_env.clone())
+            .await
+            .map_err(map_err);
+    }
     api.script_start(ws.clone(), script_id)
         .await
         .map_err(map_err)
@@ -357,6 +372,12 @@ async fn restart(
     ws: &WorkspaceId,
     args: &Value,
 ) -> Result<Value, String> {
+    if args.get("secretEnv").is_some_and(|spec| !spec.is_null()) {
+        return Err(
+            "secretEnv is not supported by ws.script.restart; use ws.script.start(scriptId, { secretEnv }) on a command-mode script"
+                .to_string(),
+        );
+    }
     let script_id = req_str(args, "scriptId").map_err(|_| "scriptId is required".to_string())?;
     api.script_restart(ws.clone(), script_id)
         .await
@@ -473,6 +494,8 @@ async fn run(
     api: &Arc<dyn WorkspaceApi>,
     ws: &WorkspaceId,
     budget: Duration,
+    caller: Option<&AgentId>,
+    secrets: bool,
     args: &Value,
 ) -> Result<Value, String> {
     let script_id = req_str(args, "scriptId").map_err(|_| "scriptId is required".to_string())?;
@@ -498,6 +521,26 @@ async fn run(
         Some(requested) if requested > 0 => Some(requested),
         _ => Some(ceiling),
     };
+    if let Some(secret_env) = args.get("secretEnv").filter(|spec| !spec.is_null()) {
+        let Some(caller) = caller.filter(|_| secrets) else {
+            return Err(format!(
+                "script: secretEnv is unavailable — {}",
+                super::secret::SECRET_REQUESTS_UNAVAILABLE
+            ));
+        };
+        return api
+            .agent_script_run(
+                ws.clone(),
+                caller.clone(),
+                script_id,
+                max_lines,
+                timeout_seconds,
+                secret_env.clone(),
+            )
+            .await
+            .map(plain_text)
+            .map_err(map_err);
+    }
     api.script_run(ws.clone(), script_id, max_lines, timeout_seconds)
         .await
         .map(plain_text)
@@ -570,7 +613,7 @@ mod tests {
             serde_json::json!("✓ ok\nProgress 100%\n")
         );
         assert_eq!(
-            run(&api, &ws, Duration::from_secs(30), &args)
+            run(&api, &ws, Duration::from_secs(30), None, false, &args)
                 .await
                 .unwrap(),
             serde_json::json!({ "exitCode": 0, "output": "✓ ok\nProgress 100%\n" })

@@ -49,6 +49,12 @@ fn exec_prompt(marker: &str) -> String {
     )
 }
 
+fn script_run_prompt(marker: &str) -> String {
+    format!(
+        r#"wsapi try {{ const s = await ws.script.create("remote-secret-{marker}", "printf '%s' \"$MAPPED\" | sha256sum | cut -c1-64; printf 'raw=%s' \"$MAPPED\"", "command"); const r = await ws.script.run(s.id, {{ secretEnv: {{ MAPPED: "API_KEY" }} }}); return JSON.stringify({{ marker: "{marker}", r }}); }} catch (e) {{ return JSON.stringify({{ marker: "{marker}", error: String(e) }}); }}"#
+    )
+}
+
 pub(super) async fn create_agent(
     rpc_ws: &mut common::TlsWs,
     ws_id: &str,
@@ -241,6 +247,53 @@ async fn a_remote_agents_secret_stays_on_its_machine() {
         "the value reached the command: {ran}"
     );
     assert!(stdout.ends_with("raw=[secret:API_KEY]"), "{ran}");
+
+    // The owner's command-mode ws.script.run on the machine also gets the
+    // value from HeldSecrets and redacts output before it leaves the machine.
+    let reply = agent_turn(
+        &mut rpc_ws,
+        &mut events,
+        (&ws_id, &owner),
+        &script_run_prompt("turn-350"),
+        "turn-350",
+        350,
+    )
+    .await;
+    let script_ran = wsapi_value(&reply);
+    let script_out = script_ran["r"]["output"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{script_ran}"));
+    assert!(
+        script_out.contains(&want),
+        "the value reached the remote script: {script_ran}"
+    );
+    assert!(
+        script_out.contains("raw=[secret:API_KEY]"),
+        "remote script output was redacted: {script_ran}"
+    );
+    assert!(
+        !script_out.contains(SECRET_VALUE),
+        "raw secret leaked in remote script output: {script_ran}"
+    );
+
+    // Another agent on the same machine never reaches it (host.exec or script).
+    let reply = agent_turn(
+        &mut rpc_ws,
+        &mut events,
+        (&ws_id, &other),
+        &script_run_prompt("turn-380"),
+        "turn-380",
+        380,
+    )
+    .await;
+    let script_refused = wsapi_value(&reply);
+    let script_err = script_refused["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{script_refused}"));
+    assert!(
+        script_err.contains("secret-unavailable"),
+        "another remote agent must not run script with owner's secret: {script_refused}"
+    );
 
     // Another agent on the same machine never reaches it.
     let reply = agent_turn(

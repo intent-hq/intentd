@@ -79,4 +79,7 @@ pub struct HomeScriptOpen {
     pub scrollback_bytes: usize,
     /// Receives the run's output, for its log.
     pub output_sink: Option<crate::OutputSink>,
+    /// Optional byte-stream transform applied before `output_sink`,
+    /// scrollback, or subscribers (e.g. streaming secret redaction).
+    pub output_filter: Option<crate::OutputFilter>,
 }

@@ -574,11 +574,13 @@ async fn dispatch_binding(
             .map(Some);
     }
     if let Some(rest) = method.strip_prefix("script.") {
+        let secrets = secret_requests_effective(features, is_sub_agent, workspace_id);
         return script::dispatch(
             api,
             workspace_id,
             eval_budget.total,
             caller_agent_id,
+            secrets,
             rest,
             args,
         )

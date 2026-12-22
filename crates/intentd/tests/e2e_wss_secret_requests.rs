@@ -703,11 +703,114 @@ async fn secret_request_round_trip_over_wss() {
             "return await ws.script.create('s', 'true', 'command', { secretEnv: ['E2E_KEY'] });",
         )
         .await;
-    assert!(err, "script secretEnv must be refused: {text}");
+    assert!(err, "script.create secretEnv must be refused: {text}");
     assert!(
-        text.contains("secrets work only with ws.host.exec"),
+        text.contains("secretEnv is not supported by ws.script.create"),
         "{text}"
     );
+
+    // ---- Command-mode script start & run with per-run secretEnv ----
+    let (err, text) = bridge_a
+        .call_js(
+            r#"const created = await ws.script.create('secret-cmd', 'printf "len=%s raw=%s\n" "${#E2E_KEY}" "$E2E_KEY"', 'command');
+const started = await ws.script.start(created.id, { secretEnv: ['E2E_KEY'] });
+for (let i = 0; i < 100; i++) {
+  const s = await ws.script.status(created.id);
+  if (s.status === 'exited') {
+    const out = await ws.script.output(created.id, 50);
+    return { id: created.id, runId: started.runId, exitCode: s.exitCode, out };
+  }
+  await ws.host.exec({ command: 'sleep', args: ['0.05'] });
+}
+throw new Error('script did not exit');"#,
+        )
+        .await;
+    assert!(!err, "ws.script.start with secretEnv: {text}");
+    assert!(
+        text.contains(&format!("len={}", SECRET_VALUE.len())),
+        "secret value reached the script: {text}"
+    );
+    assert!(
+        text.contains("raw=[secret:E2E_KEY]"),
+        "script output redacted: {text}"
+    );
+    assert!(!text.contains(SECRET_VALUE), "value never returned: {text}");
+
+    // Mapped secretEnv through ws.script.run.
+    let (err, text) = bridge_a
+        .call_js(
+            r#"const created = await ws.script.create('secret-run', 'printf "mapped_len=%s raw=%s\n" "${#RENAMED}" "$RENAMED"', 'command');
+return await ws.script.run(created.id, { secretEnv: { RENAMED: 'E2E_KEY' } });"#,
+        )
+        .await;
+    assert!(!err, "ws.script.run with secretEnv: {text}");
+    assert!(
+        text.contains(&format!("mapped_len={}", SECRET_VALUE.len())),
+        "mapped secret reached ws.script.run: {text}"
+    );
+    assert!(
+        text.contains("raw=[secret:E2E_KEY]"),
+        "ws.script.run output redacted: {text}"
+    );
+    assert!(!text.contains(SECRET_VALUE), "value never returned: {text}");
+
+    // Service scripts reject secretEnv on start and run; restart also rejects secretEnv.
+    let (err, text) = bridge_a
+        .call_js(
+            r"const svc = await ws.script.create('secret-svc', 'true', 'service');
+return await ws.script.start(svc.id, { secretEnv: ['E2E_KEY'] });",
+        )
+        .await;
+    assert!(err, "service script start with secretEnv must fail: {text}");
+    assert!(text.contains("command-mode"), "{text}");
+
+    let (err, text) = bridge_a
+        .call_js(
+            r"const cmd = await ws.script.create('secret-restart', 'true', 'command');
+return await ws.script.restart(cmd.id, { secretEnv: ['E2E_KEY'] });",
+        )
+        .await;
+    assert!(err, "ws.script.restart with secretEnv must fail: {text}");
+
+    // Already-running command script rejects a second start with secretEnv.
+    let (err, text) = bridge_a
+        .call_js(
+            // timing-guard: keeps the command process alive until ws.script.stop tears it down.
+            r"const live = await ws.script.create('secret-live', 'sleep 30', 'command');
+await ws.script.start(live.id);
+try {
+  await ws.script.start(live.id, { secretEnv: ['E2E_KEY'] });
+  return { unexpected: true };
+} catch (e) {
+  return { refused: String(e) };
+} finally {
+  await ws.script.stop(live.id);
+}",
+        )
+        .await;
+    assert!(!err, "live-script check wrapper: {text}");
+    assert!(
+        text.contains("already running"),
+        "live command script must refuse secretEnv start: {text}"
+    );
+
+    // Wire RPC script.start and script.run reject secretEnv with -32602.
+    let wire_start = wss_rpc_raw(
+        &mut rpc,
+        18,
+        "script.start",
+        json!({ "workspaceId": ws_id, "scriptId": "s", "secretEnv": ["E2E_KEY"] }),
+    )
+    .await;
+    assert_eq!(wire_start["error"]["code"], -32602, "{wire_start}");
+    let wire_run = wss_rpc_raw(
+        &mut rpc,
+        19,
+        "script.run",
+        json!({ "workspaceId": ws_id, "scriptId": "s", "secretEnv": ["E2E_KEY"] }),
+    )
+    .await;
+    assert_eq!(wire_run["error"]["code"], -32602, "{wire_run}");
 
     // ---- Another top-level agent in the same workspace cannot use it ----
     let created_b = wss_rpc(
@@ -739,6 +842,16 @@ async fn secret_request_round_trip_over_wss() {
         .call_js("return await ws.host.exec({ command: 'true', secretEnv: ['E2E_KEY'] });")
         .await;
     assert!(err, "another agent must not use the secret: {text}");
+    assert!(text.contains("secret-unavailable"), "{text}");
+    let (err, text) = bridge_b
+        .call_js(
+            "const s = await ws.script.create('other-agent-secret', 'true', 'command'); return await ws.script.start(s.id, { secretEnv: ['E2E_KEY'] });",
+        )
+        .await;
+    assert!(
+        err,
+        "another agent must not start a script with the secret: {text}"
+    );
     assert!(text.contains("secret-unavailable"), "{text}");
     let (err, text) = bridge_b.call_js("return await ws.secret.list();").await;
     assert!(!err, "{text}");

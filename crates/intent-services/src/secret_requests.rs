@@ -58,7 +58,7 @@ pub(crate) const CODE_DELIVERY_FAILED: &str = "secret-delivery-failed";
 /// `secretsUnavailable` when a remote agent's machine cannot be asked.
 const MACHINE_OFFLINE: &str = "machine-offline";
 /// Prefix and code of the agent-facing missing-secret error.
-pub(crate) const CODE_UNAVAILABLE: &str = "secret-unavailable";
+pub const CODE_UNAVAILABLE: &str = "secret-unavailable";
 
 /// Validate a secret name: 1–64 characters of `A`–`Z`, `0`–`9` and `_`,
 /// starting with a letter. Never trimmed or case-folded.
@@ -99,7 +99,8 @@ fn unknown_request(request_id: &str) -> Error {
 /// The agent-facing error for a secret this agent does not hold. Identical
 /// whether the secret was never provided, forgotten, lost on restart, or
 /// belongs to another agent.
-pub(crate) fn unavailable(name: &str) -> Error {
+#[must_use]
+pub fn unavailable(name: &str) -> Error {
     Error::SecretRequest {
         code: CODE_UNAVAILABLE,
         message: format!(
@@ -571,6 +572,209 @@ pub(crate) fn redact(text: &str, secrets: &[(String, Zeroizing<String>)]) -> Str
     out
 }
 
+/// Resolved per-run secrets for one command-mode script execution: environment
+/// variables to overlay last on the child process and a streaming PTY output
+/// filter that redacts exact secret byte sequences before scrollback, on-disk
+/// logs, or bus events observe them.
+pub struct ScriptSecretRun {
+    /// `(env_var_name, secret_value)` pairs overlaid last on the child env.
+    pub env: Vec<(String, Zeroizing<String>)>,
+    /// Stateful PTY output redactor applied in the reader thread.
+    pub output_filter: intent_pty::OutputFilter,
+}
+
+impl std::fmt::Debug for ScriptSecretRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let keys: Vec<&str> = self.env.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("ScriptSecretRun")
+            .field("env_keys", &keys)
+            .field("output_filter", &self.output_filter)
+            .finish()
+    }
+}
+
+/// Streaming byte redactor matching [`redact`] byte-for-byte across arbitrary
+/// chunk boundaries, while flushing non-prefix bytes immediately so live UI
+/// output and monitors incur no unnecessary latency.
+pub struct StreamingSecretRedactor {
+    matcher: Option<aho_corasick::AhoCorasick>,
+    fail_closed: bool,
+    failed_emitted: bool,
+    values: Vec<Zeroizing<Vec<u8>>>,
+    placeholders: Vec<Vec<u8>>,
+    first_bytes: [bool; 256],
+    max_len: usize,
+    pending: Zeroizing<Vec<u8>>,
+}
+
+impl StreamingSecretRedactor {
+    /// Build a streaming redactor from `(secret_name, secret_value)` pairs.
+    #[must_use]
+    pub fn new(secrets: Vec<(String, Zeroizing<String>)>) -> Self {
+        let mut values = Vec::new();
+        let mut placeholders = Vec::new();
+        let mut first_bytes = [false; 256];
+        let mut max_len = 0usize;
+        for (name, value) in secrets {
+            let bytes = value.as_bytes();
+            if bytes.is_empty() {
+                continue;
+            }
+            first_bytes[bytes[0] as usize] = true;
+            max_len = max_len.max(bytes.len());
+            values.push(Zeroizing::new(bytes.to_vec()));
+            placeholders.push(format!("[secret:{name}]").into_bytes());
+        }
+        if values.is_empty() {
+            return Self {
+                matcher: None,
+                fail_closed: false,
+                failed_emitted: false,
+                values,
+                placeholders,
+                first_bytes,
+                max_len: 0,
+                pending: Zeroizing::new(Vec::new()),
+            };
+        }
+        let patterns: Vec<&[u8]> = values.iter().map(|v| v.as_slice()).collect();
+        match aho_corasick::AhoCorasick::builder()
+            .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+            .build(&patterns)
+        {
+            Ok(matcher) => Self {
+                matcher: Some(matcher),
+                fail_closed: false,
+                failed_emitted: false,
+                values,
+                placeholders,
+                first_bytes,
+                max_len,
+                pending: Zeroizing::new(Vec::new()),
+            },
+            Err(_) => Self {
+                matcher: None,
+                fail_closed: true,
+                failed_emitted: false,
+                values,
+                placeholders,
+                first_bytes,
+                max_len,
+                pending: Zeroizing::new(Vec::new()),
+            },
+        }
+    }
+
+    /// Earliest index in `cursor..pending.len()` whose suffix is a strict
+    /// prefix of at least one secret value, or `pending.len()` if none.
+    /// No future byte can start or extend a match at any position `< result`.
+    fn hold_from(&self, cursor: usize) -> usize {
+        let len = self.pending.len();
+        let start_min = cursor.max(len.saturating_sub(self.max_len.saturating_sub(1)));
+        for pos in start_min..len {
+            let first = self.pending[pos];
+            if !self.first_bytes[first as usize] {
+                continue;
+            }
+            let suffix = &self.pending[pos..];
+            if self
+                .values
+                .iter()
+                .any(|v| v.len() > suffix.len() && v.starts_with(suffix))
+            {
+                return pos;
+            }
+        }
+        len
+    }
+}
+
+impl intent_pty::OutputTransform for StreamingSecretRedactor {
+    fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
+        if self.fail_closed {
+            if self.failed_emitted || bytes.is_empty() {
+                return Vec::new();
+            }
+            self.failed_emitted = true;
+            return b"[secret output withheld: redaction unavailable]".to_vec();
+        }
+        let Some(matcher) = &self.matcher else {
+            return bytes.to_vec();
+        };
+        if bytes.is_empty() {
+            return Vec::new();
+        }
+        self.pending.extend_from_slice(bytes);
+        let mut out = Vec::with_capacity(self.pending.len());
+        let mut cursor = 0usize;
+        loop {
+            let hold = self.hold_from(cursor);
+            if cursor >= hold {
+                break;
+            }
+            if let Some(found) = matcher.find(&self.pending[cursor..]) {
+                let start = cursor + found.start();
+                let end = cursor + found.end();
+                if start < hold {
+                    out.extend_from_slice(&self.pending[cursor..start]);
+                    out.extend_from_slice(&self.placeholders[found.pattern().as_usize()]);
+                    cursor = end;
+                } else {
+                    out.extend_from_slice(&self.pending[cursor..hold]);
+                    cursor = hold;
+                    break;
+                }
+            } else {
+                out.extend_from_slice(&self.pending[cursor..hold]);
+                cursor = hold;
+                break;
+            }
+        }
+        if cursor > 0 {
+            let remaining = self.pending[cursor..].to_vec();
+            for b in self.pending.iter_mut() {
+                *b = 0;
+            }
+            *self.pending = remaining;
+        }
+        out
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        if self.fail_closed {
+            self.pending.clear();
+            return Vec::new();
+        }
+        let Some(matcher) = &self.matcher else {
+            return std::mem::take(&mut *self.pending);
+        };
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.pending.len());
+        let mut last = 0usize;
+        for found in matcher.find_iter(&*self.pending) {
+            out.extend_from_slice(&self.pending[last..found.start()]);
+            out.extend_from_slice(&self.placeholders[found.pattern().as_usize()]);
+            last = found.end();
+        }
+        out.extend_from_slice(&self.pending[last..]);
+        for b in self.pending.iter_mut() {
+            *b = 0;
+        }
+        self.pending.clear();
+        out
+    }
+}
+
+/// Wrap `(secret_name, secret_value)` pairs into an [`intent_pty::OutputFilter`].
+#[must_use]
+pub fn streaming_output_filter(
+    secrets: Vec<(String, Zeroizing<String>)>,
+) -> intent_pty::OutputFilter {
+    intent_pty::OutputFilter::new(StreamingSecretRedactor::new(secrets))
+}
+
 /// `ws.host.exec` with an optional `secretEnv`, on `api`'s host: resolve the
 /// named secrets with `resolve` (the first missing name fails with
 /// `missing`, before anything is spawned), overlay them last on `env`, run,
@@ -749,7 +953,12 @@ pub fn remote_unavailable(name: &str) -> Error {
 /// Parse a `secretEnv` option: an array of names (each variable is named
 /// like its secret) or an object mapping a variable name to a secret name.
 /// Returns `(variable, secret name)` pairs.
-pub(crate) fn parse_secret_env(value: &Value) -> Result<Vec<(String, String)>> {
+///
+/// # Errors
+///
+/// Returns `Error::SecretRequest` (`invalid-params`) on malformed input,
+/// oversized maps, invalid env variable names, or invalid secret names.
+pub fn parse_secret_env(value: &Value) -> Result<Vec<(String, String)>> {
     let pairs: Vec<(String, String)> = match value {
         Value::Array(items) => items
             .iter()
@@ -806,7 +1015,7 @@ fn validate_reason(reason: &str) -> Result<String> {
 
 fn provided_notice(name: &str) -> String {
     format!(
-        "The user provided secret {name}. Use it with ws.host.exec and secretEnv: [\"{name}\"]; its value is never shown to you."
+        "The user provided secret {name}. Use it with ws.host.exec (short commands, ≤20s) or ws.script.start / ws.script.run on a command-mode script with secretEnv: [\"{name}\"]; its value is never shown to you."
     )
 }
 
@@ -1236,6 +1445,76 @@ impl Services {
         }
     }
 
+    /// Resolve `secretEnv` from `agent_id`'s memory-only vault into a
+    /// [`ScriptSecretRun`] (child env pairs + streaming PTY output redactor).
+    ///
+    /// # Errors
+    ///
+    /// `invalid-params` for a malformed `secretEnv`; `secret-unavailable` for
+    /// any secret the agent does not hold.
+    pub(crate) fn resolve_script_secret_env(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        secret_env: &Value,
+    ) -> Result<ScriptSecretRun> {
+        let pairs = parse_secret_env(secret_env)?;
+        let names: Vec<&str> = pairs.iter().map(|(_, name)| name.as_str()).collect();
+        let resolved = self
+            .secret_vault
+            .resolve(workspace_id, agent_id, &names)
+            .map_err(|name| unavailable(&name))?;
+        let by_name: HashMap<&str, &Zeroizing<String>> = resolved
+            .iter()
+            .map(|(name, value)| (name.as_str(), value))
+            .collect();
+        let env = pairs
+            .into_iter()
+            .map(|(variable, name)| (variable, by_name[name.as_str()].clone()))
+            .collect();
+        Ok(ScriptSecretRun {
+            env,
+            output_filter: streaming_output_filter(resolved),
+        })
+    }
+
+    /// `ws.script.start` with `secretEnv` from a top-level agent's own turn.
+    pub(crate) async fn agent_script_start_op(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        script_id: String,
+        secret_env: Value,
+    ) -> Result<Value> {
+        let secrets = self.resolve_script_secret_env(&workspace_id, &agent_id, &secret_env)?;
+        self.feature_runtime()
+            .script_start_with_secrets(self, workspace_id, script_id, secrets)
+            .await
+    }
+
+    /// `ws.script.run` with `secretEnv` from a top-level agent's own turn.
+    pub(crate) async fn agent_script_run_op(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        script_id: String,
+        max_lines: Option<i64>,
+        timeout_seconds: Option<i64>,
+        secret_env: Value,
+    ) -> Result<Value> {
+        let secrets = self.resolve_script_secret_env(&workspace_id, &agent_id, &secret_env)?;
+        self.feature_runtime()
+            .script_run_with_secrets(
+                self,
+                workspace_id,
+                script_id,
+                max_lines,
+                timeout_seconds,
+                secrets,
+            )
+            .await
+    }
+
     /// `ws.host.exec` from an agent's own turn: resolve `secretEnv` from the
     /// caller's own secrets, overlay them last on `env`, run, and redact the
     /// resolved values from `stdout` / `stderr`. Without `secretEnv` (or with
@@ -1629,5 +1908,66 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("end your turn"), "{text}");
+    }
+
+    #[test]
+    fn streaming_redactor_matches_batch_redact_across_chunk_splits() {
+        use intent_pty::OutputTransform as _;
+
+        let pairs = vec![
+            ("SHORT".to_string(), secret("abc")),
+            ("LONG".to_string(), secret("abcdef")),
+            ("OVERLAP".to_string(), secret("bc")),
+            ("WIDER".to_string(), secret("abcd")),
+            ("TOKEN".to_string(), secret("sk-proj-secret-999")),
+        ];
+        let inputs = [
+            "plain line with no secrets\n",
+            "abc",
+            "abcdef",
+            "XXabc",
+            "XXabcdefYY",
+            "abcx",
+            "abcdx",
+            "a=sk-proj-secret-999 b=abc c=abcdef d=abcd e=bc end",
+            "sk-proj-secret-999sk-proj-secret-999",
+            "partial-prefix-at-eof: sk-proj-sec",
+        ];
+        for input in inputs {
+            let expected = redact(input, &pairs);
+            for chunk_size in [1usize, 2, 3, 5, 11, input.len().max(1)] {
+                let mut redactor = StreamingSecretRedactor::new(pairs.clone());
+                let mut out = Vec::new();
+                for chunk in input.as_bytes().chunks(chunk_size) {
+                    out.extend_from_slice(&redactor.push(chunk));
+                }
+                out.extend_from_slice(&redactor.finish());
+                let actual = String::from_utf8(out).expect("valid utf8");
+                assert_eq!(actual, expected, "chunk_size={chunk_size} input={input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_redactor_flushes_non_prefix_lines_immediately_and_handles_raw_bytes() {
+        use intent_pty::OutputTransform as _;
+
+        let pairs = vec![("API_KEY".to_string(), secret("sk-live-1234567890"))];
+        let mut redactor = StreamingSecretRedactor::new(pairs);
+        // Unrelated lines flush with zero holdback latency.
+        assert_eq!(redactor.push(b"step 1 complete\n"), b"step 1 complete\n");
+        // Partial prefix is held until disambiguated.
+        assert_eq!(redactor.push(b"key=sk-live-"), b"key=");
+        assert_eq!(redactor.push(b"1234567890\n"), b"[secret:API_KEY]\n");
+        // Arbitrary non-UTF-8 bytes pass through untouched around a secret.
+        let mut raw = vec![0xff, 0xfe];
+        raw.extend_from_slice(b"sk-live-1234567890");
+        raw.extend_from_slice(&[0x80, 0x81]);
+        let mut out = redactor.push(&raw);
+        out.extend_from_slice(&redactor.finish());
+        let mut expected = vec![0xff, 0xfe];
+        expected.extend_from_slice(b"[secret:API_KEY]");
+        expected.extend_from_slice(&[0x80, 0x81]);
+        assert_eq!(out, expected);
     }
 }

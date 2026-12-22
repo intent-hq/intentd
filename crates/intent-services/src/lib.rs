@@ -40767,6 +40767,35 @@ impl WorkspaceApi for Services {
         Box::pin(self.agent_host_exec_op(workspace_id, agent_id, params))
     }
 
+    fn agent_script_start(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        script_id: String,
+        secret_env: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.agent_script_start_op(workspace_id, agent_id, script_id, secret_env))
+    }
+
+    fn agent_script_run(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        script_id: String,
+        max_lines: Option<i64>,
+        timeout_seconds: Option<i64>,
+        secret_env: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.agent_script_run_op(
+            workspace_id,
+            agent_id,
+            script_id,
+            max_lines,
+            timeout_seconds,
+            secret_env,
+        ))
+    }
+
     fn secret_request(
         &self,
         workspace_id: WorkspaceId,

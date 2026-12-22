@@ -2394,7 +2394,13 @@ impl Runner {
                     runner
                         .inner
                         .scripts
-                        .start(&link, generation, checkout.as_deref(), command)
+                        .start_with_secrets(
+                            &link,
+                            generation,
+                            checkout.as_deref(),
+                            command,
+                            Some(runner.inner.head.secrets()),
+                        )
                         .await;
                 });
                 return;
@@ -2411,7 +2417,13 @@ impl Runner {
         };
         self.inner
             .scripts
-            .start(link, generation, checkout.as_deref(), command)
+            .start_with_secrets(
+                link,
+                generation,
+                checkout.as_deref(),
+                command,
+                Some(self.inner.head.secrets()),
+            )
             .await;
     }
 

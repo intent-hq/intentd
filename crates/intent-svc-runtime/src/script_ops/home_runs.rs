@@ -103,25 +103,53 @@ impl ScriptManager {
     }
 
     /// The process to spawn for `def` at `target`.
-    pub(super) fn launch_for(&self, ws: &WorkspaceId, def: &Script, target: &RunTarget) -> Launch {
+    pub(super) fn launch_for(
+        &self,
+        ws: &WorkspaceId,
+        def: &Script,
+        target: &RunTarget,
+        secrets: Option<intent_services::secret_requests::ScriptSecretRun>,
+    ) -> Launch {
         match target {
-            RunTarget::Local(cwd) => Launch::Local(self.build_spec(ws, def, cwd.as_ref())),
+            RunTarget::Local(cwd) => {
+                let mut spec = self.build_spec(ws, def, cwd.as_ref());
+                if let Some(secrets) = secrets {
+                    for (var, val) in secrets.env {
+                        spec.env.push((var, val.as_str().to_owned()));
+                    }
+                    spec.env_remove =
+                        intent_services::feature_api::shell::scrubbed_env_vars_except(&spec.env);
+                    spec.output_filter = Some(secrets.output_filter);
+                }
+                Launch::Local(spec)
+            }
             // The machine applies the saved-script environment of its own
             // host; only the saved variables travel.
-            RunTarget::Home { cwd } => Launch::Home(HomeScriptOpen {
-                script_id: def.id.clone(),
-                command: def.command.clone(),
-                mode: def.mode,
-                cwd: cwd.clone(),
-                env: def
+            RunTarget::Home { cwd } => {
+                let mut env: Vec<(String, String)> = def
                     .env
                     .iter()
                     .flatten()
                     .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect(),
-                scrollback_bytes: SCRIPT_SCROLLBACK_BYTES,
-                output_sink: None,
-            }),
+                    .collect();
+                let mut output_filter = None;
+                if let Some(secrets) = secrets {
+                    for (var, val) in secrets.env {
+                        env.push((var, val.as_str().to_owned()));
+                    }
+                    output_filter = Some(secrets.output_filter);
+                }
+                Launch::Home(HomeScriptOpen {
+                    script_id: def.id.clone(),
+                    command: def.command.clone(),
+                    mode: def.mode,
+                    cwd: cwd.clone(),
+                    env,
+                    scrollback_bytes: SCRIPT_SCROLLBACK_BYTES,
+                    output_sink: None,
+                    output_filter,
+                })
+            }
         }
     }
 

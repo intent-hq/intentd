@@ -111,6 +111,33 @@ async fn remote_call_inner(
     };
     match method {
         "script.start" | "script.restart" | "script.run" => {
+            let secret_env_arg = args.get("secretEnv").filter(|v| !v.is_null());
+            if method == "script.restart" && secret_env_arg.is_some() {
+                return Err(Error::InvalidParams(
+                    "secretEnv is not supported by ws.script.restart; use ws.script.start(scriptId, { secretEnv }) on a command-mode script"
+                        .into(),
+                ));
+            }
+            let secret_env = match secret_env_arg {
+                None => Vec::new(),
+                Some(spec) => {
+                    if !caller.secret_requests_effective {
+                        return Err(Error::InvalidParams(
+                            "script: secretEnv is unavailable — ws.secret is not available here (agentFeatures.secretRequests and agentFeatures.hostExec must be on, for a top-level agent's own turn outside the Assistant workspace; background hooks never get secrets)"
+                                .into(),
+                        ));
+                    }
+                    intent_services::secret_requests::parse_secret_env(spec)?
+                        .into_iter()
+                        .map(
+                            |(variable, secret_name)| intent_core::node_link::ScriptSecretEnvVar {
+                                variable,
+                                secret_name,
+                            },
+                        )
+                        .collect()
+                }
+            };
             let place = place(&args)?;
             let def = definition(svc, &caller.workspace_id, &place.script_id).await?;
             let runs = runs(&mgr)?;
@@ -118,7 +145,10 @@ async fn remote_call_inner(
                 agent_id: caller.agent_id.clone(),
             });
             match method {
-                "script.start" => Ok(json!(runs.start(&place, &def, by).await?)),
+                "script.start" => Ok(json!(
+                    runs.start_with_secrets(&place, &def, by, secret_env)
+                        .await?
+                )),
                 "script.restart" => {
                     if runs.state(&place).is_none() {
                         Ok(json!(runs.start(&place, &def, by).await?))
@@ -135,7 +165,8 @@ async fn remote_call_inner(
                         .and_then(Value::as_u64)
                         .map_or(ceiling, Duration::from_secs)
                         .min(ceiling);
-                    runs.run(&place, &def, timeout, max_lines(&args), by).await
+                    runs.run_with_secrets(&place, &def, timeout, max_lines(&args), by, secret_env)
+                        .await
                 }
             }
         }
@@ -241,6 +272,7 @@ async fn definitions(
         &caller.workspace_id,
         budget,
         Some(&caller.agent_id),
+        caller.secret_requests_effective,
         name,
         args,
     )

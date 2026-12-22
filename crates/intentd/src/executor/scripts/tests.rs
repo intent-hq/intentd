@@ -27,6 +27,7 @@ fn start(agent: &AgentId, spawn: &str, command: &str) -> ScriptStartCommand {
         mode: ScriptMode::Command,
         cwd: None,
         env: vec![],
+        secret_env: vec![],
     }
 }
 

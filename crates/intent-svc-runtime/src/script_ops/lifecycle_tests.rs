@@ -970,7 +970,7 @@ async fn daemon_starts_refuse_an_archived_workspace() {
         .unwrap()
         .state
         .previously_running = Some(true);
-    mgr.start_as(&h.ws, &id, StartKind::Restore)
+    mgr.start_as(&h.ws, &id, StartKind::Restore, None)
         .await
         .expect("restore");
     assert_eq!(

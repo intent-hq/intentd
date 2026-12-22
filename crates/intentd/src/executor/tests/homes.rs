@@ -1129,6 +1129,7 @@ fn home_script(home: &HomeRef, spawn: &str, command: &str, cwd: Option<&str>) ->
             key: "HOME_RUN_VAR".into(),
             value: "from-the-script".into(),
         }],
+        secret_env: Vec::new(),
     })
 }
 

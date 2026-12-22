@@ -285,6 +285,7 @@ pub fn start_on(
     spec.listed = false;
     spec.scrollback_bytes = open.scrollback_bytes;
     spec.output_sink = open.output_sink;
+    spec.output_filter = open.output_filter;
     let id = pty.spawn_remote(spec, io)?;
     lock(&shared.home_scripts.runs).insert(
         spawn_id.clone(),
@@ -319,6 +320,7 @@ pub fn start_on(
             .into_iter()
             .map(|(key, value)| ScriptEnvVar { key, value })
             .collect(),
+        secret_env: Vec::new(),
     }));
     let forwarder = shared.weak();
     let binding = link.binding().clone();
