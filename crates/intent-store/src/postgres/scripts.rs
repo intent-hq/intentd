@@ -22,7 +22,7 @@ use crate::enum_to_db;
 use crate::script_repo::{env_from_db, env_to_db, remote_author_to_db};
 
 const SCRIPT_COLUMNS: &str = "id, workspace_id, name, command, cwd, env, mode, category, \
-    source, auto_start, created_at, updated_at, purpose, archived_at, last_run, remote_author";
+    source, auto_start, created_at, updated_at, purpose, archived_at, last_run, remote_author, health_url, ready_pattern";
 
 fn col<'r, T>(row: &'r PgRow, name: &str) -> Result<T>
 where
@@ -56,6 +56,8 @@ fn map_script_row(r: &PgRow) -> Result<Script> {
             .map(|value| serde_json::from_str(&value))
             .transpose()
             .map_err(|e| Error::Internal(format!("decode script remoteAuthor failed: {e}")))?,
+        health_url: col(r, "health_url")?,
+        ready_pattern: col(r, "ready_pattern")?,
     })
 }
 
@@ -108,6 +110,8 @@ impl<'a> ScriptValues<'a> {
             .bind(&s.archived_at)
             .bind(&self.last_run)
             .bind(&self.remote_author)
+            .bind(&s.health_url)
+            .bind(&s.ready_pattern)
     }
 }
 

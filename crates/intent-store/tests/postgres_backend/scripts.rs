@@ -48,6 +48,8 @@ fn script(id: &str, ws: &str, created_at: &str, tenant: &str) -> Script {
         created_at: created_at.into(),
         updated_at: Some(created_at.into()),
         remote_author: None,
+        health_url: None,
+        ready_pattern: None,
     }
 }
 

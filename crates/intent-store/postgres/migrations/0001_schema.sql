@@ -1726,6 +1726,9 @@ CREATE TABLE IF NOT EXISTS script (
     latest_run_id text,
     latest_run_result text,
     remote_author text,
+    -- sqlite: 0227_script_readiness.sql
+    health_url text,
+    ready_pattern text,
     row_seq bigint NOT NULL,
     PRIMARY KEY (tenant_id, id)
 );

@@ -373,6 +373,8 @@ async fn script_summary_page_reads_keys_and_rows_from_one_snapshot() {
             archived_at: None,
             last_run: None,
             remote_author: None,
+            health_url: None,
+            ready_pattern: None,
         })
         .collect();
     store.upsert_scripts(&scripts).await.unwrap();

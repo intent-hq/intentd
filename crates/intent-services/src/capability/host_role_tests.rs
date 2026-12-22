@@ -1588,6 +1588,8 @@ async fn event_delivery_access_executes_single_sql_statement_and_auth_epoch_trac
                 archived_at: None,
                 last_run: None,
                 remote_author: None,
+                health_url: None,
+                ready_pattern: None,
             })
             .await
             .unwrap();

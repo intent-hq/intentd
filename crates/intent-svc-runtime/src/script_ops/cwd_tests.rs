@@ -21,6 +21,8 @@ async fn seed_legacy_script(h: &Harness, params: ScriptCreateParams) -> String {
         archived_at: None,
         last_run: None,
         remote_author: None,
+        health_url: None,
+        ready_pattern: None,
     };
     h.services.store().upsert_script(&def).await.unwrap();
     id

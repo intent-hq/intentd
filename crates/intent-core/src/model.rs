@@ -6716,6 +6716,51 @@ pub struct ScriptRuntimeState {
     /// grants nothing: the guest tunnel re-checks ownership on every `OPEN`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_ports: Option<Vec<u16>>,
+    /// Service readiness (`scriptReadiness: 1`): `true` only once the
+    /// current process attempt passed its contract while still running.
+    /// Present exactly for services with a readiness contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<bool>,
+    /// Readiness details; present exactly when `ready` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<ScriptReadiness>,
+}
+
+/// `readiness.state` (`scriptReadiness: 1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScriptReadinessState {
+    /// Before launch, after stop or after exit.
+    #[default]
+    Idle,
+    /// Starting, restarting or checking.
+    Pending,
+    /// The current attempt passed its contract.
+    Ready,
+}
+
+/// `ScriptRuntimeState.readiness`: the readiness latch plus the last check's
+/// safe metadata. Never persisted.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptReadiness {
+    pub state: ScriptReadinessState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// The `script.create` readiness input (`scriptReadiness: 1`). Omitted
+/// (`None` on [`ScriptCreateParams::readiness`]) keeps a stored contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptReadinessInput {
+    HealthUrl(String),
+    ReadyPattern(String),
+    /// `clearReadiness: true`: drop the stored contract.
+    Clear,
 }
 
 impl Default for ScriptRuntimeState {
@@ -6734,6 +6779,8 @@ impl Default for ScriptRuntimeState {
             started_by: None,
             exit_reason: None,
             served_ports: None,
+            ready: None,
+            readiness: None,
         }
     }
 }
@@ -6771,6 +6818,14 @@ pub struct Script {
     /// stored value. A remote agent changes only definitions it authored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_author: Option<ScriptRemoteAuthor>,
+    /// Service readiness contract: a loopback URL that must answer 2xx
+    /// (`scriptReadiness: 1`). Exclusive with `ready_pattern`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_url: Option<String>,
+    /// Service readiness contract: a literal output substring
+    /// (`scriptReadiness: 1`). Exclusive with `health_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_pattern: Option<String>,
 }
 
 /// `Script.remoteAuthor`: the remote agent that created the script and its
@@ -6795,6 +6850,8 @@ pub struct ScriptCreateParams {
     pub category: Option<String>,
     pub auto_start: Option<bool>,
     pub script_id: Option<String>,
+    /// Readiness contract change; `None` keeps the stored one.
+    pub readiness: Option<ScriptReadinessInput>,
 }
 
 /// Lifecycle state of a background hook. `scheduled` and `running` are the

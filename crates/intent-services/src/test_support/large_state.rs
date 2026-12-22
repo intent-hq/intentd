@@ -839,6 +839,8 @@ pub async fn build_large_state(scale: &LargeStateScale) -> LargeState {
                 created_at: ts(i),
                 updated_at: Some(ts(i)),
                 remote_author: None,
+                health_url: None,
+                ready_pattern: None,
             })
             .await
             .expect("upsert script");
@@ -864,6 +866,8 @@ pub async fn build_large_state(scale: &LargeStateScale) -> LargeState {
             created_at: ts(390 * 86_400),
             updated_at: Some(ts(390 * 86_400)),
             remote_author: None,
+            health_url: None,
+            ready_pattern: None,
         })
         .await
         .expect("upsert huge script");

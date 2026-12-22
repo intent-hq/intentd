@@ -22,11 +22,15 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 croner = "5.0.2"
 git2 = { workspace = true }
 regex = "1.12"
+rustls = { workspace = true }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3"
 time = { workspace = true, features = ["formatting", "local-offset"] }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
 toml_edit = "0.25.5"
 tracing = { workspace = true }
 uuid = { workspace = true }

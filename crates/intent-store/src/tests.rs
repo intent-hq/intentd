@@ -6794,6 +6794,8 @@ async fn script_upsert_list_remove_round_trip() {
         created_at: now_iso(),
         updated_at: None,
         remote_author: None,
+        health_url: None,
+        ready_pattern: None,
     };
     store.upsert_script(&script).await.expect("insert");
 
@@ -6827,6 +6829,8 @@ async fn script_upsert_list_remove_round_trip() {
         created_at: now_iso(),
         updated_at: None,
         remote_author: None,
+        health_url: None,
+        ready_pattern: None,
     };
     store.upsert_script(&sparse).await.expect("insert sparse");
     let listed = store.list_all_scripts().await.expect("list");
@@ -6866,12 +6870,16 @@ async fn script_remote_author_round_trips_and_reaches_summaries() {
         created_at: now_iso(),
         updated_at: None,
         remote_author: Some(remote_author.clone()),
+        health_url: None,
+        ready_pattern: None,
     };
     store.upsert_script(&script).await.expect("insert");
     store
         .upsert_scripts(&[intent_core::Script {
             id: "s-local".to_string(),
             remote_author: None,
+            health_url: None,
+            ready_pattern: None,
             ..script.clone()
         }])
         .await
@@ -6930,6 +6938,8 @@ async fn script_bulk_upsert_round_trip_replace_and_chunking() {
             created_at: now_iso(),
             updated_at: None,
             remote_author: None,
+            health_url: None,
+            ready_pattern: None,
         })
         .collect();
     store.upsert_scripts(&scripts).await.expect("bulk insert");
@@ -6974,6 +6984,8 @@ async fn script_was_running_marker_set_clear_and_reset_semantics() {
         created_at: now_iso(),
         updated_at: None,
         remote_author: None,
+        health_url: None,
+        ready_pattern: None,
     };
     store
         .upsert_script(&script("ws-1", "s-1"))
@@ -13354,4 +13366,67 @@ async fn payload_hydration_parity_across_offload_threshold() {
         "replay preview must carry prefix of decoded large payload"
     );
     assert!(replay_output.len() < large_output.len());
+}
+
+#[tokio::test]
+async fn script_readiness_contract_round_trips_single_and_bulk() {
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let script = intent_core::Script {
+        purpose: intent_core::ScriptPurpose::Saved,
+        archived_at: None,
+        last_run: None,
+        id: "s-health".to_string(),
+        workspace_id: "ws-1".to_string(),
+        name: "dev".to_string(),
+        command: "npm run dev".to_string(),
+        cwd: None,
+        env: None,
+        mode: intent_core::ScriptMode::Service,
+        category: None,
+        source: "user".to_string(),
+        auto_start: None,
+        created_at: now_iso(),
+        updated_at: None,
+        remote_author: None,
+        health_url: Some("/health?x=1".to_string()),
+        ready_pattern: None,
+    };
+    store.upsert_script(&script).await.expect("insert");
+    store
+        .upsert_scripts(&[
+            intent_core::Script {
+                id: "s-pattern".to_string(),
+                health_url: None,
+                ready_pattern: Some("Listening on".to_string()),
+                ..script.clone()
+            },
+            intent_core::Script {
+                id: "s-plain".to_string(),
+                health_url: None,
+                ready_pattern: None,
+                ..script.clone()
+            },
+        ])
+        .await
+        .expect("bulk insert");
+    let ws = WorkspaceId::from("ws-1");
+    let get = |id: &'static str| {
+        let store = store.clone();
+        let ws = ws.clone();
+        async move {
+            store
+                .get_script_in_workspace(&ws, id)
+                .await
+                .expect("get")
+                .expect("present")
+        }
+    };
+    let health = get("s-health").await;
+    assert_eq!(health.health_url.as_deref(), Some("/health?x=1"));
+    assert_eq!(health.ready_pattern, None);
+    let pattern = get("s-pattern").await;
+    assert_eq!(pattern.ready_pattern.as_deref(), Some("Listening on"));
+    let plain = serde_json::to_value(get("s-plain").await).unwrap();
+    assert!(plain.get("healthUrl").is_none() && plain.get("readyPattern").is_none());
 }
