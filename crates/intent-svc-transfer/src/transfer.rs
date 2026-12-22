@@ -395,6 +395,25 @@ impl TransferPlanExt for Services {
         if records.is_empty() {
             return Ok(Vec::new());
         }
+        let blobs = self.attachment_blobs();
+        if blobs.is_object_backed() {
+            let mut out = Vec::with_capacity(records.len());
+            for r in records {
+                let exists = blobs.exists(id, None, &r).await?;
+                let size_bytes = if exists {
+                    u64::try_from(r.size).unwrap_or(0)
+                } else {
+                    0
+                };
+                out.push(TransferAttachment {
+                    id: r.id,
+                    file_name: r.file_name,
+                    size_bytes,
+                    exists,
+                });
+            }
+            return Ok(out);
+        }
         let root = file_ops::workspace_root(ws);
         Ok(records
             .into_iter()
@@ -418,13 +437,25 @@ impl TransferPlanExt for Services {
             .collect())
     }
 
-    /// List `<assets_root>/<workspaceId>/` as manifest assets (id = file
-    /// name), sorted by id. Missing root/dir or read errors degrade to an
-    /// empty list — a plan must not fail because a workspace has no assets.
-    /// `<assetId>.meta.json` sidecars are intentionally listed as first-class
-    /// entries: the archive carries them, so the manifest (and its byte
-    /// total) reflects exactly what a transfer would copy.
+    /// List `<assets_root>/<workspaceId>/` (or S3 `note_assets` rows on cloud
+    /// tenants) as manifest assets (id = file name), sorted by id.
     async fn transfer_assets(&self, id: &WorkspaceId) -> Vec<TransferAsset> {
+        let asset_blobs = self.asset_blobs();
+        if asset_blobs.is_object_backed() {
+            return match asset_blobs.list(id).await {
+                Ok(list) => list
+                    .into_iter()
+                    .map(|a| TransferAsset {
+                        id: a.asset_id,
+                        size_bytes: a.size_bytes,
+                    })
+                    .collect(),
+                Err(error) => {
+                    tracing::warn!(workspace = %id.0, %error, "transfer: failed to list object-backed assets");
+                    Vec::new()
+                }
+            };
+        }
         let Some(root) = self.feature_assets_root().map(std::path::Path::to_path_buf) else {
             return Vec::new();
         };

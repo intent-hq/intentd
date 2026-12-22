@@ -911,8 +911,8 @@ mod transcript {
         /// the union [`flush_text`](Self::flush_text) persists, so live and
         /// persisted `media` agree by construction. Reasoning (`thinking`)
         /// buffers and probe-less transcripts never resolve anything.
-        pub(super) fn probe_new_images(&mut self) -> Option<Map<String, Value>> {
-            let probe = self.probe.as_ref()?;
+        pub(super) async fn probe_new_images(&mut self) -> Option<Map<String, Value>> {
+            let probe = self.probe.clone()?;
             if self.pending_thought || self.media_refs_seen >= MAX_IMAGE_REFS_PER_BLOCK {
                 return None;
             }
@@ -926,10 +926,13 @@ mod transcript {
                 if self.pending_media.contains_key(&src) {
                     continue;
                 }
-                let dims = *self
-                    .probe_cache
-                    .entry(src.clone())
-                    .or_insert_with(|| probe.probe(&src));
+                let dims = if let Some(cached) = self.probe_cache.get(&src) {
+                    *cached
+                } else {
+                    let probed = probe.probe_async(&src).await;
+                    self.probe_cache.insert(src.clone(), probed);
+                    probed
+                };
                 let Some((width, height)) = dims else {
                     continue;
                 };
@@ -3547,6 +3550,9 @@ impl Services {
             )
             .await,
             assets_root: self.assets_root.clone(),
+            asset_blobs: Some(self.asset_blobs()),
+            attachment_blobs: Some(self.attachment_blobs()),
+            store: Some(self.store.clone()),
         }
     }
 
@@ -9028,7 +9034,7 @@ impl Services {
             return;
         };
         let block_index = transcript.block_count();
-        let media = transcript.probe_new_images();
+        let media = transcript.probe_new_images().await;
         self.publish_chunk_events(
             workspace_id,
             agent_id,
@@ -9132,7 +9138,7 @@ impl Services {
                         Cow::Owned(v) => (Value::String(v.clone()), v),
                     };
                     let block_type = if thought { "thinking" } else { "text" };
-                    let media = transcript.probe_new_images();
+                    let media = transcript.probe_new_images().await;
                     (index, block_type, media, content, Some(visible))
                 } else {
                     self.publish_held_text(workspace_id, agent_id, transcript)

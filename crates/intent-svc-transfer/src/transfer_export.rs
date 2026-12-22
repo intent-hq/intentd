@@ -557,30 +557,62 @@ impl TransferExportExt for Services {
             );
         }
         // Resolve the attachment files the manifest promises (`exists: true`)
-        // to their canonical on-disk paths for the archive writer. Rows whose
-        // file is already gone carry no entry — deleted-is-deleted transfers
-        // as a row without a file and must never fail the export.
+        // to their canonical on-disk paths (or staged scratch files for cloud
+        // object storage) for the archive writer. Rows whose file is already
+        // gone carry no entry — deleted-is-deleted transfers as a row without
+        // a file and must never fail the export.
         let attachment_sources: Vec<(String, PathBuf)> = {
-            let root = intent_services::feature_api::file_ops::workspace_root(&ws);
-            if root.is_empty() || manifest.attachments.iter().all(|a| !a.exists) {
-                Vec::new()
+            let blobs = self.attachment_blobs();
+            if blobs.is_object_backed() {
+                if manifest.attachments.iter().all(|a| !a.exists) {
+                    Vec::new()
+                } else {
+                    let records = self.store().list_attachments(&id).await?;
+                    let staged_dir = staging_dir.join("object-attachments");
+                    tokio::fs::create_dir_all(&staged_dir).await.map_err(|e| {
+                        Error::Internal(format!("create export attachment staging failed: {e}"))
+                    })?;
+                    let mut sources = Vec::new();
+                    for a in manifest.attachments.iter().filter(|a| a.exists) {
+                        let Some(record) = records.iter().find(|r| r.id == a.id) else {
+                            continue;
+                        };
+                        let fetched = blobs
+                            .read_range(&id, None, record, 1024 * 1024 * 1024, None)
+                            .await?;
+                        let dest = staged_dir.join(&a.id);
+                        tokio::fs::write(&dest, &fetched.bytes).await.map_err(|e| {
+                            Error::Internal(format!(
+                                "stage exported attachment {} failed: {e}",
+                                a.id
+                            ))
+                        })?;
+                        sources.push((a.id.clone(), dest));
+                    }
+                    sources
+                }
             } else {
-                let records = self.store().list_attachments(&id).await?;
-                manifest
-                    .attachments
-                    .iter()
-                    .filter(|a| a.exists)
-                    .filter_map(|a| {
-                        let record = records.iter().find(|r| r.id == a.id)?;
-                        let path =
-                            intent_services::feature_api::file_ops::resolve_attachment_source(
-                                &root,
-                                &record.stored_path,
-                            )
-                            .ok()?;
-                        Some((a.id.clone(), path))
-                    })
-                    .collect()
+                let root = intent_services::feature_api::file_ops::workspace_root(&ws);
+                if root.is_empty() || manifest.attachments.iter().all(|a| !a.exists) {
+                    Vec::new()
+                } else {
+                    let records = self.store().list_attachments(&id).await?;
+                    manifest
+                        .attachments
+                        .iter()
+                        .filter(|a| a.exists)
+                        .filter_map(|a| {
+                            let record = records.iter().find(|r| r.id == a.id)?;
+                            let path =
+                                intent_services::feature_api::file_ops::resolve_attachment_source(
+                                    &root,
+                                    &record.stored_path,
+                                )
+                                .ok()?;
+                            Some((a.id.clone(), path))
+                        })
+                        .collect()
+                }
             }
         };
         if self.export_aborted(export_id) {
@@ -632,7 +664,31 @@ impl TransferExportExt for Services {
         // Stage 4: write + seal the zip archive, hashing as it goes.
         self.emit_export_progress(&id, export_id, "writing-archive", None)
             .await;
-        let assets_dir = self.feature_assets_root().map(|root| root.join(&id.0));
+        let assets_dir = if self.asset_blobs().is_object_backed() {
+            if manifest.assets.is_empty() {
+                None
+            } else {
+                let staged_dir = staging_dir.join("object-assets");
+                tokio::fs::create_dir_all(&staged_dir).await.map_err(|e| {
+                    Error::Internal(format!("create export asset staging failed: {e}"))
+                })?;
+                let asset_blobs = self.asset_blobs();
+                for asset in &manifest.assets {
+                    let loaded = asset_blobs.read(&id, &asset.id).await?;
+                    tokio::fs::write(staged_dir.join(&asset.id), &loaded.bytes)
+                        .await
+                        .map_err(|e| {
+                            Error::Internal(format!(
+                                "stage exported asset {} failed: {e}",
+                                asset.id
+                            ))
+                        })?;
+                }
+                Some(staged_dir)
+            }
+        } else {
+            self.feature_assets_root().map(|root| root.join(&id.0))
+        };
         let manifest_for_zip = manifest.clone();
         let archive_staging = staging_dir.clone();
         let (archive_path, size_bytes, sha256) = tokio::task::spawn_blocking(move || {

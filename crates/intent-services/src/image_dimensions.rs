@@ -16,12 +16,20 @@
 //! streaming WRITE path (once per turn per `src`, see the `Transcript`
 //! cache) and the result is persisted on the block; no read path ever probes.
 
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use intent_core::WorkspaceId;
 
 use crate::file_ops;
+use crate::storage_ports::{AssetBlobs, AttachmentBlobs};
 
-/// What the probe needs to resolve a Markdown `src` to a host path.
-#[derive(Clone, Debug, Default)]
+/// Byte prefix read from object storage when probing image dimensions (A7 §3.2).
+const OBJECT_IMAGE_PROBE_BYTES: u64 = 64 * 1024;
+
+/// What the probe needs to resolve a Markdown `src` to a host path or object.
+#[derive(Clone, Default)]
 pub(crate) struct ProbeContext {
     /// The turn's workspace id: `workspace-asset://` and long-form
     /// `intent://…/<wsId>/file/…` sources naming another workspace resolve
@@ -32,15 +40,137 @@ pub(crate) struct ProbeContext {
     /// (the within-root guard rejects an empty root).
     pub(crate) workspace_root: String,
     /// The note-assets root (`Services::assets_root`); `None` disables
-    /// `workspace-asset://` resolution.
+    /// local `workspace-asset://` resolution.
     pub(crate) assets_root: Option<PathBuf>,
+    /// Optional object-backed `AssetBlobs` port (cloud tenants: reads first
+    /// 64 KiB from S3 instead of local disk).
+    pub(crate) asset_blobs: Option<Arc<dyn AssetBlobs>>,
+    /// Optional object-backed `AttachmentBlobs` port + store (cloud tenants:
+    /// reads first 64 KiB of `.intent/attachments/<name>` from S3).
+    pub(crate) attachment_blobs: Option<Arc<dyn AttachmentBlobs>>,
+    pub(crate) store: Option<intent_store::Store>,
+}
+
+impl std::fmt::Debug for ProbeContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProbeContext")
+            .field("workspace_id", &self.workspace_id)
+            .field("workspace_root", &self.workspace_root)
+            .field("assets_root", &self.assets_root)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProbeContext {
     /// Header-only dimensions `(width, height)` of the image `src` names, or
     /// `None` when the source is not probeable or unreadable.
+    #[cfg(test)]
     pub(crate) fn probe(&self, src: &str) -> Option<(u32, u32)> {
         probe_file(&self.resolve(src)?)
+    }
+
+    /// Async variant that probes object-backed note assets and attachments
+    /// (reading the first 64 KiB from object storage) on cloud tenants, and
+    /// falls back to local file probing otherwise.
+    pub(crate) async fn probe_async(&self, src: &str) -> Option<(u32, u32)> {
+        let trimmed = src.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(asset_blobs) = self
+            .asset_blobs
+            .as_ref()
+            .filter(|b| b.is_object_backed())
+        {
+            if let Some(asset_id) = self.parse_workspace_asset_id(trimmed) {
+                let ws_id = WorkspaceId::from_string(self.workspace_id.clone());
+                let chunk = asset_blobs
+                    .read_chunk(&ws_id, &asset_id, 0, OBJECT_IMAGE_PROBE_BYTES)
+                    .await
+                    .ok()?;
+                return probe_bytes(&chunk.bytes);
+            }
+        }
+        if let (Some(att_blobs), Some(store)) = (
+            self.attachment_blobs
+                .as_ref()
+                .filter(|b| b.is_object_backed()),
+            self.store.as_ref(),
+        ) {
+            if let Some(rel) = self.parse_workspace_rel_path(trimmed) {
+                if let Some(norm) = file_ops::normalize_attachment_rel_path(&rel) {
+                    let ws_id = WorkspaceId::from_string(self.workspace_id.clone());
+                    if let Ok(Some(record)) =
+                        store.get_attachment_by_stored_path(&ws_id, &norm).await
+                    {
+                        if let Ok(fetched) = att_blobs
+                            .read_range(
+                                &ws_id,
+                                None,
+                                &record,
+                                OBJECT_IMAGE_PROBE_BYTES,
+                                Some((0, OBJECT_IMAGE_PROBE_BYTES)),
+                            )
+                            .await
+                        {
+                            return probe_bytes(&fetched.bytes);
+                        }
+                    }
+                }
+            }
+        }
+        probe_file(&self.resolve(trimmed)?)
+    }
+
+    fn parse_workspace_asset_id(&self, src: &str) -> Option<String> {
+        let rest = src.strip_prefix("workspace-asset://")?;
+        let rest = strip_query_fragment(rest);
+        let (ws, asset) = rest.split_once('/')?;
+        if ws != self.workspace_id {
+            return None;
+        }
+        let asset = decode_segment(asset)?;
+        if !is_safe_segment(&asset) {
+            return None;
+        }
+        Some(asset)
+    }
+
+    fn parse_workspace_rel_path(&self, src: &str) -> Option<String> {
+        if let Some(rest) = src.strip_prefix("intent://") {
+            let rest = strip_query_fragment(rest);
+            let mut segments = rest.split('/');
+            if segments.next()? != "local" {
+                return None;
+            }
+            let segments: Vec<&str> = segments.collect();
+            let path_segments: &[&str] = match segments.first().copied() {
+                Some("file") => &segments[1..],
+                Some(ws) if segments.get(1).copied() == Some("file") => {
+                    if decode_segment(ws)? != self.workspace_id {
+                        return None;
+                    }
+                    &segments[2..]
+                }
+                _ => return None,
+            };
+            if path_segments.is_empty() {
+                return None;
+            }
+            let mut decoded = Vec::with_capacity(path_segments.len());
+            for segment in path_segments {
+                let segment = decode_segment(segment)?;
+                if !is_safe_segment(&segment) {
+                    return None;
+                }
+                decoded.push(segment);
+            }
+            return Some(decoded.join("/"));
+        }
+        if has_scheme(src) {
+            return None;
+        }
+        Some(src.to_owned())
     }
 
     /// Map a Markdown `src` to a host path under one of the two roots, or
@@ -326,6 +456,15 @@ pub(crate) fn probe_file(path: &Path) -> Option<(u32, u32)> {
         .ok()
 }
 
+/// Header-only `(width, height)` of an image from an in-memory byte prefix.
+pub(crate) fn probe_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
 /// Whether `src` starts with a URL scheme (`scheme:`, RFC 3986 shape) — such
 /// a source is never a workspace-relative path.
 fn has_scheme(src: &str) -> bool {
@@ -390,6 +529,7 @@ pub(crate) mod tests {
             workspace_id: "ws-1".to_string(),
             workspace_root: dir.join("root").to_string_lossy().into_owned(),
             assets_root: Some(dir.join("assets")),
+            ..Default::default()
         }
     }
 
@@ -495,6 +635,7 @@ pub(crate) mod tests {
             workspace_id: "ws-1".to_string(),
             workspace_root: String::new(),
             assets_root: None,
+            ..Default::default()
         };
         assert_eq!(no_roots.probe("workspace-asset://ws-1/shot.png"), None);
         assert_eq!(no_roots.probe("docs/pic.png"), None);

@@ -107,7 +107,11 @@ pub(crate) trait TransferImportExt {
             Vec<u64>,
         ),
     ) -> Result<serde_json::Value>;
-    async fn place_imported_assets(&self, workspace_id: &WorkspaceId, assets_dir: &Path);
+    async fn place_imported_assets(
+        &self,
+        workspace_id: &WorkspaceId,
+        assets_dir: &Path,
+    ) -> Result<()>;
     async fn materialize_imported_git(
         &self,
         workspace_id: &WorkspaceId,
@@ -574,14 +578,62 @@ impl TransferImportExt for Services {
         // the rewritten checkout) and BEFORE the rows land — same
         // all-or-nothing contract. A failure unwinds the git checkout and
         // fails the commit with nothing inserted.
-        let attachment_paths = match materialize_imported_attachments(
-            &extracted_dir.join("attachments"),
-            &outcome.rows,
-        )
-        .await
-        {
-            Ok(paths) => paths,
-            Err(e) => {
+        let mut uploaded_attachment_objects: Vec<(String, u64)> = Vec::new();
+        let attachment_paths = if self.attachment_blobs().is_object_backed() {
+            match materialize_imported_attachments_object(
+                self.attachment_blobs().as_ref(),
+                &workspace_id,
+                &extracted_dir.join("attachments"),
+                &mut outcome.rows,
+            )
+            .await
+            {
+                Ok(uploaded) => {
+                    uploaded_attachment_objects = uploaded;
+                    Vec::new()
+                }
+                Err(e) => {
+                    if let Some(out) = &materialized {
+                        crate::transfer_materialize::rollback_materialized(
+                            out,
+                            &target_root.join(&workspace_id.0),
+                        );
+                    }
+                    return Err(e);
+                }
+            }
+        } else {
+            match materialize_imported_attachments(
+                &extracted_dir.join("attachments"),
+                &outcome.rows,
+            )
+            .await
+            {
+                Ok(paths) => paths,
+                Err(e) => {
+                    if let Some(out) = &materialized {
+                        crate::transfer_materialize::rollback_materialized(
+                            out,
+                            &target_root.join(&workspace_id.0),
+                        );
+                    }
+                    return Err(e);
+                }
+            }
+        };
+
+        // On cloud object storage, upload imported assets before inserting
+        // workspace rows so fail-closed (`cloud-managed`), quota, or S3
+        // failures abort cleanly before rows commit.
+        if self.asset_blobs().is_object_backed() {
+            if let Err(e) = self
+                .place_imported_assets(&workspace_id, &extracted_dir.join("assets"))
+                .await
+            {
+                let att_blobs = self.attachment_blobs();
+                for (key, size) in &uploaded_attachment_objects {
+                    att_blobs.rollback_imported(key, *size).await;
+                }
                 if let Some(out) = &materialized {
                     crate::transfer_materialize::rollback_materialized(
                         out,
@@ -590,7 +642,7 @@ impl TransferImportExt for Services {
                 }
                 return Err(e);
             }
-        };
+        }
 
         // If the row insert fails AFTER materialization succeeded, unwind
         // the checkout so a retried commit does not hit
@@ -598,6 +650,10 @@ impl TransferImportExt for Services {
         let imported_rows = match self.store().transfer_import_rows(&outcome.rows).await {
             Ok(n) => n,
             Err(e) => {
+                let att_blobs = self.attachment_blobs();
+                for (key, size) in &uploaded_attachment_objects {
+                    att_blobs.rollback_imported(key, *size).await;
+                }
                 rollback_materialized_attachments(&attachment_paths).await;
                 if let Some(out) = &materialized {
                     crate::transfer_materialize::rollback_materialized(
@@ -634,8 +690,11 @@ impl TransferImportExt for Services {
         self.feature_runtime()
             .recover_imported_scripts(self, &workspace_id, &imported_script_ids)
             .await;
-        self.place_imported_assets(&workspace_id, &extracted_dir.join("assets"))
-            .await;
+        if !self.asset_blobs().is_object_backed() {
+            let _ = self
+                .place_imported_assets(&workspace_id, &extracted_dir.join("assets"))
+                .await;
+        }
 
         let rehydrated = self.rehydrate_after_import().await;
 
@@ -678,24 +737,86 @@ impl TransferImportExt for Services {
         }))
     }
 
-    /// Copy `assets/<assetId>` files into `<assets_root>/<workspaceId>/`.
-    /// Best-effort: an unset assets root or a copy failure is logged.
-    async fn place_imported_assets(&self, workspace_id: &WorkspaceId, assets_dir: &Path) {
+    /// Copy `assets/<assetId>` files into `<assets_root>/<workspaceId>/` (local)
+    /// or upload them to object storage via [`AssetBlobs::save_imported`] (cloud).
+    async fn place_imported_assets(
+        &self,
+        workspace_id: &WorkspaceId,
+        assets_dir: &Path,
+    ) -> Result<()> {
         let Ok(mut entries) = tokio::fs::read_dir(assets_dir).await else {
             // no assets/ in the archive
-            return;
+            return Ok(());
         };
+        let asset_blobs = self.asset_blobs();
+        if asset_blobs.is_object_backed() {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".meta.json") {
+                    continue;
+                }
+                let bytes = tokio::fs::read(entry.path()).await.map_err(|e| {
+                    Error::Internal(format!("read imported asset {name} failed: {e}"))
+                })?;
+                let sidecar = assets_dir.join(format!("{name}.meta.json"));
+                let (original_name, mime_type, created_at) =
+                    if let Ok(raw) = tokio::fs::read(&sidecar).await {
+                        let parsed = serde_json::from_slice::<serde_json::Value>(&raw).ok();
+                        let orig = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("originalName"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned);
+                        let mime = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("mimeType"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned);
+                        let created = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("createdAt"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned);
+                        (orig, mime, created)
+                    } else {
+                        (None, None, None)
+                    };
+                let mime_type = mime_type.unwrap_or_else(|| {
+                    match Path::new(&name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(str::to_ascii_lowercase)
+                        .as_deref()
+                    {
+                        Some("png") => "image/png".to_owned(),
+                        Some("jpg" | "jpeg") => "image/jpeg".to_owned(),
+                        Some("gif") => "image/gif".to_owned(),
+                        Some("webp") => "image/webp".to_owned(),
+                        Some("svg") => "image/svg+xml".to_owned(),
+                        Some("pdf") => "application/pdf".to_owned(),
+                        Some("mp4") => "video/mp4".to_owned(),
+                        Some("webm") => "video/webm".to_owned(),
+                        _ => "application/octet-stream".to_owned(),
+                    }
+                });
+                let created_at = created_at.unwrap_or_else(intent_core::now_iso);
+                asset_blobs
+                    .save_imported(workspace_id, &name, bytes, original_name, mime_type, created_at)
+                    .await?;
+            }
+            return Ok(());
+        }
         let Some(root) = self.feature_assets_root().map(std::path::Path::to_path_buf) else {
             tracing::warn!(
                 workspace = %workspace_id.0,
                 "import archive carries assets but no assets root is configured — skipping"
             );
-            return;
+            return Ok(());
         };
         let dest_dir = root.join(&workspace_id.0);
         if let Err(e) = tokio::fs::create_dir_all(&dest_dir).await {
             tracing::warn!(error = %e, "create imported assets dir failed");
-            return;
+            return Ok(());
         }
         while let Ok(Some(entry)) = entries.next_entry().await {
             let name = entry.file_name();
@@ -707,6 +828,7 @@ impl TransferImportExt for Services {
                 );
             }
         }
+        Ok(())
     }
 
     /// Materialize the imported git payload (`git/repo.bundle` +
@@ -982,6 +1104,71 @@ async fn load_row_files(rows_dir: &Path) -> Result<Vec<(String, Vec<serde_json::
         out.push((table.to_string(), rows));
     }
     Ok(out)
+}
+
+/// Upload staged `attachments/<attachmentId>` files to object storage for a
+/// cloud tenant and stamp `object_key` + `sha256` onto the transformed
+/// `attachments` rows before database insertion. Rolls back uploaded objects on
+/// any failure.
+async fn materialize_imported_attachments_object(
+    blobs: &dyn intent_services::feature_api::AttachmentBlobs,
+    workspace_id: &WorkspaceId,
+    attachments_dir: &Path,
+    rows: &mut [(String, Vec<serde_json::Value>)],
+) -> Result<Vec<(String, u64)>> {
+    let mut entries = match tokio::fs::read_dir(attachments_dir).await {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(Error::Internal(format!(
+                "read staged attachments dir failed: {e}"
+            )));
+        }
+    };
+    let mut staged_files: Vec<(String, PathBuf)> = Vec::new();
+    while let Some(entry) = entries.next_entry().await.map_err(|e| {
+        Error::Internal(format!("read staged attachments dir failed: {e}"))
+    })? {
+        let id = entry.file_name().to_string_lossy().into_owned();
+        staged_files.push((id, entry.path()));
+    }
+    if staged_files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut uploaded: Vec<(String, u64)> = Vec::new();
+    let result: Result<()> = async {
+        for (id, src_path) in staged_files {
+            let Some(imported) = blobs.import_file(workspace_id, &id, &src_path).await? else {
+                continue;
+            };
+            uploaded.push((imported.object_key.clone(), imported.size));
+            if let Some((_, att_rows)) = rows.iter_mut().find(|(t, _)| t == "attachments") {
+                if let Some(row) = att_rows.iter_mut().find(|r| {
+                    r.get("id").and_then(serde_json::Value::as_str) == Some(id.as_str())
+                }) {
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.insert(
+                            "object_key".to_owned(),
+                            serde_json::Value::String(imported.object_key),
+                        );
+                        obj.insert(
+                            "sha256".to_owned(),
+                            serde_json::Value::String(imported.sha256),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(err) = result {
+        for (key, size) in &uploaded {
+            blobs.rollback_imported(key, *size).await;
+        }
+        return Err(err);
+    }
+    Ok(uploaded)
 }
 
 /// Materialize `attachments/<attachmentId>` archive entries into the target

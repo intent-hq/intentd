@@ -1436,15 +1436,39 @@ async fn write_ready<W: AsyncWrite + Unpin>(
             None => false,
         }
     };
+    let obj_health = crate::object_storage::object_storage().map(|b| {
+        if b.is_healthy() {
+            "ok"
+        } else {
+            "degraded"
+        }
+    });
     let (status, body) = if tenants > 0 && nats_unready {
         (
             "503 Service Unavailable",
-            "{\"status\":\"degraded\",\"nats\":\"disconnected\"}",
+            match obj_health {
+                Some(h) => format!(
+                    "{{\"status\":\"degraded\",\"nats\":\"disconnected\",\"objectStorage\":\"{h}\"}}"
+                ),
+                None => "{\"status\":\"degraded\",\"nats\":\"disconnected\"}".to_owned(),
+            },
         )
     } else if tenants > 0 {
-        ("200 OK", "{\"status\":\"ready\"}")
+        (
+            "200 OK",
+            match obj_health {
+                Some(h) => format!("{{\"status\":\"ready\",\"objectStorage\":\"{h}\"}}"),
+                None => "{\"status\":\"ready\"}".to_owned(),
+            },
+        )
     } else {
-        ("503 Service Unavailable", "{\"status\":\"starting\"}")
+        (
+            "503 Service Unavailable",
+            match obj_health {
+                Some(h) => format!("{{\"status\":\"starting\",\"objectStorage\":\"{h}\"}}"),
+                None => "{\"status\":\"starting\"}".to_owned(),
+            },
+        )
     };
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
