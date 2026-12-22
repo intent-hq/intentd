@@ -27,7 +27,7 @@ use crate::model::{
     TaskMarkAsTaskResult, TaskRemoveAgentFromAllTasksResult, TaskSetRelationsResult,
     TaskUpdateNoteStatusResult, TaskUpdateResult, TaskUpdateStatusResult, TokenUsage, Workspace,
     WorkspaceCreate, WorkspaceCreateResult, WorkspaceEventSummary, WorkspaceListFilter,
-    WorkspaceSetupStatus, WorkspaceTask, WorkspaceUpdate,
+    WorkspacePullRequestsPage, WorkspaceSetupStatus, WorkspaceTask, WorkspaceUpdate,
 };
 use crate::repo_ref::RepoRef;
 
@@ -663,6 +663,23 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::get_workspace not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// Paged read of a workspace's full merged pull-request pool (workspace +
+    /// secondary git roots + non-cancelled PR monitors, unslimmed detail
+    /// entries, lifecycle-priority order; PROTOCOL §5.1).
+    fn list_workspace_pull_requests(
+        &self,
+        id: WorkspaceId,
+        limit: Option<i64>,
+        next_token: Option<String>,
+    ) -> BoxFuture<'_, Result<WorkspacePullRequestsPage>> {
+        let _ = (id, limit, next_token);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::list_workspace_pull_requests not implemented".to_string(),
             ))
         })
     }

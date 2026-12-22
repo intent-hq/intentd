@@ -565,6 +565,7 @@ workspace.invite.create refused:membership
 workspace.invite.list refused:membership
 workspace.invite.revoke refused:membership
 workspace.list served
+workspace.listPullRequests served
 workspace.localChanges served
 workspace.markSeen served
 workspace.members.add served

@@ -473,6 +473,7 @@ workspace.import.commit machine-link/unscoped
 workspace.initializeRepository machine-link/unscoped
 workspace.invite.create tenant
 workspace.list tenant
+workspace.listPullRequests tenant
 workspace.localChanges machine-link/workspaceId
 workspace.members.leave tenant
 workspace.members.list tenant

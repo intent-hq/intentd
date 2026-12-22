@@ -538,6 +538,7 @@ pub(crate) const RETIRED_UNGATED_METHODS: &[&str] = &[
     "workspace.import.commit",
     "workspace.invite.list",
     "workspace.list",
+    "workspace.listPullRequests",
     "workspace.localChanges",
     "workspace.members.list",
     "workspace.repositoryContext",

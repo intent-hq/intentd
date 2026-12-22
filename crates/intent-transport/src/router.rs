@@ -1717,6 +1717,19 @@ async fn workspace_methods(
             let ws = api.get_workspace(id).await.map_err(workspace_err)?;
             Ok(json!({ "workspace": ws }))
         }
+        "workspace.listPullRequests" => {
+            let id = require_workspace_id(params)?;
+            let (limit, next_token) = list_page_params(params)?;
+            let page = api
+                .list_workspace_pull_requests(id, limit, next_token)
+                .await
+                .map_err(workspace_err)?;
+            Ok(json!({
+                "pullRequests": page.pull_requests,
+                "total": page.total,
+                "nextToken": page.next_token,
+            }))
+        }
         "workspace.create" => {
             // Agent ids are server-assigned: reject stale clients that still
             // send `initialAgent.agentId` before any provisioning runs.

@@ -1033,3 +1033,344 @@ async fn workspace_delete_stays_within_statement_budget_at_scale() {
         );
     }
 }
+
+/// Regression test for bounded `workspace.get` payload (production incident:
+/// `round-squirrel` with 501 agents and 231 PRs returned 518,085 bytes and
+/// tripped the 512,000-byte `rpc_profile` soft size budget).
+///
+/// Seeds one workspace with 500 live agent sessions, a 500-agent `TokenUsage`
+/// snapshot, and 250 linked PRs, then verifies:
+/// - `workspace.get` stays well below 64 KiB and logs zero size-budget WARNs;
+/// - `tokenUsage` is omitted from `workspace.get` and served in full by
+///   `workspace.getTokenUsage`;
+/// - `agentSummary.count` reports the true 500 total while `agents`/`agentIds`
+///   are capped at `WORKSPACE_AGENT_SUMMARY_CAP` (50) preserving live/error
+///   agents, their ancestor chain, and top-level agents;
+/// - `pullRequests` is capped at `WORKSPACE_LIST_PR_CAP` (5) with
+///   `pullRequestsTotal == 250` and detail fields (`headSha`/`author`) intact,
+///   while `workspace.listPullRequests` pages through all 250 entries.
+#[tokio::test]
+async fn workspace_get_stays_within_size_budget_with_many_agents_and_prs() {
+    let (mut daemon, socket, log_path) = spawn_daemon("itdp-wsget-sz", &[]);
+    assert!(await_socket(&socket).await, "daemon did not start");
+
+    let repo = create_repo_with_config("{}");
+    let resp = rpc_with_params(
+        &socket,
+        "workspace.create",
+        json!({ "repositoryPath": repo.0.to_str().unwrap() }),
+    )
+    .await;
+    let workspace_id = resp["result"]["workspace"]["id"]
+        .as_str()
+        .expect("workspace id")
+        .to_string();
+
+    // Seed 500 live sessions, a 500-agent tokenUsage snapshot, and 250 PRs
+    // directly into the store while stopped so seeding is fast and exact.
+    daemon
+        .child
+        .kill_tree()
+        .expect("reap daemon before seeding");
+    let data_dir = daemon.data_dir.path();
+    let store = intent_store::Store::open(&data_dir.join("intentd.db"))
+        .await
+        .unwrap();
+    let ws_id = intent_core::WorkspaceId::from(workspace_id.as_str());
+
+    let mut ws = store.get_workspace(&ws_id).await.unwrap();
+    let mut by_agent_id = std::collections::BTreeMap::new();
+    let mut by_agent_model = Vec::new();
+    let mut agent_names = std::collections::BTreeMap::new();
+    let mut by_model = std::collections::BTreeMap::new();
+    let mut totals = intent_core::TokenUsageTotals::default();
+
+    let root_parent_id = intent_core::AgentId::from("agent-root-parent");
+    let active_child_id = intent_core::AgentId::from("agent-active-child");
+    let error_top_id = intent_core::AgentId::from("agent-error-top");
+
+    let make_session = |id: intent_core::AgentId,
+                        name: String,
+                        status: intent_core::AgentStatus,
+                        parent: Option<intent_core::AgentId>,
+                        specialist: Option<String>,
+                        updated_at: String| intent_core::AgentSession {
+        id,
+        workspace_id: ws_id.clone(),
+        parent_agent_id: parent,
+        name,
+        name_explicitly_set: true,
+        model: Some("claude-sonnet-4-5".to_string()),
+        provider: Some("claude".to_string()),
+        specialist,
+        status,
+        is_active: matches!(status, intent_core::AgentStatus::Active),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        updated_at,
+        ..Default::default()
+    };
+
+    // Old idle root parent of an active child (must survive as Tier 1 ancestor).
+    store
+        .insert_agent_session(&make_session(
+            root_parent_id.clone(),
+            "Idle Coordinator Parent".to_string(),
+            intent_core::AgentStatus::RuntimeIdle,
+            None,
+            Some("spec-writer".to_string()),
+            "2026-01-01T00:00:01Z".to_string(),
+        ))
+        .await
+        .unwrap();
+    // Active delegated child (must survive as Tier 0).
+    store
+        .insert_agent_session(&make_session(
+            active_child_id.clone(),
+            "Active Worker Child".to_string(),
+            intent_core::AgentStatus::Active,
+            Some(root_parent_id.clone()),
+            None,
+            "2026-01-01T00:00:02Z".to_string(),
+        ))
+        .await
+        .unwrap();
+    // Old failed top-level agent (must survive as Tier 0).
+    store
+        .insert_agent_session(&make_session(
+            error_top_id.clone(),
+            "Failed Top Agent".to_string(),
+            intent_core::AgentStatus::Error,
+            None,
+            None,
+            "2026-01-01T00:00:03Z".to_string(),
+        ))
+        .await
+        .unwrap();
+
+    for i in 0..497usize {
+        let aid = intent_core::AgentId::from(format!("agent-bulk-{i:04}"));
+        let name = format!("Delegated Worker Session Number {i:04}");
+        let ts = format!(
+            "2026-01-02T{:02}:{:02}:{:02}Z",
+            (i / 60) % 24,
+            i % 60,
+            i % 60
+        );
+        store
+            .insert_agent_session(&make_session(
+                aid.clone(),
+                name.clone(),
+                intent_core::AgentStatus::RuntimeIdle,
+                Some(root_parent_id.clone()),
+                None,
+                ts,
+            ))
+            .await
+            .unwrap();
+        let t = intent_core::TokenUsageTotals {
+            input_tokens: 1000 + i as u64,
+            output_tokens: 500 + i as u64,
+            cache_read_tokens: 2000,
+            cache_creation_tokens: 300,
+            thought_tokens: 100,
+            cost: None,
+        };
+        totals.input_tokens += t.input_tokens;
+        totals.output_tokens += t.output_tokens;
+        totals.cache_read_tokens += t.cache_read_tokens;
+        totals.cache_creation_tokens += t.cache_creation_tokens;
+        totals.thought_tokens += t.thought_tokens;
+        by_agent_id.insert(aid.0.clone(), t.clone());
+        agent_names.insert(aid.0.clone(), name);
+        by_agent_model.push(intent_core::TokenUsageCrossFilterRow {
+            agent_id: aid.0,
+            model: "claude-sonnet-4-5".to_string(),
+            totals: t,
+            human_messages: 3,
+            agent_messages: 6,
+        });
+    }
+    by_model.insert("claude-sonnet-4-5".to_string(), totals.clone());
+    ws.token_usage = Some(intent_core::TokenUsage {
+        by_agent_id,
+        totals,
+        by_model,
+        by_agent_model: Some(by_agent_model),
+        agent_names,
+        last_scan_at: Some("2026-01-02T12:00:00Z".to_string()),
+    });
+
+    let prs: Vec<intent_core::PullRequestInfo> = (1..=250u64)
+        .map(|n| {
+            let status = if n == 250 {
+                intent_core::PullRequestStatus::Draft
+            } else if n == 249 {
+                intent_core::PullRequestStatus::Open
+            } else {
+                intent_core::PullRequestStatus::Merged
+            };
+            intent_core::PullRequestInfo {
+                id: n.to_string(),
+                number: n,
+                url: format!("https://github.com/intent-hq/intent/pull/{n}"),
+                title: format!("Pull request #{n} with a realistic descriptive title"),
+                status,
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                updated_at: format!(
+                    "2026-01-{:02}T{:02}:{:02}:00Z",
+                    1 + (n / 100),
+                    (n / 10) % 24,
+                    n % 60
+                ),
+                base_ref: Some("main".to_string()),
+                head_ref: Some(format!("feat/pr-{n}")),
+                head_sha: Some(format!("{n:040x}")),
+                author: Some("alice".to_string()),
+                mergeable: Some(true),
+                mergeable_state: Some("clean".to_string()),
+                is_draft: Some(n == 250),
+                is_in_merge_queue: None,
+            }
+        })
+        .collect();
+    ws.active_pull_request = Some(prs[248].clone());
+    ws.pr_number = Some(249);
+    ws.pr_url = Some(prs[248].url.clone());
+    ws.pr_status = Some(intent_core::PullRequestStatus::Open);
+    ws.pull_requests = Some(prs);
+    store.update_workspace(&ws).await.unwrap();
+    store
+        .update_workspace_token_usage(&ws_id, |_, _| ws.token_usage.clone())
+        .await
+        .unwrap();
+    store.close().await;
+
+    let log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log_path)
+        .unwrap();
+    let mut restart_cmd = common::hermetic_serve_command(data_dir);
+    restart_cmd
+        .env("INTENTD_DATA_DIR", data_dir)
+        .env("INTENTD_WORKSPACES_DIR", data_dir.join("workspaces"))
+        .env("INTENTD_ASSERT_HERMETIC_ROOT", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log));
+    common::hermetic_fixture_identity(&mut restart_cmd, data_dir);
+    daemon.child = GuardedChild::spawn(&mut restart_cmd).expect("restart seeded daemon");
+    assert!(
+        await_socket(&socket).await,
+        "restarted daemon did not start"
+    );
+
+    // 1. workspace.get must stay tightly bounded (< 64 KiB, well under 512 KiB).
+    let resp = rpc_with_params(
+        &socket,
+        "workspace.get",
+        json!({ "workspaceId": workspace_id }),
+    )
+    .await;
+    assert!(resp["error"].is_null(), "workspace.get failed: {resp}");
+    let serialized = serde_json::to_vec(&resp).unwrap();
+    assert!(
+        serialized.len() < 64 * 1024,
+        "workspace.get reply must stay under 64 KiB, got {} bytes",
+        serialized.len()
+    );
+
+    let got = &resp["result"]["workspace"];
+    assert!(
+        got.get("tokenUsage").is_none(),
+        "workspace.get must omit tokenUsage"
+    );
+    assert_eq!(got["agentSummary"]["count"], 500);
+    let summary_agents = got["agentSummary"]["agents"]
+        .as_array()
+        .expect("agentSummary.agents");
+    let summary_ids = got["agentSummary"]["agentIds"]
+        .as_array()
+        .expect("agentSummary.agentIds");
+    assert_eq!(
+        summary_agents.len(),
+        intent_core::WORKSPACE_AGENT_SUMMARY_CAP
+    );
+    assert_eq!(summary_ids.len(), intent_core::WORKSPACE_AGENT_SUMMARY_CAP);
+    let id_set: std::collections::HashSet<&str> =
+        summary_ids.iter().filter_map(Value::as_str).collect();
+    assert!(
+        id_set.contains(active_child_id.0.as_str()),
+        "active delegated child must be kept in agentSummary"
+    );
+    assert!(
+        id_set.contains(root_parent_id.0.as_str()),
+        "ancestor of active child must be kept in agentSummary"
+    );
+    assert!(
+        id_set.contains(error_top_id.0.as_str()),
+        "failed top-level agent must be kept in agentSummary"
+    );
+
+    let got_prs = got["pullRequests"].as_array().expect("pullRequests");
+    assert_eq!(got_prs.len(), intent_core::WORKSPACE_LIST_PR_CAP);
+    assert_eq!(got["pullRequestsTotal"], 250);
+    assert_eq!(got_prs[0]["number"], 250, "draft PR leads");
+    assert_eq!(got_prs[1]["number"], 249, "open active PR follows");
+    assert!(
+        got_prs[0]["headSha"].is_string() && got_prs[0]["author"].is_string(),
+        "workspace.get retains detail PR fields: {}",
+        got_prs[0]
+    );
+
+    // 2. No soft size-budget WARN logged for workspace.get.
+    let log = std::fs::read_to_string(&log_path).expect("read daemon log");
+    assert_eq!(
+        count_lines(&log, &["exceeded soft size budget", "method=workspace.get"]),
+        0,
+        "workspace.get exceeded the soft size budget, log:\n{log}"
+    );
+
+    // 3. Full tokenUsage remains available on workspace.getTokenUsage.
+    let usage_resp = rpc_with_params(
+        &socket,
+        "workspace.getTokenUsage",
+        json!({ "workspaceId": workspace_id }),
+    )
+    .await;
+    assert_eq!(
+        usage_resp["result"]["tokenUsage"]["byAgentId"]
+            .as_object()
+            .map(serde_json::Map::len),
+        Some(497)
+    );
+
+    // 4. Full 250-entry PR pool is recoverable via paged workspace.listPullRequests.
+    let mut collected = Vec::new();
+    let mut next_token: Option<String> = None;
+    let mut pages = 0usize;
+    loop {
+        let mut params = json!({ "workspaceId": workspace_id, "limit": 100 });
+        if let Some(token) = &next_token {
+            params["nextToken"] = json!(token);
+        }
+        let page = rpc_with_params(&socket, "workspace.listPullRequests", params).await;
+        assert!(page["error"].is_null(), "listPullRequests failed: {page}");
+        assert_eq!(page["result"]["total"], 250);
+        let rows = page["result"]["pullRequests"]
+            .as_array()
+            .expect("pullRequests page");
+        collected.extend(rows.iter().cloned());
+        pages += 1;
+        next_token = page["result"]["nextToken"].as_str().map(str::to_string);
+        if next_token.is_none() {
+            break;
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(collected.len(), 250);
+    assert_eq!(collected[0]["number"], 250);
+    assert_eq!(collected[1]["number"], 249);
+    assert!(
+        collected[0]["headSha"].is_string() && collected[0]["author"].is_string(),
+        "listPullRequests retains detail PR fields"
+    );
+}

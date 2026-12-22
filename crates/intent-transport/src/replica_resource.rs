@@ -629,6 +629,7 @@ pub const REPLICA_RESOURCE_CLASSES: &[(&str, ResourceClass)] = &[
     ("workspace.initializeRepository", ML_UNSCOPED),
     ("workspace.invite.create", TENANT),
     ("workspace.list", TENANT),
+    ("workspace.listPullRequests", TENANT),
     ("workspace.localChanges", ML_WS),
     ("workspace.members.leave", TENANT),
     ("workspace.members.list", TENANT),

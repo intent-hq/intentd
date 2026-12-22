@@ -1872,8 +1872,10 @@ impl Services {
 
     /// Attach the membership summary to one `workspace.get` row, relative
     /// to the current caller (one SQL query; a failure omits the fields),
-    /// and on an orchestrator its home (one more).
+    /// and on an orchestrator its home (one more). Also strips `token_usage`,
+    /// which is served exclusively via `workspace.getTokenUsage` (§5.23).
     pub(crate) async fn attach_workspace_membership(&self, ws: &mut Workspace) {
+        ws.token_usage = None;
         let viewer = caller_principal_id(&self.store).await.ok().flatten();
         match self
             .store

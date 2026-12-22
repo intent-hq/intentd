@@ -560,6 +560,7 @@ workspace.invite.create guest=refused member=allowed chat=none
 workspace.invite.list guest=refused member=allowed chat=none
 workspace.invite.revoke guest=refused member=allowed chat=none
 workspace.list guest=allowed member=allowed chat=none
+workspace.listPullRequests guest=allowed member=allowed chat=none
 workspace.localChanges guest=allowed member=allowed chat=none
 workspace.markSeen guest=allowed member=allowed chat=none
 workspace.members.add guest=refused member=allowed chat=none
