@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.536] - 2026-12-22
+
+### 🚀 Features
+
+- *(storage)* Add storage ports, tenant scratch root, and disk-roots lint ([#4679](https://github.com/intent-hq/intentd/pull/4679))
+
+
 ## [0.11.535] - 2026-12-22
 
 ### 🚀 Features
