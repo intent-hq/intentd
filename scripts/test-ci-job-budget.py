@@ -106,7 +106,7 @@ class LimitTests(unittest.TestCase):
         expected = {
             "check-lint": 30, "check-contracts": 35, "GitLab fixture suite": 30,
             "coverage-all (1/3)": 35, "coverage-all-report": 10, "coverage-e2e": 45,
-            "store-postgres-backend": 30, "store-postgres-server": 30, "store-postgres-clippy": 25,
+            "store-postgres-backend": 30, "store-postgres-repos": 30, "store-postgres-server": 30, "store-postgres-clippy": 25,
             "Daemon lifecycle (linux)": 60, "build (aarch64-apple-darwin)": 90,
         }
         for name, minutes in expected.items():

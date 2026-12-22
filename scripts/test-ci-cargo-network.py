@@ -33,7 +33,7 @@ NETWORK_ENV = {'CARGO_HTTP_MULTIPLEXING': 'false', 'CARGO_NET_RETRY': '10'}
 # PR-reachable jobs that build the workspace; each fetches before its first build.
 FETCH_JOBS = (
     'check-lint', 'check-contracts', 'windows-cross-lint', 'macos-cross-lint',
-    'store-postgres-backend', 'store-postgres-server', 'store-postgres-clippy',
+    'store-postgres-backend', 'store-postgres-repos', 'store-postgres-server', 'store-postgres-clippy',
     'coverage-changed',
 )
 TOOLCHAIN = 'dtolnay/rust-toolchain@'
