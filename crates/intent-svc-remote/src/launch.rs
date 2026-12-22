@@ -105,7 +105,8 @@ pub(crate) async fn workspace_checkout(
 async fn forge_launch(svc: &Services, workspace_id: &WorkspaceId) -> Option<ForgeLaunch> {
     let workspace = svc.store().get_workspace(workspace_id).await.ok()?;
     let checkout = checkout_path(&workspace)?;
-    let origin = blocking(move || intent_git::remote::origin_url(&checkout))
+    let repo_host = svc.repository_host();
+    let origin = blocking(move || repo_host.remote_url(&checkout, "origin"))
         .await
         .ok()??;
     if let Some(forge) = ForgeLaunch::for_github(&origin, &workspace.branch) {
@@ -137,12 +138,18 @@ async fn forge_fetch_launch(
 ) -> Option<(ForgeFetchLaunch, Vec<ForgeFetchModule>)> {
     let workspace = svc.store().get_workspace(workspace_id).await.ok()?;
     let checkout = checkout_path(&workspace)?;
+    let repo_host = svc.repository_host();
     blocking(move || {
-        let launch = intent_git::remote::origin_url(&checkout)?
+        let launch = repo_host
+            .remote_url(&checkout, "origin")?
             .as_deref()
             .and_then(ForgeFetchLaunch::for_github);
         Ok(launch.map(|launch| {
-            let modules = node_git::forge::modules(&checkout, &launch.remote_url, &pins);
+            let modules = if node_git::parse_cloud_repo_id(&checkout).is_some() {
+                Vec::new()
+            } else {
+                node_git::forge::modules(&checkout, &launch.remote_url, &pins)
+            };
             (launch, modules)
         }))
     })
@@ -166,6 +173,9 @@ async fn forge_modules(
     let Some(checkout) = checkout_path(&workspace) else {
         return Vec::new();
     };
+    if node_git::parse_cloud_repo_id(&checkout).is_some() {
+        return Vec::new();
+    }
     let remote_url = remote_url.to_owned();
     let gitlab = gitlab.map(str::to_owned);
     blocking(move || {
@@ -183,6 +193,9 @@ async fn forge_modules(
 /// The `launch.gitIdentity` for a workspace whose checkout is `checkout`:
 /// the identity a local agent's spawn there would get, or `None`.
 async fn git_identity(checkout: PathBuf) -> Option<GitIdentity> {
+    if node_git::parse_cloud_repo_id(&checkout).is_some() {
+        return None;
+    }
     let (name, email) = blocking(move || Ok(intent_git::identity::commit_identity(&checkout)))
         .await
         .ok()??;
@@ -1005,7 +1018,56 @@ pub(crate) async fn checkout_base(
     svc: &Services,
     workspace_id: &WorkspaceId,
 ) -> Result<RemoteCheckoutBase> {
-    let checkout = workspace_checkout(svc, workspace_id).await?;
+    let workspace = svc.store().get_workspace(workspace_id).await?;
+    let checkout = checkout_path(&workspace).ok_or_else(|| {
+        Error::InvalidParams(
+            "remote agents need a workspace with a git repository to start from".into(),
+        )
+    })?;
+    if node_git::parse_cloud_repo_id(&checkout).is_some() {
+        let git = crate::git_storage(svc);
+        let ws_id = workspace_id.as_str().to_owned();
+        let fallback_sha = workspace.base_commit_sha.clone();
+        let base_ref = workspace.base_ref.clone();
+        let branch = workspace.branch.clone();
+        return blocking(move || {
+            let repo = git
+                .open(&checkout)
+                .map_err(|e| Error::Internal(format!("open cloud repository: {e}")))?;
+            let home_head = format!("refs/intent/ws/{ws_id}/home/head");
+            if let Ok(Some(oid)) = repo.find_commit_ref(&home_head) {
+                return Ok(RemoteCheckoutBase {
+                    commit: oid.to_string(),
+                    submodules: Vec::new(),
+                });
+            }
+            if let Some(sha) = fallback_sha.filter(|s| !s.is_empty()) {
+                return Ok(RemoteCheckoutBase {
+                    commit: sha,
+                    submodules: Vec::new(),
+                });
+            }
+            for candidate in [
+                base_ref.as_deref().map(|r| format!("refs/heads/{r}")),
+                (!branch.is_empty()).then(|| format!("refs/heads/{branch}")),
+                Some("HEAD".to_owned()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Ok(Some(oid)) = repo.find_commit_ref(&candidate) {
+                    return Ok(RemoteCheckoutBase {
+                        commit: oid.to_string(),
+                        submodules: Vec::new(),
+                    });
+                }
+            }
+            Err(Error::Internal(
+                "cloud workspace has no resolvable base commit in repository service".into(),
+            ))
+        })
+        .await;
+    }
     blocking(move || {
         Ok(RemoteCheckoutBase {
             commit: node_git::head_commit(&checkout)?,

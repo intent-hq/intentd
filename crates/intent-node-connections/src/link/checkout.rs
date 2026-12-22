@@ -11,9 +11,12 @@ use intent_git::hub::AgentRef;
 use intent_git::node_git::AgentRemote;
 use intent_git::ref_storage::{GitStorage, RefExpect};
 
-/// The checkout a workspace's agents work in: its worktree, or the
-/// repository it was opened on.
+/// The checkout a workspace's agents work in: its cloud repository service id
+/// (`intent-repo://<repo_id>`), its worktree, or the repository it was opened on.
 pub fn checkout_path(workspace: &Workspace) -> Option<PathBuf> {
+    if let Some(repo_id) = workspace.repo_id.as_deref().filter(|id| !id.is_empty()) {
+        return Some(intent_git::node_git::cloud_repo_path(repo_id));
+    }
     workspace
         .worktree_path
         .as_ref()

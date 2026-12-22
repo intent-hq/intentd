@@ -137,6 +137,7 @@ fn map_workspace_row(row: &PgRow) -> Result<Workspace> {
         repository_path: col(row, "repository_path")?,
         repository_owner: col(row, "repository_owner")?,
         repository_name: col(row, "repository_name")?,
+        repo_id: col(row, "repo_id")?,
         worktree_path: col(row, "worktree_path")?,
         scope: col(row, "scope")?,
         skip_worktree: col::<i64>(row, "skip_worktree")? != 0,
@@ -353,10 +354,10 @@ impl PgStore {
         let mut lifecycle = self.repository_lifecycle_write().await?;
         let columns = ws_repo::WORKSPACE_COLUMNS;
         let sql = format!(
-            "INSERT INTO workspace (tenant_id, {columns}, auto_commit_enabled) VALUES \
+            "INSERT INTO workspace (tenant_id, {columns}, auto_commit_enabled, repo_id) VALUES \
              ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
              $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, \
-             $34, $35, $36, $37, $38, $39, $40, $41, $42, $43)"
+             $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44)"
         );
         lifecycle.begin(&[crate::RepositoryLifecycleKey::Workspace(ws.id.clone())])?;
         let mut tx = self.begin_write().await?;
@@ -413,6 +414,7 @@ impl PgStore {
             .bind(i64::from(ws.work_done))
             .bind(ws.parent_workspace_id.as_ref().map(WorkspaceId::as_str))
             .bind(auto_commit.map(i64::from))
+            .bind(&ws.repo_id)
             .execute(&mut *tx)
             .await
             .map_err(|e| Error::Internal(format!("workspace insert failed: {e}")))?;
@@ -423,7 +425,7 @@ impl PgStore {
     pub async fn list_workspace_children(&self, parent: &WorkspaceId) -> Result<Vec<Workspace>> {
         let columns = ws_repo::WORKSPACE_COLUMNS;
         let sql = format!(
-            "SELECT {columns} FROM workspace WHERE tenant_id = $1 AND parent_workspace_id = $2 \
+            "SELECT {columns}, repo_id FROM workspace WHERE tenant_id = $1 AND parent_workspace_id = $2 \
              AND id <> $3 AND substr(id, 1, 9) <> '__home__:' \
              ORDER BY created_at COLLATE \"C\", row_seq"
         );
@@ -433,7 +435,8 @@ impl PgStore {
 
     pub async fn get_workspace(&self, id: &WorkspaceId) -> Result<Workspace> {
         let columns = ws_repo::WORKSPACE_COLUMNS;
-        let sql = format!("SELECT {columns} FROM workspace WHERE tenant_id = $1 AND id = $2");
+        let sql =
+            format!("SELECT {columns}, repo_id FROM workspace WHERE tenant_id = $1 AND id = $2");
         self.workspace_rows(&sql, &[id.0.as_str()])
             .await?
             .pop()
@@ -1368,7 +1371,7 @@ impl PgStore {
         let columns = ws_repo::WORKSPACE_COLUMNS;
         let predicate = Self::list_predicate(filter);
         let sql = format!(
-            "SELECT {columns} FROM workspace WHERE tenant_id = $1 AND id <> $2 \
+            "SELECT {columns}, repo_id FROM workspace WHERE tenant_id = $1 AND id <> $2 \
              AND substr(id, 1, 9) <> '__home__:' AND ({predicate}) \
              ORDER BY created_at COLLATE \"C\", row_seq"
         );
@@ -1395,7 +1398,7 @@ impl PgStore {
             ("", "$4")
         };
         let sql = format!(
-            "SELECT {columns} FROM workspace WHERE tenant_id = $1 AND id <> $2 \
+            "SELECT {columns}, repo_id FROM workspace WHERE tenant_id = $1 AND id <> $2 \
              AND substr(id, 1, 9) <> '__home__:' AND ({predicate}){keyset} \
              ORDER BY created_at COLLATE \"C\", id COLLATE \"C\" LIMIT {limit_param}"
         );
@@ -1594,7 +1597,7 @@ impl PgStore {
     pub async fn list_workspaces_referencing_pr_url(&self, url: &str) -> Result<Vec<Workspace>> {
         let columns = ws_repo::WORKSPACE_COLUMNS;
         let sql = format!(
-            "SELECT {columns} FROM workspace w WHERE w.tenant_id = $1 AND w.id <> $2 \
+            "SELECT {columns}, w.repo_id FROM workspace w WHERE w.tenant_id = $1 AND w.id <> $2 \
              AND substr(w.id, 1, 9) <> '__home__:' AND w.archived = 0 AND w.is_remote = 0 \
              AND (lower(w.pr_url) = lower($3) OR (w.pull_requests IS NOT NULL \
              AND sqlite_json_valid(w.pull_requests) AND EXISTS ( \

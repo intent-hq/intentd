@@ -782,12 +782,194 @@ pub fn head_commit(repository: &Path) -> Result<String> {
 
 /// The node's checkout-cache name for `repository`: stable for every
 /// worktree of one repository (it hashes the common git directory), and
+/// Virtual path scheme identifying a repository hosted in `intentd-repos`
+/// rather than on the server's local filesystem (A3d).
+pub const CLOUD_REPO_SCHEME: &str = "intent-repo://";
+
+/// Virtual path identifying a cloud home-push sink whose pack is discarded
+/// in memory without creating a local bare repository.
+pub const CLOUD_SINK_PATH: &str = "intent-repo-sink://discard";
+
+/// Encode a `intentd-repos` repository id as a virtual [`PathBuf`].
+#[must_use]
+pub fn cloud_repo_path(repo_id: &str) -> PathBuf {
+    PathBuf::from(format!("{CLOUD_REPO_SCHEME}{repo_id}"))
+}
+
+/// Extract the `intentd-repos` repository id from a virtual path, if it is one.
+#[must_use]
+pub fn parse_cloud_repo_id(path: &Path) -> Option<&str> {
+    path.to_str()?
+        .strip_prefix(CLOUD_REPO_SCHEME)
+        .filter(|id| !id.is_empty())
+}
+
+/// Whether `path` is the cloud in-memory home-push discard sink.
+#[must_use]
+pub fn is_cloud_sink_path(path: &Path) -> bool {
+    path.to_str() == Some(CLOUD_SINK_PATH)
+}
+
+/// Deterministic `repo-<32 hex>` key for a cloud `repo_id` (matching [`repo_key`]
+/// without touching local disk).
+#[must_use]
+pub fn cloud_repo_key(repo_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(repo_id.as_bytes());
+    let mut key = String::from("repo-");
+    for byte in &digest[..16] {
+        write!(key, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    key
+}
+
+/// Type-erased async reader for a streaming git protocol session.
+pub type BoxAsyncRead = std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>;
+/// Type-erased async writer for a streaming git protocol session.
+pub type BoxAsyncWrite = std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>;
+
+/// A running git protocol stream (for example an HTTP/2 mTLS stream to
+/// `intentd-repos` or an in-memory discard sink).
+pub struct GitServiceStream {
+    pub stdin: BoxAsyncWrite,
+    pub stdout: BoxAsyncRead,
+    /// Resolves to `Ok(true)` when the remote git operation succeeded cleanly,
+    /// `Ok(false)` or `Err(_)` on failure.
+    pub finish: intent_core::BoxFuture<'static, std::io::Result<bool>>,
+}
+
+/// A node git service session: either a local `git` child command or an
+/// already-opened bidirectional async stream.
+pub enum GitServiceSession {
+    Command(Command),
+    Stream(GitServiceStream),
+}
+
+/// An in-memory `git receive-pack` discard sink (A3d §12 #11): advertises an
+/// empty repository, reads the client's update commands and pack bytes to EOF,
+/// reports `unpack ok` + `ok <ref>` for every ref if `report-status` was
+/// requested, and keeps nothing on disk.
+#[must_use]
+pub fn discard_receive_pack_session() -> GitServiceStream {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (stdin_tx, mut stdin_rx) = tokio::io::duplex(64 * 1024);
+    let (mut stdout_tx, stdout_rx) = tokio::io::duplex(64 * 1024);
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<std::io::Result<bool>>();
+    tokio::spawn(async move {
+        let res: std::io::Result<bool> = async {
+            // Advertise an empty repository with standard receive-pack capabilities.
+            let advert_payload =
+                b"0000000000000000000000000000000000000000 capabilities^{}\0report-status delete-refs ofs-delta\n";
+            let advert_pkt = format!("{:04x}", advert_payload.len() + 4);
+            stdout_tx.write_all(advert_pkt.as_bytes()).await?;
+            stdout_tx.write_all(advert_payload).await?;
+            stdout_tx.write_all(b"0000").await?;
+            stdout_tx.flush().await?;
+
+            // Read client command pkt-lines until flush ("0000") or EOF.
+            let mut refs: Vec<String> = Vec::new();
+            let mut report_status = false;
+            let mut len_buf = [0u8; 4];
+            loop {
+                match stdin_rx.read_exact(&mut len_buf).await {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        let _ = stdout_tx.shutdown().await;
+                        return Ok(true);
+                    }
+                    Err(e) => return Err(e),
+                }
+                let len_str = std::str::from_utf8(&len_buf).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "bad pkt-len")
+                })?;
+                let len = usize::from_str_radix(len_str, 16).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "bad pkt-len")
+                })?;
+                if len == 0 {
+                    break;
+                }
+                if !(4..=65536).contains(&len) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid pkt-line length",
+                    ));
+                }
+                let mut payload = vec![0u8; len - 4];
+                stdin_rx.read_exact(&mut payload).await?;
+                let (cmd_bytes, caps_bytes) = match payload.iter().position(|&b| b == 0) {
+                    Some(idx) => (&payload[..idx], Some(&payload[idx + 1..])),
+                    None => (payload.as_slice(), None),
+                };
+                if let Some(caps) = caps_bytes {
+                    let caps_str = String::from_utf8_lossy(caps);
+                    if caps_str.split_whitespace().any(|c| c == "report-status") {
+                        report_status = true;
+                    }
+                }
+                let cmd = String::from_utf8_lossy(cmd_bytes);
+                let mut parts = cmd.split_whitespace();
+                let _old = parts.next();
+                let _new = parts.next();
+                if let Some(ref_name) = parts.next() {
+                    refs.push(ref_name.to_owned());
+                }
+            }
+
+            // Drain any packfile bytes sent after the flush packet until EOF.
+            let mut drain_buf = vec![0u8; 32 * 1024];
+            loop {
+                let n = stdin_rx.read(&mut drain_buf).await?;
+                if n == 0 {
+                    break;
+                }
+            }
+
+            // Report success so the pushing git client exits 0.
+            if report_status {
+                let write_pkt = |line: &str| -> Vec<u8> {
+                    let mut out = format!("{:04x}", line.len() + 4).into_bytes();
+                    out.extend_from_slice(line.as_bytes());
+                    out
+                };
+                stdout_tx.write_all(&write_pkt("unpack ok\n")).await?;
+                for r in &refs {
+                    stdout_tx
+                        .write_all(&write_pkt(&format!("ok {r}\n")))
+                        .await?;
+                }
+                stdout_tx.write_all(b"0000").await?;
+                stdout_tx.flush().await?;
+            }
+            let _ = stdout_tx.shutdown().await;
+            Ok(true)
+        }
+        .await;
+        let _ = done_tx.send(res);
+    });
+    let finish: intent_core::BoxFuture<'static, std::io::Result<bool>> =
+        Box::pin(async move { done_rx.await.unwrap_or(Ok(false)) });
+
+    GitServiceStream {
+        stdin: Box::pin(stdin_tx),
+        stdout: Box::pin(stdout_rx),
+        finish,
+    }
+}
+
+/// Stable identifier of `repository`, derived from its common directory so
+/// two worktrees of the same repository share one key, while
 /// revealing nothing about head's paths.
 ///
 /// # Errors
 ///
 /// When the repository can't be opened.
 pub fn repo_key(repository: &Path) -> Result<String> {
+    if let Some(repo_id) = parse_cloud_repo_id(repository) {
+        return Ok(cloud_repo_key(repo_id));
+    }
     let repo = git2::Repository::open(repository).map_err(crate::map_git_err)?;
     key_of(&repo)
 }

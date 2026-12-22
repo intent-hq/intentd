@@ -219,6 +219,47 @@ pub async fn serve_tenant_with_kind(
         orchestrator,
         ClaimMode::Start,
         kind,
+        crate::repos::repos_client(),
+    )
+    .await?;
+    match claimed {
+        Claimed::Served(served) => Ok(*served),
+        Claimed::Held(held) => Err(held.into_error()),
+        Claimed::NotOpen(state) => Err(not_open(tenant, state)),
+    }
+}
+
+/// [`serve_tenant_with_kind`] with an explicit `intentd-repos` client
+/// (`None` installs [`intent_services::repository_host::UnconfiguredCloudRepositoryHost`]
+/// for cloud tenants, failing closed with `cloud-managed`).
+///
+/// # Errors
+/// As [`serve_tenant`].
+#[expect(clippy::too_many_arguments)]
+pub async fn serve_tenant_with_kind_and_repos(
+    pool: PgPool,
+    tenant: &str,
+    data_dir: &Path,
+    instance: &str,
+    timing: LeaseTiming,
+    sweeps: TenantSweepTiming,
+    keyring: Arc<SecretKeyring>,
+    orchestrator: OrchestratorOnly,
+    kind: TenantKind,
+    repos_client: Option<Arc<crate::repos::ReposServiceClient>>,
+) -> Result<ServedTenant> {
+    let claimed = try_serve_tenant_with(
+        pool,
+        tenant,
+        data_dir,
+        instance,
+        timing,
+        &sweeps,
+        keyring,
+        orchestrator,
+        ClaimMode::Start,
+        kind,
+        repos_client,
     )
     .await?;
     match claimed {
@@ -302,6 +343,7 @@ pub async fn try_serve_tenant_with_kind(
         orchestrator,
         ClaimMode::Start,
         kind,
+        crate::repos::repos_client(),
     )
     .await
     .and_then(|claimed| match claimed {
@@ -361,7 +403,9 @@ async fn try_serve_tenant_with(
     orchestrator: OrchestratorOnly,
     mode: ClaimMode,
     kind: TenantKind,
+    repos_client: Option<Arc<crate::repos::ReposServiceClient>>,
 ) -> Result<Claimed> {
+    let pool_for_repos = pool.clone();
     let id = TenantId::new(tenant)?;
     // The tenant's secret store blocks on the multi-thread runtime; refuse
     // any other before the lease is claimed, so nothing is set up.
@@ -445,6 +489,9 @@ async fn try_serve_tenant_with(
         None,
         kind,
         tenant,
+        epoch,
+        Some(pool_for_repos),
+        repos_client,
     );
     let settings_follower = follow_settings(&services, &fence);
     // A cloud tenant's owner reconciles its members when a revocation
@@ -752,6 +799,9 @@ fn tenant_services(
     replica: Option<ReplicaState>,
     kind: TenantKind,
     tenant: &str,
+    lease_epoch: i64,
+    pg_pool: Option<PgPool>,
+    repos_client: Option<Arc<crate::repos::ReposServiceClient>>,
 ) -> Services {
     // Multi-tenant hosts never run in-process Whisper inference or share a
     // Whisper model directory across tenants.
@@ -778,6 +828,27 @@ fn tenant_services(
     // authority; without one it refuses every upgrade.
     if let Some(authority) = crate::cloud_auth::cloud_authority().filter(|_| kind.is_cloud()) {
         services = services.with_cloud_authority(authority, tenant);
+    }
+    // Cloud tenants use `intentd-repos` when configured, or fail closed with
+    // `cloud-managed` (no fallback to server-local disk). Self-hosted tenants
+    // keep `LocalRepositoryHost` unchanged.
+    if kind.is_cloud() {
+        let host: Arc<dyn intent_services::repository_host::RepositoryHost> = match repos_client {
+            Some(client) => {
+                let mut h = crate::repos::ReposServiceHost::new(
+                    client,
+                    tenant,
+                    lease_epoch,
+                    tokio::runtime::Handle::current(),
+                );
+                if let Some(pool) = pg_pool {
+                    h = h.with_pg_pool(pool);
+                }
+                Arc::new(h)
+            }
+            None => Arc::new(intent_services::repository_host::UnconfiguredCloudRepositoryHost),
+        };
+        services = services.with_repository_host(host);
     }
     let services = intent_app::compose(
         services
@@ -969,6 +1040,9 @@ pub async fn serve_replica_with_kind(
         Some(replica.clone()),
         kind,
         tenant,
+        0,
+        None,
+        crate::repos::repos_client(),
     );
     let settings_follower = SettingsFollowerSlot(Arc::new(tokio::sync::Mutex::new(Some(
         StoreSettingsFollower::start(services.clone(), settings_poll_interval()),
@@ -1258,6 +1332,7 @@ impl ServedReplica {
             orchestrator,
             ClaimMode::Reclaim,
             self.services.tenant_kind(),
+            crate::repos::repos_client(),
         )
         .await
         {
@@ -1802,6 +1877,9 @@ mod tests {
                 None,
                 TenantKind::SelfHosted,
                 "tenant",
+                0,
+                None,
+                None,
             ),
             dir,
         )
@@ -1957,6 +2035,9 @@ mod tests {
             None,
             TenantKind::SelfHosted,
             "tenant",
+            0,
+            None,
+            None,
         );
         let earlier = services.clone();
         let dispatch = earlier
@@ -2134,6 +2215,9 @@ mod tests {
             None,
             TenantKind::SelfHosted,
             "tenant",
+            0,
+            None,
+            None,
         );
         let connections = intent_app::tenant::ClientConnections::default();
         let config = crate::listen::ListenConfig {
@@ -2242,6 +2326,9 @@ mod tests {
             Some(ReplicaState::new(watching)),
             TenantKind::SelfHosted,
             "tenant",
+            0,
+            None,
+            None,
         );
         let state = services.replica().expect("a replica").clone();
         let fence = TenantFence::new();

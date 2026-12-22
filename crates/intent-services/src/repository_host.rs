@@ -13,11 +13,36 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use intent_core::{BoxFuture, Error, Result};
-use intent_git::node_git::{self, forge, AgentRemote, GitService, ReceiveRefPolicy};
+use intent_git::node_git::{
+    self, forge, AgentRemote, GitService, GitServiceSession, ReceiveRefPolicy,
+};
 use intent_git::push::PushOutcome;
 use intent_git::ref_storage::{GitStorage, LocalGitStorage};
 use intent_git::repo_cache::{CacheEnsureProgress, ProgressChunkFn};
 use tokio::time::Instant;
+
+/// Parameters for registering or reusing a cloud repository in `intentd-repos`
+/// (`POST /v1/tenants/{t}/repos:ensure`, A3d design §3.1).
+#[derive(Debug, Clone)]
+pub struct CloudEnsureRequest {
+    pub provider: String,
+    pub host: String,
+    pub owner: String,
+    pub name: String,
+    pub hub_key: String,
+    pub remote_url: String,
+    pub reported_size_bytes: Option<u64>,
+    pub token: Option<zeroize::Zeroizing<String>>,
+}
+
+/// Result of registering or reusing a cloud repository in `intentd-repos`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudEnsureResponse {
+    pub repo_id: String,
+    pub default_branch: Option<String>,
+    pub bytes: i64,
+    pub created: bool,
+}
 
 /// The directory name prefix of a local home-push sink: an empty bare
 /// repository in the temp folder that takes a discarded home push and is
@@ -79,6 +104,22 @@ pub trait RepositoryHost: Send + Sync + 'static {
 
     /// Ref storage (reads and CAS writes) for remote agents and homes.
     fn git_storage(&self) -> Arc<dyn GitStorage>;
+
+    /// Ensure a cloud-managed repository in the central repository service
+    /// (`intentd-repos`), without cloning to or creating a mirror on the
+    /// server's disk.
+    ///
+    /// Returns `Ok(None)` for [`LocalRepositoryHost`], `Ok(Some(_))` when a
+    /// cloud repository service handled registration, or
+    /// `Err(Error::CloudManaged(..))` when a cloud tenant has no repository
+    /// service configured.
+    fn ensure_cloud_repository<'a>(
+        &'a self,
+        req: &'a CloudEnsureRequest,
+    ) -> BoxFuture<'a, Result<Option<CloudEnsureResponse>>> {
+        let _ = req;
+        Box::pin(async { Ok(None) })
+    }
 
     /// Ensure the cached hub repository for `(owner, name)` at `url` exists
     /// and is up to date.
@@ -182,6 +223,48 @@ pub trait RepositoryHost: Send + Sync + 'static {
     /// Build a `git upload-pack` session command serving a forge session from
     /// `repository`.
     fn forge_upload_pack_session(&self, repository: &Path) -> tokio::process::Command;
+
+    /// Open a `git upload-pack` session (local command or remote stream) for
+    /// `remote` against `repository`.
+    fn open_upload_pack_session<'a>(
+        &'a self,
+        repository: &'a Path,
+        remote: &'a AgentRemote,
+    ) -> BoxFuture<'a, Result<GitServiceSession>> {
+        let res = self
+            .upload_pack_session(repository, remote)
+            .map(GitServiceSession::Command);
+        Box::pin(async move { res })
+    }
+
+    /// Open a `git receive-pack` session (local command or remote stream) for
+    /// `remote` against `repository`, governed by `policy`.
+    fn open_receive_pack_session<'a>(
+        &'a self,
+        repository: &'a Path,
+        remote: &'a AgentRemote,
+        policy: &'a ReceiveRefPolicy,
+    ) -> BoxFuture<'a, Result<GitServiceSession>> {
+        let res = self
+            .receive_pack_session(repository, remote, policy)
+            .map(GitServiceSession::Command);
+        Box::pin(async move { res })
+    }
+
+    /// Open a `git upload-pack` session serving a forge session from
+    /// `repository`.
+    fn open_forge_upload_pack_session<'a>(
+        &'a self,
+        repository: &'a Path,
+    ) -> BoxFuture<'a, Result<GitServiceSession>> {
+        let cmd = self.forge_upload_pack_session(repository);
+        Box::pin(async move { Ok(GitServiceSession::Command(cmd)) })
+    }
+
+    /// Whether `repository` currently holds any fetched forge refs.
+    fn forge_has_refs<'a>(&'a self, repository: &'a Path) -> BoxFuture<'a, bool> {
+        Box::pin(async move { forge::has_refs(repository).await })
+    }
 
     /// Refresh `repository`'s forge namespace from `url` (coalesced). Returns
     /// `true` when the refresh succeeded (or a recent refresh was reused).
@@ -547,6 +630,200 @@ impl RepositoryHost for LocalRepositoryHost {
             Error::Internal(format!("node-git-unavailable: could not make a sink: {e}"))
         })?;
         Ok(dir)
+    }
+}
+
+/// Fail-closed [`RepositoryHost`] installed for a `TenantKind::Cloud` tenant
+/// when `INTENTD_REPOS_URL` is not configured (A3d design §11): every
+/// repository operation is refused with `cloud-managed` and never falls back
+/// to the server's local disk.
+#[derive(Debug, Default)]
+pub struct UnconfiguredCloudRepositoryHost;
+
+impl UnconfiguredCloudRepositoryHost {
+    fn refused() -> Error {
+        Error::CloudManaged(
+            "repository workspaces require the central repository service (INTENTD_REPOS_URL is not configured)".into(),
+        )
+    }
+}
+
+struct UnconfiguredGitStorage;
+
+impl GitStorage for UnconfiguredGitStorage {
+    fn open(
+        &self,
+        _repository: &Path,
+    ) -> std::result::Result<Box<dyn intent_git::ref_storage::RefRepository>, git2::Error> {
+        Err(git2::Error::new(
+            git2::ErrorCode::GenericError,
+            git2::ErrorClass::Repository,
+            "cloud-managed: repository service is not configured",
+        ))
+    }
+}
+
+impl RepositoryHost for UnconfiguredCloudRepositoryHost {
+    fn holds_local_mirror(&self) -> bool {
+        false
+    }
+
+    fn git_storage(&self) -> Arc<dyn GitStorage> {
+        Arc::new(UnconfiguredGitStorage)
+    }
+
+    fn ensure_cloud_repository<'a>(
+        &'a self,
+        _req: &'a CloudEnsureRequest,
+    ) -> BoxFuture<'a, Result<Option<CloudEnsureResponse>>> {
+        Box::pin(async { Err(Self::refused()) })
+    }
+
+    fn ensure_cached_repo<'a>(
+        &'a self,
+        _cache_root: &'a Path,
+        _url: &'a str,
+        _owner: &'a str,
+        _name: &'a str,
+        _token: Option<&'a str>,
+        _progress: Option<CacheEnsureProgress>,
+        _follow_redirects: bool,
+    ) -> BoxFuture<'a, Result<PathBuf>> {
+        Box::pin(async { Err(Self::refused()) })
+    }
+
+    fn provision_worktree(
+        &self,
+        _repo_path: &Path,
+        _worktree_name: &str,
+        _worktree_path: &Path,
+        _branch: &str,
+        _base_ref: Option<&str>,
+        _remote: &str,
+    ) -> Result<String> {
+        Err(Self::refused())
+    }
+
+    fn provision_cow_checkout(
+        &self,
+        _source_repo: &Path,
+        _checkout_path: &Path,
+        _branch: &str,
+        _base_ref: Option<&str>,
+        _remote: &str,
+    ) -> Result<String> {
+        Err(Self::refused())
+    }
+
+    fn provision_direct_checkout(
+        &self,
+        _cache_path: &Path,
+        _checkout_path: &Path,
+        _origin_url: &str,
+        _branch: &str,
+        _base_ref: Option<&str>,
+        _submodule_progress: Option<ProgressChunkFn>,
+    ) -> Result<String> {
+        Err(Self::refused())
+    }
+
+    fn provision_standalone_direct_checkout(
+        &self,
+        _source_repo: &Path,
+        _checkout_path: &Path,
+        _branch: &str,
+        _base_ref: Option<&str>,
+        _remote: &str,
+    ) -> Result<String> {
+        Err(Self::refused())
+    }
+
+    fn upload_pack_session(
+        &self,
+        _repository: &Path,
+        _remote: &AgentRemote,
+    ) -> Result<tokio::process::Command> {
+        Err(Self::refused())
+    }
+
+    fn receive_pack_session(
+        &self,
+        _repository: &Path,
+        _remote: &AgentRemote,
+        _policy: &ReceiveRefPolicy,
+    ) -> Result<tokio::process::Command> {
+        Err(Self::refused())
+    }
+
+    fn forge_upload_pack_session(&self, repository: &Path) -> tokio::process::Command {
+        forge::upload_pack_command(repository)
+    }
+
+    fn open_forge_upload_pack_session<'a>(
+        &'a self,
+        _repository: &'a Path,
+    ) -> BoxFuture<'a, Result<GitServiceSession>> {
+        Box::pin(async { Err(Self::refused()) })
+    }
+
+    fn forge_fetch<'a>(
+        &'a self,
+        _repository: &'a Path,
+        _url: &'a str,
+        _token: Option<&'a str>,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+
+    fn forge_has_refs<'a>(&'a self, _repository: &'a Path) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+
+    fn follow_mirror(&self, _checkout: &Path, _head: git2::Oid) -> Result<()> {
+        Ok(())
+    }
+
+    fn push_to_forge(
+        &self,
+        _worktree: &Path,
+        _remote: &str,
+        _branch: &str,
+        _force: bool,
+        _token: Option<&str>,
+    ) -> Result<PushOutcome> {
+        Err(Self::refused())
+    }
+
+    fn push_refspec_to_forge(
+        &self,
+        _worktree: &Path,
+        _remote: &str,
+        _local_ref: &str,
+        _remote_branch: &str,
+        _force: bool,
+        _token: Option<&str>,
+    ) -> Result<String> {
+        Err(Self::refused())
+    }
+
+    fn read_git_config<'a>(&'a self, _worktree: &'a Path) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async { Err(Self::refused()) })
+    }
+
+    fn remote_url(&self, _repo_path: &Path, _remote_name: &str) -> Result<Option<String>> {
+        Err(Self::refused())
+    }
+
+    fn remove_lock_file(&self, _worktree: &Path) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn delete_workspace_refs(&self, _repository: &Path, _workspace_id: &str) -> Result<usize> {
+        Ok(0)
+    }
+
+    fn create_home_push_sink(&self) -> Result<PathBuf> {
+        Err(Self::refused())
     }
 }
 

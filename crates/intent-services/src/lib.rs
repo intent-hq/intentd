@@ -1727,6 +1727,10 @@ pub struct Services {
     /// Boxed behind an `Arc`: `Services` sits inline in the agent turn
     /// futures, whose size is budgeted (`agent_manager/future_size_tests.rs`).
     cloud_authority: Option<Arc<cloud_admission::CloudTenant>>,
+    /// Test-only escape hatch allowing `file://` clone URLs on a cloud tenant
+    /// (mirrors `intentd-repos`'s `allow_file_urls_for_tests` for offline e2e).
+    #[cfg(any(test, feature = "test-hooks"))]
+    allow_test_clone_urls: Option<()>,
     /// Set when this tenant is served as a replica (stage D): another
     /// instance holds the tenant lease. Set once by
     /// [`Services::with_replica`] before any listener serves.
@@ -2634,6 +2638,8 @@ impl Services {
             run_mode: intent_core::settings_file::DaemonMode::Regular,
             tenant_kind: intent_core::TenantKind::SelfHosted,
             cloud_authority: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            allow_test_clone_urls: None,
             replica: None,
             runtime_host: jobs::JobPlacement::RuntimeHost,
             hook_eval_timeout: runtime_config::HOOK_EVAL_TIMEOUT,
@@ -2726,6 +2732,26 @@ impl Services {
             .attach_repository(services.repository_connection_directory(), descriptor)
             .expect("a new credential gate has no prior repository attachment");
         services
+    }
+
+    /// Test-only: allow `file://` clone URLs for cloud tenant e2e tests.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn with_allow_test_clone_urls(mut self, allow: bool) -> Self {
+        self.allow_test_clone_urls = allow.then_some(());
+        self
+    }
+
+    #[cfg_attr(not(any(test, feature = "test-hooks")), expect(clippy::unused_self))]
+    fn allows_test_clone_urls(&self) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.allow_test_clone_urls.is_some()
+        }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        {
+            false
+        }
     }
 
     /// The registered repository host port (hub and mirror operations).
@@ -20898,6 +20924,11 @@ impl Services {
                 // rows so `refs/intent/ws/<id>/*` are pruned for any git repo
                 // whose workspace was deleted (linked worktree, retired, or
                 // plain folder), never touching user branches or files.
+                let cloud_repo_for_ref_cleanup = ws_for_cleanup
+                    .as_ref()
+                    .and_then(|w| w.repo_id.as_deref())
+                    .filter(|id| !id.is_empty())
+                    .map(intent_git::node_git::cloud_repo_path);
                 let repo_for_ref_cleanup = ws_for_cleanup
                     .as_ref()
                     .filter(|w| !w.is_remote)
@@ -21124,7 +21155,9 @@ impl Services {
                         }
                     }
                 }
-                if let Some(repo_dir) = repo_for_ref_cleanup.filter(|p| p.exists()) {
+                if let Some(repo_dir) = cloud_repo_for_ref_cleanup
+                    .or_else(|| repo_for_ref_cleanup.filter(|p| p.exists()))
+                {
                     let ws_id = id_bg.clone();
                     let repo = repo_dir.clone();
                     let store_for_refs = store_bg.clone();
@@ -25122,15 +25155,39 @@ impl WorkspaceApi for Services {
                     if home.is_none() && orchestrator_create::names_checkout(&input) {
                         services.require_head_execution("a repository workspace")?;
                     }
-                    // The hub clone a cloud tenant's home still has on the
-                    // server must not reach the server's own network.
+                    // The hub clone a cloud tenant's home uses must not reach
+                    // the server's own network (unless test-hooks enables
+                    // offline file:// fixtures).
                     if let Some(url) = input
                         .github_url
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        boxed_await(|| cloud_clone_url::check(services.tenant_kind(), url)).await?;
+                        if !services.allows_test_clone_urls() {
+                            boxed_await(|| cloud_clone_url::check(services.tenant_kind(), url))
+                                .await?;
+                        }
+                    }
+                    // Cloud repository service path (A3d §3.1, §11): when a
+                    // cloud tenant runs without a local mirror (either backed
+                    // by `intentd-repos` or fail-closed `UnconfiguredCloudRepositoryHost`),
+                    // refuse local-path creates and register the repository via
+                    // `RepositoryHost::ensure_cloud_repository` instead of
+                    // cloning or provisioning a mirror on the server's disk.
+                    let cloud_repo_service_mode = services.tenant_kind().is_cloud()
+                        && !services.repository_host().holds_local_mirror();
+                    if cloud_repo_service_mode
+                        && orchestrator_create::names_checkout(&input)
+                        && input
+                            .github_url
+                            .as_deref()
+                            .map(str::trim)
+                            .is_none_or(str::is_empty)
+                    {
+                        return Err(Error::CloudManaged(
+                            "cloud repository workspaces require a GitHub repository URL".into(),
+                        ));
                     }
                     if let (Some(home), Some((plan, _, _))) =
                         (home.as_deref(), planned_initial_agent.as_mut())
@@ -25272,6 +25329,7 @@ impl WorkspaceApi for Services {
                     // path and the original GitHub URL (for the `direct`
                     // fallback's origin retarget).
                     let mut cache_hydration: Option<(PathBuf, String)> = None;
+                    let mut cloud_repo_id: Option<String> = None;
                     // `isNewRepo` creates work directly in the initialized
                     // repository folder (checkoutMode `direct`, no worktree).
                     let mut new_repo_direct = false;
@@ -25282,6 +25340,121 @@ impl WorkspaceApi for Services {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
+                            if cloud_repo_service_mode {
+                                let token = boxed_await(|| {
+                                    github_git_token_for_url(
+                                        services.settings_registry.as_deref(),
+                                        url,
+                                        services.secret_source(),
+                                    )
+                                })
+                                .await;
+                                let (host, owner, name, hub_key) = if let Some(repo_ref) =
+                                    GitRemoteUrl::parse(url).and_then(|u| u.repo_slug())
+                                {
+                                    let host = url::Url::parse(url)
+                                        .ok()
+                                        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+                                        .unwrap_or_else(|| "github.com".to_owned());
+                                    let key = format!("{host}/{}", repo_ref.identity_key());
+                                    (host, repo_ref.owner, repo_ref.name, key)
+                                } else {
+                                    let fallback_name = Path::new(url)
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("repo")
+                                        .to_owned();
+                                    let key = format!("file/{}", url.trim_end_matches('/'));
+                                    ("local".to_owned(), "local".to_owned(), fallback_name, key)
+                                };
+                                let ensure_req = repository_host::CloudEnsureRequest {
+                                    provider: "github".to_owned(),
+                                    host,
+                                    owner: owner.clone(),
+                                    name: name.clone(),
+                                    hub_key,
+                                    remote_url: url.to_owned(),
+                                    reported_size_bytes: None,
+                                    token: token.map(zeroize::Zeroizing::new),
+                                };
+                                let repo_host = services.repository_host();
+                                let ensured = boxed_await(|| {
+                                    repo_host.ensure_cloud_repository(&ensure_req)
+                                })
+                                .await?
+                                .ok_or_else(|| {
+                                    Error::CloudManaged(
+                                        "repository service did not register the cloud repository"
+                                            .into(),
+                                    )
+                                })?;
+                                if let Some(RepoRef {
+                                    owner: gh_owner,
+                                    name: gh_name,
+                                }) = GitRemoteUrl::parse(url).and_then(|u| u.github_repo())
+                                {
+                                    if input.repository_owner.is_none() {
+                                        input.repository_owner = Some(gh_owner);
+                                    }
+                                    if input.repository_name.is_none() {
+                                        input.repository_name = Some(gh_name);
+                                    }
+                                } else {
+                                    if input.repository_owner.is_none() {
+                                        input.repository_owner = Some(owner);
+                                    }
+                                    if input.repository_name.is_none() {
+                                        input.repository_name = Some(name);
+                                    }
+                                }
+                                if input.base_ref.as_deref().is_none_or(str::is_empty) {
+                                    if let Some(default_branch) = ensured.default_branch.clone() {
+                                        input.base_ref = Some(default_branch);
+                                    }
+                                }
+                                // Resolve the initial base commit SHA from the service's refs
+                                // so `home_open_frame` and `checkout_base` can start without
+                                // any local checkout on the server.
+                                if input.base_commit_sha.as_deref().is_none_or(str::is_empty) {
+                                    let repo_path =
+                                        intent_git::node_git::cloud_repo_path(&ensured.repo_id);
+                                    let git = repo_host.git_storage();
+                                    let candidates: Vec<String> = [
+                                        input
+                                            .base_ref
+                                            .as_deref()
+                                            .map(|r| format!("refs/heads/{}", canonicalise_base_ref(r))),
+                                        ensured
+                                            .default_branch
+                                            .as_deref()
+                                            .map(|b| format!("refs/heads/{b}")),
+                                        Some("HEAD".to_owned()),
+                                    ]
+                                    .into_iter()
+                                    .flatten()
+                                    .collect();
+                                    let resolved_sha = tokio::task::spawn_blocking(move || {
+                                        let repo = git.open(&repo_path).ok()?;
+                                        for name in candidates {
+                                            if let Ok(Some(oid)) = repo.find_commit_ref(&name) {
+                                                return Some(oid.to_string());
+                                            }
+                                        }
+                                        None
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                    if let Some(sha) = resolved_sha {
+                                        input.base_commit_sha = Some(sha);
+                                    }
+                                }
+                                // Cloud workspaces keep no local repository or mirror path.
+                                input.repository_path = None;
+                                input.worktree_path = None;
+                                cloud_repo_id = Some(ensured.repo_id);
+                            } else {
                             let bus_ref = bus.clone().ok_or_else(|| {
                                 Error::Internal(
                                     "event bus not wired; workspace.create clone requires streaming"
@@ -25621,6 +25794,7 @@ impl WorkspaceApi for Services {
                                 if input.repository_name.is_none() {
                                     input.repository_name = Some(name);
                                 }
+                            }
                             }
                             }
                         } else if input.is_new_repo.unwrap_or(false) {
@@ -26009,6 +26183,7 @@ impl WorkspaceApi for Services {
                         repository_path: input.repository_path,
                         repository_owner: input.repository_owner,
                         repository_name: input.repository_name,
+                        repo_id: cloud_repo_id,
                         worktree_path: input.worktree_path,
                         scope: input.scope,
                         skip_worktree: input.skip_isolation.unwrap_or(false),

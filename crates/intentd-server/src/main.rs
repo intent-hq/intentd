@@ -463,6 +463,8 @@ async fn serve(
         revocation_link,
     )
     .await?;
+    #[cfg(unix)]
+    intentd_server::repos::install_from_env(|name| std::env::var(name).ok())?;
 
     if dynamic {
         #[cfg(unix)]

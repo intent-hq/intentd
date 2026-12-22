@@ -12,7 +12,9 @@ use intent_core::node_link::{
     WorkerStop, WorkerStopReply,
 };
 use intent_core::{AgentId, BoxFuture, HomeId, Result, WorkspaceId};
-use intent_git::node_git::{self, forge, AgentRemote, GitService, ReceiveRefPolicy};
+use intent_git::node_git::{
+    self, forge, AgentRemote, GitService, GitServiceSession, ReceiveRefPolicy,
+};
 use intent_git::ref_storage::GitStorage;
 use intent_node_link::IncomingRequest;
 use tokio::time::Instant;
@@ -320,5 +322,46 @@ pub trait NodeInbound: Send + Sync + 'static {
     /// Build a `git upload-pack` command serving a forge session.
     fn forge_upload_pack_command(&self, repository: &Path) -> tokio::process::Command {
         forge::upload_pack_command(repository)
+    }
+
+    /// Whether `repository` currently holds any fetched forge refs.
+    fn forge_has_refs<'a>(&'a self, repository: &'a Path) -> BoxFuture<'a, bool> {
+        Box::pin(async move { forge::has_refs(repository).await })
+    }
+
+    /// Open a `git upload-pack` session (local command or remote stream) for
+    /// `remote` against `repository`.
+    fn open_upload_pack_session<'a>(
+        &'a self,
+        repository: &'a Path,
+        remote: &'a AgentRemote,
+    ) -> BoxFuture<'a, Result<GitServiceSession>> {
+        let res = self
+            .upload_pack_command(repository, remote)
+            .map(GitServiceSession::Command);
+        Box::pin(async move { res })
+    }
+
+    /// Open a `git receive-pack` session (local command or remote stream) for
+    /// `remote` against `repository` under `policy`.
+    fn open_receive_pack_session<'a>(
+        &'a self,
+        repository: &'a Path,
+        remote: &'a AgentRemote,
+        policy: &'a ReceiveRefPolicy,
+    ) -> BoxFuture<'a, Result<GitServiceSession>> {
+        let res = self
+            .receive_pack_command(repository, remote, policy)
+            .map(GitServiceSession::Command);
+        Box::pin(async move { res })
+    }
+
+    /// Open a `git upload-pack` session serving a forge session.
+    fn open_forge_upload_pack_session<'a>(
+        &'a self,
+        repository: &'a Path,
+    ) -> BoxFuture<'a, Result<GitServiceSession>> {
+        let cmd = self.forge_upload_pack_command(repository);
+        Box::pin(async move { Ok(GitServiceSession::Command(cmd)) })
     }
 }

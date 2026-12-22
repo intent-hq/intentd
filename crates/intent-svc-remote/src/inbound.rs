@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use intent_core::node_link::{HomeEvents, HomeRef, HomeStopAck, JournalRecord, LinkFrame};
 use intent_core::{AgentId, BoxFuture, Result, WorkspaceId};
-use intent_git::node_git::{AgentRemote, ReceiveRefPolicy};
+use intent_git::node_git::{AgentRemote, GitServiceSession, ReceiveRefPolicy};
 use intent_git::ref_storage::GitStorage;
 use intent_node_connections::{LinkView, NodeInbound};
 use intent_services::feature_api::Services;
@@ -375,5 +375,40 @@ impl NodeInbound for ServicesInbound {
         self.services
             .repository_host()
             .forge_upload_pack_session(repository)
+    }
+
+    fn forge_has_refs<'a>(&'a self, repository: &'a Path) -> BoxFuture<'a, bool> {
+        let host = self.services.repository_host();
+        Box::pin(async move { host.forge_has_refs(repository).await })
+    }
+
+    fn open_upload_pack_session<'a>(
+        &'a self,
+        repository: &'a Path,
+        remote: &'a AgentRemote,
+    ) -> BoxFuture<'a, Result<GitServiceSession>> {
+        let host = self.services.repository_host();
+        Box::pin(async move { host.open_upload_pack_session(repository, remote).await })
+    }
+
+    fn open_receive_pack_session<'a>(
+        &'a self,
+        repository: &'a Path,
+        remote: &'a AgentRemote,
+        policy: &'a ReceiveRefPolicy,
+    ) -> BoxFuture<'a, Result<GitServiceSession>> {
+        let host = self.services.repository_host();
+        Box::pin(async move {
+            host.open_receive_pack_session(repository, remote, policy)
+                .await
+        })
+    }
+
+    fn open_forge_upload_pack_session<'a>(
+        &'a self,
+        repository: &'a Path,
+    ) -> BoxFuture<'a, Result<GitServiceSession>> {
+        let host = self.services.repository_host();
+        Box::pin(async move { host.open_forge_upload_pack_session(repository).await })
     }
 }
