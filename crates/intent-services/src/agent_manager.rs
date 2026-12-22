@@ -3648,6 +3648,11 @@ pub struct AgentManager {
     /// ([`AgentManager::hold_monitor_admission`]).
     #[cfg(test)]
     monitor_admission_pause: Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
+    /// Test seam: every connection this manager opens a session on gets this
+    /// prompt admission deadline instead of the 1 s clock
+    /// ([`AgentManager::set_admission_deadline`]).
+    #[cfg(test)]
+    admission_deadline: Mutex<Option<intent_acp::transport::AdmissionDeadline>>,
 }
 
 fn spawn_unsloth_status_publisher(
@@ -4093,6 +4098,8 @@ impl AgentManager {
             turn_schedule: turn_schedule::TurnSchedule::default(),
             #[cfg(test)]
             monitor_admission_pause: Mutex::new(None),
+            #[cfg(test)]
+            admission_deadline: Mutex::new(None),
         }
     }
 
@@ -4129,6 +4136,17 @@ impl AgentManager {
         let pause = intentd_test_support::PausePoint::new("monitor prompt admission");
         *self.monitor_admission_pause.lock().unwrap() = Some(pause.clone());
         pause
+    }
+
+    /// Prompt admissions on every connection this manager opens a session
+    /// on from now on run out only when `deadline` is expired, never by the
+    /// clock. Production keeps `PROMPT_ADMISSION_TIMEOUT`.
+    #[cfg(test)]
+    pub(crate) fn set_admission_deadline(
+        &self,
+        deadline: intent_acp::transport::AdmissionDeadline,
+    ) {
+        *self.admission_deadline.lock().unwrap() = Some(deadline);
     }
 
     /// Pause while [`Self::hold_monitor_admission`] is armed; a no-op
@@ -5680,6 +5698,10 @@ impl AgentManager {
                 handle.spawned_policy,
             )
         };
+        #[cfg(test)]
+        if let Some(deadline) = self.admission_deadline.lock().unwrap().clone() {
+            conn.set_admission_deadline(deadline);
+        }
         // Pause the idle wake listener for the whole session-open (monorepo#855):
         // a `session/load` replay burst must be drained by the resume path
         // below, never opened as an implicit harness-wake turn. The guard

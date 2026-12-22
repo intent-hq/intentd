@@ -5902,6 +5902,53 @@ mod normal_launch {
         h.finish().await;
     }
 
+    /// The deadline still fails closed: a monitor admission that runs out
+    /// refuses the required prompt, and the monitor keeps its pending changes
+    /// for the next poll to deliver.
+    #[intent_test_macros::daemon_test]
+    async fn normal_callback_monitor_wake_expired_admission_keeps_pending() {
+        let h = NormalHarness::new(None, json!({})).await;
+        h.http.set_monitor_review("head-a", "opened", 0);
+        h.start().await.unwrap();
+        h.call(0, &h.confirmed(0).await, "return await ws.mr.monitor(4);")
+            .await;
+        h.http.set_monitor_review("head-b", "merged", 1);
+        let held = h.f.manager.hold_monitor_admission();
+        h.daemon({
+            let original = h.original.clone();
+            async move {
+                original
+                    .sweep_qualified_pr_monitors_at(false, time::OffsetDateTime::now_utc())
+                    .await;
+            }
+        })
+        .await;
+        held.wait_reached().await;
+        h.admission_deadline.expire();
+        tokio::time::timeout(fixture_wait(), async {
+            while h.f.manager.is_busy(&h.f.row.id)
+                || h.f.manager.services.has_ready_to_send(&h.f.row.id)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // The admission future was dropped at expiry; nothing waits on this.
+        held.release();
+        assert!(h.prompts().await.is_empty());
+        let monitor = h
+            .original
+            .store
+            .load_active_qualified_pr_monitors()
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(!monitor.monitor().pending_changes.is_empty());
+        h.finish().await;
+    }
+
     async fn native_history_until_mutation(method: &str, mutation: &str) {
         use crate::repository_read_source::tests::native_monitor::NativeRecipient;
         let h = NormalHarness::new(None, json!({})).await;
@@ -8299,6 +8346,9 @@ agent.prompt = async () => {
         http: crate::repository_read_source::tests::ReadServer,
         scratch: tempfile::TempDir,
         launcher: PathBuf,
+        /// Prompt admissions run out only when a test expires this (never
+        /// by the 1 s clock a loaded host loses).
+        admission_deadline: intent_acp::transport::AdmissionDeadline,
         _environment: crate::agent_manager::tests::EnvGuard,
     }
 
@@ -8507,6 +8557,8 @@ if(frame.method==='session/prompt' && promptErrors.length) {
                 .with_agent_config_root(scratch.path().join("configs")),
             );
             original.attach_agent_manager(&manager);
+            let admission_deadline = intent_acp::transport::AdmissionDeadline::default();
+            manager.set_admission_deadline(admission_deadline.clone());
             let f = Arc::new(Fixture {
                 dir: crate::test_support::test_tempdir("normal-launch-accounting"),
                 manager,
@@ -8521,6 +8573,7 @@ if(frame.method==='session/prompt' && promptErrors.length) {
                 http,
                 scratch,
                 launcher,
+                admission_deadline,
                 _environment: environment,
             };
             h.select(RepositorySelectionChange::Automatic).await;
