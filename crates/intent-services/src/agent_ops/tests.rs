@@ -3971,6 +3971,7 @@ async fn delegate_after_all_scope_gate_rejection_leaves_no_group() {
     let parent = create_agent(&svc, &ws_a, "Parent").await;
 
     let input = AgentDelegateInput {
+        task_text: Some("work".into()),
         wait_mode: Some("after_all".into()),
         ..Default::default()
     };
@@ -23859,7 +23860,10 @@ async fn get_subscriptions_lists_immediate_delegate_watch() {
     let resp = svc
         .agent_delegate_op(
             ws.clone(),
-            AgentDelegateInput::default(),
+            AgentDelegateInput {
+                task_text: Some("work".into()),
+                ..Default::default()
+            },
             Some(parent.clone()),
         )
         .await
@@ -23923,7 +23927,10 @@ async fn cancel_subscriptions_clears_watches_and_groups_idempotently() {
     let _c2 = svc
         .agent_delegate_op(
             ws.clone(),
-            AgentDelegateInput::default(),
+            AgentDelegateInput {
+                task_text: Some("work".into()),
+                ..Default::default()
+            },
             Some(parent.clone()),
         )
         .await
@@ -23997,7 +24004,10 @@ async fn scoped_cancel_by_subscription_id_leaves_group_intact() {
     let _ungrouped = svc
         .agent_delegate_op(
             ws.clone(),
-            AgentDelegateInput::default(),
+            AgentDelegateInput {
+                task_text: Some("work".into()),
+                ..Default::default()
+            },
             Some(parent.clone()),
         )
         .await
@@ -24055,7 +24065,10 @@ async fn scoped_cancel_by_group_id_leaves_ungrouped_intact() {
     let _ungrouped = svc
         .agent_delegate_op(
             ws.clone(),
-            AgentDelegateInput::default(),
+            AgentDelegateInput {
+                task_text: Some("work".into()),
+                ..Default::default()
+            },
             Some(parent.clone()),
         )
         .await
@@ -24265,7 +24278,10 @@ async fn scoped_cancel_combined_success_and_event_subscriptions_untouched() {
     let _ungrouped = svc
         .agent_delegate_op(
             ws.clone(),
-            AgentDelegateInput::default(),
+            AgentDelegateInput {
+                task_text: Some("work".into()),
+                ..Default::default()
+            },
             Some(parent.clone()),
         )
         .await
@@ -24372,7 +24388,14 @@ async fn mcp_delegate_stamps_parent_but_rpc_path_does_not() {
 
     // RPC front door: caller None -> child parentAgentId null.
     let rpc_resp = svc
-        .agent_delegate(ws.clone(), AgentDelegateInput::default(), None)
+        .agent_delegate(
+            ws.clone(),
+            AgentDelegateInput {
+                task_text: Some("work".into()),
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .expect("rpc delegate");
     let rpc_child_id = AgentId::from(rpc_resp["agentId"].as_str().expect("rpc agentId"));
@@ -24830,7 +24853,10 @@ async fn delegate_immediate_registers_one_ungrouped_watch_for_mcp_caller() {
     let resp = svc
         .agent_delegate_op(
             ws.clone(),
-            AgentDelegateInput::default(),
+            AgentDelegateInput {
+                task_text: Some("work".into()),
+                ..Default::default()
+            },
             Some(caller.clone()),
         )
         .await
@@ -24849,7 +24875,14 @@ async fn delegate_immediate_registers_one_ungrouped_watch_for_mcp_caller() {
 async fn delegate_rpc_path_registers_no_watch() {
     let (_t, svc, ws) = setup().await;
     let resp = svc
-        .agent_delegate_op(ws.clone(), AgentDelegateInput::default(), None)
+        .agent_delegate_op(
+            ws.clone(),
+            AgentDelegateInput {
+                task_text: Some("work".into()),
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .expect("rpc delegate");
     let child = AgentId::from(resp["agentId"].as_str().expect("agentId"));
@@ -24864,6 +24897,7 @@ async fn delegate_after_all_enrolls_group_and_registers_group_watch() {
     let (_t, svc, ws) = setup().await;
     let caller = AgentId::from("agent-00000000-0000-0000-0000-0000000caller");
     let input = AgentDelegateInput {
+        task_text: Some("work".into()),
         wait_mode: Some("after_all".into()),
         ..Default::default()
     };
@@ -24906,7 +24940,10 @@ async fn delegate_skips_watch_when_parent_deleted() {
 
     svc.agent_delegate_op(
         ws.clone(),
-        AgentDelegateInput::default(),
+        AgentDelegateInput {
+            task_text: Some("work".into()),
+            ..Default::default()
+        },
         Some(parent.clone()),
     )
     .await
@@ -26556,22 +26593,59 @@ async fn delegate_without_task_note_omits_preamble() {
     );
 }
 
-/// A bare delegate (no instructions, no task text, no task note) creates the
-/// child but delivers no first message — there is nothing to send.
+/// Regression (intent-hq/intent#11931): a bare single-task delegate with no
+/// task note and no non-empty instructions is rejected with `-32602` before
+/// any side effects (no child session, no watch, no delegation group).
 #[intent_test_macros::daemon_test]
-async fn delegate_without_message_source_delivers_nothing() {
+async fn delegate_rejects_empty_delegation_before_side_effects() {
     let (_t, svc, ws) = setup().await;
-    let resp = svc
-        .agent_delegate_op(ws.clone(), AgentDelegateInput::default(), None)
-        .await
-        .expect("delegate");
-    let child = AgentId::from(resp["agentId"].as_str().expect("agentId"));
+    let parent = create_agent(&svc, &ws, "Parent").await;
 
-    let conv = svc
-        .agent_get_conversation_op(child, None, None, None, None, None, None, false)
+    for (label, input) in [
+        ("all omitted", AgentDelegateInput::default()),
+        (
+            "after_all with specialist only",
+            AgentDelegateInput {
+                specialist: Some("developer".into()),
+                wait_mode: Some("after_all".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "whitespace-only instructions",
+            AgentDelegateInput {
+                task_text: Some("   ".into()),
+                agent_instructions: Some("\n\t ".into()),
+                wait_mode: Some("after_all".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "whitespace-only taskNoteId",
+            AgentDelegateInput {
+                task_note_id: Some(NoteId::from("   ")),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let err = svc
+            .agent_delegate_op(ws.clone(), input, Some(parent.clone()))
+            .await
+            .expect_err(&format!("{label}: expected InvalidParams"));
+        assert!(
+            matches!(err, Error::InvalidParams(_)),
+            "{label}: expected InvalidParams, got {err:?}"
+        );
+    }
+
+    assert!(svc.list_watches_for_parent(&parent).is_empty());
+    assert!(svc.delegation_group_for_parent(&parent).is_none());
+    let sessions = svc
+        .store()
+        .list_agent_session_summaries(&ws)
         .await
-        .expect("conv");
-    assert_eq!(conv["totalMessages"], 0, "no message delivered");
+        .expect("sessions");
+    assert_eq!(sessions.len(), 1, "only parent session should exist");
 }
 
 /// NAME-1: delegating with a `taskNoteId` names the child from the resolved
@@ -26773,6 +26847,7 @@ async fn create_without_name_keeps_generic_agent_fallback() {
 
 async fn delegate_after_all(svc: &Services, ws: &WorkspaceId, parent: &AgentId) -> AgentId {
     let input = AgentDelegateInput {
+        task_text: Some("work".into()),
         wait_mode: Some("after_all".into()),
         ..Default::default()
     };
@@ -34881,7 +34956,10 @@ async fn as6_end_to_end_auto_subscription_over_bus() {
     let resp = svc
         .agent_delegate_op(
             ws.clone(),
-            AgentDelegateInput::default(),
+            AgentDelegateInput {
+                task_text: Some("work".into()),
+                ..Default::default()
+            },
             Some(parent.clone()),
         )
         .await
@@ -35015,7 +35093,10 @@ async fn as6_end_to_end_auto_subscription_over_bus() {
     // ---- (c) cancelSubscriptions clears a live mid-flight watch ----
     svc.agent_delegate_op(
         ws.clone(),
-        AgentDelegateInput::default(),
+        AgentDelegateInput {
+            task_text: Some("work".into()),
+            ..Default::default()
+        },
         Some(parent.clone()),
     )
     .await
@@ -40350,7 +40431,10 @@ async fn delegate_immediate(svc: &Services, ws: &WorkspaceId, parent: &AgentId) 
     let resp = svc
         .agent_delegate_op(
             ws.clone(),
-            AgentDelegateInput::default(),
+            AgentDelegateInput {
+                task_text: Some("work".into()),
+                ..Default::default()
+            },
             Some(parent.clone()),
         )
         .await
@@ -53946,5 +54030,243 @@ async fn a_regular_daemon_retries_a_stranded_import_placement() {
         !crate::import_placement::placement_pending(session.metadata.as_ref()),
         "the next message placed the agent: {:?}",
         session.metadata
+    );
+}
+
+/// Regression (intent-hq/intent#11932): `agents.maxSubAgents` caps live
+/// (non-deleted, non-retired) direct sub-agents per parent on both
+/// `agent.delegate` and child `agent.create`, frees slots on retire/delete,
+/// and never blocks top-level creates.
+#[intent_test_macros::daemon_test]
+async fn sub_agent_cap_blocks_runaway_delegate_and_create_and_frees_on_retire_or_delete() {
+    let (_t, svc, ws) = setup().await;
+    svc.settings_update(json!([{ "path": "agents.maxSubAgents", "value": 2 }]))
+        .await
+        .expect("set maxSubAgents");
+    let parent = create_agent(&svc, &ws, "Parent").await;
+
+    let c1 = delegate_immediate(&svc, &ws, &parent).await;
+    let c2 = delegate_immediate(&svc, &ws, &parent).await;
+
+    let err = svc
+        .agent_delegate_op(
+            ws.clone(),
+            AgentDelegateInput {
+                task_text: Some("third".into()),
+                wait_mode: Some("after_all".into()),
+                ..Default::default()
+            },
+            Some(parent.clone()),
+        )
+        .await
+        .expect_err("3rd delegate must hit cap");
+    assert!(
+        matches!(err, Error::InvalidParams(ref m) if m.contains("agents.maxSubAgents") && m.contains("(2)")),
+        "expected cap error, got {err:?}"
+    );
+    assert!(
+        svc.delegation_group_for_parent(&parent).is_none(),
+        "cap rejection must not enroll a group"
+    );
+
+    let err = svc
+        .agent_create_op(
+            ws.clone(),
+            Some("Child 3".into()),
+            None,
+            None,
+            Some(parent.clone()),
+            None,
+            false,
+            AgentCreateExtra::default(),
+        )
+        .await
+        .expect_err("3rd child create must hit cap");
+    assert!(
+        matches!(err, Error::InvalidParams(ref m) if m.contains("agents.maxSubAgents")),
+        "expected cap error on create, got {err:?}"
+    );
+
+    // Top-level creates are never blocked by `agents.maxSubAgents`.
+    let _top = create_agent(&svc, &ws, "Top 2").await;
+
+    // Retiring one child and deleting the other frees both slots.
+    svc.agent_retire_op(c1, Some(ws.clone()), None)
+        .await
+        .expect("retire c1");
+    let _c3 = delegate_immediate(&svc, &ws, &parent).await;
+
+    svc.agent_delete_op(c2, Some(ws.clone()))
+        .await
+        .expect("delete c2");
+    let _c4 = delegate_immediate(&svc, &ws, &parent).await;
+}
+
+/// Regression (intent-hq/intent#11933): cancelling `agent_delete_op` or
+/// `agent_retire_op` mid-flight after starting the commit does not drop the
+/// `AGENT_DELETED` / `AGENT_RETIRED` event, so a sealed `after_all` group
+/// still settles cleanly; and deleting an already-missing session heals any
+/// lingering completion watch targeting that child.
+#[intent_test_macros::daemon_test]
+async fn cancel_safe_delete_retire_and_missing_child_heal_settle_after_all_group() {
+    let (_t, svc, ws, _bus) = setup_with_bus().await;
+    let worker = svc.spawn_completion_job_runner_for_test().unwrap();
+    let parent = create_agent(&svc, &ws, "Parent").await;
+
+    let c1 = delegate_after_all(&svc, &ws, &parent).await;
+    let c2 = delegate_after_all(&svc, &ws, &parent).await;
+    let c3 = delegate_after_all(&svc, &ws, &parent).await;
+
+    svc.seal_group_for_parent(&parent).await.expect("sealed");
+
+    // Deterministically cancel the caller future of `agent_retire_op` mid-flight
+    // (simulating a 30s `workspace_api` eval-budget timeout dropping the waiter):
+    // once parked inside `retire_one_session`'s detached commit task, aborting
+    // the waiter must NOT prevent `AGENT_RETIRED` from publishing on resume.
+    let park = crate::lifecycle_fence::park_lifecycle_step_for_test(
+        crate::lifecycle_fence::steps::RETIRE_BEFORE_MARK,
+        c2.as_str(),
+    );
+    let ret_waiter = tokio::spawn({
+        let svc = svc.clone();
+        let ws = ws.clone();
+        let c2 = c2.clone();
+        async move { svc.agent_retire_op(c2, Some(ws), None).await }
+    });
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        park.wait_reached(),
+    )
+    .await
+    .expect("retire should reach RETIRE_BEFORE_MARK");
+    ret_waiter.abort();
+    let _ = ret_waiter.await;
+    park.release();
+
+    svc.agent_delete_op(c1.clone(), Some(ws.clone()))
+        .await
+        .expect("delete c1");
+
+    // Simulate a lost AGENT_DELETED event on c3 by deleting its row directly
+    // from the store without publishing an event; idempotent `agent_delete_op`
+    // must heal the lingering watch and settle the sealed group.
+    assert!(svc
+        .store()
+        .delete_agent_session(&ws, &c3)
+        .await
+        .expect("direct row delete"));
+    svc.agent_delete_op(c3.clone(), Some(ws.clone()))
+        .await
+        .expect("idempotent heal delete");
+
+    wait_for_message_count(&svc, &parent, 1).await;
+    wait_for_group_cleanup(&svc, &parent).await;
+    assert!(svc.list_watches_for_parent(&parent).is_empty());
+    worker.abort();
+}
+
+/// Regression (intent-hq/intent#11933): once a child in an `after_all` group
+/// is deleted or completes, `waiting_watches_for_parent`, `waitingForAgentIds`,
+/// and `agentWatches` drop that child immediately rather than showing stale
+/// deleted children until the whole group settles.
+#[intent_test_macros::daemon_test]
+async fn waiting_for_agent_ids_and_agent_watches_drop_settled_group_children() {
+    let (_t, svc, ws, bus) = setup_with_bus().await;
+    let worker = svc.spawn_completion_job_runner_for_test().unwrap();
+    let parent = create_agent(&svc, &ws, "Parent").await;
+
+    let c1 = delegate_after_all(&svc, &ws, &parent).await;
+    let c2 = delegate_after_all(&svc, &ws, &parent).await;
+
+    let parent_lite = svc
+        .agent_get_op(parent.clone(), None)
+        .await
+        .expect("parent");
+    assert_eq!(parent_lite.waiting_for_agent_ids.len(), 2);
+    let snap = svc
+        .agent_snapshot_op(ws.clone(), parent.clone())
+        .await
+        .expect("snapshot");
+    assert_eq!(snap["agentWatches"], json!(2));
+
+    let mut sub = subscribe_subscriptions_changed(&bus);
+    svc.agent_delete_op(c1.clone(), Some(ws.clone()))
+        .await
+        .expect("delete c1");
+    wait_for_group_children(&svc, &ws, &parent, 1).await;
+
+    let batch = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        sub.recv(),
+    )
+    .await
+    .expect("subscriptions-changed after c1 deleted")
+    .expect("batch");
+    let ev = batch.last().expect("event");
+    assert_eq!(ev.data["agentId"], json!(parent.0));
+    assert_eq!(ev.data["isWaitingForOtherAgents"], json!(true));
+    assert_eq!(ev.data["waitingForAgentIds"], json!([c2.0]));
+
+    let parent_lite = svc
+        .agent_get_op(parent.clone(), None)
+        .await
+        .expect("parent");
+    assert_eq!(parent_lite.waiting_for_agent_ids, vec![c2.clone()]);
+    let snap = svc
+        .agent_snapshot_op(ws.clone(), parent.clone())
+        .await
+        .expect("snapshot");
+    assert_eq!(snap["agentWatches"], json!(1));
+    assert!(svc.agent_is_waiting_on_agents(&parent));
+
+    worker.abort();
+}
+
+/// Regression (intent-hq/intent#11934): `agent.getSubscriptions` does not
+/// duplicate `expectedAgentIds` inside every per-watch `delegationGroup`,
+/// keeping the response O(N) instead of O(N^2) while preserving the
+/// authoritative `delegationGroups[*].expectedAgentIds` list and watch
+/// descriptions.
+#[intent_test_macros::daemon_test]
+async fn get_subscriptions_does_not_repeat_expected_agent_ids_per_watch() {
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let mut children = Vec::new();
+    for _ in 0..25 {
+        children.push(delegate_after_all(&svc, &ws, &parent).await);
+    }
+
+    let r = svc
+        .agent_get_subscriptions(ws, parent)
+        .await
+        .expect("getSubscriptions");
+    let subs = r["subscriptions"].as_array().expect("subscriptions");
+    assert_eq!(subs.len(), 25);
+    for sub in subs {
+        let dg = sub["delegationGroup"]
+            .as_object()
+            .expect("delegationGroup object");
+        assert_eq!(dg.get("awaitMode"), Some(&json!("all")));
+        assert!(dg.get("groupId").is_some());
+        assert!(
+            !dg.contains_key("expectedAgentIds"),
+            "per-watch delegationGroup must not repeat expectedAgentIds: {sub}"
+        );
+        assert!(
+            sub["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("(await all, 25 expected)"),
+            "description must still report expected count: {sub}"
+        );
+    }
+    let groups = r["delegationGroups"].as_array().expect("delegationGroups");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        groups[0]["expectedAgentIds"]
+            .as_array()
+            .expect("expectedAgentIds")
+            .len(),
+        25
     );
 }

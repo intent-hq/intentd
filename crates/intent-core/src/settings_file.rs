@@ -39,7 +39,7 @@ use crate::config::{
     ACP_NODE_MAX_OLD_SPACE_MB_MAX, ACP_NODE_MAX_OLD_SPACE_MB_MIN,
     DEFAULT_HISTORY_REPLAY_TOOL_CONTENT_CHARS, DEFAULT_HOOKS_MAX_PER_AGENT,
     DEFAULT_IDLE_REAP_MINUTES, DEFAULT_MAX_CONCURRENT_ADAPTERS, DEFAULT_MAX_DELEGATION_DEPTH,
-    DEFAULT_MAX_TOP_LEVEL_AGENTS, DEFAULT_PR_CACHE_MAX_AGE_SECONDS,
+    DEFAULT_MAX_SUB_AGENTS, DEFAULT_MAX_TOP_LEVEL_AGENTS, DEFAULT_PR_CACHE_MAX_AGE_SECONDS,
     DEFAULT_PR_MONITORS_MAX_PER_AGENT, DEFAULT_PR_MONITOR_DEBOUNCE_SECONDS,
     DEFAULT_PR_MONITOR_HOURLY_REQUEST_BUDGET, DEFAULT_PR_MONITOR_POLL_SECONDS,
     DEFAULT_PR_MONITOR_QUOTA_SHARE_PERCENT, DEFAULT_REPORT_TO_PARENT_DEBOUNCE_SECONDS,
@@ -1073,6 +1073,11 @@ pub struct AgentsSettings {
     /// user/FE-created agents are never blocked by it (minimum 1; no
     /// unlimited value).
     pub max_top_level_agents: u32,
+    /// `agents.maxSubAgents` — cap on live (non-deleted, non-retired) direct
+    /// sub-agents per parent agent in a workspace, enforced on sub-agent
+    /// delegation and creation paths as a runaway-spawn guard (minimum 1; no
+    /// unlimited value; read live per call).
+    pub max_sub_agents: u32,
     /// `agents.maxDelegationDepth` — maximum sub-agent delegation depth
     /// (depth 0 = top-level, depth 1 = child, depth 2 = grandchild; `0`
     /// disables sub-agent delegation; range `0`–[`MAX_DELEGATION_DEPTH_LIMIT`];
@@ -1163,6 +1168,7 @@ impl Default for AgentsSettings {
             acp_node_max_old_space_mb: None,
             max_concurrent_adapters: DEFAULT_MAX_CONCURRENT_ADAPTERS,
             max_top_level_agents: DEFAULT_MAX_TOP_LEVEL_AGENTS,
+            max_sub_agents: DEFAULT_MAX_SUB_AGENTS,
             max_delegation_depth: DEFAULT_MAX_DELEGATION_DEPTH,
             idle_reap_minutes: DEFAULT_IDLE_REAP_MINUTES,
             report_to_parent_debounce_seconds: DEFAULT_REPORT_TO_PARENT_DEBOUNCE_SECONDS,
@@ -2192,6 +2198,13 @@ impl SettingsFile {
                 &format!("must be at least 1, got {top_level}"),
             ));
         }
+        let sub_agents = self.agents.max_sub_agents;
+        if sub_agents < 1 {
+            return Err(bad(
+                "agents.maxSubAgents",
+                &format!("must be at least 1, got {sub_agents}"),
+            ));
+        }
         let max_depth = self.agents.max_delegation_depth;
         if max_depth > MAX_DELEGATION_DEPTH_LIMIT {
             return Err(bad(
@@ -2813,6 +2826,11 @@ maxConcurrentAdapters = 6
 # workspace, enforced on the peer-spawn path as the runaway-spawn guard;
 # user-created agents are never blocked by it (minimum 1; no unlimited value).
 maxTopLevelAgents = 20
+# Max sub-agents -- cap on live (non-deleted, non-retired) direct sub-agents
+# per parent agent in a workspace, enforced on sub-agent delegation and
+# creation paths as a runaway-spawn guard (minimum 1; no unlimited value; read
+# live per call).
+maxSubAgents = 50
 # Max delegation depth -- maximum sub-agent delegation depth (0 = disable
 # sub-agent delegation, 1 = children only, 2 = grandchildren; range 0-10;
 # read live per call, no restart required).
@@ -3103,6 +3121,7 @@ mod tests {
         assert_eq!(d.logging.level, LogLevel::Info);
         assert_eq!(d.agents.max_concurrent, 0);
         assert_eq!(d.agents.max_top_level_agents, DEFAULT_MAX_TOP_LEVEL_AGENTS);
+        assert_eq!(d.agents.max_sub_agents, DEFAULT_MAX_SUB_AGENTS);
         assert_eq!(d.agents.max_delegation_depth, DEFAULT_MAX_DELEGATION_DEPTH);
         assert_eq!(d.agents.idle_reap_minutes, DEFAULT_IDLE_REAP_MINUTES);
         assert_eq!(
@@ -3382,6 +3401,7 @@ mod tests {
                 "[agents]\nmaxTopLevelAgents = 0\n",
                 "agents.maxTopLevelAgents",
             ),
+            ("[agents]\nmaxSubAgents = 0\n", "agents.maxSubAgents"),
             (
                 "[agents]\nmaxDelegationDepth = 11\n",
                 "agents.maxDelegationDepth",

@@ -438,7 +438,7 @@ pub use provider_profiles::{
 };
 pub use settings::{
     agent_memory_budget_bytes, history_replay_tool_content_chars, host_total_memory_bytes,
-    max_concurrent_adapters, max_concurrent_agents, max_delegation_depth,
+    max_concurrent_adapters, max_concurrent_agents, max_delegation_depth, max_sub_agents,
     remote_agents_purge_idle_after_days, report_to_parent_debounce_seconds,
     tool_payload_retention_days, workload_memory_ceiling, InMemorySecretStore, SecretStore,
 };
@@ -9784,7 +9784,7 @@ impl Services {
             .map(|w| w.child_agent_id)
             .collect();
         if outgoing.is_empty() {
-            return false;
+            return self.has_undelivered_group_for_parent(agent_id);
         }
         let edges: Vec<(AgentId, AgentId)> = self
             .agent_subscriptions
@@ -9826,7 +9826,7 @@ impl Services {
             .map(|r| r.child_agent_id.clone())
             .collect();
         if outgoing.is_empty() {
-            return false;
+            return self.has_undelivered_group_for_parent(agent_id);
         }
         let edges: Vec<(AgentId, AgentId)> = rows
             .iter()
@@ -11040,6 +11040,8 @@ impl Services {
                             "failed to clear advisory-wake period marker"
                         );
                     }
+                    self.publish_subscriptions_changed(&parent_ws, &watch.parent_agent_id)
+                        .await;
                 }
                 // STAB-160: a grouped child's failure must wake the parent
                 // immediately — a failed child is parked in Error and never

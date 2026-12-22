@@ -953,10 +953,10 @@ async fn delegate(
         None => None,
     };
     let input = AgentDelegateInput {
-        task_note_id: opt_str(args, "taskNoteId").map(NoteId::from_string),
-        note_id: opt_str(args, "noteId").map(NoteId::from_string),
-        task_text: opt_str(args, "taskText"),
-        agent_instructions: opt_str(args, "agentInstructions"),
+        task_note_id: opt_str_strict(args, "taskNoteId")?.map(NoteId::from_string),
+        note_id: opt_str_strict(args, "noteId")?.map(NoteId::from_string),
+        task_text: opt_str_strict(args, "taskText")?,
+        agent_instructions: opt_str_strict(args, "agentInstructions")?,
         specialist: opt_str(args, "specialist"),
         model: opt_str(args, "model"),
         provider: opt_str(args, "provider"),

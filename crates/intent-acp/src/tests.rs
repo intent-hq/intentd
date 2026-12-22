@@ -14545,6 +14545,22 @@ mod wsapi4_bindings_tests {
     }
 
     #[tokio::test]
+    async fn agent_delegate_rejects_non_string_task_note_id() {
+        let (srv, api) = server_with_caller("coord-1");
+        let resp = call(
+            &srv,
+            "return await ws.agent.delegate({ taskNoteId: 123, specialist: 'pr-reviewer' });",
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
+        assert!(
+            text(&resp).contains("taskNoteId must be a string"),
+            "{resp}"
+        );
+        assert!(api.agent_delegate_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn agent_create_batch_delegate_wake_and_list_include_links() {
         let (srv, _api) = server_with_caller("coord-1");
 
