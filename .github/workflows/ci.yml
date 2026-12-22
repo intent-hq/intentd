@@ -526,12 +526,6 @@ jobs:
       # version_group (intent-hq/intentd#2461) fails here before it merges.
       - name: Check release-plz version groups stay in lockstep
         run: python3 -S scripts/test-version-group.py
-      # A new daemon method must be in about a dozen tables and goldens, each
-      # guarded by its own const assert or test, so they failed one CI round
-      # at a time (terminal.targets, intentd#4645: about eight). This reads
-      # the source text and names every gap at once, in about a second.
-      - name: Check every daemon method is in every registry (make method-registries)
-        run: python3 -I -B scripts/method-registries.py
       - name: Resolve formatting toolchain
         id: rust
         run: echo "channel=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')" >> "$GITHUB_OUTPUT"
@@ -2909,6 +2903,15 @@ jobs:
       # that breaks one of its anchors fails on that PR.
       - name: Test the harness version bump (make new-harness-version)
         run: python3 -I -B scripts/test-new-harness-version.py
+      # A new daemon method must be in about a dozen tables and goldens, each
+      # guarded by its own const assert or test, so they failed one CI round
+      # at a time (terminal.targets, intentd#4645: about eight). This reads
+      # the source text and names every gap at once, in about a second. It runs
+      # here, not in the PR-only pr-static, so the queue checks the merged tree
+      # too: two queued PRs can each add a method, or one a table row the other
+      # needs.
+      - name: Check every daemon method is in every registry (make method-registries)
+        run: python3 -I -B scripts/method-registries.py
       - name: Test the method registry check (make method-registries)
         run: python3 -I -B scripts/test-method-registries.py
       - name: Test obsolete merge-run policy and workflow integration (offline)
