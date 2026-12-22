@@ -242,7 +242,7 @@ pub use lease_write_guard::{inherit_lease_write_guards, LeaseWriteGuards};
 pub use lifecycle_leases::contended_lease_attempts_for_tests;
 pub use lifecycle_leases::{
     LifecycleLease, AGENT_RETIREMENT_SCOPE, ARCHIVE_FENCE_SCOPE, LIFECYCLE_LEASE_TTL,
-    WORKSPACE_DELETION_SCOPE, WORKSPACE_RETIREMENT_SCOPE,
+    SUB_AGENT_CREATE_SCOPE, WORKSPACE_DELETION_SCOPE, WORKSPACE_RETIREMENT_SCOPE,
 };
 mod workspace_mcp_repo;
 mod workspace_repo;

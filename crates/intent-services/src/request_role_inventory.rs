@@ -80,6 +80,7 @@ const SERVICES: &[(&str, Kind)] = &[
     ("desktop", Local),
     ("browser_tab_gate", Local),
     ("agent_retirement_gates", Local),
+    ("sub_agent_create_gates", CrossProcess("orders this process's sub-agent cap checks + inserts; on a shared store holds SUB_AGENT_CREATE_SCOPE lifecycle lease and fences persist_agent_create")),
     ("hold_release_timers", Local),
     ("pending_question_mutation_locks", CrossProcess("orders this process's writes only; each reads and writes the session metadata with its agent:updated in one store transaction (edit_agent_metadata_announced)")),
     ("pending_marker_mutation_park", TestSeam),

@@ -391,6 +391,68 @@ impl AgentRetirementGates {
     }
 }
 
+/// Per-`(workspace, parent)` serialization for sub-agent cap enforcement and
+/// child-session insertion, so concurrent `agent.create`, `agent.delegate`,
+/// and `agent.wakeOrCreate` calls for the same parent cannot race past
+/// `agents.maxSubAgents` (intent-hq/intent#11932).
+///
+/// On a store shared by multiple processes (Postgres), also acquires the
+/// [`intent_store::SUB_AGENT_CREATE_SCOPE`] lifecycle lease and fences the
+/// insert write.
+type SubAgentCreateGateMap =
+    Arc<Mutex<HashMap<(WorkspaceId, AgentId), std::sync::Weak<tokio::sync::Mutex<()>>>>>;
+
+#[derive(Clone, Default)]
+pub(crate) struct SubAgentCreateGates {
+    gates: SubAgentCreateGateMap,
+    store: Option<intent_store::Store>,
+}
+
+pub(crate) struct SubAgentCreateGuard {
+    lease: intent_store::LifecycleLease,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl SubAgentCreateGuard {
+    pub(crate) async fn guard_writes<F: std::future::Future>(&self, fut: F) -> F::Output {
+        self.lease.guard_writes(fut).await
+    }
+}
+
+impl SubAgentCreateGates {
+    pub(crate) fn with_store(store: intent_store::Store) -> Self {
+        Self {
+            store: Some(store),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) async fn lock(
+        &self,
+        workspace_id: &WorkspaceId,
+        parent_agent_id: &AgentId,
+    ) -> Result<SubAgentCreateGuard> {
+        let local = weak_gate(
+            &self.gates,
+            &(workspace_id.clone(), parent_agent_id.clone()),
+        );
+        let guard = local.lock_owned().await;
+        let lease = match &self.store {
+            Some(store) => {
+                let key = format!("{}:{}", workspace_id.as_str(), parent_agent_id.as_str());
+                store
+                    .hold_lifecycle_lease(intent_store::SUB_AGENT_CREATE_SCOPE, &key)
+                    .await?
+            }
+            None => intent_store::LifecycleLease::local(),
+        };
+        Ok(SubAgentCreateGuard {
+            lease,
+            _guard: guard,
+        })
+    }
+}
+
 fn weak_gate<K: std::hash::Hash + Eq + Clone>(
     map: &Mutex<HashMap<K, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     key: &K,
@@ -7172,9 +7234,19 @@ impl Services {
             .backend_parent_work
             .as_ref()
             .map(|work| work.notice(workspace_id.as_str()));
-        let mut created = self
-            .persist_agent_create(plan, workspace_id.clone(), spec_wp)
-            .await?;
+        let mut created = if let Some(parent) = plan.parent_agent_id.clone() {
+            let cap_guard = self
+                .sub_agent_create_gates
+                .lock(&workspace_id, &parent)
+                .await?;
+            self.ensure_sub_agent_cap(&workspace_id, &parent).await?;
+            cap_guard
+                .guard_writes(self.persist_agent_create(plan, workspace_id.clone(), spec_wp))
+                .await?
+        } else {
+            self.persist_agent_create(plan, workspace_id.clone(), spec_wp)
+                .await?
+        };
         if let (Some(notice), Some(obj)) = (backend_notice, created.as_object_mut()) {
             obj.insert("notice".into(), json!(notice));
         }
@@ -9176,104 +9248,115 @@ impl Services {
         // timeout, intent-hq/intent#11933) cannot cancel after SQLite commits
         // and lose the completion event that settles parent `after_all` groups.
         let services = self.clone();
-        let finish = intent_core::spawn_with_current_caller_carrying_scope(async move {
-            let _teardown_fence = teardown_fence;
-            // Route the DELETE through the workspace guard so a stale-caller with the
-            // wrong workspace cannot mutate the row even if the pre-check above races
-            // with a concurrent workspace move.
-            if let Some(session_ws) = session_workspace_id.as_ref() {
-                let retirement = services.agent_retirement_gates.for_agent(&agent_id);
-                let retirement = retirement.lock().await?;
-                // Fenced by the retirement lease (`lifecycle_fence`).
-                let deleted = retirement
-                    .guard_writes(async {
-                        services
-                            .ports
-                            .runtime()
-                            .cancel_script_monitors(
-                                &services,
-                                session_ws,
-                                Some(&agent_id),
-                                "owner-deleted",
-                            )
-                            .await?;
-                        retirement.check()?;
-                        services
-                            .store
-                            .delete_agent_session(session_ws, &agent_id)
-                            .await
-                    })
-                    .await?;
-                known_completion &= deleted;
-                services.invalidate_agent_list_cache(session_ws);
-            }
-            // The row is gone (deleted above, or never found) and the runtime
-            // is stopped: release everything the agent owned (see
-            // `agent_resources`).
-            if session_read {
-                services
-                    .release_deleted_agent(crate::agent_resources::DeletedAgent {
-                        workspace_id: session_workspace_id.as_ref(),
-                        agent_id: &agent_id,
-                    })
-                    .await;
-            }
-            if let Some((workspace_id, agent_name, parent_agent_id)) = session_meta {
-                // intent-hq/monorepo#3906: the session row is already deleted, so
-                // the watch-wake label pass cannot resolve the delegation parent
-                // from the store — stamp it on the event (present only for
-                // delegated agents, mirroring the `agent:failed` `parentAgentId?`
-                // enrichment) so a genuine child's deletion wake still renders
-                // "Child agent".
-                let mut data = json!({ "agentId": agent_id.0, "agentName": agent_name });
-                if let Some(parent) = parent_agent_id {
-                    data["parentAgentId"] = json!(parent.0);
+        let declared_workspace_id = workspace_id;
+        let finish = intent_core::spawn_with_current_caller_carrying_scope(
+            intent_store::inherit_lease_write_guards(async move {
+                let _teardown_fence = teardown_fence;
+                // Route the DELETE through the workspace guard so a stale-caller with the
+                // wrong workspace cannot mutate the row even if the pre-check above races
+                // with a concurrent workspace move.
+                if let Some(session_ws) = session_workspace_id.as_ref() {
+                    let retirement = services.agent_retirement_gates.for_agent(&agent_id);
+                    let retirement = retirement.lock().await?;
+                    // Fenced by the retirement lease (`lifecycle_fence`).
+                    let deleted = retirement
+                        .guard_writes(async {
+                            services
+                                .ports
+                                .runtime()
+                                .cancel_script_monitors(
+                                    &services,
+                                    session_ws,
+                                    Some(&agent_id),
+                                    "owner-deleted",
+                                )
+                                .await?;
+                            retirement.check()?;
+                            services
+                                .store
+                                .delete_agent_session(session_ws, &agent_id)
+                                .await
+                        })
+                        .await?;
+                    known_completion &= deleted;
+                    services.invalidate_agent_list_cache(session_ws);
                 }
-                services
-                    .publish_agent_mutation_event(
-                        &workspace_id,
-                        &agent_id,
-                        intent_core::events::AGENT_DELETED,
-                        data,
-                    )
-                    .await;
-                // Deleting a session can retire a needs_attention hold (a pending
-                // attention request or unanswered question dies with the row):
-                // recompute-and-compare (§6.5 step 0); the dedup cache suppresses
-                // the no-op when nothing derived from this session.
-                services
-                    .maybe_emit_display_status_changed(&workspace_id)
-                    .await;
-            } else if session_read {
-                // Idempotent delete on an already-missing session: heal any
-                // lingering completion watches still targeting this child so a
-                // parent `after_all` group cannot stay stranded
-                // (intent-hq/intent#11933).
-                let mut watch_workspaces: Vec<WorkspaceId> = Vec::new();
-                for w in services.find_watches_for_child(&agent_id) {
-                    if !watch_workspaces.contains(&w.child_workspace_id) {
-                        watch_workspaces.push(w.child_workspace_id);
+                // The row is gone (deleted above, or never found) and the runtime
+                // is stopped: release everything the agent owned (see
+                // `agent_resources`).
+                if session_read {
+                    services
+                        .release_deleted_agent(crate::agent_resources::DeletedAgent {
+                            workspace_id: session_workspace_id.as_ref(),
+                            agent_id: &agent_id,
+                        })
+                        .await;
+                }
+                if let Some((workspace_id, agent_name, parent_agent_id)) = session_meta {
+                    // intent-hq/monorepo#3906: the session row is already deleted, so
+                    // the watch-wake label pass cannot resolve the delegation parent
+                    // from the store — stamp it on the event (present only for
+                    // delegated agents, mirroring the `agent:failed` `parentAgentId?`
+                    // enrichment) so a genuine child's deletion wake still renders
+                    // "Child agent".
+                    let mut data = json!({ "agentId": agent_id.0, "agentName": agent_name });
+                    if let Some(parent) = parent_agent_id {
+                        data["parentAgentId"] = json!(parent.0);
                     }
-                }
-                for child_ws in watch_workspaces {
-                    let data = json!({ "agentId": agent_id.0 });
                     services
                         .publish_agent_mutation_event(
-                            &child_ws,
+                            &workspace_id,
                             &agent_id,
                             intent_core::events::AGENT_DELETED,
                             data,
                         )
                         .await;
+                    // Deleting a session can retire a needs_attention hold (a pending
+                    // attention request or unanswered question dies with the row):
+                    // recompute-and-compare (§6.5 step 0); the dedup cache suppresses
+                    // the no-op when nothing derived from this session.
+                    services
+                        .maybe_emit_display_status_changed(&workspace_id)
+                        .await;
+                } else if session_read {
+                    // Idempotent delete on an already-missing session: heal any
+                    // lingering completion watches still targeting this child so a
+                    // parent `after_all` group cannot stay stranded
+                    // (intent-hq/intent#11933). Honor a caller-declared
+                    // `workspace_id` so cross-workspace idempotent deletes cannot
+                    // emit events or settle watches in another workspace.
+                    let mut watch_workspaces: Vec<WorkspaceId> = Vec::new();
+                    for w in services.find_watches_for_child(&agent_id) {
+                        if declared_workspace_id
+                            .as_ref()
+                            .is_some_and(|ws| ws != &w.child_workspace_id)
+                        {
+                            continue;
+                        }
+                        if !watch_workspaces.contains(&w.child_workspace_id) {
+                            watch_workspaces.push(w.child_workspace_id);
+                        }
+                    }
+                    for child_ws in watch_workspaces {
+                        let data = json!({ "agentId": agent_id.0 });
+                        services
+                            .publish_agent_mutation_event(
+                                &child_ws,
+                                &agent_id,
+                                intent_core::events::AGENT_DELETED,
+                                data,
+                            )
+                            .await;
+                    }
                 }
-            }
-            if known_completion {
-                if let Some(claim) = claim {
-                    claim.settle_confirmed().await?;
+                if known_completion {
+                    if let Some(claim) = claim {
+                        claim.settle_confirmed().await?;
+                    }
                 }
-            }
-            Ok::<Value, Error>(json!({ "success": true }))
-        });
+                Ok::<Value, Error>(json!({ "success": true }))
+            }),
+        );
         finish
             .await
             .map_err(|e| Error::Internal(format!("agent.delete task failed: {e}")))?
@@ -9596,7 +9679,7 @@ impl Services {
                     return Err(Error::InvalidParams(refusal.to_string()));
                 }
             }
-            Some(guard)
+            Some(Arc::new(guard))
         } else {
             None
         };
@@ -9607,7 +9690,7 @@ impl Services {
             &agent_id,
             session,
             reason.as_deref(),
-            last_top_level_gate.as_ref(),
+            last_top_level_gate.clone(),
             require_target_idle,
         ));
         match &last_top_level_gate {
@@ -9623,7 +9706,7 @@ impl Services {
         agent_id: &AgentId,
         session: AgentSessionSummary,
         reason: Option<&str>,
-        last_top_level_gate: Option<&crate::RetirementGuard>,
+        last_top_level_gate: Option<Arc<crate::RetirementGuard>>,
         require_target_idle: bool,
     ) -> Result<Value> {
         // Guard (confirmed decision): retire fails while any descendant —
@@ -9655,13 +9738,18 @@ impl Services {
                 active.join(", ")
             )));
         }
-        if let Some(gate) = last_top_level_gate {
+        if let Some(gate) = last_top_level_gate.as_deref() {
             gate.check()?;
         }
         let mut session = session;
         let now = loop {
             if let Some(now) = self
-                .retire_one_session(&session, reason, require_target_idle)
+                .retire_one_session(
+                    &session,
+                    reason,
+                    last_top_level_gate.clone(),
+                    require_target_idle,
+                )
                 .await?
             {
                 break now;
@@ -9703,7 +9791,12 @@ impl Services {
                 continue;
             }
             if let Err(e) = self
-                .retire_one_session(&fresh, Some(&cascade_reason), require_target_idle)
+                .retire_one_session(
+                    &fresh,
+                    Some(&cascade_reason),
+                    last_top_level_gate.clone(),
+                    require_target_idle,
+                )
                 .await
             {
                 tracing::warn!(
@@ -9764,29 +9857,34 @@ impl Services {
         &self,
         session: &AgentSession,
         reason: Option<&str>,
+        last_top_level_gate: Option<Arc<crate::RetirementGuard>>,
         require_target_idle: bool,
     ) -> Result<Option<String>> {
         // Detach the retirement critical section onto a spawned task carrying
-        // the current caller/request scope so cancelling the waiter (e.g. a
-        // 30s `workspace_api` eval-budget timeout, intent-hq/intent#11933)
-        // cannot drop the post-commit `AGENT_RETIRED` event or leave resources
-        // unreleased after `retired_at` commits.
+        // the current caller/request scope and outer lease write guards (e.g.
+        // `WORKSPACE_RETIREMENT_SCOPE`) so cancelling the waiter (e.g. a 30s
+        // `workspace_api` eval-budget timeout, intent-hq/intent#11933) cannot
+        // drop the post-commit `AGENT_RETIRED` event, release the workspace
+        // top-level retire gate prematurely, or lose outer lease fencing.
         let services = self.clone();
         let session = session.clone();
         let reason = reason.map(str::to_string);
-        let finish = intent_core::spawn_with_current_caller_carrying_scope(async move {
-            let gate = services.agent_retirement_gates.for_agent(&session.id);
-            let retirement = gate.lock().await?;
-            // Fenced by the retirement lease (`lifecycle_fence`).
-            retirement
-                .guard_writes(Box::pin(services.retire_one_session_fenced(
-                    &session,
-                    reason.as_deref(),
-                    &retirement,
-                    require_target_idle,
-                )))
-                .await
-        });
+        let finish = intent_core::spawn_with_current_caller_carrying_scope(
+            intent_store::inherit_lease_write_guards(async move {
+                let _last_top_level_gate = last_top_level_gate;
+                let gate = services.agent_retirement_gates.for_agent(&session.id);
+                let retirement = gate.lock().await?;
+                // Fenced by the retirement lease (`lifecycle_fence`).
+                retirement
+                    .guard_writes(Box::pin(services.retire_one_session_fenced(
+                        &session,
+                        reason.as_deref(),
+                        &retirement,
+                        require_target_idle,
+                    )))
+                    .await
+            }),
+        );
         finish
             .await
             .map_err(|e| Error::Internal(format!("agent.retire task failed: {e}")))?
@@ -16484,6 +16582,7 @@ impl Services {
                     &workspace_id,
                 )?;
             }
+            self.ensure_sub_agent_cap(&workspace_id, parent).await?;
         }
 
         // Snapshot every task note in the workspace (not just the requested

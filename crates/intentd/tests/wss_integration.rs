@@ -3036,6 +3036,7 @@ async fn wss_agent_list_frame_stays_under_soft_limit_at_460_sessions() {
     const BUDGET: usize = intent_core::AGENT_LIST_PREVIEW_BUDGET_BYTES;
     let srv = start(WsOptions::default()).await;
     srv.set_setting("model.defaultProvider", serde_json::json!("auggie"));
+    srv.set_setting("agents.maxSubAgents", serde_json::json!(ROWS));
     let created_ws = wss_call(
         srv.port,
         srv.cfg.clone(),

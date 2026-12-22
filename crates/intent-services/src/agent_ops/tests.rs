@@ -54270,3 +54270,351 @@ async fn get_subscriptions_does_not_repeat_expected_agent_ids_per_watch() {
         25
     );
 }
+
+/// Regression (intent-hq/intent#11932): concurrent sub-agent creates/delegates
+/// for the same parent cannot race past `agents.maxSubAgents`, and batch
+/// delegation fails fast up front when the parent is already at cap.
+#[intent_test_macros::daemon_test]
+async fn sub_agent_cap_enforced_atomically_under_concurrent_creates_and_batch_fails_fast() {
+    let (_t, svc, ws) = setup().await;
+    svc.settings_update(json!([{ "path": "agents.maxSubAgents", "value": 3 }]))
+        .await
+        .expect("set maxSubAgents");
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let _existing = delegate_immediate(&svc, &ws, &parent).await;
+
+    // 2 slots remain; race 8 concurrent creates/delegates for the same parent.
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+    let mut handles = Vec::with_capacity(8);
+    for i in 0..8 {
+        let svc = svc.clone();
+        let ws = ws.clone();
+        let parent = parent.clone();
+        let barrier = barrier.clone();
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            if i % 2 == 0 {
+                svc.agent_create_op(
+                    ws,
+                    Some(format!("RaceCreate-{i}")),
+                    None,
+                    None,
+                    Some(parent),
+                    None,
+                    false,
+                    AgentCreateExtra::default(),
+                )
+                .await
+            } else {
+                svc.agent_delegate_op(
+                    ws,
+                    AgentDelegateInput {
+                        task_text: Some(format!("race-delegate-{i}")),
+                        ..Default::default()
+                    },
+                    Some(parent),
+                )
+                .await
+            }
+        }));
+    }
+
+    let mut ok_count = 0usize;
+    let mut cap_err_count = 0usize;
+    for handle in handles {
+        match handle.await.expect("join") {
+            Ok(_) => ok_count += 1,
+            Err(Error::InvalidParams(msg)) if msg.contains("agents.maxSubAgents") => {
+                cap_err_count += 1;
+            }
+            Err(other) => panic!("unexpected error during cap race: {other:?}"),
+        }
+    }
+    assert_eq!(ok_count, 2, "exactly 2 remaining slots must succeed");
+    assert_eq!(cap_err_count, 6, "remaining 6 racers must hit the cap");
+
+    let live_children = svc
+        .store()
+        .list_scoped_agent_session_summaries(
+            &ws,
+            &intent_core::AgentListRowScope::Delegated {
+                parent_agent_id: Some(parent.clone()),
+                orphaned_only: false,
+            },
+        )
+        .await
+        .expect("list delegated")
+        .into_iter()
+        .filter(|s| s.status != AgentStatus::Deleted && s.retired_at.is_none())
+        .count();
+    assert_eq!(live_children, 3);
+
+    // Batch delegation at cap must fail fast with InvalidParams before
+    // snapshotting or validating task note ids.
+    let batch_err = svc
+        .agent_delegate_op(
+            ws.clone(),
+            AgentDelegateInput {
+                tasks: Some(vec![intent_core::BatchTaskEntry::Id(NoteId::from(
+                    "nonexistent-task-id",
+                ))]),
+                ..Default::default()
+            },
+            Some(parent),
+        )
+        .await
+        .expect_err("batch delegate at cap must fail fast");
+    assert!(
+        matches!(batch_err, Error::InvalidParams(ref m) if m.contains("agents.maxSubAgents")),
+        "expected cap error before task lookup, got {batch_err:?}"
+    );
+}
+
+/// Regression (intent-hq/intent#11933): idempotent `agent.delete` on an
+/// already-missing session only heals lingering watches belonging to the
+/// caller's declared workspace.
+#[intent_test_macros::daemon_test]
+async fn missing_child_delete_respects_declared_workspace_scope() {
+    let (_t, svc, ws, _bus) = setup_with_bus().await;
+    let worker = svc.spawn_completion_job_runner_for_test().unwrap();
+    let ws_other = WorkspaceId::new();
+    svc.store()
+        .insert_workspace(&workspace(&ws_other))
+        .await
+        .expect("insert other workspace");
+
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let c1 = delegate_after_all(&svc, &ws, &parent).await;
+    svc.seal_group_for_parent(&parent).await.expect("sealed");
+
+    assert!(svc
+        .store()
+        .delete_agent_session(&ws, &c1)
+        .await
+        .expect("direct row delete"));
+
+    // Deleting with a different declared workspace must NOT heal ws's watch.
+    svc.agent_delete_op(c1.clone(), Some(ws_other))
+        .await
+        .expect("cross-workspace idempotent delete");
+    assert_eq!(
+        svc.list_watches_for_parent(&parent).len(),
+        1,
+        "watch in ws must stay intact after delete scoped to ws_other"
+    );
+    assert!(svc.delegation_group_for_parent(&parent).is_some());
+
+    // Deleting with the child's workspace heals the watch and settles the group.
+    svc.agent_delete_op(c1, Some(ws))
+        .await
+        .expect("same-workspace heal delete");
+    wait_for_message_count(&svc, &parent, 1).await;
+    wait_for_group_cleanup(&svc, &parent).await;
+    worker.abort();
+}
+
+/// Regression (intent-hq/intent#11933): incomplete `after_all` groups still
+/// pass through idle-cycle detection (live and during startup durable fallback),
+/// while a complete undelivered `after_all` group keeps the parent waiting even
+/// alongside unrelated cyclic watches.
+#[intent_test_macros::daemon_test]
+async fn waiting_graph_respects_cycle_guard_for_incomplete_groups_and_keeps_complete_undelivered_groups(
+) {
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = delegate_after_all(&svc, &ws, &parent).await;
+    // Create an idle cycle: child watches parent while parent's incomplete
+    // group watches child.
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        child.clone(),
+        "Child".into(),
+        parent.clone(),
+        None,
+    )
+    .expect("register cycle watch");
+    assert!(
+        !svc.agent_is_waiting_on_agents(&parent),
+        "incomplete group in an idle cycle must not read as waiting"
+    );
+
+    // Startup durable fallback: with an incomplete group loaded in memory and
+    // watches only in the store (before `heal_completion_watches_on_startup`),
+    // the persisted-row cycle guard must still detect the cycle.
+    let durable_tmp = TempDb::new();
+    let store = Store::open(&durable_tmp.path)
+        .await
+        .expect("open durable store");
+    store.insert_workspace(&workspace(&ws)).await.expect("ws");
+    let restarted = Services::new_isolated(store);
+    let group_id = restarted.get_or_create_delegation_group(&ws, &parent);
+    restarted.enroll_child_in_group(&group_id, &child);
+    restarted
+        .seal_group_for_parent(&parent)
+        .await
+        .expect("seal group");
+    restarted
+        .store()
+        .upsert_completion_watch(&intent_store::PersistedCompletionWatch {
+            id: "w-pc".into(),
+            parent_workspace_id: ws.clone(),
+            child_workspace_id: ws.clone(),
+            parent_agent_id: parent.clone(),
+            parent_agent_name: "Parent".into(),
+            child_agent_id: child.clone(),
+            group_id: Some(group_id.clone()),
+            report_delivered: false,
+            wake_on_attention: false,
+            completion_only: false,
+            created_at: now_iso(),
+        })
+        .await
+        .expect("seed p->c watch");
+    restarted
+        .store()
+        .upsert_completion_watch(&intent_store::PersistedCompletionWatch {
+            id: "w-cp".into(),
+            parent_workspace_id: ws.clone(),
+            child_workspace_id: ws.clone(),
+            parent_agent_id: child.clone(),
+            parent_agent_name: "Child".into(),
+            child_agent_id: parent.clone(),
+            group_id: None,
+            report_delivered: false,
+            wake_on_attention: false,
+            completion_only: false,
+            created_at: now_iso(),
+        })
+        .await
+        .expect("seed c->p watch");
+    // In-memory `subscriptions` is still empty (mirroring startup before
+    // `heal_completion_watches_on_startup`), while the incomplete group is
+    // loaded: durable fallback must still detect the persisted cycle.
+    assert!(
+        !restarted.agent_is_waiting_on_agents_durable(&parent).await,
+        "durable fallback must not bypass cycle guard for an incomplete group"
+    );
+
+    // Now mark the group complete (still undelivered) and add an unrelated
+    // self-watch on parent: parent must STILL read as waiting until the
+    // aggregate wake delivers.
+    {
+        let mut guard = restarted
+            .agent_subscriptions
+            .lock()
+            .expect("agent subscriptions lock");
+        guard
+            .delegation_groups
+            .iter_mut()
+            .find(|g| g.group_id == group_id)
+            .expect("group")
+            .completed_agent_ids
+            .push(child.clone());
+    }
+    restarted
+        .register_completion_watch(
+            &ws,
+            &ws,
+            parent.clone(),
+            "Parent".into(),
+            parent.clone(),
+            None,
+        )
+        .expect("register self watch");
+    assert!(
+        restarted.agent_is_waiting_on_agents(&parent),
+        "complete undelivered group must keep parent waiting even alongside a self-watch"
+    );
+}
+
+/// Regression (intent-hq/intent#11933): cancelling a top-level agent's
+/// self-retire while its detached commit is in flight keeps
+/// `last_top_level_gate` held until the detached retire finishes, so a racing
+/// second top-level agent cannot bypass the last-top-level-agent guard.
+#[intent_test_macros::daemon_test]
+async fn cancelled_top_level_retire_holds_workspace_gate_until_detached_commit_finishes() {
+    let (_t, svc, ws) = setup().await;
+    let top1 = create_agent(&svc, &ws, "Top1").await;
+    let top2 = create_agent(&svc, &ws, "Top2").await;
+
+    let park = crate::lifecycle_fence::park_lifecycle_step_for_test(
+        crate::lifecycle_fence::steps::RETIRE_BEFORE_MARK,
+        top1.as_str(),
+    );
+    let retire1 = tokio::spawn({
+        let svc = svc.clone();
+        let ws = ws.clone();
+        let top1 = top1.clone();
+        async move {
+            intent_core::with_caller(
+                intent_core::Caller::Agent {
+                    agent_id: top1.clone(),
+                },
+                svc.agent_retire_op(top1, Some(ws), None),
+            )
+            .await
+        }
+    });
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        park.wait_reached(),
+    )
+    .await
+    .expect("top1 retire should reach RETIRE_BEFORE_MARK");
+
+    // Cancel top1's waiter while the detached retire is still parked.
+    retire1.abort();
+    let _ = retire1.await;
+
+    // Immediately race top2's self-retire: it must wait on the workspace gate
+    // held by top1's detached retire task, and once top1 finishes, be refused
+    // as the last active top-level agent.
+    let retire2 = tokio::spawn({
+        let svc = svc.clone();
+        let ws = ws.clone();
+        let top2 = top2.clone();
+        async move {
+            intent_core::with_caller(
+                intent_core::Caller::Agent {
+                    agent_id: top2.clone(),
+                },
+                svc.agent_retire_op(top2, Some(ws), None),
+            )
+            .await
+        }
+    });
+    tokio::task::yield_now().await;
+    park.release();
+
+    let err = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        retire2,
+    )
+    .await
+    .expect("retire2 should complete once top1 finishes")
+    .expect("join retire2")
+    .expect_err("top2 must be refused as the last active top-level agent");
+    assert!(
+        matches!(err, Error::InvalidParams(ref m) if m.contains("last active top-level agent")),
+        "expected last-top-level refusal, got {err:?}"
+    );
+    assert!(
+        svc.store()
+            .get_agent_session_summary(&top1)
+            .await
+            .expect("top1")
+            .retired_at
+            .is_some(),
+        "top1's detached retire must have committed"
+    );
+    assert!(
+        svc.store()
+            .get_agent_session_summary(&top2)
+            .await
+            .expect("top2")
+            .retired_at
+            .is_none(),
+        "top2 must remain active"
+    );
+}

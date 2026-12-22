@@ -1305,19 +1305,79 @@ impl Services {
             .any(|g| &g.parent_agent_id == parent_id && !g.sealed && !g.delivered)
     }
 
-    /// Whether `parent_id` owns any undelivered `after_all` delegation group
-    /// (open or sealed-awaiting-delivery). Used by `agent_is_waiting_on_agents`
-    /// so a parent whose group members have all finished still reads as waiting
-    /// until the aggregated wake delivers and clears the group.
-    pub(crate) fn has_undelivered_group_for_parent(&self, parent_id: &AgentId) -> bool {
+    /// Snapshot the waiting state needed by [`Services::agent_is_waiting_on_agents`]
+    /// under a single `agent_subscriptions` lock acquisition:
+    /// `(has_complete_undelivered_group, outgoing_waiting_targets, waiting_edges)`.
+    ///
+    /// A complete undelivered `after_all` group means every expected child has
+    /// already settled and the parent is only waiting for the aggregate wake to
+    /// deliver — it stays waiting even if unrelated watches are cyclic or empty.
+    /// Incomplete groups always flow through `outgoing` and `edges` (filtered by
+    /// [`watch_is_waiting`]) so cyclic watches still pass through the idle-cycle
+    /// guard both live and during startup reconciliation.
+    pub(crate) fn waiting_graph_snapshot(
+        &self,
+        agent_id: &AgentId,
+    ) -> (bool, Vec<AgentId>, Vec<(AgentId, AgentId)>) {
         let guard = self
             .agent_subscriptions
             .lock()
             .expect("agent subscription registry poisoned");
-        guard
+        let has_complete_undelivered_group = guard
             .delegation_groups
             .iter()
-            .any(|g| &g.parent_agent_id == parent_id && !g.delivered)
+            .any(|g| &g.parent_agent_id == agent_id && !g.delivered && is_group_complete(g));
+        if has_complete_undelivered_group {
+            return (true, Vec::new(), Vec::new());
+        }
+        let mut outgoing = Vec::new();
+        let mut edges = Vec::new();
+        for watch in &guard.subscriptions {
+            if !watch_is_waiting(watch, &guard.delegation_groups) {
+                continue;
+            }
+            if &watch.parent_agent_id == agent_id {
+                outgoing.push(watch.child_agent_id.clone());
+            }
+            edges.push((watch.parent_agent_id.clone(), watch.child_agent_id.clone()));
+        }
+        (false, outgoing, edges)
+    }
+
+    /// Filter persisted completion-watch rows for
+    /// [`Services::agent_is_waiting_on_agents_durable`], excluding
+    /// `report_delivered` rows and grouped rows whose child has already settled
+    /// in an in-memory delegation group.
+    pub(crate) fn filter_persisted_waiting_graph(
+        &self,
+        agent_id: &AgentId,
+        rows: &[PersistedCompletionWatch],
+    ) -> (Vec<AgentId>, Vec<(AgentId, AgentId)>) {
+        let guard = self
+            .agent_subscriptions
+            .lock()
+            .expect("agent subscription registry poisoned");
+        let mut outgoing = Vec::new();
+        let mut edges = Vec::new();
+        for row in rows {
+            if row.report_delivered {
+                continue;
+            }
+            if let Some(gid) = row.group_id.as_deref() {
+                if let Some(group) = guard.delegation_groups.iter().find(|g| g.group_id == gid) {
+                    if group.completed_agent_ids.contains(&row.child_agent_id)
+                        || group.deleted_agent_ids.contains(&row.child_agent_id)
+                    {
+                        continue;
+                    }
+                }
+            }
+            if &row.parent_agent_id == agent_id {
+                outgoing.push(row.child_agent_id.clone());
+            }
+            edges.push((row.parent_agent_id.clone(), row.child_agent_id.clone()));
+        }
+        (outgoing, edges)
     }
 
     /// Seal the parent's open group (its delegating turn ended, so the expected

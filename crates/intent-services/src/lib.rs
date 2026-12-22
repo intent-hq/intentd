@@ -838,6 +838,10 @@ pub struct Services {
     browser_tab_gate: ProcessLocal<Arc<tokio::sync::Mutex<()>>>,
     /// Per-target ordering of retirement cleanup and restore.
     agent_retirement_gates: ProcessLocal<agent_ops::AgentRetirementGates>,
+    /// Per-`(workspace, parent)` serialization for sub-agent cap checks and
+    /// child-session inserts; on a shared store (Postgres), also acquires the
+    /// `SUB_AGENT_CREATE_SCOPE` lifecycle lease and fences `persist_agent_create`.
+    sub_agent_create_gates: agent_ops::SubAgentCreateGates,
     /// Per-entry debounce-hold release timers, keyed by queue-entry id: each
     /// held [`agent_ops::QueuedMessage`] gets a spawned sleeper that flushes
     /// the hold marker at `holdUntil` and kicks delivery. Release/retract
@@ -2110,6 +2114,7 @@ impl Services {
         );
         let archive_fence = Arc::new(ArchiveFence::with_store(store.clone()));
         let agent_retirement_gates = agent_ops::AgentRetirementGates::with_store(store.clone());
+        let sub_agent_create_gates = agent_ops::SubAgentCreateGates::with_store(store.clone());
         let services = Self {
             store,
             assets_root: None,
@@ -2164,6 +2169,7 @@ impl Services {
                 "agent_retirement_gates",
                 agent_retirement_gates,
             ),
+            sub_agent_create_gates,
             hold_release_timers: ProcessLocal::new(
                 "hold_release_timers",
                 Arc::new(Mutex::new(HashMap::new())),
@@ -9778,22 +9784,14 @@ impl Services {
     /// The waiting classification is exposed as a reusable predicate so the
     /// reconciliation paths can share it with the live delivery path.
     pub(crate) fn agent_is_waiting_on_agents(&self, agent_id: &AgentId) -> bool {
-        let outgoing: Vec<AgentId> = self
-            .waiting_watches_for_parent(agent_id)
-            .into_iter()
-            .map(|w| w.child_agent_id)
-            .collect();
-        if outgoing.is_empty() {
-            return self.has_undelivered_group_for_parent(agent_id);
+        let (has_complete_undelivered_group, outgoing, edges) =
+            self.waiting_graph_snapshot(agent_id);
+        if has_complete_undelivered_group {
+            return true;
         }
-        let edges: Vec<(AgentId, AgentId)> = self
-            .agent_subscriptions
-            .lock()
-            .expect("agent subscription registry poisoned")
-            .subscriptions
-            .iter()
-            .map(|w| (w.parent_agent_id.clone(), w.child_agent_id.clone()))
-            .collect();
+        if outgoing.is_empty() {
+            return false;
+        }
         self.classify_agent_waiting(agent_id, &outgoing, &edges)
     }
 
@@ -9820,18 +9818,10 @@ impl Services {
                 return false;
             }
         };
-        let outgoing: Vec<AgentId> = rows
-            .iter()
-            .filter(|r| &r.parent_agent_id == agent_id && !r.report_delivered)
-            .map(|r| r.child_agent_id.clone())
-            .collect();
+        let (outgoing, edges) = self.filter_persisted_waiting_graph(agent_id, &rows);
         if outgoing.is_empty() {
-            return self.has_undelivered_group_for_parent(agent_id);
+            return false;
         }
-        let edges: Vec<(AgentId, AgentId)> = rows
-            .iter()
-            .map(|r| (r.parent_agent_id.clone(), r.child_agent_id.clone()))
-            .collect();
         self.classify_agent_waiting(agent_id, &outgoing, &edges)
     }
 
