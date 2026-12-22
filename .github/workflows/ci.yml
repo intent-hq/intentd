@@ -3271,7 +3271,7 @@ jobs:
     if: ${{ !cancelled() && needs.route.result == 'success' && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true')) }}
     needs: [route, release-fast-path]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:18
@@ -3329,9 +3329,6 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 -I -B scripts/cargo-deps-cache.py restore --flavor store-postgres --profile debug
-      # The S3 pack-store tests in intent-repo-engine / intentd-repos fail here,
-      # not skip, without minio.
-      - uses: ./.github/actions/minio
       # embedded_migrations: its Postgres migrator case builds only with the
       # feature (stale embedded set after a migration rename, intentd#3861).
       - name: Postgres backend tests
@@ -3340,6 +3337,77 @@ jobs:
       # helpers) build only with the feature, so no other job runs them.
       - name: Postgres unit tests
         run: cargo nextest run -p intent-store --features postgres --lib -E 'test(/^postgres::/)'
+      - name: Save prebuilt Cargo dependencies
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py save --flavor store-postgres --profile debug
+
+  # Central repository service (`intent-repo-engine` + `intentd-repos`) Postgres
+  # + MinIO suites. Split from `store-postgres-backend` so `intent-store`'s
+  # 538+ Postgres tests keep headroom under the 30-minute limit.
+  store-postgres-repos:
+    if: ${{ !cancelled() && needs.route.result == 'success' && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true')) }}
+    needs: [route, release-fast-path]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --shm-size 512m
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      INTENT_STORE_TEST_PG_URL: postgres://postgres:postgres@localhost:5432/postgres
+      INTENT_STORE_REQUIRE_PG: '1'
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - uses: actions/checkout@v7
+      - name: Configure the self-hosted compiler cache
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 scripts/setup-sccache.py
+      - name: Resolve pinned Rust channel
+        id: toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-10-16 (PR 187 env-passed inputs, PR 186 install retry)
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+      - uses: ./.github/actions/cargo-tools
+        with:
+          tools: nextest
+      - name: Fetch locked crates (retries crates.io network errors)
+        run: python3 -I -B scripts/fetch-locked-crates.py
+      - name: Restore prebuilt Cargo dependencies
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 -I -B scripts/cargo-deps-cache.py restore --flavor store-postgres --profile debug
+      # The S3 pack-store tests in intent-repo-engine / intentd-repos fail here,
+      # not skip, without minio.
+      - uses: ./.github/actions/minio
       # The repository engine's Postgres integration test builds only with its
       # `postgres` feature.
       - name: Repo engine Postgres tests
@@ -3348,13 +3416,6 @@ jobs:
       # its `postgres` feature.
       - name: Repos service Postgres tests
         run: cargo nextest run -p intentd-repos --features postgres
-      - name: Save prebuilt Cargo dependencies
-        shell: bash
-        env:
-          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
-          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
-          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
-        run: python3 -I -B scripts/cargo-deps-cache.py save --flavor store-postgres --profile debug
 
   store-postgres-server:
     if: ${{ !cancelled() && needs.route.result == 'success' && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true')) }}
@@ -3594,7 +3655,7 @@ jobs:
     name: CI Gate
     if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ${{ fromJSON(needs.route.outputs.runners || '{}')['ubuntu-24.04'] || fromJSON('["ubuntu-24.04"]') }}
-    needs: [route, pr-static, release-fast-path, supersede, cache-smoke, release-build, daemon-lifecycle, check-lint, check-contracts, gitlab-fixtures, windows-cross-lint, macos-cross-lint, build, windows, coverage-e2e, coverage-all, coverage-all-report, coverage-changed, pr-title, docs-pr-scope, conflict-markers, monorepo-consumer-checks, deb-packaging, release-scripts, install-ps1, pi-session-paths, store-postgres-backend, store-postgres-server, store-postgres-clippy, passkey]
+    needs: [route, pr-static, release-fast-path, supersede, cache-smoke, release-build, daemon-lifecycle, check-lint, check-contracts, gitlab-fixtures, windows-cross-lint, macos-cross-lint, build, windows, coverage-e2e, coverage-all, coverage-all-report, coverage-changed, pr-title, docs-pr-scope, conflict-markers, monorepo-consumer-checks, deb-packaging, release-scripts, install-ps1, pi-session-paths, store-postgres-backend, store-postgres-repos, store-postgres-server, store-postgres-clippy, passkey]
     steps:
       - name: Check results
         run: |
@@ -3644,6 +3705,7 @@ jobs:
               optional install-ps1 "${{ needs.install-ps1.result }}"
               optional pi-session-paths "${{ needs.pi-session-paths.result }}"
               "$slow" store-postgres-backend "${{ needs.store-postgres-backend.result }}"
+              "$slow" store-postgres-repos "${{ needs.store-postgres-repos.result }}"
               "$slow" store-postgres-server "${{ needs.store-postgres-server.result }}"
               "$slow" store-postgres-clippy "${{ needs.store-postgres-clippy.result }}"
               "$slow" passkey "${{ needs.passkey.result }}"
@@ -3674,6 +3736,7 @@ jobs:
               optional install-ps1 "${{ needs.install-ps1.result }}"
               require pi-session-paths "${{ needs.pi-session-paths.result }}"
               require store-postgres-backend "${{ needs.store-postgres-backend.result }}"
+              require store-postgres-repos "${{ needs.store-postgres-repos.result }}"
               require store-postgres-server "${{ needs.store-postgres-server.result }}"
               require store-postgres-clippy "${{ needs.store-postgres-clippy.result }}"
               require passkey "${{ needs.passkey.result }}"
@@ -3721,6 +3784,7 @@ jobs:
               require install-ps1 "${{ needs.install-ps1.result }}"
               require pi-session-paths "${{ needs.pi-session-paths.result }}"
               optional store-postgres-backend "${{ needs.store-postgres-backend.result }}"
+              optional store-postgres-repos "${{ needs.store-postgres-repos.result }}"
               optional store-postgres-server "${{ needs.store-postgres-server.result }}"
               optional store-postgres-clippy "${{ needs.store-postgres-clippy.result }}"
               optional passkey "${{ needs.passkey.result }}"
