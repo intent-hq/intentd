@@ -405,7 +405,6 @@ type SubAgentCreateGateMap =
 #[derive(Clone, Default)]
 pub(crate) struct SubAgentCreateGates {
     gates: SubAgentCreateGateMap,
-    store: Option<intent_store::Store>,
 }
 
 pub(crate) struct SubAgentCreateGuard {
@@ -420,15 +419,9 @@ impl SubAgentCreateGuard {
 }
 
 impl SubAgentCreateGates {
-    pub(crate) fn with_store(store: intent_store::Store) -> Self {
-        Self {
-            store: Some(store),
-            ..Self::default()
-        }
-    }
-
     pub(crate) async fn lock(
         &self,
+        store: &intent_store::Store,
         workspace_id: &WorkspaceId,
         parent_agent_id: &AgentId,
     ) -> Result<SubAgentCreateGuard> {
@@ -437,15 +430,10 @@ impl SubAgentCreateGates {
             &(workspace_id.clone(), parent_agent_id.clone()),
         );
         let guard = local.lock_owned().await;
-        let lease = match &self.store {
-            Some(store) => {
-                let key = format!("{}:{}", workspace_id.as_str(), parent_agent_id.as_str());
-                store
-                    .hold_lifecycle_lease(intent_store::SUB_AGENT_CREATE_SCOPE, &key)
-                    .await?
-            }
-            None => intent_store::LifecycleLease::local(),
-        };
+        let key = format!("{}:{}", workspace_id.as_str(), parent_agent_id.as_str());
+        let lease = store
+            .hold_lifecycle_lease(intent_store::SUB_AGENT_CREATE_SCOPE, &key)
+            .await?;
         Ok(SubAgentCreateGuard {
             lease,
             _guard: guard,
@@ -7237,7 +7225,7 @@ impl Services {
         let mut created = if let Some(parent) = plan.parent_agent_id.clone() {
             let cap_guard = self
                 .sub_agent_create_gates
-                .lock(&workspace_id, &parent)
+                .lock(&self.store, &workspace_id, &parent)
                 .await?;
             self.ensure_sub_agent_cap(&workspace_id, &parent).await?;
             cap_guard

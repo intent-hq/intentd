@@ -2114,7 +2114,7 @@ impl Services {
         );
         let archive_fence = Arc::new(ArchiveFence::with_store(store.clone()));
         let agent_retirement_gates = agent_ops::AgentRetirementGates::with_store(store.clone());
-        let sub_agent_create_gates = agent_ops::SubAgentCreateGates::with_store(store.clone());
+        let sub_agent_create_gates = agent_ops::SubAgentCreateGates::default();
         let services = Self {
             store,
             assets_root: None,
