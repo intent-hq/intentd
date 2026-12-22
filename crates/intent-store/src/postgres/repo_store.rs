@@ -7,6 +7,7 @@
 //! `quota_lock`, and read-only access to the tenant lease row in `lease`.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use intent_core::{Error, Result};
 use sqlx::Postgres;
@@ -17,22 +18,48 @@ use super::{db, PgPool, TenantId};
 
 const REPO_QUOTA_SCOPE: &str = "repository";
 const REPO_QUOTA_KEY: &str = "";
+const REPOS_LEASE_SCOPE_PREFIX: &str = "repos.";
 
 /// The grants the `intentd-repos` database role needs, and all it needs
 /// (with `USAGE` on the schema): `GRANT … TO <role>` each.
 ///
 /// The role has no access to `tenant_writer`, `tenant_secrets`, `workspace`,
-/// or any other tenant table, and only `SELECT` on the `lease` columns
-/// needed to verify a caller-supplied tenant-lease epoch.
+/// or any other tenant table, only `SELECT` on the `lease` columns needed to
+/// verify a caller-supplied tenant-lease epoch, `SELECT (tenant, status)` on
+/// cluster-scoped `tenant_placement` for background sweep discovery, and
+/// `EXECUTE` on the `repos.*`-scoped lease helpers.
 pub const REPOSITORY_SERVICE_GRANTS: &[&str] = &[
     "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE repository",
     "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE repository_pack",
     "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE repository_ref",
     "GRANT SELECT, INSERT, UPDATE ON TABLE quota_lock",
+    "GRANT SELECT (tenant, status) ON TABLE tenant_placement",
     "GRANT SELECT (tenant_id, scope, lease_key, holder, lease_id, token, expires_at) \
      ON TABLE lease",
     "GRANT EXECUTE ON FUNCTION intent_lock_tenant_lease_share(text)",
+    "GRANT EXECUTE ON FUNCTION intent_repos_lease_acquire(text, text, text, text, text, bigint)",
+    "GRANT EXECUTE ON FUNCTION intent_repos_lease_renew(text, text, text, text, bigint, bigint)",
+    "GRANT EXECUTE ON FUNCTION intent_repos_lease_release(text, text, text, text, bigint)",
+    "GRANT EXECUTE ON FUNCTION intent_repos_lease_guard(text, text, text, text, bigint)",
 ];
+
+/// A `repos.*`-scoped lease held on the unified `lease` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoLease {
+    pub tenant_id: String,
+    pub scope: String,
+    pub key: String,
+    pub holder: String,
+    pub lease_id: String,
+    pub token: i64,
+}
+
+/// One placed tenant discovered from cluster-scoped `tenant_placement`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacedTenant {
+    pub tenant_id: String,
+    pub status: String,
+}
 
 /// Lifecycle state of a `repository` row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +107,8 @@ pub struct RepositoryRecord {
     pub bytes_stored: i64,
     pub state: RepositoryState,
     pub created_at: OffsetDateTime,
+    pub last_full_repack_at: Option<OffsetDateTime>,
+    pub unused_since: Option<OffsetDateTime>,
 }
 
 fn timestamp_ms(ms: i64) -> Result<OffsetDateTime> {
@@ -101,6 +130,8 @@ struct RepositoryRow {
     bytes_stored: i64,
     state: String,
     created_at_ms: i64,
+    last_full_repack_at_ms: Option<i64>,
+    unused_since_ms: Option<i64>,
 }
 
 impl TryFrom<RepositoryRow> for RepositoryRecord {
@@ -120,6 +151,8 @@ impl TryFrom<RepositoryRow> for RepositoryRecord {
             bytes_stored: row.bytes_stored,
             state: RepositoryState::try_from(row.state)?,
             created_at: timestamp_ms(row.created_at_ms)?,
+            last_full_repack_at: row.last_full_repack_at_ms.map(timestamp_ms).transpose()?,
+            unused_since: row.unused_since_ms.map(timestamp_ms).transpose()?,
         })
     }
 }
@@ -300,16 +333,23 @@ pub struct RepositoryQuotaUsage {
 
 const SELECT_REPO_BY_ID_SQL: &str = "SELECT tenant_id, repo_id, provider, host, owner, name, \
      hub_key, remote_url, default_branch, bytes_stored, state, \
-     (extract(epoch FROM created_at) * 1000)::bigint AS created_at_ms \
+     (extract(epoch FROM created_at) * 1000)::bigint AS created_at_ms, \
+     (extract(epoch FROM last_full_repack_at) * 1000)::bigint AS last_full_repack_at_ms, \
+     (extract(epoch FROM unused_since) * 1000)::bigint AS unused_since_ms \
      FROM repository WHERE tenant_id = $1 AND repo_id = $2";
 
 const SELECT_REPO_BY_HUB_KEY_SQL: &str = "SELECT tenant_id, repo_id, provider, host, owner, name, \
      hub_key, remote_url, default_branch, bytes_stored, state, \
-     (extract(epoch FROM created_at) * 1000)::bigint AS created_at_ms \
+     (extract(epoch FROM created_at) * 1000)::bigint AS created_at_ms, \
+     (extract(epoch FROM last_full_repack_at) * 1000)::bigint AS last_full_repack_at_ms, \
+     (extract(epoch FROM unused_since) * 1000)::bigint AS unused_since_ms \
      FROM repository WHERE tenant_id = $1 AND hub_key = $2";
 
 const SELECT_REPO_STATE_SQL: &str =
     "SELECT state FROM repository WHERE tenant_id = $1 AND repo_id = $2";
+
+const SELECT_REPO_STATE_FOR_SHARE_SQL: &str =
+    "SELECT state FROM repository WHERE tenant_id = $1 AND repo_id = $2 FOR SHARE";
 
 const INSERT_REPO_SQL: &str = "INSERT INTO repository \
      (tenant_id, repo_id, provider, host, owner, name, hub_key, remote_url, default_branch) \
@@ -317,7 +357,9 @@ const INSERT_REPO_SQL: &str = "INSERT INTO repository \
      ON CONFLICT (tenant_id, hub_key) DO NOTHING \
      RETURNING tenant_id, repo_id, provider, host, owner, name, \
      hub_key, remote_url, default_branch, bytes_stored, state, \
-     (extract(epoch FROM created_at) * 1000)::bigint AS created_at_ms";
+     (extract(epoch FROM created_at) * 1000)::bigint AS created_at_ms, \
+     (extract(epoch FROM last_full_repack_at) * 1000)::bigint AS last_full_repack_at_ms, \
+     (extract(epoch FROM unused_since) * 1000)::bigint AS unused_since_ms";
 
 const SELECT_PACK_SQL: &str = "SELECT tenant_id, repo_id, pack_sha, bytes, objects, generation, \
      (extract(epoch FROM created_at) * 1000)::bigint AS created_at_ms, \
@@ -369,7 +411,12 @@ async fn require_repo_state(
     repo_id: &str,
     require_ready: bool,
 ) -> Result<()> {
-    let state: Option<String> = sqlx::query_scalar(SELECT_REPO_STATE_SQL)
+    let sql = if require_ready {
+        SELECT_REPO_STATE_FOR_SHARE_SQL
+    } else {
+        SELECT_REPO_STATE_SQL
+    };
+    let state: Option<String> = sqlx::query_scalar(sql)
         .bind(tenant)
         .bind(repo_id)
         .fetch_optional(&mut **tx)
@@ -788,6 +835,25 @@ impl RepositoryStore {
         pack_shas: &[String],
         replacement: Option<&NewRepositoryPack>,
     ) -> Result<u64> {
+        self.retire_packs_guarded(tenant, repo_id, pack_shas, replacement, None)
+            .await
+    }
+
+    /// Like [`Self::retire_packs`], optionally guarding `lease` (`FOR SHARE`)
+    /// inside the same transaction so a replica that lost its compaction lease
+    /// cannot commit late.
+    ///
+    /// # Errors
+    /// Returns [`Error::LeaseLost`] if `lease` is no longer held, or any error
+    /// returned by [`Self::retire_packs`].
+    pub async fn retire_packs_guarded(
+        &self,
+        tenant: &TenantId,
+        repo_id: &str,
+        pack_shas: &[String],
+        replacement: Option<&NewRepositoryPack>,
+        lease: Option<&RepoLease>,
+    ) -> Result<u64> {
         if let Some(pack) = replacement {
             if pack.bytes < 0 || pack.objects < 0 || pack.generation < 0 {
                 return Err(Error::InvalidParams(
@@ -801,8 +867,21 @@ impl RepositoryStore {
                 )));
             }
         }
+        if let Some(l) = lease {
+            if l.tenant_id != tenant.as_str() {
+                return Err(Error::InvalidParams(format!(
+                    "lease tenant {} does not match {}",
+                    l.tenant_id,
+                    tenant.as_str()
+                )));
+            }
+            validate_repos_lease_scope(&l.scope)?;
+        }
         let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
         lock_repo_quota(&mut tx, tenant.as_str()).await?;
+        if let Some(l) = lease {
+            guard_repo_lease_in_tx(&mut tx, l).await?;
+        }
         require_repo_state(&mut tx, tenant.as_str(), repo_id, replacement.is_some()).await?;
 
         if let Some(pack) = replacement {
@@ -933,6 +1012,14 @@ impl RepositoryStore {
         {
             tx.rollback().await.map_err(db)?;
             return Ok(RefUpdateOutcome::Conflict(conflict));
+        }
+
+        if ordered.iter().any(|u| {
+            u.new_target.is_some()
+                && !u.name.starts_with("refs/heads/")
+                && !u.name.starts_with("refs/remotes/")
+        }) {
+            clear_unused_since_in_tx(&mut tx, tenant.as_str(), repo_id).await?;
         }
 
         // Re-check the lease epoch after all ref row locks are acquired so a
@@ -1117,6 +1204,14 @@ impl RepositoryStore {
         {
             tx.rollback().await.map_err(db)?;
             return Ok(CommitPushOutcome::Conflict(conflict));
+        }
+
+        if ordered.iter().any(|u| {
+            u.new_target.is_some()
+                && !u.name.starts_with("refs/heads/")
+                && !u.name.starts_with("refs/remotes/")
+        }) {
+            clear_unused_since_in_tx(&mut tx, tenant.as_str(), repo_id).await?;
         }
 
         check_tenant_lease_epoch(&mut tx, tenant.as_str(), tenant_lease_epoch).await?;
@@ -1312,4 +1407,604 @@ impl RepositoryStore {
             used_bytes: u64::try_from(used_bytes).unwrap_or_default(),
         })
     }
+
+    // ---- Maintenance leases (unified `lease` table, `repos.*` scopes) --------
+
+    /// Acquires a `repos.*`-scoped lease on the unified `lease` table via the
+    /// narrow-role `intent_repos_lease_acquire` SQL function.
+    ///
+    /// # Errors
+    /// `Error::InvalidParams` if `scope` does not start with `"repos."` or
+    /// `ttl` is zero/out of range; `Error::StoreBusy` / `Error::Internal` on DB failure.
+    pub async fn acquire_repo_lease(
+        &self,
+        tenant: &TenantId,
+        scope: &str,
+        key: &str,
+        holder: &str,
+        ttl: Duration,
+    ) -> Result<Option<RepoLease>> {
+        validate_repos_lease_scope(scope)?;
+        let ttl_ms = duration_millis_positive(ttl)?;
+        let lease_id = uuid::Uuid::new_v4().to_string();
+        let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
+        // Pin transaction to the tenant's Neki shard before invoking SECURITY DEFINER.
+        pin_tenant_shard(&mut tx, tenant.as_str()).await?;
+        let token: Option<i64> =
+            sqlx::query_scalar("SELECT intent_repos_lease_acquire($1, $2, $3, $4, $5, $6)")
+                .bind(tenant.as_str())
+                .bind(scope)
+                .bind(key)
+                .bind(holder)
+                .bind(&lease_id)
+                .bind(ttl_ms)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(token.map(|token| RepoLease {
+            tenant_id: tenant.as_str().to_owned(),
+            scope: scope.to_owned(),
+            key: key.to_owned(),
+            holder: holder.to_owned(),
+            lease_id,
+            token,
+        }))
+    }
+
+    /// Renews a held `repos.*` lease while it is still unexpired on the DB clock.
+    ///
+    /// # Errors
+    /// `Error::InvalidParams` on invalid scope/ttl, or DB failure.
+    pub async fn renew_repo_lease(&self, lease: &RepoLease, ttl: Duration) -> Result<bool> {
+        validate_repos_lease_scope(&lease.scope)?;
+        let ttl_ms = duration_millis_positive(ttl)?;
+        let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
+        pin_tenant_shard(&mut tx, &lease.tenant_id).await?;
+        let kept: bool =
+            sqlx::query_scalar("SELECT intent_repos_lease_renew($1, $2, $3, $4, $5, $6)")
+                .bind(&lease.tenant_id)
+                .bind(&lease.scope)
+                .bind(&lease.key)
+                .bind(&lease.lease_id)
+                .bind(lease.token)
+                .bind(ttl_ms)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(kept)
+    }
+
+    /// Releases a `repos.*` lease if it is still held by `lease`.
+    ///
+    /// # Errors
+    /// `Error::InvalidParams` on invalid scope, or DB failure.
+    pub async fn release_repo_lease(&self, lease: &RepoLease) -> Result<()> {
+        validate_repos_lease_scope(&lease.scope)?;
+        let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
+        pin_tenant_shard(&mut tx, &lease.tenant_id).await?;
+        sqlx::query("SELECT intent_repos_lease_release($1, $2, $3, $4, $5)")
+            .bind(&lease.tenant_id)
+            .bind(&lease.scope)
+            .bind(&lease.key)
+            .bind(&lease.lease_id)
+            .bind(lease.token)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(())
+    }
+
+    // ---- Maintenance queries & mutations (A3d-R8) ----------------------------
+
+    /// Lists all tenants from cluster-scoped `tenant_placement` (Neki default
+    /// shard group, single-shard read).
+    ///
+    /// # Errors
+    /// `Error::StoreBusy` / `Error::Internal` on DB failure.
+    pub async fn list_placed_tenants(&self) -> Result<Vec<PlacedTenant>> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT tenant, status FROM tenant_placement ORDER BY tenant ASC")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| self.pool_err(e))?;
+        Ok(rows
+            .into_iter()
+            .map(|(tenant_id, status)| PlacedTenant { tenant_id, status })
+            .collect())
+    }
+
+    /// Lists all repositories for `tenant` (both `ready` and `deleting`),
+    /// ordered by `repo_id ASC`.
+    ///
+    /// # Errors
+    /// `Error::StoreBusy` / `Error::Internal` on DB failure.
+    pub async fn list_repositories(&self, tenant: &TenantId) -> Result<Vec<RepositoryRecord>> {
+        let rows: Vec<RepositoryRow> = sqlx::query_as(
+            "SELECT tenant_id, repo_id, provider, host, owner, name, \
+             hub_key, remote_url, default_branch, bytes_stored, state, \
+             (extract(epoch FROM created_at) * 1000)::bigint AS created_at_ms, \
+             (extract(epoch FROM last_full_repack_at) * 1000)::bigint AS last_full_repack_at_ms, \
+             (extract(epoch FROM unused_since) * 1000)::bigint AS unused_since_ms \
+             FROM repository WHERE tenant_id = $1 ORDER BY repo_id ASC",
+        )
+        .bind(tenant.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| self.pool_err(e))?;
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    /// Reads all refs and all live packs for `(tenant, repo_id)` from one
+    /// consistent `REPEATABLE READ, READ ONLY` snapshot so a concurrent push
+    /// is either in both lists or in neither (required for full repack).
+    ///
+    /// # Errors
+    /// `Error::StoreBusy` / `Error::Internal` on DB failure.
+    pub async fn snapshot_refs_and_live_packs(
+        &self,
+        tenant: &TenantId,
+        repo_id: &str,
+    ) -> Result<(Vec<RepositoryRefRecord>, Vec<RepositoryPackRecord>)> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .await
+            .map_err(|e| self.pool_err(e))?;
+        let ref_rows: Vec<RepositoryRefRow> = sqlx::query_as(
+            "SELECT tenant_id, repo_id, name, target, \
+             (extract(epoch FROM updated_at) * 1000)::bigint AS updated_at_ms \
+             FROM repository_ref \
+             WHERE tenant_id = $1 AND repo_id = $2 \
+             ORDER BY name ASC",
+        )
+        .bind(tenant.as_str())
+        .bind(repo_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        let pack_rows: Vec<RepositoryPackRow> = sqlx::query_as(
+            "SELECT tenant_id, repo_id, pack_sha, bytes, objects, generation, \
+             (extract(epoch FROM created_at) * 1000)::bigint AS created_at_ms, \
+             (extract(epoch FROM retired_at) * 1000)::bigint AS retired_at_ms \
+             FROM repository_pack \
+             WHERE tenant_id = $1 AND repo_id = $2 AND retired_at IS NULL \
+             ORDER BY generation ASC, created_at ASC, pack_sha ASC",
+        )
+        .bind(tenant.as_str())
+        .bind(repo_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        let refs = ref_rows
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<Vec<_>>>()?;
+        let packs = pack_rows
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<Vec<_>>>()?;
+        Ok((refs, packs))
+    }
+
+    /// Lists all packs (both live and retired) for `(tenant, repo_id)`.
+    ///
+    /// # Errors
+    /// `Error::StoreBusy` / `Error::Internal` on DB failure.
+    pub async fn list_all_packs(
+        &self,
+        tenant: &TenantId,
+        repo_id: &str,
+    ) -> Result<Vec<RepositoryPackRecord>> {
+        let rows: Vec<RepositoryPackRow> = sqlx::query_as(
+            "SELECT tenant_id, repo_id, pack_sha, bytes, objects, generation, \
+             (extract(epoch FROM created_at) * 1000)::bigint AS created_at_ms, \
+             (extract(epoch FROM retired_at) * 1000)::bigint AS retired_at_ms \
+             FROM repository_pack \
+             WHERE tenant_id = $1 AND repo_id = $2 \
+             ORDER BY generation ASC, created_at ASC, pack_sha ASC",
+        )
+        .bind(tenant.as_str())
+        .bind(repo_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| self.pool_err(e))?;
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    /// Lists retired packs for `tenant` whose `retired_at` is at least
+    /// `older_than` ago on the database clock, oldest first.
+    ///
+    /// # Errors
+    /// `Error::InvalidParams` if `older_than` overflows `i64` millis, or DB failure.
+    pub async fn list_expired_retired_packs(
+        &self,
+        tenant: &TenantId,
+        older_than: Duration,
+        limit: u32,
+    ) -> Result<Vec<RepositoryPackRecord>> {
+        let older_ms = i64::try_from(older_than.as_millis())
+            .map_err(|_| Error::InvalidParams("retention duration out of range".to_owned()))?;
+        let rows: Vec<RepositoryPackRow> = sqlx::query_as(
+            "SELECT tenant_id, repo_id, pack_sha, bytes, objects, generation, \
+             (extract(epoch FROM created_at) * 1000)::bigint AS created_at_ms, \
+             (extract(epoch FROM retired_at) * 1000)::bigint AS retired_at_ms \
+             FROM repository_pack \
+             WHERE tenant_id = $1 AND retired_at IS NOT NULL \
+               AND retired_at <= clock_timestamp() - ($2::bigint * interval '1 millisecond') \
+             ORDER BY retired_at ASC, repo_id ASC, pack_sha ASC \
+             LIMIT $3",
+        )
+        .bind(tenant.as_str())
+        .bind(older_ms)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| self.pool_err(e))?;
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    /// Deletes a retired `repository_pack` row after its object-store files
+    /// have been removed. Refuses to delete a live pack (`retired_at IS NULL`).
+    ///
+    /// # Errors
+    /// `Error::StoreBusy` / `Error::Internal` on DB failure.
+    pub async fn delete_retired_pack_row(
+        &self,
+        tenant: &TenantId,
+        repo_id: &str,
+        pack_sha: &str,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
+        let deleted = sqlx::query(
+            "DELETE FROM repository_pack \
+             WHERE tenant_id = $1 AND repo_id = $2 AND pack_sha = $3 \
+               AND retired_at IS NOT NULL",
+        )
+        .bind(tenant.as_str())
+        .bind(repo_id)
+        .bind(pack_sha)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected()
+            == 1;
+        tx.commit().await.map_err(db)?;
+        Ok(deleted)
+    }
+
+    /// Stamps `last_full_repack_at = clock_timestamp()` on `(tenant, repo_id)`.
+    ///
+    /// # Errors
+    /// `Error::StoreBusy` / `Error::Internal` on DB failure.
+    pub async fn record_full_repack(&self, tenant: &TenantId, repo_id: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
+        sqlx::query(
+            "UPDATE repository SET last_full_repack_at = clock_timestamp() \
+             WHERE tenant_id = $1 AND repo_id = $2",
+        )
+        .bind(tenant.as_str())
+        .bind(repo_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(())
+    }
+
+    /// Recomputes `unused_since` for `(tenant, repo_id)`:
+    /// - If any ref exists outside `refs/heads/` and `refs/remotes/`, clears
+    ///   `unused_since` to `NULL` and returns `None`.
+    /// - Otherwise stamps `unused_since = COALESCE(unused_since, clock_timestamp())`
+    ///   and returns the timestamp.
+    ///
+    /// # Errors
+    /// `Error::StoreBusy` / `Error::Internal` on DB failure.
+    pub async fn refresh_unused_status(
+        &self,
+        tenant: &TenantId,
+        repo_id: &str,
+    ) -> Result<Option<OffsetDateTime>> {
+        let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
+        let exists: Option<String> = sqlx::query_scalar(
+            "SELECT state FROM repository WHERE tenant_id = $1 AND repo_id = $2 FOR UPDATE",
+        )
+        .bind(tenant.as_str())
+        .bind(repo_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        if exists.is_none() {
+            tx.commit().await.map_err(db)?;
+            return Ok(None);
+        }
+        let has_active_ref: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+               SELECT 1 FROM repository_ref \
+               WHERE tenant_id = $1 AND repo_id = $2 \
+                 AND NOT starts_with(name, 'refs/heads/') \
+                 AND NOT starts_with(name, 'refs/remotes/') \
+             )",
+        )
+        .bind(tenant.as_str())
+        .bind(repo_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+
+        let stamped_ms: Option<i64> = if has_active_ref {
+            sqlx::query(
+                "UPDATE repository SET unused_since = NULL \
+                 WHERE tenant_id = $1 AND repo_id = $2 AND unused_since IS NOT NULL",
+            )
+            .bind(tenant.as_str())
+            .bind(repo_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+            None
+        } else {
+            sqlx::query_scalar(
+                "UPDATE repository \
+                 SET unused_since = COALESCE(unused_since, clock_timestamp()) \
+                 WHERE tenant_id = $1 AND repo_id = $2 \
+                 RETURNING (extract(epoch FROM unused_since) * 1000)::bigint",
+            )
+            .bind(tenant.as_str())
+            .bind(repo_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?
+            .flatten()
+        };
+        tx.commit().await.map_err(db)?;
+        stamped_ms.map(timestamp_ms).transpose()
+    }
+
+    /// Lists repositories eligible for deletion: either already in `deleting`
+    /// state, or `ready` with `unused_since` at least `unused_for` ago and no
+    /// refs outside `refs/heads/` and `refs/remotes/`.
+    ///
+    /// # Errors
+    /// `Error::InvalidParams` if `unused_for` overflows `i64` millis, or DB failure.
+    pub async fn list_unused_repositories(
+        &self,
+        tenant: &TenantId,
+        unused_for: Duration,
+    ) -> Result<Vec<RepositoryRecord>> {
+        let unused_ms = i64::try_from(unused_for.as_millis()).map_err(|_| {
+            Error::InvalidParams("unused retention duration out of range".to_owned())
+        })?;
+        let rows: Vec<RepositoryRow> = sqlx::query_as(
+            "SELECT r.tenant_id, r.repo_id, r.provider, r.host, r.owner, r.name, \
+             r.hub_key, r.remote_url, r.default_branch, r.bytes_stored, r.state, \
+             (extract(epoch FROM r.created_at) * 1000)::bigint AS created_at_ms, \
+             (extract(epoch FROM r.last_full_repack_at) * 1000)::bigint AS last_full_repack_at_ms, \
+             (extract(epoch FROM r.unused_since) * 1000)::bigint AS unused_since_ms \
+             FROM repository AS r \
+             WHERE r.tenant_id = $1 AND ( \
+               r.state = 'deleting' OR ( \
+                 r.state = 'ready' \
+                 AND r.unused_since IS NOT NULL \
+                 AND r.unused_since <= clock_timestamp() - ($2::bigint * interval '1 millisecond') \
+                 AND NOT EXISTS ( \
+                   SELECT 1 FROM repository_ref AS rf \
+                   WHERE rf.tenant_id = $1 AND rf.repo_id = r.repo_id \
+                     AND NOT starts_with(rf.name, 'refs/heads/') \
+                     AND NOT starts_with(rf.name, 'refs/remotes/') \
+                 ) \
+               ) \
+             ) \
+             ORDER BY r.repo_id ASC",
+        )
+        .bind(tenant.as_str())
+        .bind(unused_ms)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| self.pool_err(e))?;
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    /// Transitions `(tenant, repo_id)` to `state = 'deleting'` under
+    /// `quota_lock` if it has no refs outside `refs/heads/` and `refs/remotes/`
+    /// (or is already `deleting`). Returns `true` if the row is now `deleting`.
+    ///
+    /// # Errors
+    /// `Error::StoreBusy` / `Error::Internal` on DB failure.
+    pub async fn mark_repository_deleting(&self, tenant: &TenantId, repo_id: &str) -> Result<bool> {
+        let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
+        lock_repo_quota(&mut tx, tenant.as_str()).await?;
+        // Lock the repository row FOR UPDATE to serialize against concurrent
+        // FOR SHARE ref writers (`update_refs` / `commit_push`) before checking
+        // for active refs.
+        let state: Option<String> = sqlx::query_scalar(
+            "SELECT state FROM repository WHERE tenant_id = $1 AND repo_id = $2 FOR UPDATE",
+        )
+        .bind(tenant.as_str())
+        .bind(repo_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        let Some(state) = state else {
+            tx.commit().await.map_err(db)?;
+            return Ok(false);
+        };
+        if state == "deleting" {
+            tx.commit().await.map_err(db)?;
+            return Ok(true);
+        }
+        let has_active_ref: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+               SELECT 1 FROM repository_ref \
+               WHERE tenant_id = $1 AND repo_id = $2 \
+                 AND NOT starts_with(name, 'refs/heads/') \
+                 AND NOT starts_with(name, 'refs/remotes/') \
+             )",
+        )
+        .bind(tenant.as_str())
+        .bind(repo_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        if has_active_ref {
+            tx.commit().await.map_err(db)?;
+            return Ok(false);
+        }
+        let marked = sqlx::query(
+            "UPDATE repository SET state = 'deleting' \
+             WHERE tenant_id = $1 AND repo_id = $2",
+        )
+        .bind(tenant.as_str())
+        .bind(repo_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected()
+            == 1;
+        tx.commit().await.map_err(db)?;
+        Ok(marked)
+    }
+
+    /// Deletes a `repository` row in `state = 'deleting'` (cascading
+    /// `repository_pack` and `repository_ref`) under `quota_lock`.
+    ///
+    /// # Errors
+    /// `Error::StoreBusy` / `Error::Internal` on DB failure.
+    pub async fn delete_repository_row(&self, tenant: &TenantId, repo_id: &str) -> Result<bool> {
+        let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
+        lock_repo_quota(&mut tx, tenant.as_str()).await?;
+        let deleted = sqlx::query(
+            "DELETE FROM repository \
+             WHERE tenant_id = $1 AND repo_id = $2 AND state = 'deleting'",
+        )
+        .bind(tenant.as_str())
+        .bind(repo_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected()
+            == 1;
+        tx.commit().await.map_err(db)?;
+        Ok(deleted)
+    }
+
+    /// Deletes all `repository` rows for `tenant` (cascading `repository_pack`
+    /// and `repository_ref`) during tenant deletion, under `quota_lock`.
+    ///
+    /// # Errors
+    /// `Error::StoreBusy` / `Error::Internal` on DB failure.
+    pub async fn delete_tenant_repositories(&self, tenant: &TenantId) -> Result<u64> {
+        let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
+        lock_repo_quota(&mut tx, tenant.as_str()).await?;
+        let deleted = sqlx::query("DELETE FROM repository WHERE tenant_id = $1")
+            .bind(tenant.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?
+            .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(deleted)
+    }
+
+    /// Recomputes `repository.bytes_stored` from live `repository_pack` rows
+    /// for every repository of `tenant` whose cached counter drifted, under
+    /// `quota_lock`. Returns the number of repositories updated.
+    ///
+    /// # Errors
+    /// `Error::StoreBusy` / `Error::Internal` on DB failure.
+    pub async fn reconcile_quota_counters(&self, tenant: &TenantId) -> Result<u64> {
+        let mut tx = self.pool.begin().await.map_err(|e| self.pool_err(e))?;
+        lock_repo_quota(&mut tx, tenant.as_str()).await?;
+        let updated = sqlx::query(
+            "UPDATE repository AS r \
+             SET bytes_stored = COALESCE(( \
+               SELECT SUM(p.bytes)::bigint FROM repository_pack AS p \
+               WHERE p.tenant_id = $1 AND p.repo_id = r.repo_id AND p.retired_at IS NULL \
+             ), 0) \
+             WHERE r.tenant_id = $1 \
+               AND r.bytes_stored IS DISTINCT FROM COALESCE(( \
+                 SELECT SUM(p.bytes)::bigint FROM repository_pack AS p \
+                 WHERE p.tenant_id = $1 AND p.repo_id = r.repo_id AND p.retired_at IS NULL \
+               ), 0)",
+        )
+        .bind(tenant.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(updated)
+    }
+}
+
+fn validate_repos_lease_scope(scope: &str) -> Result<()> {
+    if !scope.starts_with(REPOS_LEASE_SCOPE_PREFIX) || scope.len() <= REPOS_LEASE_SCOPE_PREFIX.len()
+    {
+        return Err(Error::InvalidParams(format!(
+            "repository lease scope must start with {REPOS_LEASE_SCOPE_PREFIX:?}, got {scope:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn duration_millis_positive(ttl: Duration) -> Result<i64> {
+    let ms = i64::try_from(ttl.as_millis())
+        .map_err(|_| Error::InvalidParams("lease ttl out of range".to_owned()))?;
+    if ms <= 0 {
+        return Err(Error::InvalidParams(
+            "lease ttl must be at least 1 ms".to_owned(),
+        ));
+    }
+    Ok(ms)
+}
+
+async fn pin_tenant_shard(tx: &mut sqlx::Transaction<'_, Postgres>, tenant: &str) -> Result<()> {
+    let _: Option<i32> = sqlx::query_scalar("SELECT 1 FROM lease WHERE tenant_id = $1 LIMIT 1")
+        .bind(tenant)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)?;
+    Ok(())
+}
+
+async fn guard_repo_lease_in_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    lease: &RepoLease,
+) -> Result<()> {
+    let held: bool = sqlx::query_scalar("SELECT intent_repos_lease_guard($1, $2, $3, $4, $5)")
+        .bind(&lease.tenant_id)
+        .bind(&lease.scope)
+        .bind(&lease.key)
+        .bind(&lease.lease_id)
+        .bind(lease.token)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db)?;
+    if !held {
+        return Err(Error::LeaseLost(format!(
+            "repository lease {}/{} (token {}) is no longer held",
+            lease.scope, lease.key, lease.token
+        )));
+    }
+    Ok(())
+}
+
+async fn clear_unused_since_in_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    tenant: &str,
+    repo_id: &str,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE repository SET unused_since = NULL \
+         WHERE tenant_id = $1 AND repo_id = $2 AND unused_since IS NOT NULL",
+    )
+    .bind(tenant)
+    .bind(repo_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(db)?;
+    Ok(())
 }

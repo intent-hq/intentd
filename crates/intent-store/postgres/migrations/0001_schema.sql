@@ -2151,6 +2151,8 @@ CREATE TABLE IF NOT EXISTS repository (
     bytes_stored bigint NOT NULL DEFAULT 0,
     state text NOT NULL DEFAULT 'ready',
     created_at timestamptz NOT NULL DEFAULT now(),
+    last_full_repack_at timestamptz,
+    unused_since timestamptz,
     PRIMARY KEY (tenant_id, repo_id),
     UNIQUE (tenant_id, hub_key),
     CHECK (bytes_stored >= 0),
@@ -4535,3 +4537,131 @@ SET search_path FROM CURRENT AS $$
     WHERE l.tenant_id = p_tenant AND l.scope = 'tenant' AND l.lease_key = ''
     FOR SHARE;
 $$;
+
+-- Narrow-role lease helpers for intentd-repos (A3d-R8).
+-- Every function enforces `left(p_scope, 6) = 'repos.'` so the repository
+-- service's DB role can coordinate compaction, retention, orphan sweeps,
+-- unused-repo deletion, and quota upkeep on the unified `lease` table without
+-- receiving raw UPDATE privileges on `lease` (cannot touch 'tenant' or 'job.*').
+CREATE OR REPLACE FUNCTION intent_repos_lease_acquire(
+    p_tenant text,
+    p_scope text,
+    p_key text,
+    p_holder text,
+    p_lease_id text,
+    p_ttl_ms bigint
+) RETURNS bigint
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path FROM CURRENT AS $$
+DECLARE
+    v_token bigint;
+BEGIN
+    IF p_scope IS NULL OR left(p_scope, 6) <> 'repos.' OR length(p_scope) <= 6 THEN
+        RAISE EXCEPTION 'intentd-repos lease scope must start with repos., got %', p_scope;
+    END IF;
+    IF p_ttl_ms IS NULL OR p_ttl_ms <= 0 THEN
+        RAISE EXCEPTION 'lease ttl_ms must be positive';
+    END IF;
+    INSERT INTO lease (tenant_id, scope, lease_key, holder, lease_id, token, expires_at, acquired_at)
+    VALUES
+        (p_tenant, p_scope, p_key, p_holder, p_lease_id, 1,
+         clock_timestamp() + p_ttl_ms * interval '1 millisecond', clock_timestamp())
+    ON CONFLICT (tenant_id, scope, lease_key) DO UPDATE SET
+        holder = excluded.holder,
+        lease_id = excluded.lease_id,
+        token = lease.token + 1,
+        expires_at = excluded.expires_at,
+        acquired_at = excluded.acquired_at
+    WHERE lease.lease_id IS NULL OR lease.expires_at <= clock_timestamp()
+    RETURNING token INTO v_token;
+    RETURN v_token;
+END
+$$;
+REVOKE ALL ON FUNCTION intent_repos_lease_acquire(text, text, text, text, text, bigint) FROM PUBLIC;
+
+CREATE OR REPLACE FUNCTION intent_repos_lease_renew(
+    p_tenant text,
+    p_scope text,
+    p_key text,
+    p_lease_id text,
+    p_token bigint,
+    p_ttl_ms bigint
+) RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path FROM CURRENT AS $$
+DECLARE
+    v_rows integer;
+BEGIN
+    IF p_scope IS NULL OR left(p_scope, 6) <> 'repos.' OR length(p_scope) <= 6 THEN
+        RAISE EXCEPTION 'intentd-repos lease scope must start with repos., got %', p_scope;
+    END IF;
+    IF p_ttl_ms IS NULL OR p_ttl_ms <= 0 THEN
+        RAISE EXCEPTION 'lease ttl_ms must be positive';
+    END IF;
+    UPDATE lease
+    SET expires_at = clock_timestamp() + p_ttl_ms * interval '1 millisecond'
+    WHERE lease.tenant_id = p_tenant
+      AND lease.scope = p_scope
+      AND lease.lease_key = p_key
+      AND lease.lease_id = p_lease_id
+      AND lease.token = p_token
+      AND lease.expires_at > clock_timestamp();
+    GET DIAGNOSTICS v_rows = ROW_COUNT;
+    RETURN v_rows > 0;
+END
+$$;
+REVOKE ALL ON FUNCTION intent_repos_lease_renew(text, text, text, text, bigint, bigint) FROM PUBLIC;
+
+CREATE OR REPLACE FUNCTION intent_repos_lease_release(
+    p_tenant text,
+    p_scope text,
+    p_key text,
+    p_lease_id text,
+    p_token bigint
+) RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path FROM CURRENT AS $$
+BEGIN
+    IF p_scope IS NULL OR left(p_scope, 6) <> 'repos.' OR length(p_scope) <= 6 THEN
+        RAISE EXCEPTION 'intentd-repos lease scope must start with repos., got %', p_scope;
+    END IF;
+    UPDATE lease
+    SET holder = NULL, lease_id = NULL, expires_at = clock_timestamp()
+    WHERE lease.tenant_id = p_tenant
+      AND lease.scope = p_scope
+      AND lease.lease_key = p_key
+      AND lease.lease_id = p_lease_id
+      AND lease.token = p_token;
+END
+$$;
+REVOKE ALL ON FUNCTION intent_repos_lease_release(text, text, text, text, bigint) FROM PUBLIC;
+
+CREATE OR REPLACE FUNCTION intent_repos_lease_guard(
+    p_tenant text,
+    p_scope text,
+    p_key text,
+    p_lease_id text,
+    p_token bigint
+) RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path FROM CURRENT AS $$
+BEGIN
+    IF p_scope IS NULL OR left(p_scope, 6) <> 'repos.' OR length(p_scope) <= 6 THEN
+        RAISE EXCEPTION 'intentd-repos lease scope must start with repos., got %', p_scope;
+    END IF;
+    PERFORM 1 FROM lease
+    WHERE lease.tenant_id = p_tenant
+      AND lease.scope = p_scope
+      AND lease.lease_key = p_key
+      AND lease.lease_id = p_lease_id
+      AND lease.token = p_token
+      AND lease.expires_at > clock_timestamp()
+    FOR SHARE;
+    RETURN FOUND;
+END
+$$;
+REVOKE ALL ON FUNCTION intent_repos_lease_guard(text, text, text, text, bigint) FROM PUBLIC;

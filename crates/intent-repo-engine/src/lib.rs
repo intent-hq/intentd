@@ -17,6 +17,7 @@ pub mod cache;
 pub mod engine;
 pub mod error;
 pub mod git_exec;
+pub mod maintenance;
 #[cfg(feature = "postgres")]
 pub mod postgres_store;
 pub mod pre_receive;
@@ -31,10 +32,19 @@ pub use engine::{
 };
 pub use error::{EngineError, QuotaKind, Result};
 pub use intent_git::node_git::{ReceiveRefAllow, ReceiveRefPolicy, MAX_RECEIVE_BYTES};
+pub use maintenance::{
+    needs_full_repack, needs_full_repack_now, needs_geometric_compaction, parse_repo_pack_key,
+    select_packs_for_geometric_compaction, CompactionConfig, CompactionReport, FullRepackReport,
+    RetentionConfig, TenantDeletionReport, DEFAULT_FULL_REPACK_INTERVAL, DEFAULT_GEOMETRIC_FACTOR,
+    DEFAULT_MAX_LIVE_PACKS, DEFAULT_ORPHAN_MIN_AGE, DEFAULT_RETIRED_PACK_BATCH_LIMIT,
+    DEFAULT_RETIRED_PACK_RETENTION, DEFAULT_SMALL_PACK_BUDGET_BYTES,
+    DEFAULT_SMALL_PACK_THRESHOLD_BYTES, DEFAULT_UNUSED_REPO_RETENTION,
+};
 #[cfg(feature = "postgres")]
 pub use postgres_store::PostgresRefStore;
 pub use ref_store::{
     CommitPushOutcome, CreateRepoWithStateOutcome, EnsureRepository, EnsureRepositoryOutcome,
-    InMemoryRefStore, InsertPackOutcome, NewRepositoryPack, RefConflict, RefExpectation, RefStore,
-    RefUpdate, RefUpdateOutcome, RepositoryPackRecord, RepositoryRecord, RepositoryState,
+    InMemoryRefStore, InsertPackOutcome, NewRepositoryPack, PlacedTenant, RefConflict,
+    RefExpectation, RefStore, RefUpdate, RefUpdateOutcome, RepoLease, RepositoryPackRecord,
+    RepositoryRecord, RepositoryState,
 };

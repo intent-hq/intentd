@@ -282,14 +282,14 @@ const UNLOCKED_TABLE_WRITES: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "repo_store.rs",
-        "retire_packs",
+        "retire_packs_guarded",
         "repository_pack",
-        "intentd-repos compacts/retires packs under the tenant's quota_lock row without \
-         tenant_writer access",
+        "intentd-repos compacts/retires packs under the tenant's quota_lock row and optional \
+         repos.* lease guard without tenant_writer access",
     ),
     (
         "repo_store.rs",
-        "retire_packs",
+        "retire_packs_guarded",
         "repository",
         "intentd-repos recomputes repository.bytes_stored under the tenant's quota_lock row",
     ),
@@ -337,6 +337,73 @@ const UNLOCKED_TABLE_WRITES: &[(&str, &str, &str, &str)] = &[
         "repository_ref",
         "intentd-repos uses a narrow DB role without tenant_writer access; prefix deletes check \
          the optional tenant lease epoch fence in the same transaction",
+    ),
+    (
+        "repo_store.rs",
+        "clear_unused_since_in_tx",
+        "repository",
+        "intentd-repos clears unused_since when a non-heads/remotes ref is written in a fenced tx",
+    ),
+    (
+        "repo_store.rs",
+        "delete_retired_pack_row",
+        "repository_pack",
+        "intentd-repos deletes expired retired pack rows after object-store deletion under a repos.retention lease",
+    ),
+    (
+        "repo_store.rs",
+        "record_full_repack",
+        "repository",
+        "intentd-repos stamps last_full_repack_at under a repos.compact lease",
+    ),
+    (
+        "repo_store.rs",
+        "refresh_unused_status",
+        "repository",
+        "intentd-repos tracks unused_since under a repos.delete-unused lease",
+    ),
+    (
+        "repo_store.rs",
+        "mark_repository_deleting",
+        "repository",
+        "intentd-repos marks an unused repository deleting under quota_lock",
+    ),
+    (
+        "repo_store.rs",
+        "delete_repository_row",
+        "repository",
+        "intentd-repos deletes a deleting repository row under quota_lock",
+    ),
+    (
+        "repo_store.rs",
+        "delete_tenant_repositories",
+        "repository",
+        "intentd-repos deletes a deleted tenant's repository rows under quota_lock",
+    ),
+    (
+        "repo_store.rs",
+        "reconcile_quota_counters",
+        "repository",
+        "intentd-repos reconciles repository.bytes_stored from live packs under quota_lock",
+    ),
+    (
+        "repo_store.rs",
+        "acquire_repo_lease",
+        "intent_repos_lease_acquire",
+        "intentd-repos uses a narrow DB role without tenant_writer access and acquires repos.* \
+         leases through the scope-restricted SECURITY DEFINER helper",
+    ),
+    (
+        "repo_store.rs",
+        "renew_repo_lease",
+        "intent_repos_lease_renew",
+        "intentd-repos renews repos.* leases through the scope-restricted SECURITY DEFINER helper",
+    ),
+    (
+        "repo_store.rs",
+        "release_repo_lease",
+        "intent_repos_lease_release",
+        "intentd-repos releases repos.* leases through the scope-restricted SECURITY DEFINER helper",
     ),
 ];
 
@@ -387,7 +454,7 @@ const MULTI_READ_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "repo_store.rs",
-        "retire_packs",
+        "retire_packs_guarded",
         "not a read: write transaction serialized by quota_lock for pack retirement and bytes_stored update",
     ),
     (
@@ -415,6 +482,46 @@ const MULTI_READ_ALLOWED: &[(&str, &str, &str)] = &[
         "repo_store.rs",
         "create_repository_with_initial_state",
         "not a read: atomic repository, pack, and initial ref creation transaction with tenant-lease epoch fence",
+    ),
+    (
+        "repo_store.rs",
+        "acquire_repo_lease",
+        "not a read: pins Neki shard then calls SECURITY DEFINER intent_repos_lease_acquire",
+    ),
+    (
+        "repo_store.rs",
+        "renew_repo_lease",
+        "not a read: pins Neki shard then calls SECURITY DEFINER intent_repos_lease_renew",
+    ),
+    (
+        "repo_store.rs",
+        "release_repo_lease",
+        "not a read: pins Neki shard then calls SECURITY DEFINER intent_repos_lease_release",
+    ),
+    (
+        "repo_store.rs",
+        "refresh_unused_status",
+        "not a read: checks active refs then updates repository.unused_since in one tx",
+    ),
+    (
+        "repo_store.rs",
+        "mark_repository_deleting",
+        "not a read: write transaction serialized by quota_lock for repository deletion state",
+    ),
+    (
+        "repo_store.rs",
+        "delete_repository_row",
+        "not a read: write transaction serialized by quota_lock for repository row deletion",
+    ),
+    (
+        "repo_store.rs",
+        "delete_tenant_repositories",
+        "not a read: write transaction serialized by quota_lock for tenant repository deletion",
+    ),
+    (
+        "repo_store.rs",
+        "reconcile_quota_counters",
+        "not a read: write transaction serialized by quota_lock for bytes_stored reconciliation",
     ),
 ];
 
@@ -652,7 +759,7 @@ fn check(
                             .any(|t| !exempt.contains(&t.as_str()) && !unlocked_ok(&t))
                             || postgres_ast::called_functions(&stmts)
                                 .iter()
-                                .any(|f| writing.contains(f));
+                                .any(|f| writing.contains(f) && !unlocked_ok(f));
                         match (writes, excuse, &u.lock_problem) {
                             (true, Some((_, f, _)), Some(LockProblem::Hidden)) if u.takes_lock => {
                                 report.deferred_used.insert((*f).to_owned());

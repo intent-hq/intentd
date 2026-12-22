@@ -22,6 +22,7 @@ mod lease_timing;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use intent_core::placement::{AgentPlacement, PlatformAvailability};
@@ -36,12 +37,12 @@ use intent_object_store::{
     FsObjectStore, ObjectStore, S3ObjectStore, S3ObjectStoreConfig, StaticCredentials,
     TenantId as ObjTenantId,
 };
-use intent_repo_engine::ref_store::RepositoryRefRecord;
+use intent_repo_engine::ref_store::{OffsetDateTime, RepositoryRefRecord};
 use intent_repo_engine::{
     CommitPushOutcome, CreateRepoWithStateOutcome, EngineConfig, EngineError, EnsureRepository,
-    EnsureRepositoryOutcome, InsertPackOutcome, NewRepositoryPack, RefConflict, RefExpectation,
-    RefStore, RefUpdate, RefUpdateOutcome, RepoEngine, RepositoryPackRecord, RepositoryRecord,
-    RepositoryState,
+    EnsureRepositoryOutcome, InsertPackOutcome, NewRepositoryPack, PlacedTenant, RefConflict,
+    RefExpectation, RefStore, RefUpdate, RefUpdateOutcome, RepoEngine, RepoLease,
+    RepositoryPackRecord, RepositoryRecord, RepositoryState,
 };
 use intent_services::feature_api::feature_ports::{RemoteLaunchPort, RemoteRuntime};
 use intent_services::feature_api::RepositoryHost as _;
@@ -97,6 +98,28 @@ impl PgRefStore {
                 pg::RepositoryState::Deleting => RepositoryState::Deleting,
             },
             created_at: r.created_at,
+            last_full_repack_at: r.last_full_repack_at,
+            unused_since: r.unused_since,
+        }
+    }
+    fn map_lease(l: pg::RepoLease) -> RepoLease {
+        RepoLease {
+            lease_id: l.lease_id,
+            tenant_id: l.tenant_id,
+            scope: l.scope,
+            key: l.key,
+            holder: l.holder,
+            token: l.token,
+        }
+    }
+    fn to_pg_lease(l: &RepoLease) -> pg::RepoLease {
+        pg::RepoLease {
+            lease_id: l.lease_id.clone(),
+            tenant_id: l.tenant_id.clone(),
+            scope: l.scope.clone(),
+            key: l.key.clone(),
+            holder: l.holder.clone(),
+            token: l.token,
         }
     }
     fn map_pack(p: pg::RepositoryPackRecord) -> RepositoryPackRecord {
@@ -398,6 +421,236 @@ impl RefStore for PgRefStore {
         let t = Self::tenant(tenant)?;
         self.0
             .delete_refs_by_prefix(&t, repo_id, prefix, tenant_lease_epoch)
+            .await
+            .map_err(Self::map_err)
+    }
+
+    async fn retire_packs(
+        &self,
+        tenant: &ObjTenantId,
+        repo_id: &str,
+        pack_shas: &[String],
+        replacement: Option<&NewRepositoryPack>,
+        lease: Option<&RepoLease>,
+    ) -> intent_repo_engine::Result<u64> {
+        let t = Self::tenant(tenant)?;
+        let pg_rep = replacement.map(Self::to_pg_pack);
+        let pg_lease = lease.map(Self::to_pg_lease);
+        self.0
+            .retire_packs_guarded(&t, repo_id, pack_shas, pg_rep.as_ref(), pg_lease.as_ref())
+            .await
+            .map_err(Self::map_err)
+    }
+
+    async fn list_placed_tenants(&self) -> intent_repo_engine::Result<Vec<PlacedTenant>> {
+        Ok(self
+            .0
+            .list_placed_tenants()
+            .await
+            .map_err(Self::map_err)?
+            .into_iter()
+            .map(|p| PlacedTenant {
+                tenant_id: p.tenant_id,
+                status: p.status,
+            })
+            .collect())
+    }
+
+    async fn list_repositories(
+        &self,
+        tenant: &ObjTenantId,
+    ) -> intent_repo_engine::Result<Vec<RepositoryRecord>> {
+        let t = Self::tenant(tenant)?;
+        Ok(self
+            .0
+            .list_repositories(&t)
+            .await
+            .map_err(Self::map_err)?
+            .into_iter()
+            .map(Self::map_repo)
+            .collect())
+    }
+
+    async fn list_all_packs(
+        &self,
+        tenant: &ObjTenantId,
+        repo_id: &str,
+    ) -> intent_repo_engine::Result<Vec<RepositoryPackRecord>> {
+        let t = Self::tenant(tenant)?;
+        Ok(self
+            .0
+            .list_all_packs(&t, repo_id)
+            .await
+            .map_err(Self::map_err)?
+            .into_iter()
+            .map(Self::map_pack)
+            .collect())
+    }
+
+    async fn snapshot_refs_and_live_packs(
+        &self,
+        tenant: &ObjTenantId,
+        repo_id: &str,
+    ) -> intent_repo_engine::Result<(Vec<RepositoryRefRecord>, Vec<RepositoryPackRecord>)> {
+        let t = Self::tenant(tenant)?;
+        let (refs, packs) = self
+            .0
+            .snapshot_refs_and_live_packs(&t, repo_id)
+            .await
+            .map_err(Self::map_err)?;
+        Ok((
+            refs.into_iter().map(Self::map_ref).collect(),
+            packs.into_iter().map(Self::map_pack).collect(),
+        ))
+    }
+
+    async fn list_expired_retired_packs(
+        &self,
+        tenant: &ObjTenantId,
+        older_than: Duration,
+        limit: u32,
+    ) -> intent_repo_engine::Result<Vec<RepositoryPackRecord>> {
+        let t = Self::tenant(tenant)?;
+        Ok(self
+            .0
+            .list_expired_retired_packs(&t, older_than, limit)
+            .await
+            .map_err(Self::map_err)?
+            .into_iter()
+            .map(Self::map_pack)
+            .collect())
+    }
+
+    async fn delete_retired_pack_row(
+        &self,
+        tenant: &ObjTenantId,
+        repo_id: &str,
+        pack_sha: &str,
+    ) -> intent_repo_engine::Result<bool> {
+        let t = Self::tenant(tenant)?;
+        self.0
+            .delete_retired_pack_row(&t, repo_id, pack_sha)
+            .await
+            .map_err(Self::map_err)
+    }
+
+    async fn record_full_repack(
+        &self,
+        tenant: &ObjTenantId,
+        repo_id: &str,
+    ) -> intent_repo_engine::Result<()> {
+        let t = Self::tenant(tenant)?;
+        self.0
+            .record_full_repack(&t, repo_id)
+            .await
+            .map_err(Self::map_err)
+    }
+
+    async fn refresh_unused_status(
+        &self,
+        tenant: &ObjTenantId,
+        repo_id: &str,
+    ) -> intent_repo_engine::Result<Option<OffsetDateTime>> {
+        let t = Self::tenant(tenant)?;
+        self.0
+            .refresh_unused_status(&t, repo_id)
+            .await
+            .map_err(Self::map_err)
+    }
+
+    async fn list_unused_repositories(
+        &self,
+        tenant: &ObjTenantId,
+        unused_for: Duration,
+    ) -> intent_repo_engine::Result<Vec<RepositoryRecord>> {
+        let t = Self::tenant(tenant)?;
+        Ok(self
+            .0
+            .list_unused_repositories(&t, unused_for)
+            .await
+            .map_err(Self::map_err)?
+            .into_iter()
+            .map(Self::map_repo)
+            .collect())
+    }
+
+    async fn mark_repository_deleting(
+        &self,
+        tenant: &ObjTenantId,
+        repo_id: &str,
+    ) -> intent_repo_engine::Result<bool> {
+        let t = Self::tenant(tenant)?;
+        self.0
+            .mark_repository_deleting(&t, repo_id)
+            .await
+            .map_err(Self::map_err)
+    }
+
+    async fn delete_repository_row(
+        &self,
+        tenant: &ObjTenantId,
+        repo_id: &str,
+    ) -> intent_repo_engine::Result<bool> {
+        let t = Self::tenant(tenant)?;
+        self.0
+            .delete_repository_row(&t, repo_id)
+            .await
+            .map_err(Self::map_err)
+    }
+
+    async fn delete_tenant_repositories(
+        &self,
+        tenant: &ObjTenantId,
+    ) -> intent_repo_engine::Result<u64> {
+        let t = Self::tenant(tenant)?;
+        self.0
+            .delete_tenant_repositories(&t)
+            .await
+            .map_err(Self::map_err)
+    }
+
+    async fn reconcile_quota_counters(
+        &self,
+        tenant: &ObjTenantId,
+    ) -> intent_repo_engine::Result<u64> {
+        let t = Self::tenant(tenant)?;
+        self.0
+            .reconcile_quota_counters(&t)
+            .await
+            .map_err(Self::map_err)
+    }
+
+    async fn acquire_repo_lease(
+        &self,
+        tenant: &ObjTenantId,
+        scope: &str,
+        key: &str,
+        holder: &str,
+        ttl: Duration,
+    ) -> intent_repo_engine::Result<Option<RepoLease>> {
+        let t = Self::tenant(tenant)?;
+        Ok(self
+            .0
+            .acquire_repo_lease(&t, scope, key, holder, ttl)
+            .await
+            .map_err(Self::map_err)?
+            .map(Self::map_lease))
+    }
+
+    async fn renew_repo_lease(
+        &self,
+        lease: &RepoLease,
+        ttl: Duration,
+    ) -> intent_repo_engine::Result<bool> {
+        self.0
+            .renew_repo_lease(&Self::to_pg_lease(lease), ttl)
+            .await
+            .map_err(Self::map_err)
+    }
+
+    async fn release_repo_lease(&self, lease: &RepoLease) -> intent_repo_engine::Result<()> {
+        self.0
+            .release_repo_lease(&Self::to_pg_lease(lease))
             .await
             .map_err(Self::map_err)
     }

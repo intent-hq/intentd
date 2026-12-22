@@ -371,4 +371,59 @@ impl RepoCache {
             .entries
             .contains_key(&key)
     }
+
+    /// Evict `(tenant, repo_id)` from the local cache if not currently pinned.
+    pub async fn evict(&self, tenant: &str, repo_id: &str) {
+        if validate_path_component("tenant", tenant).is_err()
+            || validate_path_component("repo_id", repo_id).is_err()
+        {
+            return;
+        }
+        let key = CacheKey {
+            tenant: tenant.to_owned(),
+            repo_id: repo_id.to_owned(),
+        };
+        let lock = self.inflight_lock(&key);
+        let _guard = lock.lock().await;
+        let dir = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.entries.get(&key).is_some_and(|e| e.pins > 0) {
+                return;
+            }
+            if let Some(removed) = state.entries.remove(&key) {
+                state.total_bytes = state.total_bytes.saturating_sub(removed.bytes);
+            }
+            self.inner.repo_dir(&key)
+        };
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// Evict all cached repositories belonging to `tenant` that are not pinned.
+    pub async fn evict_tenant(&self, tenant: &str) {
+        if validate_path_component("tenant", tenant).is_err() {
+            return;
+        }
+        let repo_ids: Vec<String> = {
+            let state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .entries
+                .keys()
+                .filter(|k| k.tenant == tenant)
+                .map(|k| k.repo_id.clone())
+                .collect()
+        };
+        for repo_id in repo_ids {
+            self.evict(tenant, &repo_id).await;
+        }
+        let tenant_dir = self.inner.root.join(tenant);
+        let _ = tokio::fs::remove_dir(&tenant_dir).await;
+    }
 }

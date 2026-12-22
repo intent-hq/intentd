@@ -126,6 +126,14 @@ const SITES: &[(&str, Cloud)] = &[
         ),
     ),
     (
+        "crates/intent-repo-engine/src/maintenance.rs",
+        Cloud::Open(
+            "the central repository service engine (`intentd-repos`) runs compaction and weekly \
+             full repacks in a disposable scratch repository inside the isolated repository \
+             service pod, never on `intentd-server`",
+        ),
+    ),
+    (
         "crates/intent-services/src/checkout_ownership.rs",
         Cloud::Hub(&[CREATE]),
     ),
