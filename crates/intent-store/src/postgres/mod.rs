@@ -79,6 +79,7 @@ pub use server_process::{
     ServerProcessCandidate, ServerProcessInfo, ServerProcessKeeper, ServerProcessRegistration,
     PROCESS_HEARTBEAT_INTERVAL, PROCESS_HEARTBEAT_TTL, ROUTER_PROTOCOL_VERSION,
 };
+pub use specialists::TenantSpecialistsStore;
 pub use tenant_config::{ConfigWrite, StoredConfig, TenantConfigStore};
 pub use tenant_tls_cert::{
     ensure_tenant_tls_cert, get_tenant_tls_cert, get_tenant_tls_cert_fingerprint, tenant_exists,
@@ -150,6 +151,7 @@ pub use tenant_placement::{
     TenantPlacement,
 };
 mod settings;
+mod specialists;
 mod storage;
 mod system_notice;
 mod task_projection;

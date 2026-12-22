@@ -171,7 +171,7 @@ const SERVICES: &[(&str, Kind)] = &[
     ("provider_profiles", Local),
     ("apps", Local),
     ("profile_activation", Local),
-    ("specialists_user_dir", Handle),
+    ("specialists_user_tier", Handle),
     ("specialists_bundled_dir", Handle),
     ("mcp_hub", Local),
     ("context_engine", Local),

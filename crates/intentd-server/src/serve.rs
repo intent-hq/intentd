@@ -484,6 +484,12 @@ async fn try_serve_tenant_with(
             intent_services::ProviderProfileStore::load_from_store(Arc::new(profiles))
         })
     ));
+    let user_specialists = Arc::new(or_give_back!(crate::specialists::TenantSpecialists::new(
+        &store
+    )
+    .and_then(|specialists| {
+        intent_services::UserSpecialistsStore::load_from_backend(Arc::new(specialists))
+    })));
     let services = tenant_services(
         store,
         bus.clone(),
@@ -492,6 +498,7 @@ async fn try_serve_tenant_with(
         secrets.clone(),
         settings,
         provider_profiles,
+        user_specialists,
         None,
         kind,
         tenant,
@@ -785,17 +792,15 @@ fn follow_settings(services: &Services, fence: &TenantFence) -> SettingsFollower
     slot
 }
 
-/// The folder under a tenant's directory that holds its user specialists.
-pub(crate) const TENANT_SPECIALISTS_DIR: &str = "specialists";
-
 /// The tenant's `Services` over `bus`: every path under `dir`, in
 /// orchestrator mode, dispatching to clients through `reverse`, with
 /// `settings` as its settings registry (the tenant's Postgres row in
-/// [`serve_tenant`]) and `secrets` as the store every secret reader and
-/// writer uses (the tenant's Postgres rows in [`serve_tenant`]). The GitLab
-/// credential pair, which `Services` keeps in a concrete
-/// `FileSecretStore` handle, goes to `secrets` too (`with_backend`): never
-/// a file, and never the process-wide default.
+/// [`serve_tenant`]), `secrets` as the store every secret reader and
+/// writer uses (the tenant's Postgres rows in [`serve_tenant`]),
+/// `provider_profiles` in its Postgres rows, and `user_specialists` in its
+/// Postgres rows (`specialist_definition`). The GitLab credential pair, which
+/// `Services` keeps in a concrete `FileSecretStore` handle, goes to `secrets`
+/// too (`with_backend`): never a file, and never the process-wide default.
 #[expect(clippy::too_many_arguments)]
 fn tenant_services(
     store: Store,
@@ -805,6 +810,7 @@ fn tenant_services(
     secrets: Arc<dyn intent_services::SecretStore>,
     settings: Arc<SettingsRegistry>,
     provider_profiles: Arc<intent_services::ProviderProfileStore>,
+    user_specialists: Arc<intent_services::UserSpecialistsStore>,
     replica: Option<ReplicaState>,
     kind: TenantKind,
     tenant: &str,
@@ -865,12 +871,12 @@ fn tenant_services(
             .with_reverse_dispatch(reverse)
             .with_settings_registry(settings)
             .with_hooks_max_per_agent(hooks_max_per_agent)
-            // Every tenant keeps its own user specialists: the process
-            // default (`~/.intent/specialists`) is one folder for all of
-            // them. Not a `.intent/specialists` folder, so the tenant never
-            // reads the pod's Claude user agents (`CLAUDE_CONFIG_DIR` or
-            // `~/.claude/agents`) either.
-            .with_specialist_dirs(Some(dir.join(TENANT_SPECIALISTS_DIR)), None)
+            // Every tenant keeps its own user specialists in Postgres
+            // (`specialist_definition`), never under the process default
+            // (`~/.intent/specialists`) or the pod's ephemeral dir, and never
+            // reading the pod's Claude user agents (`CLAUDE_CONFIG_DIR` or
+            // `~/.claude/agents`).
+            .with_user_specialists_store(user_specialists)
             .with_secret_store(secrets)
             .with_workspaces_root(dir.join("workspaces"))
             .with_assets_root(dir.join("assets"))
@@ -1076,6 +1082,9 @@ pub async fn serve_replica_with_kind(
             &store,
         )?),
     )?);
+    let user_specialists = Arc::new(intent_services::UserSpecialistsStore::load_from_backend(
+        Arc::new(crate::specialists::TenantSpecialists::new(&store)?),
+    )?);
     let (holder_tx, holder_rx) = tokio::sync::watch::channel(holder.clone());
     let (state_tx, state_rx) = tokio::sync::watch::channel(state);
     let replica = ReplicaState::new(holder_rx.clone());
@@ -1087,6 +1096,7 @@ pub async fn serve_replica_with_kind(
         secrets.clone(),
         settings,
         provider_profiles,
+        user_specialists,
         Some(replica.clone()),
         kind,
         tenant,
@@ -1938,6 +1948,7 @@ mod tests {
                 secrets,
                 settings,
                 Arc::new(intent_services::ProviderProfileStore::default()),
+                Arc::new(intent_services::UserSpecialistsStore::in_memory()),
                 None,
                 TenantKind::SelfHosted,
                 "tenant",
@@ -1996,8 +2007,8 @@ mod tests {
 
         assert_eq!(user_specialists(&a).await, ["probe"]);
         assert!(
-            a_dir.join("specialists/probe.md").is_file(),
-            "tenant a's user tier is under its own directory"
+            !a_dir.join("specialists").exists(),
+            "tenant a's user tier is backed by its store, not a folder under its directory"
         );
         for process_tier in [home.join(".intent/specialists"), shared] {
             assert!(
@@ -2097,6 +2108,7 @@ mod tests {
             secrets,
             settings,
             Arc::new(intent_services::ProviderProfileStore::default()),
+            Arc::new(intent_services::UserSpecialistsStore::in_memory()),
             None,
             TenantKind::SelfHosted,
             "tenant",
@@ -2278,6 +2290,7 @@ mod tests {
             secrets,
             settings,
             Arc::new(intent_services::ProviderProfileStore::default()),
+            Arc::new(intent_services::UserSpecialistsStore::in_memory()),
             None,
             TenantKind::SelfHosted,
             "tenant",
@@ -2390,6 +2403,7 @@ mod tests {
             secrets,
             settings,
             Arc::new(intent_services::ProviderProfileStore::default()),
+            Arc::new(intent_services::UserSpecialistsStore::in_memory()),
             Some(ReplicaState::new(watching)),
             TenantKind::SelfHosted,
             "tenant",

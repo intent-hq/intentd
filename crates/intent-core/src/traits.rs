@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +31,24 @@ use crate::model::{
     WorkspacePullRequestsPage, WorkspaceSetupStatus, WorkspaceTask, WorkspaceUpdate,
 };
 use crate::repo_ref::RepoRef;
+
+/// Read-only snapshot and change stream for a row-backed user specialists
+/// tier (used by `intentd-server` tenants where user specialists live in
+/// Postgres instead of `~/.intent/specialists`).
+pub trait UserSpecialistsSnapshot: Send + Sync + std::fmt::Debug {
+    /// Every user-tier `(id -> raw markdown content)` currently in the tier.
+    fn list(&self) -> std::collections::BTreeMap<String, String>;
+
+    /// Raw markdown content of one user-tier specialist, if present.
+    fn get(&self, id: &str) -> Option<String>;
+
+    /// Monotonic counter incremented on every committed create/edit/delete.
+    fn revision(&self) -> u64;
+
+    /// Resolves to `true` once [`Self::revision`] differs from `seen`, or
+    /// `false` if the backing store has been closed. Cancel-safe.
+    fn wait_changed(&self, seen: u64) -> BoxFuture<'_, bool>;
+}
 
 /// Boxed, `Send` future — keeps [`WorkspaceApi`] object-safe so it can be held
 /// as `Arc<dyn WorkspaceApi>` (the agent→BE callback handle, §6.8).
@@ -8537,10 +8556,19 @@ pub trait WorkspaceApi: Send + Sync {
 
     /// The user specialist tier these services were given
     /// (`Services::with_specialist_dirs`), or `None` for the process default
-    /// (`~/.intent/specialists`, or `INTENTD_USER_SPECIALISTS_DIR`). Each
-    /// tenant of `intentd-server` has its own; the specialists watcher
-    /// follows the same folder.
+    /// (`~/.intent/specialists`, or `INTENTD_USER_SPECIALISTS_DIR`). When
+    /// [`Self::specialists_user_store`] is `Some`, the store wins over any
+    /// directory.
     fn specialists_user_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Row-backed user specialist tier (`Services::with_user_specialists_store`),
+    /// used by `intentd-server` tenants so user specialists live in Postgres
+    /// instead of ephemeral pod disk. When `Some`, the specialists watcher
+    /// follows row changes through this snapshot and watches no local user
+    /// directory.
+    fn specialists_user_store(&self) -> Option<Arc<dyn UserSpecialistsSnapshot>> {
         None
     }
 

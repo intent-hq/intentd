@@ -449,6 +449,33 @@ pub use settings_registry::{
     WsApiPortPolicy,
 };
 pub(crate) use settings_registry::{SettingsChanged, KNOWN_PATHS};
+pub use specialists::{UserSpecialistsBackend, UserSpecialistsStore};
+
+/// Configuration for the **user** specialist tier on [`Services`].
+/// `Dir` is boxed so the enum fits in 16 bytes (smaller than `Option<PathBuf>`)
+/// and never grows `Services` or its async state machines.
+#[derive(Clone)]
+enum SpecialistsUserConfig {
+    Default,
+    Dir(Box<PathBuf>),
+    Store(Arc<specialists::UserSpecialistsStore>),
+}
+
+impl SpecialistsUserConfig {
+    fn dir(&self) -> Option<PathBuf> {
+        match self {
+            Self::Dir(path) => Some((**path).clone()),
+            Self::Default | Self::Store(_) => None,
+        }
+    }
+
+    fn store(&self) -> Option<Arc<specialists::UserSpecialistsStore>> {
+        match self {
+            Self::Store(store) => Some(Arc::clone(store)),
+            Self::Default | Self::Dir(_) => None,
+        }
+    }
+}
 
 /// Re-export the auggie discovery surface so the transport layer can reuse the
 /// canonical resolver (`find_auggie`, managed binary, enhanced PATH) without
@@ -1323,10 +1350,10 @@ pub struct Services {
     /// Live profile processes and the settings fingerprint each started
     /// with (PROTOCOL §5.54 activation); in-memory, per daemon process.
     profile_activation: ProcessLocal<Arc<profile_activation::ProfileActivation>>,
-    /// Override for the **user** specialists directory (§18.2). `None` resolves
-    /// to `~/.intent/specialists/`; tests inject a temp dir for hermetic
-    /// 3-tier coverage.
-    specialists_user_dir: Option<PathBuf>,
+    /// User specialist tier (§18.2): process default (`~/.intent/specialists/`),
+    /// an injected test directory, or a row-backed store for `intentd-server`
+    /// tenants (A7-O3b).
+    specialists_user_tier: SpecialistsUserConfig,
     /// Override for the **bundled** (read-only) specialists directory (§18.2).
     /// `None` resolves from `INTENTD_BUNDLED_SPECIALISTS_DIR` or the
     /// exe-relative `resources/specialists/`.
@@ -2385,7 +2412,7 @@ impl Services {
                 Arc::new(app_ops::AppsState::new(app_ops::default_apps_root(), None)),
             ),
             profile_activation: ProcessLocal::new("profile_activation", profile_activation.clone()),
-            specialists_user_dir: None,
+            specialists_user_tier: SpecialistsUserConfig::Default,
             specialists_bundled_dir: None,
             mcp_hub: ProcessLocal::new("mcp_hub", mcp_hub),
             context_engine: ProcessLocal::new(
@@ -3547,13 +3574,30 @@ impl Services {
         user_dir: Option<PathBuf>,
         bundled_dir: Option<PathBuf>,
     ) -> Self {
-        self.specialists_user_dir = user_dir;
+        self.specialists_user_tier = match user_dir {
+            Some(dir) => SpecialistsUserConfig::Dir(Box::new(dir)),
+            None => SpecialistsUserConfig::Default,
+        };
         self.specialists_bundled_dir = bundled_dir;
         self
     }
 
+    /// Back the **user** specialist tier with a row-backed
+    /// [`UserSpecialistsStore`] (for `intentd-server` tenants where user
+    /// specialists live in Postgres instead of ephemeral pod disk). Clears
+    /// any directory override so the store is the sole user tier.
+    #[must_use]
+    pub fn with_user_specialists_store(
+        mut self,
+        store: Arc<specialists::UserSpecialistsStore>,
+    ) -> Self {
+        self.specialists_user_tier = SpecialistsUserConfig::Store(store);
+        self
+    }
+
     /// Build a [`SpecialistsService`](specialists::SpecialistsService) view over
-    /// the configured directory roots for one `specialist.*` call.
+    /// the configured directory roots (or row-backed user store) for one
+    /// `specialist.*` call.
     ///
     /// The effective `specialists.dir` setting (the `INTENTD_SPECIALISTS_DIR`
     /// startup pin, else a file-written `[specialists] dir`) wholesale-replaces
@@ -3561,25 +3605,27 @@ impl Services {
     /// [`Self::with_specialist_dirs`]) wins over the setting so hermetic
     /// 3-tier coverage is unaffected.
     fn specialists_service(&self) -> specialists::SpecialistsService {
-        if self.specialists_bundled_dir.is_none() {
+        let user_dir = self.specialists_user_tier.dir();
+        let service = if self.specialists_bundled_dir.is_none() {
             if let Some(dir) = self
                 .effective_settings()
                 .specialists
                 .dir
                 .filter(|d| !d.is_empty())
             {
-                return specialists::SpecialistsService::with_base_replacement(
-                    self.specialists_user_dir.clone(),
-                    PathBuf::from(dir),
-                )
-                .with_tenant(self.tenant_kind);
+                specialists::SpecialistsService::with_base_replacement(user_dir, PathBuf::from(dir))
+            } else {
+                specialists::SpecialistsService::new(user_dir, self.specialists_bundled_dir.clone())
             }
-        }
-        specialists::SpecialistsService::new(
-            self.specialists_user_dir.clone(),
-            self.specialists_bundled_dir.clone(),
-        )
-        .with_tenant(self.tenant_kind)
+        } else {
+            specialists::SpecialistsService::new(user_dir, self.specialists_bundled_dir.clone())
+        };
+        let service = if let Some(store) = self.specialists_user_tier.store() {
+            service.with_user_store(store)
+        } else {
+            service
+        };
+        service.with_tenant(self.tenant_kind)
     }
 
     fn specialist_list_inner(
@@ -22707,7 +22753,13 @@ impl WorkspaceApi for Services {
     }
 
     fn specialists_user_dir(&self) -> Option<PathBuf> {
-        self.specialists_user_dir.clone()
+        self.specialists_user_tier.dir()
+    }
+
+    fn specialists_user_store(&self) -> Option<Arc<dyn intent_core::UserSpecialistsSnapshot>> {
+        self.specialists_user_tier
+            .store()
+            .map(|s| s as Arc<dyn intent_core::UserSpecialistsSnapshot>)
     }
 
     fn mcp_servers_list(

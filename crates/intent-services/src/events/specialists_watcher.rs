@@ -20,7 +20,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use intent_core::{events::SPECIALISTS_CHANGED, now_iso, ActorType, EventActor, WorkspaceId};
+use intent_core::{
+    events::SPECIALISTS_CHANGED, now_iso, ActorType, EventActor, UserSpecialistsSnapshot,
+    WorkspaceId,
+};
 use intent_store::NewEvent;
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -63,31 +66,53 @@ impl SpecialistsWatcher {
 
     /// Start watching specialist directories for all workspaces.
     /// `workspaces` is a list of (`workspace_id`, `workspace_path`) pairs;
-    /// `user_dir` is the services' own user tier
-    /// (`WorkspaceApi::specialists_user_dir`), else the process default.
+    /// `user_store` is a row-backed user tier (`WorkspaceApi::specialists_user_store`,
+    /// used by `intentd-server` tenants); otherwise `user_dir` is the services'
+    /// own user tier (`WorkspaceApi::specialists_user_dir`), else the process
+    /// default.
     pub(super) fn start(
         hub: &Arc<SharedWatchHub>,
         bus: EventBus,
         workspaces: Vec<(WorkspaceId, PathBuf)>,
         user_dir: Option<PathBuf>,
+        user_store: Option<Arc<dyn UserSpecialistsSnapshot>>,
     ) -> Self {
-        Self::start_with_user_dir(hub, bus, workspaces, user_dir.or_else(default_user_dir))
+        let resolved_dir = if user_store.is_some() {
+            None
+        } else {
+            user_dir.or_else(default_user_dir)
+        };
+        Self::start_with_user_tier(hub, bus, workspaces, resolved_dir, user_store)
     }
 
     /// Like [`Self::start`] but with an explicit user-tier root (tests inject a
     /// temp dir for hermetic coverage; production passes the default).
+    #[cfg(test)]
     fn start_with_user_dir(
         hub: &Arc<SharedWatchHub>,
         bus: EventBus,
         workspaces: Vec<(WorkspaceId, PathBuf)>,
         user_dir: Option<PathBuf>,
     ) -> Self {
+        Self::start_with_user_tier(hub, bus, workspaces, user_dir, None)
+    }
+
+    fn start_with_user_tier(
+        hub: &Arc<SharedWatchHub>,
+        bus: EventBus,
+        workspaces: Vec<(WorkspaceId, PathBuf)>,
+        user_dir: Option<PathBuf>,
+        user_store: Option<Arc<dyn UserSpecialistsSnapshot>>,
+    ) -> Self {
         let (raw_tx, raw_rx) = mpsc::unbounded_channel::<SpecialistsMsg>();
 
-        // Start the user-tier watcher (affects all workspaces)
+        // Start the user-tier filesystem watcher only when backed by a local
+        // directory (a row-backed store notifies the debounce loop directly).
         let mut user_watchers = Vec::new();
-        if let Some(root) = &user_dir {
-            user_watchers.push(watch_directory(hub, root.clone(), None, raw_tx.clone()));
+        if user_store.is_none() {
+            if let Some(root) = &user_dir {
+                user_watchers.push(watch_directory(hub, root.clone(), None, raw_tx.clone()));
+            }
         }
 
         // Start project-tier watchers (per-workspace)
@@ -103,6 +128,7 @@ impl SpecialistsWatcher {
             bus,
             workspaces,
             user_dir,
+            user_store,
             raw_rx,
             Arc::clone(hub),
             raw_tx.clone(),
@@ -279,13 +305,21 @@ fn project_dir(workspace_path: &Path) -> PathBuf {
 /// serialized `specialist.list` view (ids + tier-resolved content), so an
 /// event is emitted only when the resolved set actually changed (analogous to
 /// `check_skills_changed`).
-async fn specialists_fingerprint(user_dir: Option<&PathBuf>, workspace_path: &Path) -> u64 {
+async fn specialists_fingerprint(
+    user_dir: Option<&PathBuf>,
+    user_store: Option<&Arc<dyn UserSpecialistsSnapshot>>,
+    workspace_path: &Path,
+) -> u64 {
     #[cfg(test)]
     record_check(workspace_path);
     let user_dir = user_dir.cloned();
+    let user_store = user_store.cloned();
     let workspace_path = workspace_path.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let svc = SpecialistsService::new(user_dir, None);
+        let svc = match user_store {
+            Some(store) => SpecialistsService::new(None, None).with_user_snapshot(store),
+            None => SpecialistsService::new(user_dir, None),
+        };
         let list = svc
             .list(Some(&workspace_path))
             .unwrap_or(serde_json::Value::Null);
@@ -299,18 +333,28 @@ async fn specialists_fingerprint(user_dir: Option<&PathBuf>, workspace_path: &Pa
 
 /// Fingerprint everything a user-tier change can alter: the set with no
 /// workspace (user tier over the bundled tiers) plus the raw Claude user
-/// agents. The set alone hides a Claude user agent shadowed by a native id
-/// or alias, and a project tier can unshadow it.
-async fn user_fingerprint(user_dir: Option<&PathBuf>) -> u64 {
+/// agents (filesystem tier only). The set alone hides a Claude user agent
+/// shadowed by a native id or alias, and a project tier can unshadow it.
+async fn user_fingerprint(
+    user_dir: Option<&PathBuf>,
+    user_store: Option<&Arc<dyn UserSpecialistsSnapshot>>,
+) -> u64 {
     #[cfg(test)]
     record_check(user_dir.map_or(Path::new(""), PathBuf::as_path));
     let user_dir = user_dir.cloned();
+    let user_store = user_store.cloned();
     tokio::task::spawn_blocking(move || {
-        let claude = claude_agents::user_root(user_dir.as_deref())
-            .map(|root| claude_agents::collect(&root, "user").definitions);
-        let list = SpecialistsService::new(user_dir, None)
-            .list(None)
-            .unwrap_or(serde_json::Value::Null);
+        let (svc, claude) = if let Some(store) = user_store {
+            (
+                SpecialistsService::new(None, None).with_user_snapshot(store),
+                None,
+            )
+        } else {
+            let claude = claude_agents::user_root(user_dir.as_deref())
+                .map(|root| claude_agents::collect(&root, "user").definitions);
+            (SpecialistsService::new(user_dir, None), claude)
+        };
+        let list = svc.list(None).unwrap_or(serde_json::Value::Null);
         let mut hasher = DefaultHasher::new();
         list.to_string().hash(&mut hasher);
         serde_json::to_string(&claude)
@@ -347,13 +391,14 @@ fn check_count(workspace_path: &Path) -> usize {
         .unwrap_or(0)
 }
 
-/// Debounce loop that coalesces rapid specialist file changes per workspace.
-/// `Add`/`Remove` messages keep the workspace map and fingerprints in step
-/// with runtime (de)registrations (#611).
+/// Debounce loop that coalesces rapid specialist file or row changes per
+/// workspace. `Add`/`Remove` messages keep the workspace map and fingerprints
+/// in step with runtime (de)registrations (#611).
 async fn debounce_loop(
     bus: EventBus,
     workspaces: Vec<(WorkspaceId, PathBuf)>,
     user_dir: Option<PathBuf>,
+    user_store: Option<Arc<dyn UserSpecialistsSnapshot>>,
     mut raw_rx: mpsc::UnboundedReceiver<SpecialistsMsg>,
     hub: Arc<SharedWatchHub>,
     raw_tx: mpsc::UnboundedSender<SpecialistsMsg>,
@@ -361,23 +406,30 @@ async fn debounce_loop(
     let mut pending: HashMap<WorkspaceId, tokio::time::Instant> = HashMap::new();
     let mut workspace_paths: HashMap<WorkspaceId, PathBuf> = workspaces.into_iter().collect();
 
+    // Capture the initial store revision BEFORE priming the baseline so a
+    // write landing during priming still triggers a change notification.
+    let mut seen_revision = user_store.as_ref().map_or(0, |s| s.revision());
+    let mut store_open = user_store.is_some();
+
     // Prime the per-workspace fingerprints so the first flush compares against
     // the set as it stood at watcher start (no spurious first event).
     // The user baseline comes first: a user-tier edit landing during the
     // priming then still differs from it, so the workspaces get rechecked.
-    let mut user_baseline = user_fingerprint(user_dir.as_ref()).await;
+    let mut user_baseline = user_fingerprint(user_dir.as_ref(), user_store.as_ref()).await;
     let mut fingerprints: HashMap<WorkspaceId, u64> = HashMap::new();
     for (id, path) in &workspace_paths {
         fingerprints.insert(
             id.clone(),
-            specialists_fingerprint(user_dir.as_ref(), path).await,
+            specialists_fingerprint(user_dir.as_ref(), user_store.as_ref(), path).await,
         );
     }
 
     let mut linked = ScopedLinkedWatches::new(hub, move |scope| {
         let _ = raw_tx.send(SpecialistsMsg::Change(scope));
     });
-    refresh_claude_user_watches(user_dir.as_deref(), &mut linked).await;
+    if user_store.is_none() {
+        refresh_claude_user_watches(user_dir.as_deref(), &mut linked).await;
+    }
     let mut user_deadline: Option<tokio::time::Instant> = None;
     for (id, path) in &workspace_paths {
         refresh_claude_watches(id, path, &mut linked).await;
@@ -387,6 +439,16 @@ async fn debounce_loop(
         let next_deadline = pending.values().copied().chain(user_deadline).min();
 
         tokio::select! {
+            changed = wait_store_change(user_store.as_deref(), seen_revision), if store_open => {
+                if changed {
+                    if let Some(store) = &user_store {
+                        seen_revision = store.revision();
+                    }
+                    user_deadline.get_or_insert(tokio::time::Instant::now() + DEBOUNCE);
+                } else {
+                    store_open = false;
+                }
+            }
             maybe = raw_rx.recv() => match maybe {
                 Some(SpecialistsMsg::Stop) => raw_rx.close(),
                 Some(SpecialistsMsg::Change(workspace_id)) => {
@@ -407,7 +469,7 @@ async fn debounce_loop(
                 }
                 Some(SpecialistsMsg::Add(ws_id, path)) => {
                     // Prime the fingerprint like the start-time priming above.
-                    fingerprints.insert(ws_id.clone(), specialists_fingerprint(user_dir.as_ref(), &path).await);
+                    fingerprints.insert(ws_id.clone(), specialists_fingerprint(user_dir.as_ref(), user_store.as_ref(), &path).await);
                     refresh_claude_watches(&ws_id, &path, &mut linked).await;
                     workspace_paths.insert(ws_id, path);
                 }
@@ -434,24 +496,24 @@ async fn debounce_loop(
                 #[cfg(test)]
                 Some(SpecialistsMsg::Settle(done)) => {
                     if user_deadline.take().is_some() {
-                        close_user_window(user_dir.as_ref(), &mut linked, &mut user_baseline, &workspace_paths, &mut pending).await;
+                        close_user_window(user_dir.as_ref(), user_store.as_ref(), &mut linked, &mut user_baseline, &workspace_paths, &mut pending).await;
                     }
-                    flush_all(&bus, &workspace_paths, user_dir.as_ref(), &mut fingerprints, &mut pending).await;
+                    flush_all(&bus, &workspace_paths, user_dir.as_ref(), user_store.as_ref(), &mut fingerprints, &mut pending).await;
                     done.notify_one();
                 }
                 None => {
                     // All senders dropped: flush and exit
                     if user_deadline.take().is_some() {
-                        close_user_window(user_dir.as_ref(), &mut linked, &mut user_baseline, &workspace_paths, &mut pending).await;
+                        close_user_window(user_dir.as_ref(), user_store.as_ref(), &mut linked, &mut user_baseline, &workspace_paths, &mut pending).await;
                     }
-                    flush_all(&bus, &workspace_paths, user_dir.as_ref(), &mut fingerprints, &mut pending).await;
+                    flush_all(&bus, &workspace_paths, user_dir.as_ref(), user_store.as_ref(), &mut fingerprints, &mut pending).await;
                     return;
                 }
             },
             () = sleep_until(next_deadline), if next_deadline.is_some() => {
                 if user_deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
                     user_deadline = None;
-                    close_user_window(user_dir.as_ref(), &mut linked, &mut user_baseline, &workspace_paths, &mut pending).await;
+                    close_user_window(user_dir.as_ref(), user_store.as_ref(), &mut linked, &mut user_baseline, &workspace_paths, &mut pending).await;
                 }
                 for (id, deadline) in &pending {
                     if *deadline <= tokio::time::Instant::now() {
@@ -460,9 +522,16 @@ async fn debounce_loop(
                         }
                     }
                 }
-                flush_due(&bus, &workspace_paths, user_dir.as_ref(), &mut fingerprints, &mut pending).await;
+                flush_due(&bus, &workspace_paths, user_dir.as_ref(), user_store.as_ref(), &mut fingerprints, &mut pending).await;
             }
         }
+    }
+}
+
+async fn wait_store_change(store: Option<&dyn UserSpecialistsSnapshot>, seen: u64) -> bool {
+    match store {
+        Some(store) => store.wait_changed(seen).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -471,13 +540,16 @@ async fn debounce_loop(
 /// edit used to resolve every workspace's full set.
 async fn close_user_window(
     user_dir: Option<&PathBuf>,
+    user_store: Option<&Arc<dyn UserSpecialistsSnapshot>>,
     linked: &mut ScopedLinkedWatches,
     user_baseline: &mut u64,
     workspace_paths: &HashMap<WorkspaceId, PathBuf>,
     pending: &mut HashMap<WorkspaceId, tokio::time::Instant>,
 ) {
-    refresh_claude_user_watches(user_dir.map(PathBuf::as_path), linked).await;
-    let fingerprint = user_fingerprint(user_dir).await;
+    if user_store.is_none() {
+        refresh_claude_user_watches(user_dir.map(PathBuf::as_path), linked).await;
+    }
+    let fingerprint = user_fingerprint(user_dir, user_store).await;
     if fingerprint != *user_baseline {
         *user_baseline = fingerprint;
         let now = tokio::time::Instant::now();
@@ -563,12 +635,13 @@ async fn flush_due(
     bus: &EventBus,
     workspace_paths: &HashMap<WorkspaceId, PathBuf>,
     user_dir: Option<&PathBuf>,
+    user_store: Option<&Arc<dyn UserSpecialistsSnapshot>>,
     fingerprints: &mut HashMap<WorkspaceId, u64>,
     pending: &mut HashMap<WorkspaceId, tokio::time::Instant>,
 ) {
     for ws_id in take_due(pending, tokio::time::Instant::now()) {
         if let Some(path) = workspace_paths.get(&ws_id) {
-            emit_specialists_changed(bus, &ws_id, path, user_dir, fingerprints).await;
+            emit_specialists_changed(bus, &ws_id, path, user_dir, user_store, fingerprints).await;
         }
     }
 }
@@ -577,13 +650,14 @@ async fn flush_all(
     bus: &EventBus,
     workspace_paths: &HashMap<WorkspaceId, PathBuf>,
     user_dir: Option<&PathBuf>,
+    user_store: Option<&Arc<dyn UserSpecialistsSnapshot>>,
     fingerprints: &mut HashMap<WorkspaceId, u64>,
     pending: &mut HashMap<WorkspaceId, tokio::time::Instant>,
 ) {
     let due: Vec<WorkspaceId> = pending.drain().map(|(ws_id, _)| ws_id).collect();
     for ws_id in due {
         if let Some(path) = workspace_paths.get(&ws_id) {
-            emit_specialists_changed(bus, &ws_id, path, user_dir, fingerprints).await;
+            emit_specialists_changed(bus, &ws_id, path, user_dir, user_store, fingerprints).await;
         }
     }
 }
@@ -593,10 +667,11 @@ async fn emit_specialists_changed(
     workspace_id: &WorkspaceId,
     workspace_path: &Path,
     user_dir: Option<&PathBuf>,
+    user_store: Option<&Arc<dyn UserSpecialistsSnapshot>>,
     fingerprints: &mut HashMap<WorkspaceId, u64>,
 ) {
     // Re-resolve the set to check if it actually changed
-    let fingerprint = specialists_fingerprint(user_dir, workspace_path).await;
+    let fingerprint = specialists_fingerprint(user_dir, user_store, workspace_path).await;
     let changed = fingerprints.get(workspace_id) != Some(&fingerprint);
     fingerprints.insert(workspace_id.clone(), fingerprint);
 
@@ -1069,7 +1144,7 @@ mod tests {
             "---\nname: coordinator\ndescription: d\n---\n\nfirst",
         )
         .expect("write claude agent");
-        let before = user_fingerprint(Some(&user_dir)).await;
+        let before = user_fingerprint(Some(&user_dir), None).await;
 
         std::fs::write(
             &agent,
@@ -1077,7 +1152,7 @@ mod tests {
         )
         .expect("edit claude agent");
         assert_ne!(
-            user_fingerprint(Some(&user_dir)).await,
+            user_fingerprint(Some(&user_dir), None).await,
             before,
             "an edit to a Claude user agent must change the user-tier fingerprint"
         );
@@ -1276,5 +1351,59 @@ mod tests {
             "resume after a suspended-window edit must emit exactly one event, got {events:?}"
         );
         assert_eq!(events[0].workspace_id, ws_id);
+    }
+
+    #[tokio::test]
+    #[expect(clippy::used_underscore_binding)]
+    async fn row_backed_user_store_changes_emit_specialists_changed() {
+        let (_db, bus, mut sub) = bus_and_sub().await;
+        let ws = TempDir::new("store-ws");
+        let ws_id = WorkspaceId::from("ws-store");
+        let store = Arc::new(crate::UserSpecialistsStore::in_memory());
+        let snapshot: Arc<dyn UserSpecialistsSnapshot> = store.clone();
+
+        let watcher = SpecialistsWatcher::start(
+            &SharedWatchHub::new(),
+            bus.clone(),
+            vec![(ws_id.clone(), ws.path.clone())],
+            None,
+            Some(snapshot),
+        );
+        assert!(
+            watcher._user_watchers.is_empty(),
+            "row-backed user tier must not start a filesystem user watcher"
+        );
+        watcher.settle().await;
+
+        assert!(store
+            .create("auditor", &specialist_md("Auditor", "Check everything."))
+            .unwrap());
+        let events = drain_specialists_events(&mut sub, Duration::from_secs(1), LIVENESS).await;
+        assert_eq!(
+            events.len(),
+            1,
+            "creating a row-backed user specialist must emit one specialists:changed, got {events:?}"
+        );
+        assert_eq!(events[0].workspace_id, ws_id);
+
+        assert!(store
+            .edit("auditor", &specialist_md("Auditor v2", "Check more."))
+            .unwrap());
+        let events = drain_specialists_events(&mut sub, Duration::from_secs(1), LIVENESS).await;
+        assert_eq!(
+            events.len(),
+            1,
+            "editing a row-backed user specialist must emit one specialists:changed, got {events:?}"
+        );
+
+        assert!(store.delete("auditor").unwrap());
+        let events = drain_specialists_events(&mut sub, Duration::from_secs(1), LIVENESS).await;
+        assert_eq!(
+            events.len(),
+            1,
+            "deleting a row-backed user specialist must emit one specialists:changed, got {events:?}"
+        );
+
+        watcher.shutdown().await;
     }
 }
