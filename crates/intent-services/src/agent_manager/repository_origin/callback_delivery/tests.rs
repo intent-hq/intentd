@@ -2247,6 +2247,9 @@ struct NativeHarness {
     node: NodePeer,
     origin: Arc<RepositoryOrigin>,
     user: McpBridge,
+    /// The facts budget of every live context this harness binds: it runs out
+    /// only when a test calls `expire`, so asserting facts never races the clock.
+    facts_deadline: FactsDeadline,
 }
 
 /// The `workspace_api` budget of the confirmed server `origin` actually serves.
@@ -2449,6 +2452,8 @@ impl NativeHarness {
         if let Some(control) = control {
             blueprint.context_decorator = Some(Arc::new(move |context| control.wrap(context)));
         }
+        let facts_deadline = FactsDeadline::default();
+        blueprint.facts_deadline = Some(facts_deadline.clone());
         let mut pending_context: Arc<dyn McpRequestContext> =
             Arc::new(origin.pending_callback().unwrap());
         if let Some(control) = pending_control {
@@ -2517,6 +2522,7 @@ impl NativeHarness {
             node,
             origin,
             user,
+            facts_deadline,
         }
     }
 
@@ -5469,29 +5475,42 @@ mod live_context {
             registry.context_hold_snapshot_for_test(|| block.wait());
         });
         held.reached().await;
+        let reading = Arc::new(tokio::sync::Notify::new());
+        let arrived = reading.clone();
+        original_owner.set_snapshot_probe(move || arrived.notify_one());
         let session = id.clone();
-        daemon(&h, async move {
-            let guidance = original.prompt.as_mut().unwrap().prepare().await;
-            assert!(guidance.is_none());
-            let activity = intent_acp::session::ActivityTracker::new();
-            let prompt = serde_json::from_value(
-                json!([{"type":"text","text":"base after bounded preparation"}]),
-            )
-            .unwrap();
-            // Direct consuming-boundary companion, using the actual manager
-            // capture and its original Connection. Ordinary Service settings
-            // reads are intentionally outside this held settings-lock schedule.
-            intent_acp::session::prompt_with_guidance(
-                original.connection.as_ref().unwrap(),
-                &session,
-                prompt,
-                &activity,
-                guidance,
-            )
+        let task = intent_core::spawn_daemon(crate::execution_call::background_execution(
+            h.original.as_ref().clone(),
+            None,
+            async move {
+                let guidance = original.prompt.as_mut().unwrap().prepare().await;
+                assert!(guidance.is_none());
+                let activity = intent_acp::session::ActivityTracker::new();
+                let prompt = serde_json::from_value(
+                    json!([{"type":"text","text":"base after bounded preparation"}]),
+                )
+                .unwrap();
+                // Direct consuming-boundary companion, using the actual manager
+                // capture and its original Connection. Ordinary Service settings
+                // reads are intentionally outside this held settings-lock schedule.
+                intent_acp::session::prompt_with_guidance(
+                    original.connection.as_ref().unwrap(),
+                    &session,
+                    prompt,
+                    &activity,
+                    guidance,
+                )
+                .await
+                .unwrap();
+            },
+        ));
+        // Once the real job is reading the held snapshot it can never produce
+        // facts. Only then does the budget run out, so the prompt goes without.
+        tokio::time::timeout(fixture_wait(), reading.notified())
             .await
-            .unwrap();
-        })
-        .await;
+            .expect("the real context job reaches the held snapshot");
+        h.facts_deadline.expire();
+        task.await.unwrap();
         let frames = prompts(&h).await;
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[1]["params"]["sessionId"], id);

@@ -206,6 +206,8 @@ pub(crate) struct RepositoryContextOwner {
     jobs: Arc<Jobs>,
     #[cfg(test)]
     git_probe: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    snapshot_probe: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 impl RepositoryContextOwner {
     pub(crate) fn bind(
@@ -241,6 +243,8 @@ impl RepositoryContextOwner {
             jobs: Arc::new(Jobs::default()),
             #[cfg(test)]
             git_probe: Mutex::new(None),
+            #[cfg(test)]
+            snapshot_probe: Mutex::new(None),
         }))
     }
 
@@ -265,6 +269,14 @@ impl RepositoryContextOwner {
             let _ = tx.send(result);
         });
         rx
+    }
+
+    /// Runs once, on the next observation's blocking thread, just before it
+    /// reads the settings snapshot. From there the job cannot exit until that
+    /// read returns, so a test holding the snapshot knows the job is stuck.
+    #[cfg(test)]
+    pub(crate) fn set_snapshot_probe(&self, probe: impl Fn() + Send + Sync + 'static) {
+        *self.snapshot_probe.lock().unwrap() = Some(Arc::new(probe));
     }
 
     pub(crate) async fn drain_jobs(&self) {
@@ -450,7 +462,13 @@ impl RepositoryContextOwner {
             .ok_or(AdmissionError::Unavailable)?;
         let owner_services = services.clone();
         let registry_copy = registry.clone();
+        #[cfg(test)]
+        let probe = self.snapshot_probe.lock().unwrap().take();
         let (settings, provider) = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(probe) = probe {
+                probe();
+            }
             (
                 registry_copy.snapshot(),
                 owner_services
