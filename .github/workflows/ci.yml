@@ -3428,6 +3428,10 @@ jobs:
       # and sessions against a throwaway account database each.
       - name: Account API tests
         run: cargo nextest run -p intent-accounts --features postgres
+      # Prebuild `intent-repo-pre-receive` into target/debug so `repos_service_e2e`
+      # finds the sibling binary instead of compiling it from scratch inside each test.
+      - name: Build repo pre-receive helper
+        run: cargo build -p intent-repo-engine --bin intent-repo-pre-receive
       # The orchestrator binary (crates/intentd-server, never shipped)
       # builds only with its `postgres` feature: tests, two real tenants in
       # one process among them.
