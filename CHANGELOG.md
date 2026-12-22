@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.538] - 2026-12-22
+
+### 🚀 Features
+
+- *(store)* Add Postgres object pointers, script snapshots, and object quota (A7-O5) ([#4688](https://github.com/intent-hq/intentd/pull/4688))
+
+
 ## [0.11.537] - 2026-12-22
 
 ### 🚀 Features
