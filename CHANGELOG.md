@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.534] - 2026-12-22
+
+### 🚀 Features
+
+- *(secrets)* Support per-run secretEnv on command-mode ws.script.start and run ([#4680](https://github.com/intent-hq/intentd/pull/4680))
+
+
 ## [0.11.533] - 2026-12-22
 
 ### 🚀 Features
