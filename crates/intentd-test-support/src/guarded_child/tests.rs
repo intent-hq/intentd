@@ -676,12 +676,10 @@ fn recycled_pid_outside_runner_group_is_rejected_before_signalling() {
         #[cfg(target_os = "linux")]
         pidfd: None,
     };
-    let mut extras = vec![stale_start];
-
     // Case 2 (Linux): even if `start_id` matched, a pidfd pinned to an
     // already-exited process must reject signalling the replacement process.
     #[cfg(target_os = "linux")]
-    {
+    let extras = {
         let mut doomed = GuardedChild::spawn(detached("sleep").arg("60")).unwrap();
         let doomed_i32 = doomed.id().cast_signed();
         let doomed_start = crate::process_group::linux_start_id(doomed_i32).unwrap();
@@ -689,12 +687,17 @@ fn recycled_pid_outside_runner_group_is_rejected_before_signalling() {
         assert!(doomed_fd.is_some(), "pidfd_open available on Linux");
         let _ = doomed.kill_tree().unwrap();
         let real_decoy_start = crate::process_group::linux_start_id(decoy_i32).unwrap();
-        extras.push(super::SavedDescendant {
-            pid: decoy_i32,
-            start_id: real_decoy_start,
-            pidfd: doomed_fd,
-        });
-    }
+        vec![
+            stale_start,
+            super::SavedDescendant {
+                pid: decoy_i32,
+                start_id: real_decoy_start,
+                pidfd: doomed_fd,
+            },
+        ]
+    };
+    #[cfg(not(target_os = "linux"))]
+    let extras = vec![stale_start];
 
     super::freeze_and_kill_tree(ended_pid, None, &extras);
 
