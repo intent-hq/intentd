@@ -12208,6 +12208,7 @@ fn probe_context(dir: &std::path::Path) -> super::ProbeContext {
         workspace_id: "ws-1".to_string(),
         workspace_root: dir.join("root").to_string_lossy().into_owned(),
         assets_root: Some(dir.join("assets")),
+        ..Default::default()
     }
 }
 
@@ -12218,8 +12219,8 @@ fn write_png(path: &std::path::Path, w: u32, h: u32) {
 /// A reference split across chunks resolves exactly once — on the chunk that
 /// completes it — and the flushed block carries the union of every entry the
 /// chunks resolved; a block that resolved nothing carries no `media` key.
-#[test]
-fn media_sidecar_resolves_split_reference_once_and_persists_union() {
+#[tokio::test]
+async fn media_sidecar_resolves_split_reference_once_and_persists_union() {
     let dir = crate::test_support::test_tempdir("media-split-");
     write_png(&dir.path().join("assets/ws-1/a.png"), 640, 480);
     write_png(&dir.path().join("root/docs/b.png"), 8, 9);
@@ -12228,13 +12229,13 @@ fn media_sidecar_resolves_split_reference_once_and_persists_union() {
 
     t.push_chunk("See ![shot](workspace-asset://ws-1/a.p", false);
     assert_eq!(
-        t.probe_new_images(),
+        t.probe_new_images().await,
         None,
         "incomplete reference resolves nothing"
     );
     t.push_chunk("ng) and ![b](docs/b.png).", false);
     assert_eq!(
-        t.probe_new_images().map(Value::Object),
+        t.probe_new_images().await.map(Value::Object),
         Some(json!({
             "workspace-asset://ws-1/a.png": { "width": 640, "height": 480 },
             "docs/b.png": { "width": 8, "height": 9 },
@@ -12246,7 +12247,7 @@ fn media_sidecar_resolves_split_reference_once_and_persists_union() {
         false,
     );
     assert_eq!(
-        t.probe_new_images(),
+        t.probe_new_images().await,
         None,
         "a repeated src and an https source add no NEW entry"
     );
@@ -12262,7 +12263,7 @@ fn media_sidecar_resolves_split_reference_once_and_persists_union() {
     // A tool block closes the text block; the next text block starts clean.
     t.push_block(json!({ "type": "tool_use", "name": "t", "input": {} }));
     t.push_chunk("no images here", false);
-    assert_eq!(t.probe_new_images(), None);
+    assert_eq!(t.probe_new_images().await, None);
 
     let blocks = t.into_blocks();
     assert_eq!(
@@ -12283,8 +12284,8 @@ fn media_sidecar_resolves_split_reference_once_and_persists_union() {
 /// The per-turn probe cache serves a repeated `src` without touching the
 /// filesystem again: the file is deleted after its first probe and a later
 /// block still resolves it.
-#[test]
-fn media_sidecar_probe_cache_serves_repeats_across_blocks() {
+#[tokio::test]
+async fn media_sidecar_probe_cache_serves_repeats_across_blocks() {
     let dir = crate::test_support::test_tempdir("media-cache-");
     let png = dir.path().join("root/shot.png");
     write_png(&png, 31, 17);
@@ -12292,12 +12293,12 @@ fn media_sidecar_probe_cache_serves_repeats_across_blocks() {
         super::Transcript::new("m1".to_string()).with_probe_context(probe_context(dir.path()));
 
     t.push_chunk("![a](shot.png)", false);
-    assert!(t.probe_new_images().is_some());
+    assert!(t.probe_new_images().await.is_some());
     std::fs::remove_file(&png).unwrap();
     t.push_block(json!({ "type": "tool_use", "name": "t", "input": {} }));
     t.push_chunk("![again](shot.png)", false);
     assert_eq!(
-        t.probe_new_images().map(Value::Object),
+        t.probe_new_images().await.map(Value::Object),
         Some(json!({ "shot.png": { "width": 31, "height": 17 } })),
         "cache hit — the file is gone"
     );
@@ -12309,8 +12310,8 @@ fn media_sidecar_probe_cache_serves_repeats_across_blocks() {
 
 /// At most [`super::MAX_IMAGE_REFS_PER_BLOCK`] references are examined per
 /// text block; the cap resets on the next block.
-#[test]
-fn media_sidecar_caps_references_per_block() {
+#[tokio::test]
+async fn media_sidecar_caps_references_per_block() {
     let dir = crate::test_support::test_tempdir("media-cap-");
     let cap = super::MAX_IMAGE_REFS_PER_BLOCK;
     for i in 0..=cap {
@@ -12325,7 +12326,7 @@ fn media_sidecar_caps_references_per_block() {
         acc
     });
     t.push_chunk(&refs, false);
-    let media = t.probe_new_images().expect("entries resolved");
+    let media = t.probe_new_images().await.expect("entries resolved");
     assert_eq!(
         media.len(),
         cap,
@@ -12335,33 +12336,33 @@ fn media_sidecar_caps_references_per_block() {
     assert!(!media.contains_key(&format!("i{cap}.png")));
     t.push_chunk(&format!("![late](i{cap}.png)"), false);
     assert_eq!(
-        t.probe_new_images(),
+        t.probe_new_images().await,
         None,
         "past the cap nothing more is examined"
     );
 
     t.push_block(json!({ "type": "tool_use", "name": "t", "input": {} }));
     t.push_chunk(&format!("![late](i{cap}.png)"), false);
-    assert!(t.probe_new_images().is_some(), "the cap is per block");
+    assert!(t.probe_new_images().await.is_some(), "the cap is per block");
 }
 
 /// Reasoning never resolves entries, and a probe-less transcript (no
 /// context) leaves every block untouched.
-#[test]
-fn media_sidecar_skips_thinking_and_probeless_transcripts() {
+#[tokio::test]
+async fn media_sidecar_skips_thinking_and_probeless_transcripts() {
     let dir = crate::test_support::test_tempdir("media-skip-");
     write_png(&dir.path().join("root/shot.png"), 3, 3);
     let mut t =
         super::Transcript::new("m1".to_string()).with_probe_context(probe_context(dir.path()));
     t.push_chunk("![a](shot.png)", true);
-    assert_eq!(t.probe_new_images(), None);
+    assert_eq!(t.probe_new_images().await, None);
     let blocks = t.into_blocks();
     assert_eq!(blocks[0]["type"], "thinking");
     assert!(blocks[0].get("media").is_none());
 
     let mut t = super::Transcript::new("m1".to_string());
     t.push_chunk("![a](shot.png)", false);
-    assert_eq!(t.probe_new_images(), None);
+    assert_eq!(t.probe_new_images().await, None);
     assert!(t.into_blocks()[0].get("media").is_none());
 }
 

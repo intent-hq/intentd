@@ -250,6 +250,24 @@ pub enum Error {
     #[error("managed by Intent cloud: {0}")]
     CloudManaged(String),
 
+    /// A tenant object-storage write would take stored bytes over the tenant's
+    /// quota (PROTOCOL §9 "Tenant object storage errors"). Surfaces as `-32602`
+    /// with `error.data = { code: "storage-quota", limit: "bytes", current, max }`.
+    #[error("storage quota exceeded ({current} / {max} bytes)")]
+    StorageQuota { current: u64, max: u64 },
+
+    /// The server's upload staging budget is full (PROTOCOL §9 "Tenant object
+    /// storage errors"). Surfaces as `-32603` with
+    /// `error.data = { code: "storage-busy", retryable: true }`.
+    #[error("storage staging busy: {0}")]
+    StorageBusy(String),
+
+    /// Tenant object storage is unreachable or returned a transient failure
+    /// (PROTOCOL §9 "Tenant object storage errors"). Surfaces as `-32603` with
+    /// `error.data = { code: "storage-unavailable", retryable: true }`.
+    #[error("object storage unavailable: {0}")]
+    StorageUnavailable(String),
+
     /// `workspace.create` on an orchestrator named a local folder source
     /// (`plainFolder`, `isNewRepo`, or a new local `repositoryPath`;
     /// workspace.md "Local folders on an orchestrator"). Surfaces as
@@ -1086,6 +1104,7 @@ impl Error {
             | Error::MachineUpdateRequired(_)
             | Error::ContentBaseMismatch { .. }
             | Error::ConfirmationRequired(_)
+            | Error::StorageQuota { .. }
             | Error::NotAFile { .. } => -32602,
             Error::CloneFailed { category, .. } => match category {
                 CloneErrorCategory::PathInvalid | CloneErrorCategory::DestinationExistsNonEmpty => {
@@ -1121,6 +1140,8 @@ impl Error {
             | Error::ProviderRequest(_)
             | Error::IdentityProof(_)
             | Error::IdentityUnverifiable { .. }
+            | Error::StorageBusy(_)
+            | Error::StorageUnavailable(_)
             // Unsupported: map to internal error for now
             | Error::Unsupported(_) => -32603,
             Error::Conflict { .. } => -32005,

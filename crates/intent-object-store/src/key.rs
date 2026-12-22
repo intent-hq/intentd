@@ -87,6 +87,10 @@ pub enum ObjectKind {
     Attachments,
     /// Note image/media assets (`note-assets`).
     NoteAssets,
+    /// Installed Intent app library bundles (`apps`).
+    Apps,
+    /// Script output log snapshots (`script-output`).
+    ScriptOutput,
 }
 
 impl ObjectKind {
@@ -97,6 +101,8 @@ impl ObjectKind {
             Self::Repos => "repos",
             Self::Attachments => "attachments",
             Self::NoteAssets => "note-assets",
+            Self::Apps => "apps",
+            Self::ScriptOutput => "script-output",
         }
     }
 
@@ -110,6 +116,8 @@ impl ObjectKind {
             "repos" => Ok(Self::Repos),
             "attachments" => Ok(Self::Attachments),
             "note-assets" => Ok(Self::NoteAssets),
+            "apps" => Ok(Self::Apps),
+            "script-output" => Ok(Self::ScriptOutput),
             other => Err(ObjectStoreError::InvalidKey(format!(
                 "unknown object kind: {other:?}"
             ))),
@@ -400,5 +408,45 @@ mod tests {
             ObjectKey::parse_for_tenant(&t1, key_t2.as_str()),
             Err(ObjectStoreError::CrossTenantAccess { .. })
         ));
+    }
+
+    #[test]
+    fn builds_and_parses_apps_and_script_output_kinds() {
+        let tenant = TenantId::new("tenant-a7").expect("valid tenant");
+        let builder = TenantKeyBuilder::new(tenant.clone());
+
+        let app_key = builder
+            .key(ObjectKind::Apps, &["app-1", "hash123", "deadbeef"])
+            .expect("valid app key");
+        assert_eq!(
+            app_key.as_str(),
+            "tenants/tenant-a7/apps/app-1/hash123/deadbeef"
+        );
+        assert_eq!(app_key.kind(), ObjectKind::Apps);
+        assert_eq!(ObjectKind::parse("apps").unwrap(), ObjectKind::Apps);
+        assert_eq!(
+            ObjectKey::parse_for_tenant(&tenant, app_key.as_str()).unwrap(),
+            app_key
+        );
+
+        let log_key = builder
+            .key(
+                ObjectKind::ScriptOutput,
+                &["ws-1", "script-1", "run-1", "0001.log"],
+            )
+            .expect("valid script-output key");
+        assert_eq!(
+            log_key.as_str(),
+            "tenants/tenant-a7/script-output/ws-1/script-1/run-1/0001.log"
+        );
+        assert_eq!(log_key.kind(), ObjectKind::ScriptOutput);
+        assert_eq!(
+            ObjectKind::parse("script-output").unwrap(),
+            ObjectKind::ScriptOutput
+        );
+        assert_eq!(
+            ObjectKey::parse_for_tenant(&tenant, log_key.as_str()).unwrap(),
+            log_key
+        );
     }
 }

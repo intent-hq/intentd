@@ -63,6 +63,12 @@ const SERVICES: &[(&str, Kind)] = &[
     ("store", Handle),
     ("assets_root", Handle),
     ("chief_cwd_root", Handle),
+    (
+        "upload_staging_budget",
+        PerProcess(
+            "per-process ephemeral upload staging byte budget for this pod's scratch volume (A7 §2.4, §6)",
+        ),
+    ),
     ("event_subscriptions", Local),
     ("event_bus", Part("EventBus")),
     ("agent_workers", Local),

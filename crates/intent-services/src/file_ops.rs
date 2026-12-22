@@ -32,6 +32,27 @@ const ACCESS_DENIED: &str = "Access denied: path outside workspace";
 /// auto-commit, and attribution.
 pub(crate) const ATTACHMENTS_DIR: &str = ".intent/attachments";
 
+/// Normalize a workspace-relative `.intent/attachments/<name>` path if it
+/// refers to a single normal file directly inside `.intent/attachments/`
+/// (no traversal, no nested subdirectories, no leading slash).
+pub(crate) fn normalize_attachment_rel_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains('\\') {
+        return None;
+    }
+    let stripped = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    let rest = stripped.strip_prefix(ATTACHMENTS_DIR)?.strip_prefix('/')?;
+    if rest.is_empty() || rest.contains('/') || rest == "." || rest == ".." {
+        return None;
+    }
+    Some(format!("{ATTACHMENTS_DIR}/{rest}"))
+}
+
+/// Whether `raw` is a safe single-segment path under `.intent/attachments/`.
+pub(crate) fn is_safe_attachment_rel_path(raw: &str) -> bool {
+    normalize_attachment_rel_path(raw).is_some()
+}
+
 /// Resolve the workspace filesystem root the way the TS protocol adapter does:
 /// `worktreePath || repositoryPath`, else empty — which [`is_within`] then
 /// fails closed instead of falling back to CWD-relative resolution

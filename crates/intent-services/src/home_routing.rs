@@ -868,6 +868,30 @@ impl Services {
         params: &Map<String, Value>,
     ) -> Result<Option<std::result::Result<Value, HomeCallFailure>>> {
         self.require_member(workspace_id).await?;
+        // Cloud tenants with object-backed attachment storage (A7 §3.1):
+        // - `file.getAttachmentInfo` always answers from S3 (`exists` reports
+        //   the stored object, not the home's copy).
+        // - `file.read`/`readChunk`/`exists`/`stat` of `.intent/attachments/<name>`
+        //   go to the home while it is attached (`home.node_id.is_some()`), and
+        //   to S3 when the home is detached (`home.node_id.is_none()`).
+        if self.attachment_blobs().is_object_backed() {
+            if method == "file.getAttachmentInfo" {
+                return Ok(None);
+            }
+            if home.node_id.is_none()
+                && matches!(
+                    method,
+                    "file.read" | "file.readChunk" | "file.exists" | "file.stat"
+                )
+                && !has_git_root_id(params)
+                && params
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .is_some_and(crate::file_ops::is_safe_attachment_rel_path)
+            {
+                return Ok(None);
+            }
+        }
         // Held for the whole call, as a local write holds it.
         let _mutation = if HOME_WRITES.contains(&method) {
             Some(self.workspace_mutations.enter(workspace_id)?)
@@ -1293,22 +1317,30 @@ impl Services {
             )
             .await;
         if let Ok(placed) = &placed {
-            self.keep_home_placement(
-                workspace_id,
-                &home.home_id,
-                home.node_id.as_deref(),
-                placed,
-                source,
-                mime_type,
-            )
-            .await;
+            if let Err(error) = self
+                .keep_home_placement(
+                    workspace_id,
+                    &home.home_id,
+                    home.node_id.as_deref(),
+                    placed,
+                    source,
+                    mime_type,
+                    idempotency_key,
+                )
+                .await
+            {
+                return Some(Err(error));
+            }
         }
         Some(placed)
     }
 
     /// Keep a copy of an attachment the home placed, with a registry row of
     /// the same id: chat images and `ws.file.getAttachment` resolve
-    /// attachments here. A failure only loses the local copy.
+    /// attachments here. For local storage a failure only loses the local
+    /// copy; for cloud object storage (A7 §3.1) the S3 copy is required and
+    /// failures propagate so the client can retry with the same idempotency key.
+    #[expect(clippy::too_many_arguments)]
     async fn keep_home_placement(
         &self,
         workspace_id: &WorkspaceId,
@@ -1317,18 +1349,34 @@ impl Services {
         placed: &Value,
         source: &crate::file_ops::AttachmentSource<'_>,
         mime_type: Option<&str>,
-    ) {
-        if !self.repository_host().holds_local_mirror() {
-            return;
+        idempotency_key: Option<&str>,
+    ) -> Result<()> {
+        let object_backed = self.attachment_blobs().is_object_backed();
+        if !object_backed && !self.repository_host().holds_local_mirror() {
+            return Ok(());
         }
-        if let Err(error) = self
-            .keep_home_placement_inner(workspace_id, home_id, node_id, placed, source, mime_type)
+        match self
+            .keep_home_placement_inner(
+                workspace_id,
+                home_id,
+                node_id,
+                placed,
+                source,
+                mime_type,
+                idempotency_key,
+            )
             .await
         {
-            tracing::warn!(workspace = %workspace_id, %error, "could not keep a copy of an attachment placed on the home");
+            Ok(()) => Ok(()),
+            Err(error) if object_backed => Err(error),
+            Err(error) => {
+                tracing::warn!(workspace = %workspace_id, %error, "could not keep a copy of an attachment placed on the home");
+                Ok(())
+            }
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     async fn keep_home_placement_inner(
         &self,
         workspace_id: &WorkspaceId,
@@ -1337,6 +1385,7 @@ impl Services {
         placed: &Value,
         source: &crate::file_ops::AttachmentSource<'_>,
         mime_type: Option<&str>,
+        idempotency_key: Option<&str>,
     ) -> Result<()> {
         let text = |key: &str| placed.get(key).and_then(Value::as_str).map(str::to_owned);
         let (Some(id), Some(path)) = (text("attachmentId"), text("path")) else {
@@ -1365,37 +1414,64 @@ impl Services {
             self.chief_cwd_root.as_deref(),
         )
         .await;
-        let kept = self
-            .attachment_blobs()
-            .keep_home_copy(
-                workspace_id,
-                &id,
-                (!root.is_empty()).then_some(root.as_str()),
-                &path,
-                source,
-            )
+        let root_opt = (!root.is_empty()).then_some(root.as_str());
+        let blobs = self.attachment_blobs();
+        let object_backed = blobs.is_object_backed();
+        let kept = blobs
+            .keep_home_copy(workspace_id, &id, root_opt, &path, source)
             .await?;
-        if !kept {
+        if !kept.kept {
             return Ok(());
         }
-        self.store
-            .insert_attachment(&intent_store::AttachmentRecord {
-                id,
-                workspace_id: workspace_id.clone(),
-                file_name: text("fileName").unwrap_or_default(),
-                mime_type: mime_type
-                    .filter(|mime| !mime.trim().is_empty())
-                    .map(str::to_owned),
-                size: placed
-                    .get("size")
-                    .and_then(Value::as_i64)
-                    .unwrap_or_default(),
-                uploaded_at: text("uploadedAt").unwrap_or_else(intent_core::now_iso),
-                stored_path: path.clone(),
-                object_key: None,
-                sha256: None,
-            })
-            .await?;
+        let size = i64::try_from(kept.size).unwrap_or(i64::MAX);
+        let file_name = text("fileName").unwrap_or_default();
+        let record = intent_store::AttachmentRecord {
+            id,
+            workspace_id: workspace_id.clone(),
+            file_name: file_name.clone(),
+            mime_type: mime_type
+                .filter(|mime| !mime.trim().is_empty())
+                .map(str::to_owned),
+            size,
+            uploaded_at: text("uploadedAt").unwrap_or_else(intent_core::now_iso),
+            stored_path: path.clone(),
+            object_key: kept.object_key,
+            sha256: kept.sha256,
+        };
+        let inserted = if let Some(key) = idempotency_key.filter(|k| !k.trim().is_empty()) {
+            let cutoff = crate::attachment_upload::idempotency_retention_cutoff();
+            let fingerprint = format!(
+                "{}|{}|{}",
+                file_name,
+                kept.size,
+                record.sha256.as_deref().unwrap_or_default()
+            );
+            self.store
+                .insert_attachment_with_idempotency_key(&record, key, &fingerprint, &cutoff)
+                .await
+        } else {
+            self.store.insert_attachment(&record).await
+        };
+        if let Err(err) = inserted {
+            // Concurrent retry for the same home-placed attachmentId: if the
+            // row is already committed by a winning request, treat as
+            // idempotent success and never delete the committed S3 object.
+            if self.store.get_attachment(&record.id).await.is_ok() {
+                return Ok(());
+            }
+            if !object_backed || kept.created_object {
+                blobs
+                    .delete_placed(
+                        workspace_id,
+                        root_opt,
+                        &record.stored_path,
+                        record.object_key.as_deref(),
+                        kept.size,
+                    )
+                    .await;
+            }
+            return Err(err);
+        }
         if let (Some(node_id), Some(LocalAttachmentTarget::File(norm_rel))) = (
             node_id,
             classify_local_attachment_target(Path::new(&root), &path),

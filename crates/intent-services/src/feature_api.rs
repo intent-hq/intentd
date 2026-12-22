@@ -37,9 +37,11 @@ pub use crate::agent_workers::RemoteWorkerStopper;
 pub use crate::checkout_ownership::CheckoutReservationGuard;
 pub use crate::repository_host::{LocalRepositoryHost, RepositoryHost};
 pub use crate::storage_ports::{
-    AppBundleFile, AppBundles, AssetBlobChunk, AssetBlobData, AssetBlobs, AttachmentBlobs,
+    AppBundleFile, AppBundles, AssetBlobChunk, AssetBlobData, AssetBlobSummary, AssetBlobs,
+    AttachmentBlobBytes, AttachmentBlobs, ImportedAttachmentBlob, KeptAttachmentBlob,
     LocalAppBundles, LocalAssetBlobs, LocalAttachmentBlobs, LocalScriptOutputArchive,
-    PlacedAttachmentBlob, SavedAssetBlob, ScriptOutputArchive,
+    PlacedAttachmentBlob, SavedAssetBlob, ScriptOutputArchive, UploadStagingBudget,
+    UploadStagingLease, DEFAULT_UPLOAD_STAGING_BUDGET_BYTES,
 };
 pub use crate::{
     daemon_exe_path, default_workspaces_root, is_stale_in_flight_status, known_repo_name,

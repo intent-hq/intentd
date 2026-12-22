@@ -189,6 +189,11 @@ fn main() -> ExitCode {
     std::env::remove_var(POSTGRES_URL_ENV);
     let keyring = keyring_from_env(|name| std::env::var(name).ok());
     std::env::remove_var(KEY_ENV);
+    let object_storage_cfg =
+        intentd_server::object_storage::ObjectStorageConfig::from_env(|name| {
+            std::env::var(name).ok()
+        });
+    std::env::remove_var(intentd_server::object_storage::S3_SECRET_KEY_ENV);
     if matches!(command, Command::Migrate) {
         let Ok(url) = url else {
             tracing::error!("{POSTGRES_URL_ENV} is unset");
@@ -224,6 +229,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let object_storage_cfg = match object_storage_cfg {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            tracing::error!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -234,7 +246,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(url, keyring)) {
+    match runtime.block_on(run(url, keyring, object_storage_cfg)) {
         Ok(code) => code,
         Err(error) => {
             tracing::error!(%error, "orchestrator stopped");
@@ -287,9 +299,13 @@ fn migrate(url: &str) -> ExitCode {
 /// tenant stopped by then, so each call still arriving is refused before
 /// dispatch, and each replica learns which of its unanswered calls never ran
 /// (`intentd_server::forward::drain`) instead of losing them with the link.
-async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, String> {
+async fn run(
+    url: String,
+    keyring: Arc<SecretKeyring>,
+    object_storage_cfg: Option<intentd_server::object_storage::ObjectStorageConfig>,
+) -> Result<ExitCode, String> {
     let peer_drain = std::sync::OnceLock::new();
-    let result = serve(url, keyring, &peer_drain).await;
+    let result = serve(url, keyring, object_storage_cfg, &peer_drain).await;
     if let Some(drain) = peer_drain.get() {
         let links = drain.live_links();
         if !drain
@@ -309,6 +325,7 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
 async fn serve(
     url: String,
     keyring: Arc<SecretKeyring>,
+    object_storage_cfg: Option<intentd_server::object_storage::ObjectStorageConfig>,
     peer_drain: &std::sync::OnceLock<intentd_server::forward::PeerLinkDrain>,
 ) -> Result<ExitCode, String> {
     // Process-owned, like the containment it cleans up after: every tenant's
@@ -465,6 +482,11 @@ async fn serve(
     .await?;
     #[cfg(unix)]
     intentd_server::repos::install_from_env(|name| std::env::var(name).ok())?;
+    if let Some(obj_cfg) = object_storage_cfg {
+        let backend =
+            intentd_server::object_storage::ObjectStorageBackend::from_config(obj_cfg).await?;
+        intentd_server::object_storage::install_object_storage(Arc::new(backend))?;
+    }
 
     if dynamic {
         #[cfg(unix)]

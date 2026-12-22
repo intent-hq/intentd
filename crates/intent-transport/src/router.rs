@@ -638,6 +638,34 @@ fn domain_to_rpc(e: Error) -> RpcErr {
             message: crate::catalog::CLOUD_MANAGED_ERROR_MESSAGE.to_string(),
             data: Some(crate::catalog::cloud_managed_error_data(&detail)),
         },
+        // Tenant object storage errors (PROTOCOL §9): structured `data.code`
+        // on existing numeric codes.
+        ref e @ Error::StorageQuota { current, max } => RpcErr {
+            code: e.code(),
+            message: e.to_string(),
+            data: Some(json!({
+                "code": "storage-quota",
+                "limit": "bytes",
+                "current": current,
+                "max": max,
+            })),
+        },
+        ref e @ Error::StorageBusy(_) => RpcErr {
+            code: e.code(),
+            message: e.to_string(),
+            data: Some(json!({
+                "code": "storage-busy",
+                "retryable": true,
+            })),
+        },
+        ref e @ Error::StorageUnavailable(_) => RpcErr {
+            code: e.code(),
+            message: e.to_string(),
+            data: Some(json!({
+                "code": "storage-unavailable",
+                "retryable": true,
+            })),
+        },
         // workspace.md "Local folders on an orchestrator": the exact
         // documented message, `data.code: "orchestrator-mode"`.
         ref e @ Error::OrchestratorLocalFolder => RpcErr {
@@ -8697,6 +8725,44 @@ mod response_profile_tests {
         assert_eq!(notification.response_bytes, 0);
         assert!(!notification.oversized_replacement);
         assert!(!notification.encode_failed);
+    }
+
+    #[test]
+    fn tenant_object_storage_errors_encode_documented_wire_codes() {
+        let quota = domain_to_rpc(Error::StorageQuota {
+            current: 15,
+            max: 20,
+        });
+        assert_eq!(quota.code, -32602);
+        assert_eq!(
+            quota.data,
+            Some(json!({
+                "code": "storage-quota",
+                "limit": "bytes",
+                "current": 15,
+                "max": 20,
+            }))
+        );
+
+        let busy = domain_to_rpc(Error::StorageBusy("staging budget full".into()));
+        assert_eq!(busy.code, -32603);
+        assert_eq!(
+            busy.data,
+            Some(json!({
+                "code": "storage-busy",
+                "retryable": true,
+            }))
+        );
+
+        let unavail = domain_to_rpc(Error::StorageUnavailable("s3 unreachable".into()));
+        assert_eq!(unavail.code, -32603);
+        assert_eq!(
+            unavail.data,
+            Some(json!({
+                "code": "storage-unavailable",
+                "retryable": true,
+            }))
+        );
     }
 }
 

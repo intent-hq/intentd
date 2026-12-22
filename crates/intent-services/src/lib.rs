@@ -760,6 +760,9 @@ pub struct Services {
     /// spawn in). `None` until configured by the composition root; the chief
     /// workspace then has no root and its file ops fail closed.
     chief_cwd_root: Option<PathBuf>,
+    /// Optional process-wide upload staging byte budget (A7 §2.4, §6: 8 GiB
+    /// default across cloud tenants on one server process).
+    upload_staging_budget: Option<Arc<storage_ports::UploadStagingBudget>>,
     /// Live subscriptions minted by the deprecated `event.subscribe` /
     /// `agent.subscribe` aliases: each entry carries the subscriber, filter,
     /// batch window, and its running bus delivery task (monorepo#937). This
@@ -2147,6 +2150,7 @@ impl Services {
             store,
             assets_root: None,
             chief_cwd_root: None,
+            upload_staging_budget: None,
             event_subscriptions: ProcessLocal::new(
                 "event_subscriptions",
                 Arc::new(Mutex::new(HashMap::new())),
@@ -3568,6 +3572,38 @@ impl Services {
             self.chief_cwd_root.as_deref(),
         )
         .await;
+        let blobs = self.attachment_blobs();
+        if blobs.is_object_backed() {
+            let max_chunk = range.map_or(max_bytes, |(_, len)| len.min(max_bytes));
+            let fetched = blobs
+                .read_range(
+                    workspace_id,
+                    (!root.is_empty()).then_some(root.as_str()),
+                    &record,
+                    max_chunk,
+                    range,
+                )
+                .await?;
+            let mut result = serde_json::json!({
+                "fileName": record.file_name,
+                "size": fetched.bytes.len(),
+                "uploadedAt": record.uploaded_at,
+                "data": base64::engine::general_purpose::STANDARD.encode(&fetched.bytes),
+            });
+            if let Some((offset, _)) = range {
+                result["size"] = serde_json::json!(fetched.total_size);
+                result["offset"] = serde_json::json!(offset);
+                if offset == 0 {
+                    if let Some(sha) = &record.sha256 {
+                        result["sha256"] = serde_json::json!(sha);
+                    }
+                }
+            }
+            if let Some(mime) = &record.mime_type {
+                result["mimeType"] = serde_json::json!(mime);
+            }
+            return Ok(result);
+        }
         tokio::task::spawn_blocking(move || {
             file_ops::attachment_data(&root, &record, max_bytes, range)
         })
@@ -6738,6 +6774,17 @@ impl Services {
     #[must_use]
     pub fn with_chief_cwd_root(mut self, root: PathBuf) -> Self {
         self.chief_cwd_root = Some(root);
+        self
+    }
+
+    /// Share a process-wide upload staging byte budget across tenants on this
+    /// server (A7 §2.4, §6: 8 GiB default, `storage-busy` when full).
+    #[must_use]
+    pub fn with_upload_staging_budget(
+        mut self,
+        budget: Arc<storage_ports::UploadStagingBudget>,
+    ) -> Self {
+        self.upload_staging_budget = Some(budget);
         self
     }
 
@@ -13507,13 +13554,13 @@ fn new_uuid() -> String {
 /// a tampered `stored_path` must not probe file existence outside the store.
 async fn attachment_info_result(
     store: &Store,
+    blobs: &dyn storage_ports::AttachmentBlobs,
     record: &intent_store::AttachmentRecord,
     chief_cwd_root: Option<&Path>,
-) -> serde_json::Value {
+) -> Result<serde_json::Value> {
     let root = file_ops::resolve_root(store, &record.workspace_id, None, chief_cwd_root).await;
-    let exists = !root.is_empty()
-        && file_ops::resolve_attachment_source(&root, &record.stored_path)
-            .is_ok_and(|p| p.is_file());
+    let root_opt = (!root.is_empty()).then_some(root.as_str());
+    let exists = blobs.exists(&record.workspace_id, root_opt, record).await?;
     let mut result = serde_json::json!({
         "attachmentId": record.id,
         "fileName": record.file_name,
@@ -13525,7 +13572,7 @@ async fn attachment_info_result(
     if let Some(mime) = &record.mime_type {
         result["mimeType"] = serde_json::json!(mime);
     }
-    result
+    Ok(result)
 }
 
 /// Whitespace-only strings collapse to `None` (TS truthy-string parity for
@@ -23484,6 +23531,35 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
+            let blobs = self.attachment_blobs();
+            if blobs.is_object_backed() && git_root_id.is_none() {
+                if let Some(norm) = file_ops::normalize_attachment_rel_path(&path) {
+                    if let Some(record) = self
+                        .store
+                        .get_attachment_by_stored_path(&workspace_id, &norm)
+                        .await?
+                    {
+                        // Cap single-RPC UTF-8 reads at 40 MiB (matching the
+                        // outbound frame cap) so a large attachment cannot
+                        // buffer up to 1 GiB in pod RAM.
+                        const MAX_INLINE_FILE_READ_BYTES: u64 = 40 * 1024 * 1024;
+                        let fetched = blobs
+                            .read_range(
+                                &workspace_id,
+                                None,
+                                &record,
+                                MAX_INLINE_FILE_READ_BYTES,
+                                None,
+                            )
+                            .await?;
+                        let content = String::from_utf8(fetched.bytes).map_err(|e| {
+                            Error::Internal(format!("attachment is not valid UTF-8: {e}"))
+                        })?;
+                        return Ok(serde_json::Value::String(content));
+                    }
+                    return Err(Error::Internal(format!("file not found: {path}")));
+                }
+            }
             let root = self
                 .resolve_file_read_root(
                     &workspace_id,
@@ -23506,6 +23582,46 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
+            let blobs = self.attachment_blobs();
+            if blobs.is_object_backed() && git_root_id.is_none() {
+                if let Some(norm) = file_ops::normalize_attachment_rel_path(&path) {
+                    file_ops::validate_chunk_length(length)?;
+                    if let Some(record) = self
+                        .store
+                        .get_attachment_by_stored_path(&workspace_id, &norm)
+                        .await?
+                    {
+                        let size = u64::try_from(record.size).unwrap_or(0);
+                        if offset >= size {
+                            if !blobs.exists(&workspace_id, None, &record).await? {
+                                return Err(Error::Internal(format!("file not found: {path}")));
+                            }
+                            return Ok(serde_json::json!({
+                                "content": "",
+                                "bytesRead": 0,
+                                "size": size,
+                            }));
+                        }
+                        let fetched = blobs
+                            .read_range(
+                                &workspace_id,
+                                None,
+                                &record,
+                                length,
+                                Some((offset, length)),
+                            )
+                            .await?;
+                        let content =
+                            base64::engine::general_purpose::STANDARD.encode(&fetched.bytes);
+                        return Ok(serde_json::json!({
+                            "content": content,
+                            "bytesRead": fetched.bytes.len(),
+                            "size": fetched.total_size,
+                        }));
+                    }
+                    return Err(Error::Internal(format!("file not found: {path}")));
+                }
+            }
             let root = self
                 .resolve_file_read_root(
                     &workspace_id,
@@ -23532,6 +23648,11 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
+            if self.tenant_kind().is_cloud() && workspace_id.is_chief() {
+                return Err(Error::CloudManaged(
+                    "Assistant workspace file writes are not supported on cloud tenants".into(),
+                ));
+            }
             self.refuse_if_retired(&workspace_id).await?;
             let root = file_ops::resolve_root(
                 &store,
@@ -23576,6 +23697,11 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
+            if self.tenant_kind().is_cloud() && workspace_id.is_chief() {
+                return Err(Error::CloudManaged(
+                    "Assistant workspace file writes are not supported on cloud tenants".into(),
+                ));
+            }
             self.refuse_if_retired(&workspace_id).await?;
             let root = file_ops::resolve_root(
                 &store,
@@ -23643,6 +23769,11 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
+            if self.tenant_kind().is_cloud() && workspace_id.is_chief() {
+                return Err(Error::CloudManaged(
+                    "Assistant workspace file writes are not supported on cloud tenants".into(),
+                ));
+            }
             self.refuse_if_retired(&workspace_id).await?;
             let root = file_ops::resolve_root(
                 &store,
@@ -23681,6 +23812,11 @@ impl WorkspaceApi for Services {
         let store = self.store.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
+            if self.tenant_kind().is_cloud() && workspace_id.is_chief() {
+                return Err(Error::CloudManaged(
+                    "Assistant workspace file writes are not supported on cloud tenants".into(),
+                ));
+            }
             self.refuse_if_retired(&workspace_id).await?;
             let root = file_ops::resolve_root(
                 &store,
@@ -23704,6 +23840,11 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
+            if self.tenant_kind().is_cloud() && workspace_id.is_chief() {
+                return Err(Error::CloudManaged(
+                    "Assistant workspace file writes are not supported on cloud tenants".into(),
+                ));
+            }
             self.refuse_if_retired(&workspace_id).await?;
             let root = file_ops::resolve_root(
                 &store,
@@ -23819,6 +23960,24 @@ impl WorkspaceApi for Services {
         let store = self.store.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
+            let blobs = self.attachment_blobs();
+            if blobs.is_object_backed() {
+                if let Some(norm) = file_ops::normalize_attachment_rel_path(&path) {
+                    let exists = if let Some(record) = store
+                        .get_attachment_by_stored_path(&workspace_id, &norm)
+                        .await?
+                    {
+                        blobs.exists(&workspace_id, None, &record).await?
+                    } else {
+                        false
+                    };
+                    return Ok(serde_json::json!({
+                        "exists": exists,
+                        "isFile": exists,
+                        "isDirectory": false,
+                    }));
+                }
+            }
             let root =
                 file_ops::resolve_root(&store, &workspace_id, None, self.chief_cwd_root.as_deref())
                     .await;
@@ -23834,6 +23993,27 @@ impl WorkspaceApi for Services {
         let store = self.store.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
+            let blobs = self.attachment_blobs();
+            if blobs.is_object_backed() {
+                if let Some(norm) = file_ops::normalize_attachment_rel_path(&path) {
+                    if let Some(record) = store
+                        .get_attachment_by_stored_path(&workspace_id, &norm)
+                        .await?
+                    {
+                        if blobs.exists(&workspace_id, None, &record).await? {
+                            return Ok(serde_json::json!({
+                                "size": record.size,
+                                "mtime": record.uploaded_at,
+                                "isFile": true,
+                                "isDirectory": false,
+                                "isSymlink": false,
+                                "permissions": "0644",
+                            }));
+                        }
+                    }
+                    return Err(Error::Internal(format!("file not found: {path}")));
+                }
+            }
             let root =
                 file_ops::resolve_root(&store, &workspace_id, None, self.chief_cwd_root.as_deref())
                     .await;
@@ -24079,7 +24259,13 @@ impl WorkspaceApi for Services {
                     }
                     other => other,
                 })?;
-            Ok(attachment_info_result(&store, &record, self.chief_cwd_root.as_deref()).await)
+            attachment_info_result(
+                &store,
+                self.attachment_blobs().as_ref(),
+                &record,
+                self.chief_cwd_root.as_deref(),
+            )
+            .await
         })
     }
 
@@ -24107,7 +24293,13 @@ impl WorkspaceApi for Services {
                     "unknown idempotency key: {key}"
                 )));
             };
-            Ok(attachment_info_result(&store, &record, self.chief_cwd_root.as_deref()).await)
+            attachment_info_result(
+                &store,
+                self.attachment_blobs().as_ref(),
+                &record,
+                self.chief_cwd_root.as_deref(),
+            )
+            .await
         })
     }
 

@@ -220,6 +220,7 @@ pub async fn serve_tenant_with_kind(
         ClaimMode::Start,
         kind,
         crate::repos::repos_client(),
+        crate::object_storage::object_storage(),
     )
     .await?;
     match claimed {
@@ -260,6 +261,48 @@ pub async fn serve_tenant_with_kind_and_repos(
         ClaimMode::Start,
         kind,
         repos_client,
+        crate::object_storage::object_storage(),
+    )
+    .await?;
+    match claimed {
+        Claimed::Served(served) => Ok(*served),
+        Claimed::Held(held) => Err(held.into_error()),
+        Claimed::NotOpen(state) => Err(not_open(tenant, state)),
+    }
+}
+
+/// [`serve_tenant_with_kind`] with explicit `intentd-repos` client and object
+/// storage backend (`None` fails closed with `cloud-managed` for cloud tenants).
+///
+/// # Errors
+/// As [`serve_tenant`].
+#[expect(clippy::too_many_arguments)]
+pub async fn serve_tenant_with_kind_and_deps(
+    pool: PgPool,
+    tenant: &str,
+    data_dir: &Path,
+    instance: &str,
+    timing: LeaseTiming,
+    sweeps: TenantSweepTiming,
+    keyring: Arc<SecretKeyring>,
+    orchestrator: OrchestratorOnly,
+    kind: TenantKind,
+    repos_client: Option<Arc<crate::repos::ReposServiceClient>>,
+    object_storage: Option<Arc<crate::object_storage::ObjectStorageBackend>>,
+) -> Result<ServedTenant> {
+    let claimed = try_serve_tenant_with(
+        pool,
+        tenant,
+        data_dir,
+        instance,
+        timing,
+        &sweeps,
+        keyring,
+        orchestrator,
+        ClaimMode::Start,
+        kind,
+        repos_client,
+        object_storage,
     )
     .await?;
     match claimed {
@@ -344,6 +387,7 @@ pub async fn try_serve_tenant_with_kind(
         ClaimMode::Start,
         kind,
         crate::repos::repos_client(),
+        crate::object_storage::object_storage(),
     )
     .await
     .and_then(|claimed| match claimed {
@@ -404,6 +448,7 @@ async fn try_serve_tenant_with(
     mode: ClaimMode,
     kind: TenantKind,
     repos_client: Option<Arc<crate::repos::ReposServiceClient>>,
+    object_storage: Option<Arc<crate::object_storage::ObjectStorageBackend>>,
 ) -> Result<Claimed> {
     let pool_for_repos = pool.clone();
     let id = TenantId::new(tenant)?;
@@ -500,7 +545,7 @@ async fn try_serve_tenant_with(
     .and_then(|specialists| {
         intent_services::UserSpecialistsStore::load_from_backend(Arc::new(specialists))
     })));
-    let services = tenant_services(
+    let services = or_give_back!(tenant_services(
         store,
         bus.clone(),
         &dir,
@@ -515,7 +560,8 @@ async fn try_serve_tenant_with(
         epoch,
         Some(pool_for_repos),
         repos_client,
-    );
+        object_storage,
+    ));
     // Only the owner mints terminals.
     or_give_back!(lease_tenant_pty_ids(&services).await);
     let settings_follower = follow_settings(&services, &fence);
@@ -806,13 +852,20 @@ fn follow_settings(services: &Services, fence: &TenantFence) -> SettingsFollower
 
 /// Choose the tenant's four storage ports for `kind` (A7 design §2.3).
 ///
-/// Both `TenantKind::SelfHosted` and `TenantKind::Cloud` use the local
-/// implementations today (step O4, no behaviour change); steps O6 and O7 swap
-/// `TenantKind::Cloud` to S3-backed object implementations here (and route
-/// cloud live script logs to `scratch` once O7 snapshots them to S3).
-fn apply_tenant_storage_ports(services: Services, kind: TenantKind, dir: &Path) -> Services {
+/// `TenantKind::SelfHosted` keeps local disk implementations unchanged.
+/// `TenantKind::Cloud` swaps `AttachmentBlobs` and `AssetBlobs` to S3-backed
+/// object implementations when `object_storage` is configured, or fails closed
+/// with `cloud-managed` (`UnconfiguredCloud*`) when absent (step O6).
+/// `AppBundles` and `ScriptOutputArchive` move to S3 in step O7.
+fn apply_tenant_storage_ports(
+    services: Services,
+    kind: TenantKind,
+    tenant: &str,
+    dir: &Path,
+    object_storage: Option<Arc<crate::object_storage::ObjectStorageBackend>>,
+) -> Result<Services> {
     match kind {
-        TenantKind::SelfHosted | TenantKind::Cloud => services
+        TenantKind::SelfHosted => Ok(services
             .with_attachment_blobs(Arc::new(
                 intent_services::storage_ports::LocalAttachmentBlobs,
             ))
@@ -824,7 +877,39 @@ fn apply_tenant_storage_ports(services: Services, kind: TenantKind, dir: &Path) 
             ))
             .with_script_output_archive(Arc::new(
                 intent_services::storage_ports::LocalScriptOutputArchive::new(dir.to_path_buf()),
-            )),
+            ))),
+        TenantKind::Cloud => {
+            let services = match object_storage {
+                Some(backend) => {
+                    let obj_store =
+                        intent_store::postgres::TenantObjectStore::new(services.store())?;
+                    let att = backend.attachment_blobs(
+                        tenant,
+                        services.store().clone(),
+                        obj_store.clone(),
+                    )?;
+                    let assets = backend.asset_blobs(tenant, obj_store)?;
+                    services
+                        .with_upload_staging_budget(backend.staging_budget())
+                        .with_attachment_blobs(att)
+                        .with_asset_blobs(assets)
+                }
+                None => services
+                    .with_attachment_blobs(Arc::new(
+                        crate::object_storage::UnconfiguredCloudAttachmentBlobs,
+                    ))
+                    .with_asset_blobs(Arc::new(crate::object_storage::UnconfiguredCloudAssetBlobs)),
+            };
+            Ok(services
+                .with_app_bundles(Arc::new(
+                    intent_services::storage_ports::LocalAppBundles::new(dir.join("apps")),
+                ))
+                .with_script_output_archive(Arc::new(
+                    intent_services::storage_ports::LocalScriptOutputArchive::new(
+                        dir.to_path_buf(),
+                    ),
+                )))
+        }
     }
 }
 
@@ -853,7 +938,8 @@ fn tenant_services(
     lease_epoch: i64,
     pg_pool: Option<PgPool>,
     repos_client: Option<Arc<crate::repos::ReposServiceClient>>,
-) -> Services {
+    object_storage: Option<Arc<crate::object_storage::ObjectStorageBackend>>,
+) -> Result<Services> {
     // Multi-tenant hosts never run in-process Whisper inference or share a
     // Whisper model directory across tenants.
     settings
@@ -902,7 +988,7 @@ fn tenant_services(
         services = services.with_repository_host(host);
     }
     let scratch = crate::tenant_scratch_dir(dir);
-    let services = services
+    let mut services = services
         .with_event_bus(bus)
         .with_reverse_dispatch(reverse)
         .with_settings_registry(settings)
@@ -916,20 +1002,29 @@ fn tenant_services(
         .with_secret_store(secrets)
         .with_workspaces_root(dir.join("workspaces"))
         .with_scratch_root(scratch.clone())
-        .with_assets_root(dir.join("assets"))
-        .with_chief_cwd_root(chief_cwd_root(dir))
         .with_models_cache_dir(&scratch)
         .with_provider_profiles_store(provider_profiles)
         .with_apps_dir(dir)
         .with_script_output_dir(dir)
         .with_orchestrator_mode(true)
         .with_tenant_kind(kind);
-    let services = intent_app::compose(apply_tenant_storage_ports(services, kind, dir));
+    if !kind.is_cloud() {
+        services = services
+            .with_assets_root(dir.join("assets"))
+            .with_chief_cwd_root(chief_cwd_root(dir));
+    }
+    let services = intent_app::compose(apply_tenant_storage_ports(
+        services,
+        kind,
+        tenant,
+        dir,
+        object_storage,
+    )?);
 
     // No process starts on this host for a tenant: its hub refuses stdio
     // MCP servers (`crate::mcp`).
     services.mcp_hub().refuse_stdio();
-    services
+    Ok(services)
 }
 
 /// The Postgres setting holding the first terminal id no owner of the tenant
@@ -1147,7 +1242,8 @@ pub async fn serve_replica_with_kind(
         0,
         None,
         crate::repos::repos_client(),
-    );
+        crate::object_storage::object_storage(),
+    )?;
     let settings_follower = SettingsFollowerSlot(Arc::new(tokio::sync::Mutex::new(Some(
         StoreSettingsFollower::start(services.clone(), settings_poll_interval()),
     ))));
@@ -1437,6 +1533,7 @@ impl ServedReplica {
             ClaimMode::Reclaim,
             self.services.tenant_kind(),
             crate::repos::repos_client(),
+            crate::object_storage::object_storage(),
         )
         .await
         {
@@ -2007,7 +2104,9 @@ mod tests {
                 0,
                 None,
                 None,
-            ),
+                None,
+            )
+            .expect("tenant_services"),
             dir,
         )
     }
@@ -2167,7 +2266,9 @@ mod tests {
             0,
             None,
             None,
-        );
+            None,
+        )
+        .expect("tenant_services");
         let earlier = services.clone();
         let dispatch = earlier
             .feature_reverse_dispatch()
@@ -2349,7 +2450,9 @@ mod tests {
             0,
             None,
             None,
-        );
+            None,
+        )
+        .expect("tenant_services");
         let connections = intent_app::tenant::ClientConnections::default();
         let config = crate::listen::ListenConfig {
             socket_path: dir.join("o.sock"),
@@ -2462,7 +2565,9 @@ mod tests {
             0,
             None,
             None,
-        );
+            None,
+        )
+        .expect("tenant_services");
         let state = services.replica().expect("a replica").clone();
         let fence = TenantFence::new();
         let admission = Unfenced(fence.clone());

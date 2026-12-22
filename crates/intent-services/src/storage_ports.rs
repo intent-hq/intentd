@@ -15,12 +15,101 @@
 //! composition (`intentd-server::serve::tenant_services`) in later A7 steps.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use intent_core::blob::{BlobStorage, LocalBlobStorage};
 use intent_core::{BoxFuture, Error, Result, WorkspaceId};
 
 pub use crate::file_ops::AttachmentSource;
+
+/// Default process-wide upload staging byte budget (8 GiB, A7 design §2.4, §6).
+pub const DEFAULT_UPLOAD_STAGING_BUDGET_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Process-wide upload staging byte budget shared across cloud tenants on one
+/// `intentd-server` process (A7 design §2.4, §6). When full, new uploads fail
+/// with [`Error::StorageBusy`] (`storage-busy`, retryable).
+#[derive(Debug)]
+pub struct UploadStagingBudget {
+    limit_bytes: u64,
+    used_bytes: AtomicU64,
+}
+
+/// RAII reservation against an [`UploadStagingBudget`]. Dropping it releases
+/// the reserved bytes automatically (on commit, abort, expiry, or tenant close).
+#[derive(Debug)]
+pub struct UploadStagingLease {
+    budget: Arc<UploadStagingBudget>,
+    bytes: u64,
+}
+
+impl UploadStagingBudget {
+    /// Create a budget capped at `limit_bytes`.
+    #[must_use]
+    pub fn new(limit_bytes: u64) -> Arc<Self> {
+        Arc::new(Self {
+            limit_bytes,
+            used_bytes: AtomicU64::new(0),
+        })
+    }
+
+    /// Configured cap in bytes.
+    #[must_use]
+    pub fn limit_bytes(&self) -> u64 {
+        self.limit_bytes
+    }
+
+    /// Currently reserved staging bytes across all active upload sessions.
+    #[must_use]
+    pub fn used_bytes(&self) -> u64 {
+        self.used_bytes.load(Ordering::Acquire)
+    }
+
+    /// Reserve `bytes` against this budget, returning an RAII lease or
+    /// [`Error::StorageBusy`] when the reservation would exceed `limit_bytes`.
+    ///
+    /// # Errors
+    /// Returns [`Error::StorageBusy`] when the staging budget is exhausted.
+    pub fn try_reserve(self: &Arc<Self>, bytes: u64) -> Result<UploadStagingLease> {
+        let mut current = self.used_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return Err(Error::StorageBusy(format!(
+                    "upload staging budget full ({current} / {} bytes)",
+                    self.limit_bytes
+                )));
+            };
+            if next > self.limit_bytes {
+                return Err(Error::StorageBusy(format!(
+                    "upload staging budget full ({current} + {bytes} > {} bytes)",
+                    self.limit_bytes
+                )));
+            }
+            match self.used_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(UploadStagingLease {
+                        budget: Arc::clone(self),
+                        bytes,
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for UploadStagingLease {
+    fn drop(&mut self) {
+        self.budget
+            .used_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
 
 /// Subdirectory under a daemon or tenant data dir for live script output logs.
 const SCRIPT_OUTPUT_DIR: &str = "script-output";
@@ -38,12 +127,57 @@ pub struct PlacedAttachmentBlob {
     pub file_name: String,
     /// Byte length written.
     pub size: u64,
+    /// Object storage key on cloud tenants (`None` on local disk).
+    pub object_key: Option<String>,
+    /// Lowercase hex SHA-256 on cloud tenants (`None` on local disk).
+    pub sha256: Option<String>,
+}
+
+/// Outcome of keeping a server-side copy of an attachment placed on a home
+/// via [`AttachmentBlobs::keep_home_copy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptAttachmentBlob {
+    /// `true` when a server copy was persisted and the caller should record
+    /// the registry row; `false` when no local root exists to hold a local copy.
+    pub kept: bool,
+    /// Object storage key on cloud tenants (`None` on local disk).
+    pub object_key: Option<String>,
+    /// Lowercase hex SHA-256 on cloud tenants (`None` on local disk).
+    pub sha256: Option<String>,
+    /// Actual byte length persisted (used for accurate quota rollback).
+    pub size: u64,
+    /// `true` when this call created the underlying object/file; `false` when
+    /// an idempotent retry matched an already-existing object (`If-None-Match`).
+    pub created_object: bool,
+}
+
+/// Byte slice and total object length returned by [`AttachmentBlobs::read_range`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentBlobBytes {
+    pub bytes: Vec<u8>,
+    pub total_size: u64,
+}
+
+/// Object pointer returned by [`AttachmentBlobs::import_file`] for cloud
+/// workspace imports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedAttachmentBlob {
+    pub object_key: String,
+    pub sha256: String,
+    pub size: u64,
 }
 
 /// Port for workspace attachment bytes (A7 design §2.3, §3.1).
 pub trait AttachmentBlobs: Send + Sync + 'static {
-    /// Place a new attachment payload for `workspace_id`, returning its
-    /// collision-safe relative path, sanitized file name, and byte size.
+    /// Whether this port stores attachments in object storage (cloud tenant)
+    /// rather than under a local workspace checkout root.
+    fn is_object_backed(&self) -> bool {
+        false
+    }
+
+    /// Place a new attachment payload for `workspace_id` under `attachment_id`,
+    /// returning its collision-safe relative path, sanitized file name, byte
+    /// size, and (for cloud) object key + SHA-256.
     ///
     /// # Errors
     /// When the payload cannot be validated or written, or (on local storage)
@@ -51,6 +185,7 @@ pub trait AttachmentBlobs: Send + Sync + 'static {
     fn place<'a>(
         &'a self,
         workspace_id: &'a WorkspaceId,
+        attachment_id: &'a str,
         root: Option<&'a str>,
         file_name: &'a str,
         source: &'a crate::file_ops::AttachmentSource<'a>,
@@ -58,10 +193,6 @@ pub trait AttachmentBlobs: Send + Sync + 'static {
 
     /// Keep a server-side copy of an attachment already placed on a workspace
     /// home at `stored_path` under `attachment_id`.
-    ///
-    /// Returns `Ok(true)` when a copy was persisted (and the caller should
-    /// record the registry row), or `Ok(false)` when no local root exists to
-    /// hold a local copy.
     ///
     /// # Errors
     /// When the copy cannot be written.
@@ -72,7 +203,7 @@ pub trait AttachmentBlobs: Send + Sync + 'static {
         root: Option<&'a str>,
         stored_path: &'a str,
         source: &'a crate::file_ops::AttachmentSource<'a>,
-    ) -> BoxFuture<'a, Result<bool>>;
+    ) -> BoxFuture<'a, Result<KeptAttachmentBlob>>;
 
     /// Best-effort rollback of a blob placed by [`Self::place`] when registry
     /// insertion fails.
@@ -81,7 +212,59 @@ pub trait AttachmentBlobs: Send + Sync + 'static {
         workspace_id: &'a WorkspaceId,
         root: Option<&'a str>,
         stored_path: &'a str,
+        object_key: Option<&'a str>,
+        size: u64,
     ) -> BoxFuture<'a, ()>;
+
+    /// Whether the stored attachment bytes for `record` exist.
+    ///
+    /// # Errors
+    /// When object storage is unreachable (`Error::StorageUnavailable`).
+    fn exists<'a>(
+        &'a self,
+        workspace_id: &'a WorkspaceId,
+        root: Option<&'a str>,
+        record: &'a intent_store::AttachmentRecord,
+    ) -> BoxFuture<'a, Result<bool>>;
+
+    /// Read either the full payload (`range == None`, capped at `max_bytes`) or
+    /// the byte window `[offset, offset + length)` (`range == Some((offset, length))`)
+    /// for `record`.
+    ///
+    /// # Errors
+    /// When the attachment is missing, out of range, over `max_bytes`, or
+    /// object storage is unavailable.
+    fn read_range<'a>(
+        &'a self,
+        workspace_id: &'a WorkspaceId,
+        root: Option<&'a str>,
+        record: &'a intent_store::AttachmentRecord,
+        max_bytes: u64,
+        range: Option<(u64, u64)>,
+    ) -> BoxFuture<'a, Result<AttachmentBlobBytes>>;
+
+    /// Upload a staged imported attachment file to object storage.
+    /// Local storage returns `Ok(None)` so the caller keeps local-disk
+    /// materialization; cloud storage uploads via `put_file` and returns
+    /// `Ok(Some(ImportedAttachmentBlob))`; unconfigured cloud fails closed with
+    /// `Error::CloudManaged`.
+    ///
+    /// # Errors
+    /// On quota, unconfigured cloud, or storage failure.
+    fn import_file<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _attachment_id: &'a str,
+        _source_path: &'a Path,
+    ) -> BoxFuture<'a, Result<Option<ImportedAttachmentBlob>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Best-effort rollback of an object uploaded by [`Self::import_file`] when
+    /// a later import commit step fails.
+    fn rollback_imported<'a>(&'a self, _object_key: &'a str, _size: u64) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Local-disk [`AttachmentBlobs`] wrapping `file_ops::place_attachment` and
@@ -93,6 +276,7 @@ impl AttachmentBlobs for LocalAttachmentBlobs {
     fn place<'a>(
         &'a self,
         workspace_id: &'a WorkspaceId,
+        _attachment_id: &'a str,
         root: Option<&'a str>,
         file_name: &'a str,
         source: &'a crate::file_ops::AttachmentSource<'a>,
@@ -125,6 +309,8 @@ impl AttachmentBlobs for LocalAttachmentBlobs {
                 path: result["path"].as_str().unwrap_or_default().to_string(),
                 file_name: result["fileName"].as_str().unwrap_or(file_name).to_string(),
                 size: result["size"].as_u64().unwrap_or_default(),
+                object_key: None,
+                sha256: None,
             })
         })
     }
@@ -136,10 +322,16 @@ impl AttachmentBlobs for LocalAttachmentBlobs {
         root: Option<&'a str>,
         stored_path: &'a str,
         source: &'a crate::file_ops::AttachmentSource<'a>,
-    ) -> BoxFuture<'a, Result<bool>> {
+    ) -> BoxFuture<'a, Result<KeptAttachmentBlob>> {
         Box::pin(async move {
             let Some(root) = root.filter(|r| !r.is_empty()) else {
-                return Ok(false);
+                return Ok(KeptAttachmentBlob {
+                    kept: false,
+                    object_key: None,
+                    sha256: None,
+                    size: 0,
+                    created_object: false,
+                });
             };
             crate::repo_config::ensure_intent_dir(Path::new(root)).await?;
             let target = crate::file_ops::resolve_within(root, stored_path)?;
@@ -154,19 +346,24 @@ impl AttachmentBlobs for LocalAttachmentBlobs {
                         .map_err(|e| Error::Internal(format!("keep the attachment: {e}")))?;
                 }
             }
-            match source {
+            let size = match source {
                 crate::file_ops::AttachmentSource::Bytes(bytes) => {
                     tokio::fs::write(&target, bytes)
                         .await
                         .map_err(|e| Error::Internal(format!("keep the attachment: {e}")))?;
+                    bytes.len() as u64
                 }
-                crate::file_ops::AttachmentSource::CopyFrom(from) => {
-                    tokio::fs::copy(from, &target)
-                        .await
-                        .map_err(|e| Error::Internal(format!("keep the attachment: {e}")))?;
-                }
-            }
-            Ok(true)
+                crate::file_ops::AttachmentSource::CopyFrom(from) => tokio::fs::copy(from, &target)
+                    .await
+                    .map_err(|e| Error::Internal(format!("keep the attachment: {e}")))?,
+            };
+            Ok(KeptAttachmentBlob {
+                kept: true,
+                object_key: None,
+                sha256: None,
+                size,
+                created_object: true,
+            })
         })
     }
 
@@ -175,6 +372,8 @@ impl AttachmentBlobs for LocalAttachmentBlobs {
         _workspace_id: &'a WorkspaceId,
         root: Option<&'a str>,
         stored_path: &'a str,
+        _object_key: Option<&'a str>,
+        _size: u64,
     ) -> BoxFuture<'a, ()> {
         let path = root
             .filter(|r| !r.is_empty())
@@ -183,6 +382,86 @@ impl AttachmentBlobs for LocalAttachmentBlobs {
             if let Some(path) = path {
                 let _ = std::fs::remove_file(path);
             }
+        })
+    }
+
+    fn exists<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        root: Option<&'a str>,
+        record: &'a intent_store::AttachmentRecord,
+    ) -> BoxFuture<'a, Result<bool>> {
+        let found = root.filter(|r| !r.is_empty()).is_some_and(|r| {
+            crate::file_ops::resolve_attachment_source(r, &record.stored_path)
+                .is_ok_and(|p| p.is_file())
+        });
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn read_range<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        root: Option<&'a str>,
+        record: &'a intent_store::AttachmentRecord,
+        max_bytes: u64,
+        range: Option<(u64, u64)>,
+    ) -> BoxFuture<'a, Result<AttachmentBlobBytes>> {
+        let root = root.unwrap_or_default().to_owned();
+        let record = record.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || -> Result<AttachmentBlobBytes> {
+                use std::io::{Read as _, Seek as _};
+                if root.is_empty() {
+                    return Err(Error::Internal(
+                        "workspace has no resolved filesystem root".to_string(),
+                    ));
+                }
+                let src = crate::file_ops::resolve_attachment_source(&root, &record.stored_path)?;
+                let size = match std::fs::metadata(&src) {
+                    Ok(md) if md.is_file() => md.len(),
+                    _ => {
+                        return Err(Error::Internal(format!(
+                            "attachment file missing: {}",
+                            record.stored_path
+                        )));
+                    }
+                };
+                if let Some((offset, length)) = range {
+                    if offset > size {
+                        return Err(Error::InvalidParams(format!(
+                            "attachment-range-invalid: offset {offset} is past the end of \"{}\" ({size} bytes)",
+                            record.file_name
+                        )));
+                    }
+                    let mut file = std::fs::File::open(&src)
+                        .map_err(|e| Error::Internal(format!("read attachment failed: {e}")))?;
+                    file.seek(std::io::SeekFrom::Start(offset))
+                        .map_err(|e| Error::Internal(format!("seek attachment failed: {e}")))?;
+                    let mut bytes = Vec::new();
+                    file.take(length.min(max_bytes))
+                        .read_to_end(&mut bytes)
+                        .map_err(|e| Error::Internal(format!("read attachment failed: {e}")))?;
+                    Ok(AttachmentBlobBytes {
+                        bytes,
+                        total_size: size,
+                    })
+                } else {
+                    if size > max_bytes {
+                        return Err(Error::InvalidParams(format!(
+                            "attachment-too-large-for-link: \"{}\" is {size} bytes; limit is {max_bytes} bytes",
+                            record.file_name
+                        )));
+                    }
+                    let bytes = std::fs::read(&src)
+                        .map_err(|e| Error::Internal(format!("read attachment failed: {e}")))?;
+                    Ok(AttachmentBlobBytes {
+                        bytes,
+                        total_size: size,
+                    })
+                }
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("attachment read task failed: {e}")))?
         })
     }
 }
@@ -219,9 +498,22 @@ pub struct AssetBlobChunk {
     pub original_name: Option<String>,
 }
 
+/// Summary of one persisted note asset returned by [`AssetBlobs::list`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetBlobSummary {
+    pub asset_id: String,
+    pub size_bytes: u64,
+}
+
 /// Port for note assets, workspace status images, and published remote-agent
 /// artifacts (A7 design §2.3, §3.2).
 pub trait AssetBlobs: Send + Sync + 'static {
+    /// Whether this port stores assets in object storage (cloud tenant) rather
+    /// than under a local `<assets_root>/<ws>/` folder.
+    fn is_object_backed(&self) -> bool {
+        false
+    }
+
     /// Whether asset storage is configured for reads and writes.
     fn is_configured(&self) -> bool;
 
@@ -234,6 +526,21 @@ pub trait AssetBlobs: Send + Sync + 'static {
         &'a self,
         workspace_id: &'a WorkspaceId,
         base_asset_id: &'a str,
+        bytes: Vec<u8>,
+        original_name: Option<String>,
+        mime_type: String,
+        created_at: String,
+    ) -> BoxFuture<'a, Result<SavedAssetBlob>>;
+
+    /// Persist an imported asset under `workspace_id` preserving its exact
+    /// `asset_id` (used by workspace transfer import).
+    ///
+    /// # Errors
+    /// When storage is unconfigured or the write fails.
+    fn save_imported<'a>(
+        &'a self,
+        workspace_id: &'a WorkspaceId,
+        asset_id: &'a str,
         bytes: Vec<u8>,
         original_name: Option<String>,
         mime_type: String,
@@ -262,6 +569,26 @@ pub trait AssetBlobs: Send + Sync + 'static {
         offset: u64,
         length: u64,
     ) -> BoxFuture<'a, Result<AssetBlobChunk>>;
+
+    /// List all stored assets in `workspace_id` sorted bytewise by `asset_id`
+    /// (used by workspace transfer export manifests).
+    ///
+    /// # Errors
+    /// When listing fails on object storage.
+    fn list<'a>(
+        &'a self,
+        workspace_id: &'a WorkspaceId,
+    ) -> BoxFuture<'a, Result<Vec<AssetBlobSummary>>>;
+
+    /// Best-effort rollback of an imported asset persisted by
+    /// [`Self::save_imported`] when a later import commit step fails.
+    fn rollback_imported<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _asset_id: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Local-disk [`AssetBlobs`] wrapping `note_ops` under `<assets_root>/<ws>/`.
@@ -322,6 +649,36 @@ impl AssetBlobs for LocalAssetBlobs {
             })
             .await
             .map_err(|e| Error::Internal(format!("asset save task failed: {e}")))?
+        })
+    }
+
+    fn save_imported<'a>(
+        &'a self,
+        workspace_id: &'a WorkspaceId,
+        asset_id: &'a str,
+        bytes: Vec<u8>,
+        _original_name: Option<String>,
+        _mime_type: String,
+        _created_at: String,
+    ) -> BoxFuture<'a, Result<SavedAssetBlob>> {
+        let root = self.root.clone();
+        let ws_id = workspace_id.0.clone();
+        let asset_id = asset_id.to_owned();
+        Box::pin(async move {
+            let root =
+                root.ok_or_else(|| Error::Internal("asset storage is not configured".to_string()))?;
+            tokio::task::spawn_blocking(move || -> Result<SavedAssetBlob> {
+                let dir = crate::note_ops::resolve_asset_dir(&root, &ws_id)?;
+                let dest = dir.join(&asset_id);
+                std::fs::write(&dest, &bytes)
+                    .map_err(|e| Error::Internal(format!("write imported asset failed: {e}")))?;
+                Ok(SavedAssetBlob {
+                    asset_id,
+                    path: dest.to_string_lossy().into_owned(),
+                })
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("asset import task failed: {e}")))?
         })
     }
 
@@ -409,6 +766,42 @@ impl AssetBlobs for LocalAssetBlobs {
             })
             .await
             .map_err(|e| Error::Internal(format!("note.readAssetChunk task failed: {e}")))?
+        })
+    }
+
+    fn list<'a>(
+        &'a self,
+        workspace_id: &'a WorkspaceId,
+    ) -> BoxFuture<'a, Result<Vec<AssetBlobSummary>>> {
+        let root = self.root.clone();
+        let ws_id = workspace_id.0.clone();
+        Box::pin(async move {
+            let Some(root) = root else {
+                return Ok(Vec::new());
+            };
+            let dir = root.join(&ws_id);
+            let mut assets = Vec::new();
+            let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+                return Ok(assets);
+            };
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let Ok(meta) = entry.metadata().await else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".meta.json") {
+                    continue;
+                }
+                assets.push(AssetBlobSummary {
+                    asset_id: name,
+                    size_bytes: meta.len(),
+                });
+            }
+            assets.sort_by(|a, b| a.asset_id.cmp(&b.asset_id));
+            Ok(assets)
         })
     }
 }
@@ -707,6 +1100,7 @@ mod tests {
         let placed = blobs
             .place(
                 &ws,
+                "att-0",
                 Some(root),
                 "hello.txt",
                 &crate::file_ops::AttachmentSource::Bytes(b"payload"),
@@ -721,7 +1115,9 @@ mod tests {
             b"payload"
         );
 
-        blobs.delete_placed(&ws, Some(root), &placed.path).await;
+        blobs
+            .delete_placed(&ws, Some(root), &placed.path, None, placed.size)
+            .await;
         assert!(!dir.path().join(&placed.path).exists());
 
         let kept = blobs
@@ -734,22 +1130,25 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(kept);
+        assert!(kept.kept);
         assert_eq!(
             std::fs::read(dir.path().join(".intent/attachments/from-home.txt")).unwrap(),
             b"home-bytes"
         );
 
-        assert!(!blobs
-            .keep_home_copy(
-                &ws,
-                "att-2",
-                None,
-                ".intent/attachments/ignored.txt",
-                &crate::file_ops::AttachmentSource::Bytes(b"x"),
-            )
-            .await
-            .unwrap());
+        assert!(
+            !blobs
+                .keep_home_copy(
+                    &ws,
+                    "att-2",
+                    None,
+                    ".intent/attachments/ignored.txt",
+                    &crate::file_ops::AttachmentSource::Bytes(b"x"),
+                )
+                .await
+                .unwrap()
+                .kept
+        );
     }
 
     #[tokio::test]

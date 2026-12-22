@@ -47,6 +47,7 @@ pub mod listen;
 #[cfg(feature = "postgres")]
 mod mcp;
 pub mod nats_ready;
+pub mod object_storage;
 pub mod placement;
 pub mod process;
 #[cfg(feature = "postgres")]

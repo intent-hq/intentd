@@ -110,6 +110,10 @@ pub(crate) struct AttachmentUploadSession {
     /// included, so an `app.install` claim never assembles around a write
     /// that is still running.
     pub writes_in_flight: u32,
+    /// Optional reservation against the process-wide upload staging budget
+    /// (A7 §2.4, §6). Released automatically when the session drops.
+    #[expect(dead_code, reason = "RAII staging budget lease released on drop")]
+    pub staging_lease: Option<crate::storage_ports::UploadStagingLease>,
 }
 
 impl AttachmentUploadSession {
@@ -463,9 +467,10 @@ impl Services {
         )
         .await;
         let root_opt = (!root.is_empty()).then_some(root.as_str());
+        let attachment_id = crate::new_uuid();
         let placed = self
             .attachment_blobs()
-            .place(&workspace_id, root_opt, file_name, source)
+            .place(&workspace_id, &attachment_id, root_opt, file_name, source)
             .await?;
         let mut result = serde_json::json!({
             "ok": true,
@@ -478,15 +483,15 @@ impl Services {
         // `ws.file.getAttachment`, and return the registry fields
         // additively (presence-detected; old clients unaffected).
         let record = intent_store::AttachmentRecord {
-            id: crate::new_uuid(),
+            id: attachment_id,
             workspace_id: workspace_id.clone(),
             file_name: placed.file_name,
             mime_type: mime_type.filter(|m| !m.trim().is_empty()),
             size: i64::try_from(placed.size).unwrap_or(i64::MAX),
             uploaded_at: intent_core::now_iso(),
             stored_path: placed.path,
-            object_key: None,
-            sha256: None,
+            object_key: placed.object_key,
+            sha256: placed.sha256,
         };
         let inserted = match idempotency {
             Some((key, sha256, expired_before)) => {
@@ -508,7 +513,13 @@ impl Services {
             // retry would place a collision-suffixed second copy that
             // no attachmentId can ever retrieve.
             self.attachment_blobs()
-                .delete_placed(&workspace_id, root_opt, &record.stored_path)
+                .delete_placed(
+                    &workspace_id,
+                    root_opt,
+                    &record.stored_path,
+                    record.object_key.as_deref(),
+                    placed.size,
+                )
                 .await;
             return Err(e);
         }
@@ -674,6 +685,10 @@ impl Services {
                     workspace_id.0
                 )))
             } else {
+                let staging_lease = match self.upload_staging_budget.as_ref() {
+                    Some(budget) => Some(budget.try_reserve(size_bytes)?),
+                    None => None,
+                };
                 let session = AttachmentUploadSession {
                     workspace_id: Some(workspace_id),
                     purpose: UploadPurpose::WorkspaceAttachment,
@@ -687,6 +702,7 @@ impl Services {
                     last_activity: Instant::now(),
                     idempotency_key,
                     writes_in_flight: 0,
+                    staging_lease,
                 };
                 uploads.insert(upload_id.clone(), session);
                 Ok(None)
@@ -1430,6 +1446,10 @@ impl Services {
                      {APP_PACKAGE_MAX_SESSIONS}) — install or abort one before beginning another"
                 )))
             } else {
+                let staging_lease = match self.upload_staging_budget.as_ref() {
+                    Some(budget) => Some(budget.try_reserve(size_bytes)?),
+                    None => None,
+                };
                 uploads.insert(
                     upload_id.clone(),
                     AttachmentUploadSession {
@@ -1445,6 +1465,7 @@ impl Services {
                         last_activity: Instant::now(),
                         idempotency_key: None,
                         writes_in_flight: 0,
+                        staging_lease,
                     },
                 );
                 Ok(())
@@ -1630,6 +1651,10 @@ impl Services {
                      {WORKSPACE_CREATE_MAX_SESSIONS}) — complete or abort one before beginning another"
                 )))
             } else {
+                let staging_lease = match self.upload_staging_budget.as_ref() {
+                    Some(budget) => Some(budget.try_reserve(size_bytes)?),
+                    None => None,
+                };
                 uploads.insert(
                     upload_id.clone(),
                     AttachmentUploadSession {
@@ -1645,6 +1670,7 @@ impl Services {
                         last_activity: Instant::now(),
                         idempotency_key: None,
                         writes_in_flight: 0,
+                        staging_lease,
                     },
                 );
                 Ok(())
@@ -2946,6 +2972,7 @@ mod tests {
                 idempotency_key: None,
                 writes_in_flight: 0,
                 purpose: super::UploadPurpose::WorkspaceAttachment,
+                staging_lease: None,
             },
         );
 

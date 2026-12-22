@@ -233,7 +233,7 @@ pub(crate) trait TransferPlanExt {
         id: &WorkspaceId,
         ws: &Workspace,
     ) -> Result<Vec<TransferAttachment>>;
-    async fn transfer_assets(&self, id: &WorkspaceId) -> Vec<TransferAsset>;
+    async fn transfer_assets(&self, id: &WorkspaceId) -> Result<Vec<TransferAsset>>;
 }
 
 impl TransferPlanExt for Services {
@@ -251,7 +251,7 @@ impl TransferPlanExt for Services {
         let ws = self.store().get_workspace(&id).await?;
 
         let tables = self.store().transfer_table_stats(&id).await?;
-        let assets = self.transfer_assets(&id).await;
+        let assets = self.transfer_assets(&id).await?;
         let attachments = self.transfer_attachments(&id, &ws).await?;
 
         let worktree = git_ops::worktree_path(&ws);
@@ -395,6 +395,25 @@ impl TransferPlanExt for Services {
         if records.is_empty() {
             return Ok(Vec::new());
         }
+        let blobs = self.attachment_blobs();
+        if blobs.is_object_backed() {
+            let mut out = Vec::with_capacity(records.len());
+            for r in records {
+                let exists = blobs.exists(id, None, &r).await?;
+                let size_bytes = if exists {
+                    u64::try_from(r.size).unwrap_or(0)
+                } else {
+                    0
+                };
+                out.push(TransferAttachment {
+                    id: r.id,
+                    file_name: r.file_name,
+                    size_bytes,
+                    exists,
+                });
+            }
+            return Ok(out);
+        }
         let root = file_ops::workspace_root(ws);
         Ok(records
             .into_iter()
@@ -418,20 +437,27 @@ impl TransferPlanExt for Services {
             .collect())
     }
 
-    /// List `<assets_root>/<workspaceId>/` as manifest assets (id = file
-    /// name), sorted by id. Missing root/dir or read errors degrade to an
-    /// empty list — a plan must not fail because a workspace has no assets.
-    /// `<assetId>.meta.json` sidecars are intentionally listed as first-class
-    /// entries: the archive carries them, so the manifest (and its byte
-    /// total) reflects exactly what a transfer would copy.
-    async fn transfer_assets(&self, id: &WorkspaceId) -> Vec<TransferAsset> {
+    /// List `<assets_root>/<workspaceId>/` (or S3 `note_assets` rows on cloud
+    /// tenants) as manifest assets (id = file name), sorted by id.
+    async fn transfer_assets(&self, id: &WorkspaceId) -> Result<Vec<TransferAsset>> {
+        let asset_blobs = self.asset_blobs();
+        if asset_blobs.is_object_backed() {
+            let list = asset_blobs.list(id).await?;
+            return Ok(list
+                .into_iter()
+                .map(|a| TransferAsset {
+                    id: a.asset_id,
+                    size_bytes: a.size_bytes,
+                })
+                .collect());
+        }
         let Some(root) = self.feature_assets_root().map(std::path::Path::to_path_buf) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let dir: PathBuf = root.join(&id.0);
         let mut assets = Vec::new();
         let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
-            return assets;
+            return Ok(assets);
         };
         while let Ok(Some(entry)) = entries.next_entry().await {
             let Ok(meta) = entry.metadata().await else {
@@ -446,7 +472,7 @@ impl TransferPlanExt for Services {
             });
         }
         assets.sort_by(|a, b| a.id.cmp(&b.id));
-        assets
+        Ok(assets)
     }
 }
 
