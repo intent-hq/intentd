@@ -485,6 +485,8 @@ impl Services {
             size: i64::try_from(placed.size).unwrap_or(i64::MAX),
             uploaded_at: intent_core::now_iso(),
             stored_path: placed.path,
+            object_key: None,
+            sha256: None,
         };
         let inserted = match idempotency {
             Some((key, sha256, expired_before)) => {

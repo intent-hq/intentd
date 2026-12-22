@@ -354,6 +354,8 @@ async fn bind_attachment_key(store: &Store, key: &str, minutes_ago: i64) {
         size: 1,
         uploaded_at: intent_core::now_iso(),
         stored_path: format!(".intent/attachments/{key}.txt"),
+        object_key: None,
+        sha256: None,
     };
     store
         .insert_attachment_with_idempotency_key(&record, key, "fingerprint", "2000-01-01T00:00:00Z")

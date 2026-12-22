@@ -1004,6 +1004,8 @@ impl PgStore {
         // key is NO ACTION), and a foreign workspace's key blocks deletion.
         for sql in [
             "DELETE FROM script WHERE tenant_id = $1 AND workspace_id = $2",
+            "DELETE FROM script_output_snapshot WHERE tenant_id = $1 AND workspace_id = $2",
+            "DELETE FROM note_assets WHERE tenant_id = $1 AND workspace_id = $2",
             "DELETE FROM attachment_idempotency_keys k WHERE k.tenant_id = $1 \
              AND k.workspace_id = $2 AND EXISTS (SELECT 1 FROM attachments a \
                WHERE a.tenant_id = $1 AND a.id = k.attachment_id AND a.workspace_id = $2)",

@@ -1,0 +1,833 @@
+//! Tenant object-storage pointers (`note_assets`, `script_output_snapshot`)
+//! and per-tenant object usage quota (`tenant_object_usage`) in Postgres
+//! (A7 §4).
+//!
+//! Only cloud / orchestrator tenants use object storage; the desktop daemon
+//! keeps local files through the local `storage_ports` implementations and
+//! never opens [`TenantObjectStore`].
+//!
+//! **Writes** take the tenant's fenced writer path ([`PgStore::begin_write`]):
+//! a process that lost the tenant, or whose self-fence fired, cannot write
+//! (`Error::NotOwner`). Quota mutations additionally seed and lock the
+//! tenant's `tenant_object_usage` row (`SELECT bytes ... FOR UPDATE`) inside
+//! the writer transaction so concurrent admissions serialize on the row lock
+//! even if the outer tenant writer lock narrows.
+
+use std::fmt;
+
+use intent_core::{Error, Result, WorkspaceId};
+use serde::{Deserialize, Serialize};
+use sqlx::postgres::PgRow;
+use sqlx::Row;
+
+use super::{db, PgStore, WriteTx};
+
+/// One row in `note_assets`: S3 object pointer and metadata for a note asset,
+/// workspace status image, or published remote-agent artifact (A7 §3.2, §4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteAssetRecord {
+    pub workspace_id: WorkspaceId,
+    pub asset_id: String,
+    pub mime_type: String,
+    pub original_name: Option<String>,
+    pub size: i64,
+    pub sha256: String,
+    pub object_key: String,
+    pub created_at: String,
+}
+
+/// One row in `script_output_snapshot`: S3 object pointer for the latest
+/// compacted log snapshot of one script run (A7 §3.4, §4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptOutputSnapshotRecord {
+    pub workspace_id: WorkspaceId,
+    pub script_id: String,
+    pub run_id: String,
+    pub seq: i64,
+    pub bytes: i64,
+    pub object_key: String,
+    pub updated_at: String,
+}
+
+/// Outcome of advancing a `script_output_snapshot` pointer in one fenced
+/// transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotPointerMove {
+    /// No snapshot existed for `(workspace_id, script_id, run_id)`; inserted
+    /// the new row.
+    Inserted,
+    /// Replaced `previous` (whose `seq < new.seq`) with the new snapshot.
+    /// Callers use `previous.object_key` to delete the superseded object and
+    /// `previous.bytes` to adjust quota.
+    Moved {
+        previous: ScriptOutputSnapshotRecord,
+    },
+    /// A snapshot with `seq >= new.seq` is already committed; the pointer was
+    /// left unchanged.
+    Stale { current: ScriptOutputSnapshotRecord },
+}
+
+/// Outcome of a quota-checked reservation or adjustment against
+/// `tenant_object_usage`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObjectQuotaOutcome {
+    /// Reservation or adjustment succeeded; `used_bytes` is the new committed
+    /// total.
+    Admitted { used_bytes: u64 },
+    /// Adding `requested_bytes` to `used_bytes` would exceed `quota_bytes`;
+    /// the counter row was left unchanged.
+    Exceeded {
+        used_bytes: u64,
+        requested_bytes: u64,
+        quota_bytes: u64,
+    },
+}
+
+fn row_to_note_asset(row: &PgRow) -> NoteAssetRecord {
+    NoteAssetRecord {
+        workspace_id: WorkspaceId(row.get("workspace_id")),
+        asset_id: row.get("asset_id"),
+        mime_type: row.get("mime_type"),
+        original_name: row.get("original_name"),
+        size: row.get("size"),
+        sha256: row.get("sha256"),
+        object_key: row.get("object_key"),
+        created_at: row.get("created_at"),
+    }
+}
+
+fn row_to_snapshot(row: &PgRow) -> ScriptOutputSnapshotRecord {
+    ScriptOutputSnapshotRecord {
+        workspace_id: WorkspaceId(row.get("workspace_id")),
+        script_id: row.get("script_id"),
+        run_id: row.get("run_id"),
+        seq: row.get("seq"),
+        bytes: row.get("bytes"),
+        object_key: row.get("object_key"),
+        updated_at: row.get("updated_at"),
+    }
+}
+
+fn non_negative_u64(value: i64, field: &str) -> Result<u64> {
+    u64::try_from(value)
+        .map_err(|_| Error::Internal(format!("negative {field} in database: {value}")))
+}
+
+fn checked_i64(value: u64, field: &str) -> Result<i64> {
+    i64::try_from(value)
+        .map_err(|_| Error::InvalidParams(format!("{field} exceeds i64::MAX: {value}")))
+}
+
+/// Seeds the tenant's `tenant_object_usage` row if absent, then locks it
+/// `FOR UPDATE` for the rest of `tx` and returns the current byte count.
+async fn lock_object_usage_row(tx: &mut WriteTx, tenant: &str) -> Result<u64> {
+    if let Some(bytes) = sqlx::query_scalar::<_, i64>(
+        "SELECT bytes FROM tenant_object_usage WHERE tenant_id = $1 FOR UPDATE",
+    )
+    .bind(tenant)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?
+    {
+        return non_negative_u64(bytes, "tenant_object_usage.bytes");
+    }
+    sqlx::query(
+        "INSERT INTO tenant_object_usage (tenant_id, bytes) VALUES ($1, 0) \
+         ON CONFLICT (tenant_id) DO NOTHING",
+    )
+    .bind(tenant)
+    .execute(&mut **tx)
+    .await
+    .map_err(db)?;
+    let bytes: i64 =
+        sqlx::query_scalar("SELECT bytes FROM tenant_object_usage WHERE tenant_id = $1 FOR UPDATE")
+            .bind(tenant)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db)?;
+    non_negative_u64(bytes, "tenant_object_usage.bytes")
+}
+
+impl PgStore {
+    async fn insert_note_asset(&self, asset: &NoteAssetRecord) -> Result<bool> {
+        if asset.size < 0 {
+            return Err(Error::InvalidParams(format!(
+                "note asset size must be non-negative, got {}",
+                asset.size
+            )));
+        }
+        let mut tx = self.begin_write().await?;
+        let inserted = sqlx::query(
+            "INSERT INTO note_assets \
+             (tenant_id, workspace_id, asset_id, mime_type, original_name, size, sha256, \
+              object_key, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             ON CONFLICT (tenant_id, workspace_id, asset_id) DO NOTHING",
+        )
+        .bind(self.tenant())
+        .bind(&asset.workspace_id.0)
+        .bind(&asset.asset_id)
+        .bind(&asset.mime_type)
+        .bind(&asset.original_name)
+        .bind(asset.size)
+        .bind(&asset.sha256)
+        .bind(&asset.object_key)
+        .bind(&asset.created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected()
+            > 0;
+        tx.commit().await.map_err(db)?;
+        Ok(inserted)
+    }
+
+    async fn get_note_asset(
+        &self,
+        workspace_id: &WorkspaceId,
+        asset_id: &str,
+    ) -> Result<Option<NoteAssetRecord>> {
+        let mut tx = self.begin().await?;
+        let row = sqlx::query(
+            "SELECT workspace_id, asset_id, mime_type, original_name, size, sha256, \
+             object_key, created_at \
+             FROM note_assets \
+             WHERE tenant_id = $1 AND workspace_id = $2 AND asset_id = $3",
+        )
+        .bind(self.tenant())
+        .bind(&workspace_id.0)
+        .bind(asset_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(row.as_ref().map(row_to_note_asset))
+    }
+
+    async fn list_note_assets(&self, workspace_id: &WorkspaceId) -> Result<Vec<NoteAssetRecord>> {
+        let mut tx = self.begin().await?;
+        let rows = sqlx::query(
+            "SELECT workspace_id, asset_id, mime_type, original_name, size, sha256, \
+             object_key, created_at \
+             FROM note_assets \
+             WHERE tenant_id = $1 AND workspace_id = $2 \
+             ORDER BY asset_id COLLATE \"C\"",
+        )
+        .bind(self.tenant())
+        .bind(&workspace_id.0)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(rows.iter().map(row_to_note_asset).collect())
+    }
+
+    async fn delete_note_asset(
+        &self,
+        workspace_id: &WorkspaceId,
+        asset_id: &str,
+    ) -> Result<Option<NoteAssetRecord>> {
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(
+            "DELETE FROM note_assets \
+             WHERE tenant_id = $1 AND workspace_id = $2 AND asset_id = $3 \
+             RETURNING workspace_id, asset_id, mime_type, original_name, size, sha256, \
+             object_key, created_at",
+        )
+        .bind(self.tenant())
+        .bind(&workspace_id.0)
+        .bind(asset_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(row.as_ref().map(row_to_note_asset))
+    }
+
+    async fn delete_workspace_note_assets(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<NoteAssetRecord>> {
+        let mut tx = self.begin_write().await?;
+        let rows = sqlx::query(
+            "DELETE FROM note_assets \
+             WHERE tenant_id = $1 AND workspace_id = $2 \
+             RETURNING workspace_id, asset_id, mime_type, original_name, size, sha256, \
+             object_key, created_at",
+        )
+        .bind(self.tenant())
+        .bind(&workspace_id.0)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        let mut deleted: Vec<NoteAssetRecord> = rows.iter().map(row_to_note_asset).collect();
+        deleted.sort_by(|a, b| a.asset_id.cmp(&b.asset_id));
+        Ok(deleted)
+    }
+
+    async fn move_script_output_snapshot(
+        &self,
+        snapshot: &ScriptOutputSnapshotRecord,
+    ) -> Result<SnapshotPointerMove> {
+        if snapshot.seq < 0 {
+            return Err(Error::InvalidParams(format!(
+                "script output snapshot seq must be non-negative, got {}",
+                snapshot.seq
+            )));
+        }
+        if snapshot.bytes < 0 {
+            return Err(Error::InvalidParams(format!(
+                "script output snapshot bytes must be non-negative, got {}",
+                snapshot.bytes
+            )));
+        }
+        let mut tx = self.begin_write().await?;
+        let existing = sqlx::query(
+            "SELECT workspace_id, script_id, run_id, seq, bytes, object_key, updated_at \
+             FROM script_output_snapshot \
+             WHERE tenant_id = $1 AND workspace_id = $2 AND script_id = $3 AND run_id = $4 \
+             FOR UPDATE",
+        )
+        .bind(self.tenant())
+        .bind(&snapshot.workspace_id.0)
+        .bind(&snapshot.script_id)
+        .bind(&snapshot.run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?
+        .as_ref()
+        .map(row_to_snapshot);
+
+        let outcome = match existing {
+            None => {
+                sqlx::query(
+                    "INSERT INTO script_output_snapshot \
+                     (tenant_id, workspace_id, script_id, run_id, seq, bytes, object_key, \
+                      updated_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                )
+                .bind(self.tenant())
+                .bind(&snapshot.workspace_id.0)
+                .bind(&snapshot.script_id)
+                .bind(&snapshot.run_id)
+                .bind(snapshot.seq)
+                .bind(snapshot.bytes)
+                .bind(&snapshot.object_key)
+                .bind(&snapshot.updated_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+                SnapshotPointerMove::Inserted
+            }
+            Some(current) if current.seq >= snapshot.seq => SnapshotPointerMove::Stale { current },
+            Some(previous) => {
+                sqlx::query(
+                    "UPDATE script_output_snapshot \
+                     SET seq = $5, bytes = $6, object_key = $7, updated_at = $8 \
+                     WHERE tenant_id = $1 AND workspace_id = $2 AND script_id = $3 AND run_id = $4",
+                )
+                .bind(self.tenant())
+                .bind(&snapshot.workspace_id.0)
+                .bind(&snapshot.script_id)
+                .bind(&snapshot.run_id)
+                .bind(snapshot.seq)
+                .bind(snapshot.bytes)
+                .bind(&snapshot.object_key)
+                .bind(&snapshot.updated_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+                SnapshotPointerMove::Moved { previous }
+            }
+        };
+        tx.commit().await.map_err(db)?;
+        Ok(outcome)
+    }
+
+    async fn get_script_output_snapshot(
+        &self,
+        workspace_id: &WorkspaceId,
+        script_id: &str,
+        run_id: &str,
+    ) -> Result<Option<ScriptOutputSnapshotRecord>> {
+        let mut tx = self.begin().await?;
+        let row = sqlx::query(
+            "SELECT workspace_id, script_id, run_id, seq, bytes, object_key, updated_at \
+             FROM script_output_snapshot \
+             WHERE tenant_id = $1 AND workspace_id = $2 AND script_id = $3 AND run_id = $4",
+        )
+        .bind(self.tenant())
+        .bind(&workspace_id.0)
+        .bind(script_id)
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(row.as_ref().map(row_to_snapshot))
+    }
+
+    async fn list_script_output_snapshots(
+        &self,
+        workspace_id: &WorkspaceId,
+        script_id: Option<&str>,
+    ) -> Result<Vec<ScriptOutputSnapshotRecord>> {
+        let mut tx = self.begin().await?;
+        let rows = sqlx::query(
+            "SELECT workspace_id, script_id, run_id, seq, bytes, object_key, updated_at \
+             FROM script_output_snapshot \
+             WHERE tenant_id = $1 AND workspace_id = $2 \
+             AND ($3::text IS NULL OR script_id = $3) \
+             ORDER BY script_id COLLATE \"C\", run_id COLLATE \"C\"",
+        )
+        .bind(self.tenant())
+        .bind(&workspace_id.0)
+        .bind(script_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(rows.iter().map(row_to_snapshot).collect())
+    }
+
+    async fn delete_script_output_snapshot(
+        &self,
+        workspace_id: &WorkspaceId,
+        script_id: &str,
+        run_id: &str,
+    ) -> Result<Option<ScriptOutputSnapshotRecord>> {
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(
+            "DELETE FROM script_output_snapshot \
+             WHERE tenant_id = $1 AND workspace_id = $2 AND script_id = $3 AND run_id = $4 \
+             RETURNING workspace_id, script_id, run_id, seq, bytes, object_key, updated_at",
+        )
+        .bind(self.tenant())
+        .bind(&workspace_id.0)
+        .bind(script_id)
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(row.as_ref().map(row_to_snapshot))
+    }
+
+    async fn delete_workspace_script_output_snapshots(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<ScriptOutputSnapshotRecord>> {
+        let mut tx = self.begin_write().await?;
+        let rows = sqlx::query(
+            "DELETE FROM script_output_snapshot \
+             WHERE tenant_id = $1 AND workspace_id = $2 \
+             RETURNING workspace_id, script_id, run_id, seq, bytes, object_key, updated_at",
+        )
+        .bind(self.tenant())
+        .bind(&workspace_id.0)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        let mut deleted: Vec<ScriptOutputSnapshotRecord> =
+            rows.iter().map(row_to_snapshot).collect();
+        deleted.sort_by(|a, b| {
+            a.script_id
+                .cmp(&b.script_id)
+                .then_with(|| a.run_id.cmp(&b.run_id))
+        });
+        Ok(deleted)
+    }
+
+    async fn get_object_usage(&self) -> Result<u64> {
+        let mut tx = self.begin().await?;
+        let bytes: Option<i64> =
+            sqlx::query_scalar("SELECT bytes FROM tenant_object_usage WHERE tenant_id = $1")
+                .bind(self.tenant())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        match bytes {
+            Some(b) => non_negative_u64(b, "tenant_object_usage.bytes"),
+            None => Ok(0),
+        }
+    }
+
+    async fn try_reserve_object_usage(
+        &self,
+        delta_bytes: u64,
+        quota_bytes: u64,
+    ) -> Result<ObjectQuotaOutcome> {
+        let mut tx = self.begin_write().await?;
+        let current = lock_object_usage_row(&mut tx, self.tenant()).await?;
+        let outcome = match current.checked_add(delta_bytes) {
+            Some(next) if next <= quota_bytes => {
+                let next_i64 = checked_i64(next, "tenant_object_usage.bytes")?;
+                sqlx::query("UPDATE tenant_object_usage SET bytes = $2 WHERE tenant_id = $1")
+                    .bind(self.tenant())
+                    .bind(next_i64)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db)?;
+                ObjectQuotaOutcome::Admitted { used_bytes: next }
+            }
+            _ => ObjectQuotaOutcome::Exceeded {
+                used_bytes: current,
+                requested_bytes: delta_bytes,
+                quota_bytes,
+            },
+        };
+        tx.commit().await.map_err(db)?;
+        Ok(outcome)
+    }
+
+    async fn release_object_usage(&self, delta_bytes: u64) -> Result<u64> {
+        let mut tx = self.begin_write().await?;
+        let current = lock_object_usage_row(&mut tx, self.tenant()).await?;
+        let next = current.saturating_sub(delta_bytes);
+        let next_i64 = checked_i64(next, "tenant_object_usage.bytes")?;
+        sqlx::query("UPDATE tenant_object_usage SET bytes = $2 WHERE tenant_id = $1")
+            .bind(self.tenant())
+            .bind(next_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(next)
+    }
+
+    async fn adjust_object_usage(
+        &self,
+        delta_bytes: i64,
+        quota_bytes: Option<u64>,
+    ) -> Result<ObjectQuotaOutcome> {
+        let mut tx = self.begin_write().await?;
+        let current = lock_object_usage_row(&mut tx, self.tenant()).await?;
+        let outcome = if delta_bytes >= 0 {
+            let add = delta_bytes.cast_unsigned();
+            match current.checked_add(add) {
+                Some(next) if quota_bytes.is_none_or(|limit| next <= limit) => {
+                    let next_i64 = checked_i64(next, "tenant_object_usage.bytes")?;
+                    sqlx::query("UPDATE tenant_object_usage SET bytes = $2 WHERE tenant_id = $1")
+                        .bind(self.tenant())
+                        .bind(next_i64)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db)?;
+                    ObjectQuotaOutcome::Admitted { used_bytes: next }
+                }
+                _ => ObjectQuotaOutcome::Exceeded {
+                    used_bytes: current,
+                    requested_bytes: add,
+                    quota_bytes: quota_bytes.unwrap_or(u64::MAX),
+                },
+            }
+        } else {
+            let next = current.saturating_sub(delta_bytes.unsigned_abs());
+            let next_i64 = checked_i64(next, "tenant_object_usage.bytes")?;
+            sqlx::query("UPDATE tenant_object_usage SET bytes = $2 WHERE tenant_id = $1")
+                .bind(self.tenant())
+                .bind(next_i64)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+            ObjectQuotaOutcome::Admitted { used_bytes: next }
+        };
+        tx.commit().await.map_err(db)?;
+        Ok(outcome)
+    }
+
+    async fn set_object_usage(&self, bytes: u64) -> Result<()> {
+        let bytes_i64 = checked_i64(bytes, "tenant_object_usage.bytes")?;
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO tenant_object_usage (tenant_id, bytes) VALUES ($1, $2) \
+             ON CONFLICT (tenant_id) DO UPDATE SET bytes = excluded.bytes",
+        )
+        .bind(self.tenant())
+        .bind(bytes_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)
+    }
+
+    async fn has_live_object_key(&self, object_key: &str) -> Result<bool> {
+        let mut tx = self.begin().await?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM attachments WHERE tenant_id = $1 AND object_key = $2) \
+             OR EXISTS(SELECT 1 FROM note_assets WHERE tenant_id = $1 AND object_key = $2) \
+             OR EXISTS(SELECT 1 FROM script_output_snapshot WHERE tenant_id = $1 AND object_key = $2)",
+        )
+        .bind(self.tenant())
+        .bind(object_key)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(exists)
+    }
+}
+
+/// One tenant's Postgres object-storage pointer tables (`note_assets`,
+/// `script_output_snapshot`) and object usage quota counter
+/// (`tenant_object_usage`). Cheap to clone.
+#[derive(Clone)]
+pub struct TenantObjectStore {
+    store: PgStore,
+}
+
+impl fmt::Debug for TenantObjectStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TenantObjectStore")
+            .field("tenant", &self.store.tenant())
+            .finish_non_exhaustive()
+    }
+}
+
+impl TenantObjectStore {
+    /// The object-pointer and quota store of `store`'s tenant.
+    ///
+    /// # Errors
+    /// `Error::Internal` when `store` is not a Postgres store.
+    pub fn new(store: &crate::Store) -> Result<Self> {
+        let crate::Backend::Postgres(pg) = &store.backend else {
+            return Err(Error::Internal(
+                "tenant object pointers and quota need a Postgres store; the SQLite daemon uses local disk storage"
+                    .into(),
+            ));
+        };
+        Ok(Self {
+            store: (**pg).clone(),
+        })
+    }
+
+    /// The tenant these pointers and quota belong to.
+    #[must_use]
+    pub fn tenant(&self) -> &str {
+        self.store.tenant()
+    }
+
+    /// Insert a `note_assets` row on the fenced write path. Returns `Ok(true)`
+    /// when inserted, or `Ok(false)` when `(workspace_id, asset_id)` already
+    /// exists (so callers can retry with a collision suffix).
+    ///
+    /// # Errors
+    /// `Error::InvalidParams` when `asset.size < 0`; `Error::NotOwner` when
+    /// this process lost the tenant; `Error::StoreBusy` past the writer wait
+    /// budget; `Error::Internal` on database error.
+    pub async fn insert_note_asset(&self, asset: &NoteAssetRecord) -> Result<bool> {
+        self.store.insert_note_asset(asset).await
+    }
+
+    /// Load one `note_assets` row by `(workspace_id, asset_id)`.
+    ///
+    /// # Errors
+    /// `Error::Internal` on database error.
+    pub async fn get_note_asset(
+        &self,
+        workspace_id: &WorkspaceId,
+        asset_id: &str,
+    ) -> Result<Option<NoteAssetRecord>> {
+        self.store.get_note_asset(workspace_id, asset_id).await
+    }
+
+    /// List all `note_assets` rows in `workspace_id`, ordered bytewise by
+    /// `asset_id`.
+    ///
+    /// # Errors
+    /// `Error::Internal` on database error.
+    pub async fn list_note_assets(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<NoteAssetRecord>> {
+        self.store.list_note_assets(workspace_id).await
+    }
+
+    /// Delete one `note_assets` row on the fenced write path, returning the
+    /// removed row (if it existed) so the caller can delete its object and
+    /// release quota.
+    ///
+    /// # Errors
+    /// `Error::NotOwner` when this process lost the tenant; `Error::StoreBusy`
+    /// past the writer wait budget; `Error::Internal` on database error.
+    pub async fn delete_note_asset(
+        &self,
+        workspace_id: &WorkspaceId,
+        asset_id: &str,
+    ) -> Result<Option<NoteAssetRecord>> {
+        self.store.delete_note_asset(workspace_id, asset_id).await
+    }
+
+    /// Delete all `note_assets` rows for `workspace_id` on the fenced write
+    /// path, returning the removed rows ordered by `asset_id`.
+    ///
+    /// # Errors
+    /// `Error::NotOwner` when this process lost the tenant; `Error::StoreBusy`
+    /// past the writer wait budget; `Error::Internal` on database error.
+    pub async fn delete_workspace_note_assets(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<NoteAssetRecord>> {
+        self.store.delete_workspace_note_assets(workspace_id).await
+    }
+
+    /// Atomically insert or advance the `script_output_snapshot` pointer for
+    /// `(workspace_id, script_id, run_id)` on the fenced write path.
+    ///
+    /// Rejects non-monotonic sequence numbers (`snapshot.seq <= current.seq`)
+    /// with [`SnapshotPointerMove::Stale`].
+    ///
+    /// # Errors
+    /// `Error::InvalidParams` when `seq < 0` or `bytes < 0`; `Error::NotOwner`
+    /// when this process lost the tenant; `Error::StoreBusy` past the writer
+    /// wait budget; `Error::Internal` on database error.
+    pub async fn move_script_output_snapshot(
+        &self,
+        snapshot: &ScriptOutputSnapshotRecord,
+    ) -> Result<SnapshotPointerMove> {
+        self.store.move_script_output_snapshot(snapshot).await
+    }
+
+    /// Load the latest `script_output_snapshot` pointer for
+    /// `(workspace_id, script_id, run_id)`.
+    ///
+    /// # Errors
+    /// `Error::Internal` on database error.
+    pub async fn get_script_output_snapshot(
+        &self,
+        workspace_id: &WorkspaceId,
+        script_id: &str,
+        run_id: &str,
+    ) -> Result<Option<ScriptOutputSnapshotRecord>> {
+        self.store
+            .get_script_output_snapshot(workspace_id, script_id, run_id)
+            .await
+    }
+
+    /// List `script_output_snapshot` pointers for `workspace_id`, optionally
+    /// filtered to one `script_id`.
+    ///
+    /// # Errors
+    /// `Error::Internal` on database error.
+    pub async fn list_script_output_snapshots(
+        &self,
+        workspace_id: &WorkspaceId,
+        script_id: Option<&str>,
+    ) -> Result<Vec<ScriptOutputSnapshotRecord>> {
+        self.store
+            .list_script_output_snapshots(workspace_id, script_id)
+            .await
+    }
+
+    /// Delete one `script_output_snapshot` row on the fenced write path,
+    /// returning the removed row if it existed.
+    ///
+    /// # Errors
+    /// `Error::NotOwner` when this process lost the tenant; `Error::StoreBusy`
+    /// past the writer wait budget; `Error::Internal` on database error.
+    pub async fn delete_script_output_snapshot(
+        &self,
+        workspace_id: &WorkspaceId,
+        script_id: &str,
+        run_id: &str,
+    ) -> Result<Option<ScriptOutputSnapshotRecord>> {
+        self.store
+            .delete_script_output_snapshot(workspace_id, script_id, run_id)
+            .await
+    }
+
+    /// Delete all `script_output_snapshot` rows for `workspace_id` on the
+    /// fenced write path, returning the removed rows.
+    ///
+    /// # Errors
+    /// `Error::NotOwner` when this process lost the tenant; `Error::StoreBusy`
+    /// past the writer wait budget; `Error::Internal` on database error.
+    pub async fn delete_workspace_script_output_snapshots(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<ScriptOutputSnapshotRecord>> {
+        self.store
+            .delete_workspace_script_output_snapshots(workspace_id)
+            .await
+    }
+
+    /// Read the tenant's committed object usage in bytes (`0` when no row
+    /// exists yet).
+    ///
+    /// # Errors
+    /// `Error::Internal` on database error.
+    pub async fn get_object_usage(&self) -> Result<u64> {
+        self.store.get_object_usage().await
+    }
+
+    /// Lock the tenant's `tenant_object_usage` row `FOR UPDATE` on the fenced
+    /// write path and reserve `delta_bytes` if `used + delta_bytes <= quota_bytes`.
+    ///
+    /// # Errors
+    /// `Error::InvalidParams` when the resulting total exceeds `i64::MAX`;
+    /// `Error::NotOwner` when this process lost the tenant; `Error::StoreBusy`
+    /// past the writer wait budget; `Error::Internal` on database error.
+    pub async fn try_reserve_object_usage(
+        &self,
+        delta_bytes: u64,
+        quota_bytes: u64,
+    ) -> Result<ObjectQuotaOutcome> {
+        self.store
+            .try_reserve_object_usage(delta_bytes, quota_bytes)
+            .await
+    }
+
+    /// Lock the tenant's `tenant_object_usage` row `FOR UPDATE` on the fenced
+    /// write path and subtract `delta_bytes` (clamping at `0`). Returns the
+    /// new committed byte count.
+    ///
+    /// # Errors
+    /// `Error::NotOwner` when this process lost the tenant; `Error::StoreBusy`
+    /// past the writer wait budget; `Error::Internal` on database error.
+    pub async fn release_object_usage(&self, delta_bytes: u64) -> Result<u64> {
+        self.store.release_object_usage(delta_bytes).await
+    }
+
+    /// Lock the tenant's `tenant_object_usage` row `FOR UPDATE` on the fenced
+    /// write path and apply a signed `delta_bytes` adjustment (checking
+    /// `quota_bytes` when `delta_bytes > 0`, clamping at `0` when negative).
+    ///
+    /// # Errors
+    /// `Error::InvalidParams` when the resulting total exceeds `i64::MAX`;
+    /// `Error::NotOwner` when this process lost the tenant; `Error::StoreBusy`
+    /// past the writer wait budget; `Error::Internal` on database error.
+    pub async fn adjust_object_usage(
+        &self,
+        delta_bytes: i64,
+        quota_bytes: Option<u64>,
+    ) -> Result<ObjectQuotaOutcome> {
+        self.store
+            .adjust_object_usage(delta_bytes, quota_bytes)
+            .await
+    }
+
+    /// Overwrite the tenant's `tenant_object_usage` counter on the fenced
+    /// write path (used by quota reconciliation).
+    ///
+    /// # Errors
+    /// `Error::InvalidParams` when `bytes > i64::MAX`; `Error::NotOwner` when
+    /// this process lost the tenant; `Error::StoreBusy` past the writer wait
+    /// budget; `Error::Internal` on database error.
+    pub async fn set_object_usage(&self, bytes: u64) -> Result<()> {
+        self.store.set_object_usage(bytes).await
+    }
+
+    /// Whether `object_key` is currently referenced by any `attachments`,
+    /// `note_assets`, or `script_output_snapshot` row of this tenant.
+    ///
+    /// # Errors
+    /// `Error::Internal` on database error.
+    pub async fn has_live_object_key(&self, object_key: &str) -> Result<bool> {
+        self.store.has_live_object_key(object_key).await
+    }
+}

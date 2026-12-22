@@ -113,10 +113,17 @@ const AGENT_PURGE: [&str; 14] = [
 /// one-shot delete keeps stay: comments with no note, and an attachment
 /// another workspace's retry key still names (the final transaction then
 /// fails on it, as the one-shot delete does).
-const WORKSPACE_PURGE: [&str; 21] = [
+const WORKSPACE_PURGE: [&str; 23] = [
     "DELETE FROM script WHERE tenant_id = $1 AND workspace_id = $2 \
      AND id IN (SELECT s.id FROM script s \
        WHERE s.tenant_id = $1 AND s.workspace_id = $2 LIMIT $3)",
+    "DELETE FROM script_output_snapshot WHERE tenant_id = $1 AND workspace_id = $2 \
+     AND (script_id, run_id) IN (SELECT sos.script_id, sos.run_id \
+       FROM script_output_snapshot sos \
+       WHERE sos.tenant_id = $1 AND sos.workspace_id = $2 LIMIT $3)",
+    "DELETE FROM note_assets WHERE tenant_id = $1 AND workspace_id = $2 \
+     AND asset_id IN (SELECT na.asset_id FROM note_assets na \
+       WHERE na.tenant_id = $1 AND na.workspace_id = $2 LIMIT $3)",
     "DELETE FROM attachment_idempotency_keys WHERE tenant_id = $1 AND workspace_id = $2 \
      AND \"key\" IN (SELECT k.\"key\" FROM attachment_idempotency_keys k \
        WHERE k.tenant_id = $1 AND k.workspace_id = $2 \

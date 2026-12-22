@@ -5342,6 +5342,8 @@ async fn attachment_registry_round_trip() {
         size: 12345,
         uploaded_at: "2026-08-12T00:00:00Z".to_string(),
         stored_path: ".intent/attachments/report.pdf".to_string(),
+        object_key: None,
+        sha256: None,
     };
     store.insert_attachment(&record).await.expect("insert");
     let loaded = store.get_attachment(&record.id).await.expect("get");
@@ -5387,6 +5389,8 @@ async fn attachment_idempotency_key_binding_round_trip_isolation_expiry() {
         size: 12345,
         uploaded_at: "2026-08-12T00:00:00Z".to_string(),
         stored_path: ".intent/attachments/report.pdf".to_string(),
+        object_key: None,
+        sha256: None,
     };
     // A cutoff before `uploaded_at` keeps the binding live.
     let cutoff = "2026-08-11T00:00:00Z";
@@ -5534,6 +5538,8 @@ async fn attachment_idempotency_key_insert_replaces_expired_binding_at_cutoff() 
         size: 500,
         uploaded_at: "2026-08-12T00:00:00.500Z".to_string(),
         stored_path: ".intent/attachments/report.pdf".to_string(),
+        object_key: None,
+        sha256: None,
     };
     let live_cutoff = "2026-08-12T00:00:00.400Z";
     store

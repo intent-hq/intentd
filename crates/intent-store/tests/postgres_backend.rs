@@ -90,6 +90,8 @@ mod mcp_oauth;
 mod nodes;
 #[path = "postgres_backend/notes.rs"]
 mod notes;
+#[path = "postgres_backend/object_pointers.rs"]
+mod object_pointers;
 #[path = "support/postgres_schema.rs"]
 mod postgres_schema;
 #[path = "postgres_backend/pr_monitor_jobs.rs"]

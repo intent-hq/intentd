@@ -1168,6 +1168,8 @@ mod tests {
                     size: 16,
                     uploaded_at: now_iso(),
                     stored_path: format!(".intent/attachments/{name}"),
+                    object_key: None,
+                    sha256: None,
                 })
                 .await
                 .expect("attachment row");

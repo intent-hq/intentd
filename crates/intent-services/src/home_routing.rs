@@ -1392,6 +1392,8 @@ impl Services {
                     .unwrap_or_default(),
                 uploaded_at: text("uploadedAt").unwrap_or_else(intent_core::now_iso),
                 stored_path: path.clone(),
+                object_key: None,
+                sha256: None,
             })
             .await?;
         if let (Some(node_id), Some(LocalAttachmentTarget::File(norm_rel))) = (
