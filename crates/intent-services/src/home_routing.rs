@@ -1325,6 +1325,7 @@ impl Services {
                     placed,
                     source,
                     mime_type,
+                    idempotency_key,
                 )
                 .await
             {
@@ -1339,6 +1340,7 @@ impl Services {
     /// attachments here. For local storage a failure only loses the local
     /// copy; for cloud object storage (A7 §3.1) the S3 copy is required and
     /// failures propagate so the client can retry with the same idempotency key.
+    #[expect(clippy::too_many_arguments)]
     async fn keep_home_placement(
         &self,
         workspace_id: &WorkspaceId,
@@ -1347,13 +1349,22 @@ impl Services {
         placed: &Value,
         source: &crate::file_ops::AttachmentSource<'_>,
         mime_type: Option<&str>,
+        idempotency_key: Option<&str>,
     ) -> Result<()> {
         let object_backed = self.attachment_blobs().is_object_backed();
         if !object_backed && !self.repository_host().holds_local_mirror() {
             return Ok(());
         }
         match self
-            .keep_home_placement_inner(workspace_id, home_id, node_id, placed, source, mime_type)
+            .keep_home_placement_inner(
+                workspace_id,
+                home_id,
+                node_id,
+                placed,
+                source,
+                mime_type,
+                idempotency_key,
+            )
             .await
         {
             Ok(()) => Ok(()),
@@ -1365,6 +1376,7 @@ impl Services {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     async fn keep_home_placement_inner(
         &self,
         workspace_id: &WorkspaceId,
@@ -1373,6 +1385,7 @@ impl Services {
         placed: &Value,
         source: &crate::file_ops::AttachmentSource<'_>,
         mime_type: Option<&str>,
+        idempotency_key: Option<&str>,
     ) -> Result<()> {
         let text = |key: &str| placed.get(key).and_then(Value::as_str).map(str::to_owned);
         let (Some(id), Some(path)) = (text("attachmentId"), text("path")) else {
@@ -1402,21 +1415,20 @@ impl Services {
         )
         .await;
         let root_opt = (!root.is_empty()).then_some(root.as_str());
-        let kept = self
-            .attachment_blobs()
+        let blobs = self.attachment_blobs();
+        let object_backed = blobs.is_object_backed();
+        let kept = blobs
             .keep_home_copy(workspace_id, &id, root_opt, &path, source)
             .await?;
         if !kept.kept {
             return Ok(());
         }
-        let size = placed
-            .get("size")
-            .and_then(Value::as_i64)
-            .unwrap_or_default();
+        let size = i64::try_from(kept.size).unwrap_or(i64::MAX);
+        let file_name = text("fileName").unwrap_or_default();
         let record = intent_store::AttachmentRecord {
             id,
             workspace_id: workspace_id.clone(),
-            file_name: text("fileName").unwrap_or_default(),
+            file_name: file_name.clone(),
             mime_type: mime_type
                 .filter(|mime| !mime.trim().is_empty())
                 .map(str::to_owned),
@@ -1426,16 +1438,38 @@ impl Services {
             object_key: kept.object_key,
             sha256: kept.sha256,
         };
-        if let Err(err) = self.store.insert_attachment(&record).await {
-            self.attachment_blobs()
-                .delete_placed(
-                    workspace_id,
-                    root_opt,
-                    &record.stored_path,
-                    record.object_key.as_deref(),
-                    u64::try_from(size).unwrap_or(0),
-                )
-                .await;
+        let inserted = if let Some(key) = idempotency_key.filter(|k| !k.trim().is_empty()) {
+            let cutoff = crate::attachment_upload::idempotency_retention_cutoff();
+            let fingerprint = format!(
+                "{}|{}|{}",
+                file_name,
+                kept.size,
+                record.sha256.as_deref().unwrap_or_default()
+            );
+            self.store
+                .insert_attachment_with_idempotency_key(&record, key, &fingerprint, &cutoff)
+                .await
+        } else {
+            self.store.insert_attachment(&record).await
+        };
+        if let Err(err) = inserted {
+            // Concurrent retry for the same home-placed attachmentId: if the
+            // row is already committed by a winning request, treat as
+            // idempotent success and never delete the committed S3 object.
+            if self.store.get_attachment(&record.id).await.is_ok() {
+                return Ok(());
+            }
+            if !object_backed || kept.created_object {
+                blobs
+                    .delete_placed(
+                        workspace_id,
+                        root_opt,
+                        &record.stored_path,
+                        record.object_key.as_deref(),
+                        kept.size,
+                    )
+                    .await;
+            }
             return Err(err);
         }
         if let (Some(node_id), Some(LocalAttachmentTarget::File(norm_rel))) = (

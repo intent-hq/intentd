@@ -23539,12 +23539,16 @@ impl WorkspaceApi for Services {
                         .get_attachment_by_stored_path(&workspace_id, &norm)
                         .await?
                     {
+                        // Cap single-RPC UTF-8 reads at 40 MiB (matching the
+                        // outbound frame cap) so a large attachment cannot
+                        // buffer up to 1 GiB in pod RAM.
+                        const MAX_INLINE_FILE_READ_BYTES: u64 = 40 * 1024 * 1024;
                         let fetched = blobs
                             .read_range(
                                 &workspace_id,
                                 None,
                                 &record,
-                                attachment_upload::ATTACHMENT_UPLOAD_MAX_TOTAL_BYTES,
+                                MAX_INLINE_FILE_READ_BYTES,
                                 None,
                             )
                             .await?;
@@ -23553,6 +23557,7 @@ impl WorkspaceApi for Services {
                         })?;
                         return Ok(serde_json::Value::String(content));
                     }
+                    return Err(Error::Internal(format!("file not found: {path}")));
                 }
             }
             let root = self
@@ -23588,6 +23593,9 @@ impl WorkspaceApi for Services {
                     {
                         let size = u64::try_from(record.size).unwrap_or(0);
                         if offset >= size {
+                            if !blobs.exists(&workspace_id, None, &record).await? {
+                                return Err(Error::Internal(format!("file not found: {path}")));
+                            }
                             return Ok(serde_json::json!({
                                 "content": "",
                                 "bytesRead": 0,
@@ -23611,6 +23619,7 @@ impl WorkspaceApi for Services {
                             "size": fetched.total_size,
                         }));
                     }
+                    return Err(Error::Internal(format!("file not found: {path}")));
                 }
             }
             let root = self

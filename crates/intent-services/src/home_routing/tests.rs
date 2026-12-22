@@ -1160,6 +1160,7 @@ async fn host_exec_and_home_events_invalidate_attached_attachment_mirror() {
             &placed,
             &crate::file_ops::AttachmentSource::Bytes(b"fresh"),
             Some("image/png"),
+            None,
         )
         .await;
     let read_fresh = obj_params(json!({

@@ -42,7 +42,7 @@ intent-store = { workspace = true }
 intent-transport = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = "1"
-intent-object-store = { path = "../intent-object-store" }
+intent-object-store = { path = "../intent-object-store", version = "0.0.0" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.11"

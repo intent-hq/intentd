@@ -754,3 +754,172 @@ async fn cloud_home_detached_reads_idempotent_copy_and_storage_unavailable_on_mi
     );
     served2.drain(None).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_asset_collision_preserves_existing_object_and_rollback_releases_quota() {
+    let Some(url) = pg_url() else {
+        return;
+    };
+    let Some(minio) = intentd_test_support::minio::MinioServer::start().await else {
+        return;
+    };
+    let pool = pg::connect(&url, 4).await.expect("connect pg");
+    pg::migrate(&pool).await.expect("migrate pg");
+
+    let bucket = format!("intent-a7-o6-coll-{}", run_id());
+    let mut s3_cfg = S3ObjectStoreConfig::new(bucket);
+    s3_cfg.region = Some("us-east-2".to_owned());
+    s3_cfg.endpoint_url = Some(minio.endpoint_url());
+    s3_cfg.force_path_style = true;
+    s3_cfg.static_credentials = Some(StaticCredentials {
+        access_key_id: minio.access_key().to_owned(),
+        secret_access_key: minio.secret_key().to_owned(),
+        session_token: None,
+    });
+    let s3 = S3ObjectStore::new(s3_cfg)
+        .await
+        .expect("init S3ObjectStore");
+    s3.ensure_bucket().await.expect("ensure MinIO bucket");
+    let backend = Arc::new(ObjectStorageBackend::new(
+        Arc::new(s3) as Arc<dyn ObjectStore>,
+        DEFAULT_QUOTA_BYTES,
+        DEFAULT_STAGING_BUDGET_BYTES,
+    ));
+
+    let dir = tempfile::tempdir().unwrap();
+    let tenant = format!("a7-o6-coll-{}", run_id());
+    let served = serve_tenant_with_kind_and_deps(
+        pool.clone(),
+        &tenant,
+        dir.path(),
+        "inst-coll",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::Cloud,
+        None,
+        Some(Arc::clone(&backend)),
+    )
+    .await
+    .expect("serve cloud tenant");
+    let svc = served.services().clone();
+    let ws = WorkspaceId::chief();
+    let obj_store = intent_store::postgres::TenantObjectStore::new(svc.store()).unwrap();
+
+    // Two saves with the exact same `base_asset_id`: the second must collide
+    // cleanly via `IfNoneMatchAny`, advance to `-2`, and preserve the first
+    // object's S3 bytes intact.
+    let first_bytes = b"first-asset-payload";
+    let second_bytes = b"second-asset-payload-different";
+    let first_saved = svc
+        .asset_blobs()
+        .save(
+            &ws,
+            "collision.png",
+            first_bytes.to_vec(),
+            Some("collision.png".into()),
+            "image/png".into(),
+            intent_core::now_iso(),
+        )
+        .await
+        .expect("save first asset");
+    assert_eq!(first_saved.asset_id, "collision.png");
+
+    let second_saved = svc
+        .asset_blobs()
+        .save(
+            &ws,
+            "collision.png",
+            second_bytes.to_vec(),
+            Some("collision.png".into()),
+            "image/png".into(),
+            intent_core::now_iso(),
+        )
+        .await
+        .expect("save colliding asset");
+    assert_eq!(second_saved.asset_id, "collision-2.png");
+
+    let read_first = svc
+        .asset_blobs()
+        .read(&ws, &first_saved.asset_id)
+        .await
+        .expect("first asset must still exist and be readable");
+    assert_eq!(read_first.bytes, first_bytes);
+
+    let read_second = svc
+        .asset_blobs()
+        .read(&ws, &second_saved.asset_id)
+        .await
+        .expect("second asset must be readable");
+    assert_eq!(read_second.bytes, second_bytes);
+
+    let usage_after_saves = obj_store.get_object_usage().await.unwrap();
+    assert_eq!(
+        usage_after_saves,
+        (first_bytes.len() + second_bytes.len()) as u64
+    );
+
+    // Imported asset rollback deletes both the S3 object and the `note_assets`
+    // row and releases tenant object quota.
+    let imported_bytes = b"imported-rollback-bytes";
+    svc.asset_blobs()
+        .save_imported(
+            &ws,
+            "rollback-me.png",
+            imported_bytes.to_vec(),
+            Some("rollback-me.png".into()),
+            "image/png".into(),
+            intent_core::now_iso(),
+        )
+        .await
+        .expect("save_imported");
+    assert_eq!(
+        obj_store.get_object_usage().await.unwrap(),
+        usage_after_saves + imported_bytes.len() as u64
+    );
+
+    // Repeating `save_imported` for the same asset_id must be idempotent and
+    // preserve the existing object without double-charging quota.
+    svc.asset_blobs()
+        .save_imported(
+            &ws,
+            "rollback-me.png",
+            b"different-ignored".to_vec(),
+            Some("rollback-me.png".into()),
+            "image/png".into(),
+            intent_core::now_iso(),
+        )
+        .await
+        .expect("idempotent save_imported");
+    assert_eq!(
+        svc.asset_blobs()
+            .read(&ws, "rollback-me.png")
+            .await
+            .unwrap()
+            .bytes,
+        imported_bytes
+    );
+    assert_eq!(
+        obj_store.get_object_usage().await.unwrap(),
+        usage_after_saves + imported_bytes.len() as u64
+    );
+
+    svc.asset_blobs()
+        .rollback_imported(&ws, "rollback-me.png")
+        .await;
+    assert!(
+        svc.asset_blobs()
+            .read(&ws, "rollback-me.png")
+            .await
+            .is_err(),
+        "rolled-back asset must no longer be readable"
+    );
+    assert_eq!(
+        obj_store.get_object_usage().await.unwrap(),
+        usage_after_saves,
+        "rollback_imported must release tenant object quota"
+    );
+
+    served.drain(None).await;
+}

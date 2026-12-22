@@ -144,6 +144,11 @@ pub struct KeptAttachmentBlob {
     pub object_key: Option<String>,
     /// Lowercase hex SHA-256 on cloud tenants (`None` on local disk).
     pub sha256: Option<String>,
+    /// Actual byte length persisted (used for accurate quota rollback).
+    pub size: u64,
+    /// `true` when this call created the underlying object/file; `false` when
+    /// an idempotent retry matched an already-existing object (`If-None-Match`).
+    pub created_object: bool,
 }
 
 /// Byte slice and total object length returned by [`AttachmentBlobs::read_range`].
@@ -324,6 +329,8 @@ impl AttachmentBlobs for LocalAttachmentBlobs {
                     kept: false,
                     object_key: None,
                     sha256: None,
+                    size: 0,
+                    created_object: false,
                 });
             };
             crate::repo_config::ensure_intent_dir(Path::new(root)).await?;
@@ -339,22 +346,23 @@ impl AttachmentBlobs for LocalAttachmentBlobs {
                         .map_err(|e| Error::Internal(format!("keep the attachment: {e}")))?;
                 }
             }
-            match source {
+            let size = match source {
                 crate::file_ops::AttachmentSource::Bytes(bytes) => {
                     tokio::fs::write(&target, bytes)
                         .await
                         .map_err(|e| Error::Internal(format!("keep the attachment: {e}")))?;
+                    bytes.len() as u64
                 }
-                crate::file_ops::AttachmentSource::CopyFrom(from) => {
-                    tokio::fs::copy(from, &target)
-                        .await
-                        .map_err(|e| Error::Internal(format!("keep the attachment: {e}")))?;
-                }
-            }
+                crate::file_ops::AttachmentSource::CopyFrom(from) => tokio::fs::copy(from, &target)
+                    .await
+                    .map_err(|e| Error::Internal(format!("keep the attachment: {e}")))?,
+            };
             Ok(KeptAttachmentBlob {
                 kept: true,
                 object_key: None,
                 sha256: None,
+                size,
+                created_object: true,
             })
         })
     }
@@ -571,6 +579,16 @@ pub trait AssetBlobs: Send + Sync + 'static {
         &'a self,
         workspace_id: &'a WorkspaceId,
     ) -> BoxFuture<'a, Result<Vec<AssetBlobSummary>>>;
+
+    /// Best-effort rollback of an imported asset persisted by
+    /// [`Self::save_imported`] when a later import commit step fails.
+    fn rollback_imported<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _asset_id: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Local-disk [`AssetBlobs`] wrapping `note_ops` under `<assets_root>/<ws>/`.

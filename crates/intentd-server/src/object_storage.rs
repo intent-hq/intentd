@@ -605,7 +605,7 @@ impl ObjectAttachmentBlobs {
         attachment_id: &str,
         source: &intent_services::storage_ports::AttachmentSource<'_>,
         idempotent_if_none_match: bool,
-    ) -> Result<(String, String, u64)> {
+    ) -> Result<(String, String, u64, bool)> {
         let size = match source {
             intent_services::storage_ports::AttachmentSource::Bytes(bytes) => bytes.len() as u64,
             intent_services::storage_ports::AttachmentSource::CopyFrom(path) => {
@@ -615,11 +615,11 @@ impl ObjectAttachmentBlobs {
                     .len()
             }
         };
-        self.reserve_quota(size).await?;
         let key = self
             .tenant_store
             .key(ObjectKind::Attachments, &[&workspace_id.0, attachment_id])
             .map_err(|e| map_store_error(&self.backend, e, "build attachment key"))?;
+        self.reserve_quota(size).await?;
         let opts = if idempotent_if_none_match {
             PutOptions::default().if_none_match_any()
         } else {
@@ -638,7 +638,12 @@ impl ObjectAttachmentBlobs {
         match put_res {
             Ok(res) => {
                 self.backend.set_healthy(true);
-                Ok((key.as_str().to_owned(), hex_sha256(res.sha256), res.bytes))
+                Ok((
+                    key.as_str().to_owned(),
+                    hex_sha256(res.sha256),
+                    res.bytes,
+                    true,
+                ))
             }
             Err(ObjectStoreError::PreconditionFailed { .. }) if idempotent_if_none_match => {
                 // Retried home placement: the object already landed on an
@@ -657,7 +662,7 @@ impl ObjectAttachmentBlobs {
                     )));
                 }
                 let sha256 = compute_source_sha256(source).await?;
-                Ok((key.as_str().to_owned(), sha256, meta.size))
+                Ok((key.as_str().to_owned(), sha256, meta.size, false))
             }
             Err(err) => {
                 let _ = self.object_store.release_object_usage(size).await;
@@ -711,7 +716,7 @@ impl AttachmentBlobs for ObjectAttachmentBlobs {
             })?;
             let (chosen_name, stored_path) =
                 self.choose_unique_name(workspace_id, &sanitized).await?;
-            let (object_key, sha256, size) = self
+            let (object_key, sha256, size, _) = self
                 .upload_source(workspace_id, attachment_id, source, false)
                 .await?;
             Ok(PlacedAttachmentBlob {
@@ -733,13 +738,15 @@ impl AttachmentBlobs for ObjectAttachmentBlobs {
         source: &'a intent_services::storage_ports::AttachmentSource<'a>,
     ) -> BoxFuture<'a, Result<KeptAttachmentBlob>> {
         Box::pin(async move {
-            let (object_key, sha256, _size) = self
+            let (object_key, sha256, size, created_object) = self
                 .upload_source(workspace_id, attachment_id, source, true)
                 .await?;
             Ok(KeptAttachmentBlob {
                 kept: true,
                 object_key: Some(object_key),
                 sha256: Some(sha256),
+                size,
+                created_object,
             })
         })
     }
@@ -883,7 +890,7 @@ impl AttachmentBlobs for ObjectAttachmentBlobs {
     ) -> BoxFuture<'a, Result<Option<ImportedAttachmentBlob>>> {
         Box::pin(async move {
             let source = intent_services::storage_ports::AttachmentSource::CopyFrom(source_path);
-            let (object_key, sha256, size) = self
+            let (object_key, sha256, size, _) = self
                 .upload_source(workspace_id, attachment_id, &source, false)
                 .await?;
             Ok(Some(ImportedAttachmentBlob {
@@ -979,13 +986,27 @@ impl ObjectAssetBlobs {
                 .put(
                     &key,
                     PutBody::from_bytes(bytes.clone()),
-                    PutOptions::default(),
+                    PutOptions::default().if_none_match_any(),
                 )
                 .await
             {
                 Ok(res) => {
                     self.backend.set_healthy(true);
                     res
+                }
+                Err(ObjectStoreError::PreconditionFailed { .. }) => {
+                    // Existing object at `key`: never overwrite or delete it.
+                    // Advance to the next collision suffix when allowed, or
+                    // treat an already-present imported asset as idempotent.
+                    self.backend.set_healthy(true);
+                    if !allow_collision_suffix {
+                        let _ = self.object_store.release_object_usage(size).await;
+                        return Ok(SavedAssetBlob {
+                            path: format!("workspace-asset://{}/{}", workspace_id.0, candidate),
+                            asset_id: candidate,
+                        });
+                    }
+                    continue;
                 }
                 Err(err) => {
                     let _ = self.object_store.release_object_usage(size).await;
@@ -1183,6 +1204,29 @@ impl AssetBlobs for ObjectAssetBlobs {
                     size_bytes: u64::try_from(r.size).unwrap_or(0),
                 })
                 .collect())
+        })
+    }
+
+    fn rollback_imported<'a>(
+        &'a self,
+        workspace_id: &'a WorkspaceId,
+        asset_id: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        let ws = workspace_id.clone();
+        let id = asset_id.to_owned();
+        Box::pin(async move {
+            if let Ok(Some(removed)) = self.object_store.delete_note_asset(&ws, &id).await {
+                if let Ok(key) = self
+                    .tenant_store
+                    .key(ObjectKind::NoteAssets, &[&ws.0, &removed.asset_id])
+                {
+                    let _ = self.tenant_store.delete(&key).await;
+                }
+                let _ = self
+                    .object_store
+                    .release_object_usage(u64::try_from(removed.size).unwrap_or(0))
+                    .await;
+            }
         })
     }
 }
