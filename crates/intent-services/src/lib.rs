@@ -432,6 +432,7 @@ pub use autocomplete_ops::AutocompleteUpstream;
 pub use boot_settings_migrations::run_boot_settings_migrations;
 pub use config_watcher::{ConfigWatcher, PreparedReloadAdmission};
 pub(crate) use mcp_servers::McpHub;
+pub use provider_profiles::{ProviderProfileStore, ProviderProfilesDocumentStore};
 pub use provider_profiles::{
     RemoteCompatibility, RemoteLaunchPlan, RemoteTarget, REMOTE_INCOMPATIBLE_ACCOUNT_FOLDER,
     REMOTE_INCOMPATIBLE_NOT_MARKED, REMOTE_INCOMPATIBLE_NO_ENV,
@@ -6681,6 +6682,20 @@ impl Services {
             &self.provider_profiles,
             Arc::new(provider_profiles::ProviderProfileStore::load(data_dir)),
         );
+        self
+    }
+
+    /// Use a pre-loaded [`provider_profiles::ProviderProfileStore`] (for
+    /// example, backed by Postgres on `intentd-server`) instead of local files
+    /// under the data dir. Composition-root only — call before the surface is
+    /// shared/cloned, then run [`Services::sweep_provider_profile_secrets`]
+    /// once on the tenant owner.
+    #[must_use]
+    pub fn with_provider_profiles_store(
+        mut self,
+        store: Arc<provider_profiles::ProviderProfileStore>,
+    ) -> Self {
+        self.provider_profiles = ProcessLocal::renew(&self.provider_profiles, store);
         self
     }
 

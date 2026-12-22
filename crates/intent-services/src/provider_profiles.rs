@@ -848,15 +848,110 @@ struct Loaded {
     skipped: Arc<Vec<SkippedProfile>>,
 }
 
+/// Persistence backend for provider profile metadata and remote-compatibility
+/// choices (PROTOCOL §5.54).
+///
+/// The desktop daemon uses local files (`provider-profiles.json` and
+/// `provider-remote-compatible.json`); `intentd-server` supplies a Postgres
+/// backend so profiles and choices follow the tenant across restarts and
+/// takeovers and every write is fenced by the tenant lease.
+pub trait ProviderProfilesDocumentStore: Send + Sync + 'static {
+    /// Load the raw JSON profiles document (`None` when not yet written).
+    ///
+    /// # Errors
+    /// Returns an error if the backing store cannot be read.
+    fn load_profiles(&self) -> Result<Option<Vec<u8>>>;
+
+    /// Persist the raw JSON profiles document atomically.
+    ///
+    /// # Errors
+    /// Returns an error if the write fails or is fenced.
+    fn save_profiles(&self, bytes: &[u8]) -> Result<()>;
+
+    /// Load the raw JSON remote-compatibility choices document (`None` when
+    /// not yet written).
+    ///
+    /// # Errors
+    /// Returns an error if the backing store cannot be read.
+    fn load_remote_choices(&self) -> Result<Option<Vec<u8>>>;
+
+    /// Persist the raw JSON remote-compatibility choices document atomically.
+    ///
+    /// # Errors
+    /// Returns an error if the write fails or is fenced.
+    fn save_remote_choices(&self, bytes: &[u8]) -> Result<()>;
+
+    /// Whether the remote-compatibility choices document currently exists in
+    /// the backing store (used by [`Services::migrate_remote_choices`] to
+    /// persist the initial migrated state once).
+    fn has_remote_choices(&self) -> bool;
+
+    /// Human-readable label for diagnostics and logs.
+    fn label(&self) -> String;
+}
+
+/// Desktop local-file backend for [`ProviderProfilesDocumentStore`].
+struct LocalProviderProfilesStore {
+    profiles_path: PathBuf,
+    choices_path: PathBuf,
+}
+
+impl LocalProviderProfilesStore {
+    fn new(data_dir: &Path) -> Self {
+        Self {
+            profiles_path: data_dir.join(PROFILES_FILE),
+            choices_path: data_dir.join(REMOTE_CHOICES_FILE),
+        }
+    }
+}
+
+impl ProviderProfilesDocumentStore for LocalProviderProfilesStore {
+    fn load_profiles(&self) -> Result<Option<Vec<u8>>> {
+        match std::fs::read(&self.profiles_path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::Internal(format!(
+                "read {}: {e}",
+                self.profiles_path.display()
+            ))),
+        }
+    }
+
+    fn save_profiles(&self, bytes: &[u8]) -> Result<()> {
+        write_atomic(&self.profiles_path, bytes)
+    }
+
+    fn load_remote_choices(&self) -> Result<Option<Vec<u8>>> {
+        match std::fs::read(&self.choices_path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::Internal(format!(
+                "read {}: {e}",
+                self.choices_path.display()
+            ))),
+        }
+    }
+
+    fn save_remote_choices(&self, bytes: &[u8]) -> Result<()> {
+        write_atomic(&self.choices_path, bytes)
+    }
+
+    fn has_remote_choices(&self) -> bool {
+        self.choices_path.exists()
+    }
+
+    fn label(&self) -> String {
+        self.profiles_path.display().to_string()
+    }
+}
+
 /// Metadata store + mutation lock + process-local revision watermark.
-pub(crate) struct ProviderProfileStore {
-    /// `None` keeps metadata in memory only (unit/read-only wiring).
-    path: Option<PathBuf>,
+pub struct ProviderProfileStore {
+    /// `None` keeps metadata and remote choices in memory only (unit/read-only wiring).
+    backend: Option<Arc<dyn ProviderProfilesDocumentStore>>,
     loaded: RwLock<Loaded>,
     /// The saved remote-compatible choices (`None` while unreadable).
     choices: RwLock<Option<RemoteChoices>>,
-    /// `None` keeps the choices in memory only.
-    choices_path: Option<PathBuf>,
     mutation: tokio::sync::Mutex<()>,
     revision: AtomicU64,
 }
@@ -870,7 +965,7 @@ impl Default for ProviderProfileStore {
 impl ProviderProfileStore {
     pub(crate) fn in_memory() -> Self {
         Self {
-            path: None,
+            backend: None,
             loaded: RwLock::new(Loaded {
                 profiles: Some(Arc::new(Vec::new())),
                 defaults: Arc::default(),
@@ -878,64 +973,62 @@ impl ProviderProfileStore {
                 skipped: Arc::default(),
             }),
             choices: RwLock::new(Some(RemoteChoices::default())),
-            choices_path: None,
             mutation: tokio::sync::Mutex::new(()),
             revision: AtomicU64::new(0),
         }
     }
 
     /// Read `<data_dir>/provider-profiles.json`. A missing file is an empty
-    /// store; a malformed one leaves the file untouched and the store
-    /// unreadable (the daemon still starts).
+    /// store; a malformed or unreadable one leaves the file untouched and the
+    /// store unreadable (the daemon still starts).
     pub(crate) fn load(data_dir: &Path) -> Self {
-        let path = data_dir.join(PROFILES_FILE);
-        let loaded = match std::fs::read(&path) {
-            Ok(bytes) => {
-                if let Some(file) = parse_file(&bytes) {
-                    if !file.skipped.is_empty() {
-                        tracing::info!(path = %path.display(), skipped = file.skipped.len(), "provider profiles of unknown base providers are kept but not loaded");
-                    }
-                    Loaded {
-                        profiles: Some(Arc::new(file.profiles)),
-                        defaults: Arc::new(file.defaults),
-                        pending: file.pending,
-                        skipped: Arc::new(file.skipped),
-                    }
-                } else {
-                    tracing::warn!(path = %path.display(), "provider profiles file is malformed or has an unknown version; profiles are unavailable until it is fixed");
-                    Loaded {
-                        profiles: None,
-                        defaults: Arc::default(),
-                        pending: Vec::new(),
-                        skipped: Arc::default(),
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Loaded {
-                profiles: Some(Arc::new(Vec::new())),
-                defaults: Arc::default(),
-                pending: Vec::new(),
-                skipped: Arc::default(),
-            },
+        let backend = Arc::new(LocalProviderProfilesStore::new(data_dir));
+        let label = backend.label();
+        let loaded = match backend.load_profiles() {
+            Ok(bytes) => decode_loaded(bytes.as_deref(), &label),
             Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "provider profiles file is unreadable");
-                Loaded {
-                    profiles: None,
-                    defaults: Arc::default(),
-                    pending: Vec::new(),
-                    skipped: Arc::default(),
-                }
+                tracing::warn!(source = %label, error = %e, "provider profiles file is unreadable");
+                unreadable_loaded()
             }
         };
-        let choices_path = data_dir.join(REMOTE_CHOICES_FILE);
+        let choices_label = backend.choices_path.display().to_string();
+        let choices = match backend.load_remote_choices() {
+            Ok(bytes) => remote::decode_choices(bytes.as_deref(), &choices_label),
+            Err(e) => {
+                tracing::warn!(source = %choices_label, error = %e, "remote-compatible choices file is unreadable");
+                None
+            }
+        };
         Self {
-            path: Some(path),
+            backend: Some(backend),
             loaded: RwLock::new(loaded),
-            choices: RwLock::new(remote::load_choices(&choices_path)),
-            choices_path: Some(choices_path),
+            choices: RwLock::new(choices),
             mutation: tokio::sync::Mutex::new(()),
             revision: AtomicU64::new(0),
         }
+    }
+
+    /// Load provider profile metadata and remote-compatibility choices from a
+    /// custom [`ProviderProfilesDocumentStore`] (e.g. Postgres on
+    /// `intentd-server`). Storage read errors propagate so opening a tenant
+    /// fails closed instead of silently starting empty; malformed stored JSON
+    /// leaves the store unreadable as on desktop.
+    ///
+    /// # Errors
+    /// Returns an error if the backing store fails to read either document.
+    pub fn load_from_store(backend: Arc<dyn ProviderProfilesDocumentStore>) -> Result<Self> {
+        let label = backend.label();
+        let profiles_bytes = backend.load_profiles()?;
+        let choices_bytes = backend.load_remote_choices()?;
+        let loaded = decode_loaded(profiles_bytes.as_deref(), &label);
+        let choices = remote::decode_choices(choices_bytes.as_deref(), &label);
+        Ok(Self {
+            backend: Some(backend),
+            loaded: RwLock::new(loaded),
+            choices: RwLock::new(choices),
+            mutation: tokio::sync::Mutex::new(()),
+            revision: AtomicU64::new(0),
+        })
     }
 
     /// Current revision watermark.
@@ -1019,7 +1112,7 @@ impl ProviderProfileStore {
     ) -> Result<()> {
         defaults.retain(|_, d| !d.is_empty());
         let skipped = self.loaded.read().unwrap().skipped.clone();
-        if let Some(path) = &self.path {
+        if let Some(backend) = &self.backend {
             let encode = |e: serde_json::Error| {
                 Error::Internal(format!("encode provider profiles failed: {e}"))
             };
@@ -1035,7 +1128,7 @@ impl ProviderProfileStore {
                 pending_env_cleanup: pending.clone(),
             };
             let bytes = serde_json::to_vec_pretty(&file).map_err(encode)?;
-            write_atomic(path, &bytes)?;
+            backend.save_profiles(&bytes)?;
         }
         *self.loaded.write().unwrap() = Loaded {
             profiles: Some(Arc::new(profiles)),
@@ -1044,6 +1137,40 @@ impl ProviderProfileStore {
             skipped,
         };
         Ok(())
+    }
+}
+
+fn unreadable_loaded() -> Loaded {
+    Loaded {
+        profiles: None,
+        defaults: Arc::default(),
+        pending: Vec::new(),
+        skipped: Arc::default(),
+    }
+}
+
+fn decode_loaded(bytes: Option<&[u8]>, source: &str) -> Loaded {
+    let Some(bytes) = bytes else {
+        return Loaded {
+            profiles: Some(Arc::new(Vec::new())),
+            defaults: Arc::default(),
+            pending: Vec::new(),
+            skipped: Arc::default(),
+        };
+    };
+    if let Some(file) = parse_file(bytes) {
+        if !file.skipped.is_empty() {
+            tracing::info!(source = %source, skipped = file.skipped.len(), "provider profiles of unknown base providers are kept but not loaded");
+        }
+        Loaded {
+            profiles: Some(Arc::new(file.profiles)),
+            defaults: Arc::new(file.defaults),
+            pending: file.pending,
+            skipped: Arc::new(file.skipped),
+        }
+    } else {
+        tracing::warn!(source = %source, "provider profiles document is malformed or has an unknown version; profiles are unavailable until it is fixed");
+        unreadable_loaded()
     }
 }
 

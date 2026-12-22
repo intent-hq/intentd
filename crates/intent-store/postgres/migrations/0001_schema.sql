@@ -1873,6 +1873,30 @@ CREATE TABLE IF NOT EXISTS tenant_config (
     CHECK (revision >= 1)
 );
 
+-- Postgres only: a tenant's named provider profile metadata
+-- (`provider-profiles.json` on the desktop daemon) and remote-compatibility
+-- choices (`provider-remote-compatible.json` on the desktop daemon).
+--
+-- An orchestrator serves many tenants and hands a tenant to another process
+-- on takeover, so neither document can live under the pod's ephemeral tenant
+-- directory. Each table holds one JSON document per tenant, keyed by
+-- tenant_id alone (no identity column, so it routes to the tenant's shard on
+-- Neki). Every write goes through PgStore::begin_write() (tenant writer lock
+-- + lease fence).
+CREATE TABLE IF NOT EXISTS tenant_provider_profiles (
+    tenant_id text NOT NULL,
+    body text NOT NULL,
+    updated_at text NOT NULL,
+    PRIMARY KEY (tenant_id)
+);
+
+CREATE TABLE IF NOT EXISTS tenant_provider_remote_choices (
+    tenant_id text NOT NULL,
+    body text NOT NULL,
+    updated_at text NOT NULL,
+    PRIMARY KEY (tenant_id)
+);
+
 -- Postgres only (cluster-scoped): registry of live `intentd-server`
 -- processes so `intentd-router` can resolve a tenant's lease holder to its
 -- internal address. Has no `tenant_id` column, so on PlanetScale Neki it lives

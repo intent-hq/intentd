@@ -41,9 +41,11 @@ const STEPS: &[(&str, Step)] = &[
     (".with_event_bus", Wired("with_event_bus")),
     (".with_models_cache_dir", Wired("with_models_cache_dir")),
     (".with_orchestrator_mode", Wired("with_orchestrator_mode")),
+    // Replaced: a tenant's provider profiles and remote choices live in its
+    // Postgres rows (`crate::provider_profiles`), never under the tenant dir.
     (
         ".with_provider_profiles_dir",
-        Wired("with_provider_profiles_dir"),
+        Wired("with_provider_profiles_store"),
     ),
     (".with_reverse_dispatch", Wired("with_reverse_dispatch")),
     (".with_script_output_dir", Wired("with_script_output_dir")),
