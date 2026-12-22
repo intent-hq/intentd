@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.535] - 2026-12-22
+
+### 🚀 Features
+
+- *(server)* Store provider profiles and remote choices in Postgres (A7-O3) ([#4676](https://github.com/intent-hq/intentd/pull/4676))
+- *(workspace)* Bound workspace.get payload and add paged workspace.listPullRequests ([#4675](https://github.com/intent-hq/intentd/pull/4675))
+
+### 🐛 Bug Fixes
+
+- Let tests own the prompt admission deadline on normal launches ([#4682](https://github.com/intent-hq/intentd/pull/4682))
+
+### 🧪 Testing
+
+- Stop e2e tests leaking mock-acp-agent processes ([#4671](https://github.com/intent-hq/intentd/pull/4671))
+
+
 ## [0.11.534] - 2026-12-22
 
 ### 🚀 Features
