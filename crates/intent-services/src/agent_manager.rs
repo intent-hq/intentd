@@ -4131,7 +4131,7 @@ impl AgentManager {
     /// Hold the next monitor wake's prompt admission (in
     /// `MonitorPromptAdmission::admit`, inside the admission budget) until
     /// the returned pause point is released.
-    #[cfg(test)]
+    #[cfg(all(test, unix))] // callers: the unix-only normal_launch tests
     pub(crate) fn hold_monitor_admission(&self) -> Arc<intentd_test_support::PausePoint> {
         let pause = intentd_test_support::PausePoint::new("monitor prompt admission");
         *self.monitor_admission_pause.lock().unwrap() = Some(pause.clone());
@@ -4141,7 +4141,7 @@ impl AgentManager {
     /// Prompt admissions on every connection this manager opens a session
     /// on from now on run out only when `deadline` is expired, never by the
     /// clock. Production keeps `PROMPT_ADMISSION_TIMEOUT`.
-    #[cfg(test)]
+    #[cfg(all(test, unix))] // callers: the unix-only normal_launch tests
     pub(crate) fn set_admission_deadline(
         &self,
         deadline: intent_acp::transport::AdmissionDeadline,
