@@ -820,6 +820,13 @@ impl ReposServiceHost {
         })
     }
 
+    #[cfg_attr(
+        not(feature = "postgres"),
+        expect(
+            clippy::unused_async,
+            reason = "awaits Postgres RepositoryStore when postgres feature is enabled"
+        )
+    )]
     async fn remote_url_async(
         &self,
         repo_path: &Path,
