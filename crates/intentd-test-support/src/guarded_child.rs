@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::os::unix::process::CommandExt;
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use nix::sys::signal::{kill, killpg, Signal};
 use nix::unistd::{getpgid, Pid};
 
-use crate::process_group::{is_running, process_table, SWEEP_SCRIPT};
+use crate::process_group::{is_running, process_table, ProcessEntry, SWEEP_SCRIPT};
 
 /// A `Child` spawned as the leader of its own process group and torn down
 /// with that whole group on drop. A test that parks its fake daemon on a
@@ -199,16 +199,21 @@ impl GuardedChild {
         if kernel_owns(child) {
             let child_pid = child.id();
             let child_i32 = child_pid.cast_signed();
-            // Snapshot descendants before SIGTERM so an escaped provider that
-            // outlives a cleanly-exiting child can still be swept afterwards.
-            let pre_descendants: Vec<i32> = collect_tree(
-                &process_table(),
-                child_i32,
-                watchdog_pid.map(u32::cast_signed),
-            )
-            .into_iter()
-            .filter(|&pid| pid != child_i32)
-            .collect();
+            let w_i32 = watchdog_pid.map(u32::cast_signed);
+            // Snapshot descendants with immutable start identity (and Linux
+            // pidfds) BEFORE SIGTERM so an escaped provider that outlives a
+            // cleanly-exiting child can still be swept safely without risking
+            // a recycled PID.
+            let pre_table = process_table();
+            let pre_descendants: Vec<SavedDescendant> =
+                collect_tree(&pre_table, child_i32, w_i32, &[])
+                    .into_iter()
+                    .filter(|&pid| pid != child_i32)
+                    .filter_map(|pid| {
+                        let entry = pre_table.iter().find(|e| e.pid == pid)?;
+                        Some(SavedDescendant::capture(pid, entry.start_id.clone()))
+                    })
+                    .collect();
 
             if peek_unreaped(child_pid) == Some(false) {
                 let pid = Pid::from_raw(child_i32);
@@ -221,24 +226,15 @@ impl GuardedChild {
                 }
             }
 
-            let still_running_pre: Vec<i32> = pre_descendants
+            let post_table = process_table();
+            let verified_pre: Vec<SavedDescendant> = pre_descendants
                 .into_iter()
-                .filter(|&pid| u32::try_from(pid).is_ok_and(is_running))
+                .filter(|saved| saved.matches_live(&post_table))
                 .collect();
             let exited = peek_unreaped(child_pid) == Some(true);
-            if !exited || !still_running_pre.is_empty() {
-                freeze_and_kill_tree(child_pid, watchdog_pid, &still_running_pre);
-            } else {
-                // Child exited cleanly and pre-snapshotted descendants are gone;
-                // still sweep any same-group straggler spawned during shutdown.
-                let group_stragglers = collect_tree(
-                    &process_table(),
-                    child_i32,
-                    watchdog_pid.map(u32::cast_signed),
-                );
-                if !group_stragglers.is_empty() {
-                    freeze_and_kill_tree(child_pid, watchdog_pid, &[]);
-                }
+            let group_stragglers = collect_tree(&post_table, child_i32, w_i32, &[]);
+            if !exited || !verified_pre.is_empty() || !group_stragglers.is_empty() {
+                freeze_and_kill_tree(child_pid, watchdog_pid, &verified_pre);
             }
         }
         let status = child.wait();
@@ -333,19 +329,131 @@ fn peek_unreaped(pid: u32) -> Option<bool> {
     Some(unsafe { info.assume_init().si_pid() } != 0)
 }
 
-/// Collect `child_pid`, every member of its process group, and every
-/// transitive descendant in any process group — excluding this test process
-/// and `watchdog_pid` (plus the watchdog's own descendants).
-fn collect_tree(table: &[(i32, i32, i32)], child_pid: i32, watchdog_pid: Option<i32>) -> Vec<i32> {
+/// A descendant snapshotted before a graceful `SIGTERM` grace window, carrying
+/// its immutable start identity (and, on Linux, a kernel-pinned `pidfd` when
+/// available) so a PID recycled during grace is never signalled.
+struct SavedDescendant {
+    pid: i32,
+    start_id: String,
+    #[cfg(target_os = "linux")]
+    pidfd: Option<std::os::fd::OwnedFd>,
+}
+
+impl SavedDescendant {
+    fn capture(pid: i32, start_id: String) -> Self {
+        #[cfg(target_os = "linux")]
+        let pidfd = open_verified_pidfd(pid, &start_id);
+        Self {
+            pid,
+            start_id,
+            #[cfg(target_os = "linux")]
+            pidfd,
+        }
+    }
+
+    /// Whether this saved handle still refers to the exact same live process in
+    /// `table` (not exited, not zombie, and not a recycled PID).
+    fn matches_live(&self, table: &[ProcessEntry]) -> bool {
+        if self.pid <= 1 || self.start_id.is_empty() {
+            return false;
+        }
+        let same_row = table
+            .iter()
+            .any(|e| e.pid == self.pid && e.start_id == self.start_id);
+        if !same_row {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = &self.pidfd {
+            if !pidfd_is_alive(fd) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Deliver `sig` to this verified descendant: via its kernel-pinned `pidfd`
+    /// on Linux (eliminating any TOCTOU PID-reuse window) or `kill(2)` otherwise.
+    fn signal(&self, sig: Signal) {
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = &self.pidfd {
+            let _ = pidfd_send_signal_raw(fd, sig as nix::libc::c_int);
+            return;
+        }
+        let _ = kill(Pid::from_raw(self.pid), sig);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_verified_pidfd(pid: i32, expected_start_id: &str) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: `SYS_pidfd_open` accepts (pid_t, flags=0), creates an O_CLOEXEC
+    // pidfd on success, and returns -1 on error (e.g. ESRCH, ENOSYS).
+    let raw = unsafe { nix::libc::syscall(nix::libc::SYS_pidfd_open, pid, 0u32) };
+    let Ok(fd_num) = nix::libc::c_int::try_from(raw) else {
+        return None;
+    };
+    if fd_num < 0 {
+        return None;
+    }
+    // SAFETY: `fd_num` is a freshly opened owned file descriptor from pidfd_open.
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd_num) };
+    // Re-read starttime after opening the pidfd so a PID recycled between
+    // `process_table()` and `pidfd_open()` cannot bind to the wrong process.
+    let current_start = crate::process_group::linux_start_id(pid)?;
+    (current_start == expected_start_id).then_some(fd)
+}
+
+#[cfg(target_os = "linux")]
+fn pidfd_send_signal_raw(fd: &std::os::fd::OwnedFd, sig: nix::libc::c_int) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `fd` is a valid open pidfd; NULL siginfo and flags=0 are valid.
+    unsafe {
+        nix::libc::syscall(
+            nix::libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            sig,
+            std::ptr::null::<nix::libc::siginfo_t>(),
+            0u32,
+        ) == 0
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pidfd_is_alive(fd: &std::os::fd::OwnedFd) -> bool {
+    use std::os::fd::AsRawFd;
+    // A pidfd becomes POLLIN-readable as soon as its process exits (even while
+    // still a zombie), so requiring `!POLLIN` and `signal 0 == 0` guarantees
+    // the exact original process instance is still live.
+    let mut pfd = nix::libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: nix::libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` points to one initialized `pollfd` struct; timeout=0 is non-blocking.
+    let ready = unsafe { nix::libc::poll(&raw mut pfd, 1, 0) };
+    ready == 0 && pidfd_send_signal_raw(fd, 0)
+}
+
+/// Collect `child_pid`, every member of its process group, any verified
+/// `extra_seeds`, and every transitive descendant in any process group —
+/// excluding this test process and `watchdog_pid` (plus the watchdog's own
+/// descendants).
+fn collect_tree(
+    table: &[ProcessEntry],
+    child_pid: i32,
+    watchdog_pid: Option<i32>,
+    extra_seeds: &[i32],
+) -> Vec<i32> {
     let self_pid = std::process::id().cast_signed();
     let mut excluded = HashSet::new();
     if let Some(w) = watchdog_pid {
         excluded.insert(w);
         loop {
             let mut grown = false;
-            for &(pid, parent, _) in table {
-                if !excluded.contains(&pid) && excluded.contains(&parent) {
-                    excluded.insert(pid);
+            for entry in table {
+                if !excluded.contains(&entry.pid) && excluded.contains(&entry.parent) {
+                    excluded.insert(entry.pid);
                     grown = true;
                 }
             }
@@ -356,18 +464,25 @@ fn collect_tree(table: &[(i32, i32, i32)], child_pid: i32, watchdog_pid: Option<
     }
     excluded.insert(self_pid);
 
+    let extra_set: HashSet<i32> = extra_seeds.iter().copied().collect();
     let mut keep = HashSet::new();
-    for &(pid, _, pgrp) in table {
-        if pid > 1 && !excluded.contains(&pid) && (pgrp == child_pid || pid == child_pid) {
-            keep.insert(pid);
+    for entry in table {
+        if entry.pid > 1
+            && !excluded.contains(&entry.pid)
+            && (entry.pgrp == child_pid || entry.pid == child_pid || extra_set.contains(&entry.pid))
+        {
+            keep.insert(entry.pid);
         }
     }
     loop {
         let mut grown = false;
-        for &(pid, parent, _) in table {
-            if pid > 1 && !excluded.contains(&pid) && !keep.contains(&pid) && keep.contains(&parent)
+        for entry in table {
+            if entry.pid > 1
+                && !excluded.contains(&entry.pid)
+                && !keep.contains(&entry.pid)
+                && keep.contains(&entry.parent)
             {
-                keep.insert(pid);
+                keep.insert(entry.pid);
                 grown = true;
             }
         }
@@ -381,21 +496,48 @@ fn collect_tree(table: &[(i32, i32, i32)], child_pid: i32, watchdog_pid: Option<
     out
 }
 
-/// Freeze (`SIGSTOP`) the unreaped `child_pid`'s process group and all
-/// transitive descendants across foreign process groups until no new pid
-/// appears, then `SIGKILL` all of them along with any surviving `extra_pids`,
-/// the group, and the leader itself.
-fn freeze_and_kill_tree(child_pid: u32, watchdog_pid: Option<u32>, extra_pids: &[i32]) {
+/// Freeze (`SIGSTOP`) the unreaped `child_pid`'s process group, any verified
+/// `extra_descendants`, and all transitive descendants across foreign process
+/// groups until no new pid appears, then `SIGKILL` all of them along with the
+/// group and the leader itself.
+fn freeze_and_kill_tree(
+    child_pid: u32,
+    watchdog_pid: Option<u32>,
+    extra_descendants: &[SavedDescendant],
+) {
     let child_i32 = child_pid.cast_signed();
     let w_i32 = watchdog_pid.map(u32::cast_signed);
     let self_pid = std::process::id().cast_signed();
     let own_pgid = getpgid(None).ok();
 
+    let extra_by_pid: HashMap<i32, &SavedDescendant> = extra_descendants
+        .iter()
+        .map(|saved| (saved.pid, saved))
+        .collect();
+
     let mut prev: Vec<i32> = Vec::new();
     for _ in 0..50 {
-        let cur = collect_tree(&process_table(), child_i32, w_i32);
+        let table = process_table();
+        // Re-verify saved descendants against the fresh table (and pidfd) on
+        // each iteration and seed `collect_tree` with them so both they AND
+        // any children they spawned during grace are frozen and swept.
+        let verified_extra: Vec<i32> = extra_descendants
+            .iter()
+            .filter(|saved| {
+                saved.pid != self_pid
+                    && Some(saved.pid) != w_i32
+                    && saved.matches_live(&table)
+                    && getpgid(Some(Pid::from_raw(saved.pid))).ok() != own_pgid
+            })
+            .map(|saved| saved.pid)
+            .collect();
+        let cur = collect_tree(&table, child_i32, w_i32, &verified_extra);
         for &p in &cur {
-            let _ = kill(Pid::from_raw(p), Signal::SIGSTOP);
+            if let Some(saved) = extra_by_pid.get(&p) {
+                saved.signal(Signal::SIGSTOP);
+            } else {
+                let _ = kill(Pid::from_raw(p), Signal::SIGSTOP);
+            }
         }
         if cur == prev {
             break;
@@ -403,21 +545,12 @@ fn freeze_and_kill_tree(child_pid: u32, watchdog_pid: Option<u32>, extra_pids: &
         prev = cur;
     }
 
-    let mut targets: HashSet<i32> = prev.into_iter().collect();
-    for &p in extra_pids {
-        if p <= 1 || p == self_pid || Some(p) == w_i32 {
-            continue;
+    for &p in &prev {
+        if let Some(saved) = extra_by_pid.get(&p) {
+            saved.signal(Signal::SIGKILL);
+        } else {
+            let _ = kill(Pid::from_raw(p), Signal::SIGKILL);
         }
-        // Guard against signalling our own process group if a pre-SIGTERM pid
-        // was recycled.
-        if getpgid(Some(Pid::from_raw(p))).ok() == own_pgid {
-            continue;
-        }
-        targets.insert(p);
-    }
-
-    for &p in &targets {
-        let _ = kill(Pid::from_raw(p), Signal::SIGKILL);
     }
     // Also signal the process group and leader directly: covers a leader that
     // left its group (`setpgid`) or a member that appeared if `/proc`/`ps`
@@ -428,7 +561,7 @@ fn freeze_and_kill_tree(child_pid: u32, watchdog_pid: Option<u32>, extra_pids: &
 
     // Wait briefly for killed descendants to finish exiting so none can race
     // TempDir removal right after teardown returns.
-    let descendants: Vec<u32> = targets
+    let descendants: Vec<u32> = prev
         .into_iter()
         .filter(|&p| p != child_i32)
         .filter_map(|p| u32::try_from(p).ok())

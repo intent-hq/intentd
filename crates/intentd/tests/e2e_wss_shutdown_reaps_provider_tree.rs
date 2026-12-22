@@ -467,7 +467,7 @@ fn workspace_seed(id: &intent_core::WorkspaceId) -> intent_core::Workspace {
 fn mock_agent_pids_for(marker: &Path) -> Vec<u32> {
     let needle = marker.to_string_lossy();
     let Ok(out) = Command::new("ps")
-        .args(["-axo", "pid=,stat=,args="])
+        .args(["-axww", "-o", "pid=,stat=,args="])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()

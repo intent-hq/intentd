@@ -201,7 +201,7 @@ pub fn is_running(pid: u32) -> bool {
     {
         std::fs::read_to_string(format!("/proc/{pid}/stat"))
             .ok()
-            .and_then(|stat| stat_fields(&stat).map(|(state, _, _)| state != "Z"))
+            .and_then(|stat| stat_fields(&stat).map(|(state, _, _, _)| state != "Z"))
             .unwrap_or(false)
     }
     #[cfg(not(target_os = "linux"))]
@@ -210,20 +210,43 @@ pub fn is_running(pid: u32) -> bool {
     }
 }
 
-/// `(state, parent_pid, pgrp)` from a `/proc/<pid>/stat` line; the command name
-/// may hold spaces and parentheses, so fields are counted after its last `)`.
+/// One live (non-zombie) process row from the OS process table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProcessEntry {
+    pub(crate) pid: i32,
+    pub(crate) parent: i32,
+    pub(crate) pgrp: i32,
+    /// Immutable per-process start identity: `/proc/<pid>/stat` field 22
+    /// (`starttime`, kernel clock ticks since boot) on Linux, or `ps -o lstart=`
+    /// on non-Linux Unix.
+    pub(crate) start_id: String,
+}
+
+/// `(state, parent_pid, pgrp, starttime)` from a `/proc/<pid>/stat` line; the
+/// command name may hold spaces and parentheses, so fields are counted after
+/// its last `)`. Field 22 (`starttime`) is index 19 after `)`.
 #[cfg(target_os = "linux")]
-fn stat_fields(stat: &str) -> Option<(&str, i32, i32)> {
+fn stat_fields(stat: &str) -> Option<(&str, i32, i32, &str)> {
     let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
     let state = fields.next()?;
     let parent = fields.next()?.parse().ok()?;
     let pgrp = fields.next()?.parse().ok()?;
-    Some((state, parent, pgrp))
+    let starttime = fields.nth(16)?;
+    Some((state, parent, pgrp, starttime))
 }
 
-/// Snapshot all live (non-zombie) processes as `(pid, parent_pid, pgid)`.
+/// Read the immutable `/proc/<pid>/stat` `starttime` token for a live
+/// (non-zombie) Linux process.
 #[cfg(target_os = "linux")]
-pub(crate) fn process_table() -> Vec<(i32, i32, i32)> {
+pub(crate) fn linux_start_id(pid: i32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (state, _, _, starttime) = stat_fields(&stat)?;
+    (state != "Z").then(|| starttime.to_owned())
+}
+
+/// Snapshot all live (non-zombie) processes with start identity.
+#[cfg(target_os = "linux")]
+pub(crate) fn process_table() -> Vec<ProcessEntry> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
@@ -232,17 +255,22 @@ pub(crate) fn process_table() -> Vec<(i32, i32, i32)> {
         .filter_map(|entry| {
             let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
             let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-            let (state, parent, pgrp) = stat_fields(&stat)?;
-            (state != "Z").then_some((pid, parent, pgrp))
+            let (state, parent, pgrp, starttime) = stat_fields(&stat)?;
+            (state != "Z").then(|| ProcessEntry {
+                pid,
+                parent,
+                pgrp,
+                start_id: starttime.to_owned(),
+            })
         })
         .collect()
 }
 
-/// Snapshot all live (non-zombie) processes as `(pid, parent_pid, pgid)`.
+/// Snapshot all live (non-zombie) processes with start identity.
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn process_table() -> Vec<(i32, i32, i32)> {
+pub(crate) fn process_table() -> Vec<ProcessEntry> {
     Command::new("ps")
-        .args(["-A", "-o", "pid=,ppid=,pgid=,stat="])
+        .args(["-A", "-o", "pid=,ppid=,pgid=,stat=,lstart="])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -255,7 +283,13 @@ pub(crate) fn process_table() -> Vec<(i32, i32, i32)> {
                     let parent = parts.next()?.parse().ok()?;
                     let pgrp = parts.next()?.parse().ok()?;
                     let stat = parts.next()?;
-                    (!stat.starts_with('Z')).then_some((pid, parent, pgrp))
+                    let start_id = parts.collect::<Vec<_>>().join(" ");
+                    (!stat.starts_with('Z') && !start_id.is_empty()).then_some(ProcessEntry {
+                        pid,
+                        parent,
+                        pgrp,
+                        start_id,
+                    })
                 })
                 .collect()
         })
@@ -274,7 +308,7 @@ fn group_members(pgid: i32) -> Vec<u32> {
             std::fs::read_to_string(format!("/proc/{pid}/stat"))
                 .ok()
                 .and_then(|stat| {
-                    stat_fields(&stat).map(|(state, _, pgrp)| state != "Z" && pgrp == pgid)
+                    stat_fields(&stat).map(|(state, _, pgrp, _)| state != "Z" && pgrp == pgid)
                 })
                 .unwrap_or(false)
         })

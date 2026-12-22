@@ -647,3 +647,134 @@ fn test_process_death_kills_escaped_descendant_in_foreign_group() {
         || !crate::is_running(child) && !crate::is_running(escaped),
     );
 }
+
+#[test]
+fn recycled_pid_outside_runner_group_is_rejected_before_signalling() {
+    // Spawn an unrelated decoy process in its OWN process group (outside our
+    // test runner's `own_pgid`, matching a sibling parallel test process).
+    let decoy = GuardedChild::spawn(detached("sleep").arg("600")).unwrap();
+    let decoy_pid = decoy.id();
+    let decoy_i32 = decoy_pid.cast_signed();
+    assert_ne!(
+        getpgid(Some(Pid::from_raw(decoy_i32))).ok(),
+        getpgid(None).ok(),
+        "decoy must live in a foreign process group"
+    );
+
+    // Spawn and immediately reap an unrelated short-lived child to get an
+    // exited pid we pass as the sweep target.
+    let mut ended = GuardedChild::spawn(&mut sh("exit 0")).unwrap();
+    let ended_pid = ended.id();
+    let _ = ended.wait().unwrap();
+
+    // Case 1: SavedDescendant carries the decoy's PID with a stale start_id
+    // (simulating a descendant that exited during SIGTERM grace whose PID was
+    // reused by the decoy).
+    let stale_start = super::SavedDescendant {
+        pid: decoy_i32,
+        start_id: "stale-start-identity-0".to_owned(),
+        #[cfg(target_os = "linux")]
+        pidfd: None,
+    };
+    let mut extras = vec![stale_start];
+
+    // Case 2 (Linux): even if `start_id` matched, a pidfd pinned to an
+    // already-exited process must reject signalling the replacement process.
+    #[cfg(target_os = "linux")]
+    {
+        let mut doomed = GuardedChild::spawn(detached("sleep").arg("60")).unwrap();
+        let doomed_i32 = doomed.id().cast_signed();
+        let doomed_start = crate::process_group::linux_start_id(doomed_i32).unwrap();
+        let doomed_fd = super::open_verified_pidfd(doomed_i32, &doomed_start);
+        assert!(doomed_fd.is_some(), "pidfd_open available on Linux");
+        let _ = doomed.kill_tree().unwrap();
+        let real_decoy_start = crate::process_group::linux_start_id(decoy_i32).unwrap();
+        extras.push(super::SavedDescendant {
+            pid: decoy_i32,
+            start_id: real_decoy_start,
+            pidfd: doomed_fd,
+        });
+    }
+
+    super::freeze_and_kill_tree(ended_pid, None, &extras);
+
+    // The decoy must still be running (neither SIGSTOPped nor SIGKILLed).
+    assert!(
+        crate::is_running(decoy_pid),
+        "recycled PID outside runner group must never be signalled"
+    );
+    // Verify it was not left SIGSTOPped either (state must not be T on Linux).
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{decoy_pid}/stat")).unwrap();
+        let state = stat.rsplit_once(')').unwrap().1.split_whitespace().next();
+        assert_ne!(state, Some("T"), "decoy must not be SIGSTOPped");
+    }
+    drop(decoy);
+}
+
+#[test]
+fn terminate_sweeps_children_spawned_by_escaped_descendant_during_grace() {
+    let dir = tempfile::Builder::new()
+        .prefix("intentd-escaped-nested-")
+        .tempdir()
+        .unwrap();
+    let escaped_pid_file = dir.path().join("escaped.pid");
+    let nested_pid_file = dir.path().join("nested.pid");
+    let trigger_file = dir.path().join("child-got-term");
+
+    // Escaped foreign-group child waits until `trigger_file` appears (written
+    // by the polite parent's SIGTERM handler), then spawns a great-grandchild
+    // in its own process group before the parent finishes exiting cleanly.
+    let escaped_script = format!(
+        "printf '%s' \"$$\" > '{ep}.tmp' && mv '{ep}.tmp' '{ep}'; \
+         while [ ! -f '{trig}' ]; do sleep 0.01; done; \
+         perl -e 'setpgrp(0, 0); exec @ARGV' sleep 600 </dev/null >/dev/null 2>&1 & \
+         printf '%s' \"$!\" > '{np}.tmp' && mv '{np}.tmp' '{np}'; \
+         wait",
+        ep = escaped_pid_file.display(),
+        trig = trigger_file.display(),
+        np = nested_pid_file.display(),
+    ); // timing-guard: shell loop waiting on explicit trigger file during SIGTERM grace
+    let parent_script = format!(
+        "perl -e 'setpgrp(0, 0); exec @ARGV' sh -c '{escaped}' </dev/null >/dev/null 2>&1 & \
+         trap 'touch \"{trig}\"; while [ ! -f \"{np}\" ]; do sleep 0.01; done; exit 0' TERM; \
+         while :; do sleep 0.05; done",
+        escaped = escaped_script.replace('\'', "'\\''"),
+        trig = trigger_file.display(),
+        np = nested_pid_file.display(),
+    ); // timing-guard: shell trap waiting for nested child pid before clean exit
+
+    let mut guard = GuardedChild::spawn(&mut sh(&parent_script)).unwrap();
+    let parent_pid = guard.id();
+    let mut escaped = None;
+    wait_until("escaped foreign-group child to report its pid", || {
+        escaped = std::fs::read_to_string(&escaped_pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        escaped.is_some()
+    });
+    let escaped = escaped.unwrap();
+    let parent_group = Pid::from_raw(parent_pid.cast_signed());
+    wait_until("escaped child to leave parent's process group", || {
+        getpgid(Some(Pid::from_raw(escaped.cast_signed()))).ok() != Some(parent_group)
+    });
+
+    // Parent exits cleanly on SIGTERM after the escaped child spawns its own
+    // foreign-group nested child during grace. `terminate()` must freeze and
+    // sweep BOTH the escaped child and the nested great-grandchild.
+    let status = guard
+        .terminate(crate::test_timeout(Duration::from_secs(10)))
+        .unwrap();
+    assert!(status.success(), "polite parent exited cleanly: {status:?}");
+
+    let nested: u32 = std::fs::read_to_string(&nested_pid_file)
+        .expect("nested great-grandchild pid file written during grace")
+        .trim()
+        .parse()
+        .unwrap();
+    wait_until(
+        "escaped child and its nested great-grandchild to be swept",
+        || !crate::is_running(escaped) && !crate::is_running(nested),
+    );
+}
