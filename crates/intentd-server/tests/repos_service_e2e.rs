@@ -20,7 +20,7 @@
 mod lease_timing;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -49,7 +49,8 @@ use intent_services::feature_api::RepositoryHost as _;
 use intent_services::retention::TenantSweepTiming;
 use intent_services::Services;
 use intent_store::postgres::{
-    self as pg, PgPool, RepositoryStore, SecretKeyring, TenantId as PgTenantId,
+    self as pg, add_tenant_placement, PgPool, PlacementKind, RepositoryStore, SecretKeyring,
+    TenantId as PgTenantId, LEASE_TTL,
 };
 use intent_store::OrchestratorOnly;
 use intentd_repos::api::{serve_internal_h2, ReposApiState, ReposBackend};
@@ -57,8 +58,14 @@ use intentd_repos::backend::EngineBackend;
 use intentd_repos::config::LimitsConfig;
 use intentd_repos::metrics::ReposMetrics;
 use intentd_repos::tls::{repos_tls_config, PEER_ROLE_REPOS, PEER_ROLE_SERVER};
-use intentd_server::repos::{ReposServiceClient, ReposServiceHost};
+use intentd_server::listen::{
+    INTERNAL_CA_ENV, INTERNAL_CERT_ENV, INTERNAL_KEY_ENV, INTERNAL_PORT_ENV,
+};
+use intentd_server::placement::{MAX_TENANTS_ENV, PLACEMENT_ENV, REBALANCE_ENV};
+use intentd_server::repos::{ReposServiceClient, ReposServiceHost, REPOS_URL_ENV};
 use intentd_server::serve::serve_tenant_with_kind_and_repos;
+use intentd_server::{CLAIM_WAIT_ENV, HANDOFF_ENV, REPLICA_ENV, REQUEST_WRITES_ENV};
+use intentd_test_support::GuardedChild;
 use lease_timing::{lease_timing, short_lease};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -1756,17 +1763,70 @@ async fn tenant_lease_row(pool: &PgPool, tenant: &str) -> (String, i64) {
     .expect("read tenant lease row")
 }
 
-/// A3d-R10 failover e2e: two servers share the central repository service
-/// (`intentd-repos` + Postgres + `MinIO`). Server 1 holds the tenant lease,
-/// creates a cloud workspace, and receives a home push. Server 1 is then killed
-/// and the `intentd-repos` replica cache is wiped; Server 2 claims the tenant
-/// lease with a higher epoch, verifies Server 1's stale epoch is fenced, pushes
-/// the branch to the forge (hydrating packs from S3 and refs from Postgres),
-/// and creates and merges a PR against mock GitHub — with zero clones on either
-/// server's disk.
+async fn try_tenant_lease_row(pool: &PgPool, tenant: &str) -> Option<(String, i64)> {
+    sqlx::query_as(
+        "SELECT COALESCE(holder, ''), token FROM lease \
+         WHERE tenant_id = $1 AND scope = 'tenant' AND lease_key = ''",
+    )
+    .bind(tenant)
+    .fetch_optional(pool)
+    .await
+    .expect("read optional tenant lease row")
+}
+
+fn with_database(url: &str, name: &str) -> String {
+    let (head, query) = url
+        .split_once('?')
+        .map_or((url, None), |(h, q)| (h, Some(q)));
+    let base = head.rsplit_once('/').map_or(head, |(b, _)| b);
+    match query {
+        Some(q) => format!("{base}/{name}?{q}"),
+        None => format!("{base}/{name}"),
+    }
+}
+
+/// Create an isolated migrated Postgres database so `tenant_placement` rows
+/// driven by a real `intentd-server` child process never collide with other
+/// tests sharing the cluster.
+async fn fresh_isolated_db() -> Option<(String, PgPool)> {
+    let Ok(base) = std::env::var("INTENT_STORE_TEST_PG_URL") else {
+        assert!(
+            std::env::var("INTENT_STORE_REQUIRE_PG").as_deref() != Ok("1"),
+            "INTENT_STORE_REQUIRE_PG=1 but INTENT_STORE_TEST_PG_URL is unset"
+        );
+        eprintln!("skipping: INTENT_STORE_TEST_PG_URL is unset");
+        return None;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let name = format!("intent_store_test_{now}_{}", uuid::Uuid::new_v4().simple());
+    let admin = pg::connect(&base, 1).await.expect("connect admin db");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .expect("create isolated test database");
+    admin.close().await;
+    let url = with_database(&base, &name);
+    let pool = pg::connect(&url, 8).await.expect("connect isolated db");
+    pg::migrate(&pool).await.expect("migrate isolated db");
+    Some((url, pool))
+}
+
+/// A3d-R10 failover e2e: real `intentd-server` child process (`srv-holder-1`)
+/// holds the cloud tenant lease alongside `intentd-repos` + Postgres + `MinIO`.
+/// After seeding the cloud workspace and home push, `srv-holder-1` (real OS
+/// process) claims the cloud tenant via dynamic placement with
+/// `INTENTD_REPOS_URL`, is then killed with `SIGKILL`, and the `intentd-repos`
+/// replica cache is wiped. Once the killed holder's unreleased lease expires,
+/// Server 2 (`srv-holder-2`) claims the lease with a strictly higher epoch,
+/// proves the killed holder's stale epoch is fenced, pushes the branch to the
+/// forge (re-hydrating packs from S3 and refs from Postgres), and creates and
+/// merges a PR against mock GitHub — with zero clones on either server's disk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_zero_clones() {
-    let Some(pool) = pool().await else {
+    let Some((db_url, pool)) = fresh_isolated_db().await else {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -1795,6 +1855,15 @@ async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_z
 
     // Start real `intentd-repos` HTTP/2 mTLS service backed by Postgres + MinIO.
     let (ca_pem, repos_cert, repos_key, srv_cert, srv_key) = generate_mtls_certs();
+    let mtls_dir = dir.path().join("mtls");
+    std::fs::create_dir_all(&mtls_dir).unwrap();
+    let srv_cert_path = mtls_dir.join("server.crt");
+    let srv_key_path = mtls_dir.join("server.key");
+    let ca_cert_path = mtls_dir.join("ca.crt");
+    std::fs::write(&srv_cert_path, &srv_cert).unwrap();
+    std::fs::write(&srv_key_path, &srv_key).unwrap();
+    std::fs::write(&ca_cert_path, &ca_pem).unwrap();
+
     let server_tls = repos_tls_config(&repos_cert, &repos_key, &ca_pem).expect("repos tls");
     let repo_store = RepositoryStore::new(pool.clone());
     let ref_store = Arc::new(PgRefStore(repo_store.clone()));
@@ -1872,16 +1941,16 @@ async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_z
     let test_github_token = format!("ghp_r10_failover_{}", run_id());
 
     // -------------------------------------------------------------------------
-    // Server 1 (initial tenant lease holder)
+    // Phase 1: Seed the cloud workspace, home push, and tenant GitHub secret.
     // -------------------------------------------------------------------------
-    let failover_lease = short_lease(Duration::from_secs(3), Duration::from_secs(1));
-    let server1_data_dir = dir.path().join("server1-data");
-    let mut served1 = serve_tenant_with_kind_and_repos(
+    let seed_data_dir = dir.path().join("seed-data");
+    let seed_lease = short_lease(Duration::from_secs(3), Duration::from_secs(1));
+    let mut served_seed = serve_tenant_with_kind_and_repos(
         pool.clone(),
         &tenant,
-        &server1_data_dir,
-        "srv-holder-1",
-        failover_lease,
+        &seed_data_dir,
+        "srv-seed",
+        seed_lease,
         TenantSweepTiming::default(),
         keyring(),
         OrchestratorOnly::for_tests(),
@@ -1889,11 +1958,11 @@ async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_z
         Some(make_repos_client()),
     )
     .await
-    .expect("server 1 claims tenant lease");
+    .expect("seed holder claims tenant lease");
 
     // Store the tenant's GitHub PAT in Postgres secrets (shared across holders).
     {
-        let secrets = Arc::clone(served1.secrets());
+        let secrets = Arc::clone(served_seed.secrets());
         let token = test_github_token.clone();
         tokio::task::spawn_blocking(move || {
             secrets
@@ -1904,40 +1973,16 @@ async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_z
         .unwrap();
     }
 
-    let (holder1, epoch1) = tenant_lease_row(&pool, &tenant).await;
-    assert_eq!(holder1, "srv-holder-1");
-    assert!(epoch1 >= 1, "expected positive initial epoch, got {epoch1}");
-
-    // While Server 1 holds the lease, Server 2 cannot claim the tenant.
-    let server2_data_dir = dir.path().join("server2-data");
-    let contended = serve_tenant_with_kind_and_repos(
-        pool.clone(),
-        &tenant,
-        &server2_data_dir,
-        "srv-holder-2",
-        lease_timing(),
-        TenantSweepTiming::default(),
-        keyring(),
-        OrchestratorOnly::for_tests(),
-        TenantKind::Cloud,
-        Some(make_repos_client()),
-    )
-    .await;
-    assert!(
-        matches!(contended, Err(Error::NotOwner(_))),
-        "server 2 must be refused with NotOwner while server 1 holds the lease"
-    );
-
-    let svc1 = served1
+    let svc_seed = served_seed
         .services()
         .clone()
         .with_remote_launch_port(Arc::new(OneCloudHome))
         .with_allow_test_clone_urls(true);
 
-    // Server 1 creates a cloud workspace (registers repo in intentd-repos; zero clones on disk).
+    // Create a cloud workspace (registers repo in intentd-repos; zero clones on disk).
     let ws = with_caller(
         Caller::Daemon,
-        svc1.create_workspace(
+        svc_seed.create_workspace(
             WorkspaceCreate {
                 github_url: Some(origin_url.clone()),
                 ..Default::default()
@@ -1946,7 +1991,7 @@ async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_z
         ),
     )
     .await
-    .expect("server 1 cloud workspace.create")
+    .expect("seed cloud workspace.create")
     .workspace;
 
     let repo_id = ws
@@ -1957,14 +2002,14 @@ async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_z
     assert!(ws.worktree_path.is_none());
     assert_eq!(ws.base_commit_sha.as_deref(), Some(initial_sha.as_str()));
 
-    let repo_host1 = svc1.repository_host();
+    let repo_host_seed = svc_seed.repository_host();
     let repo_path = cloud_repo_path(&repo_id);
     let home_id = HomeId::new();
     let home_remote = AgentRemote::home(ws.id.as_str(), home_id.as_str()).unwrap();
     let home_head_ref = format!("refs/intent/ws/{}/home/head", ws.id.as_str());
     let initial_oid = git2::Oid::from_str(&initial_sha).unwrap();
     {
-        let git_store = repo_host1.git_storage();
+        let git_store = repo_host_seed.git_storage();
         let rp = repo_path.clone();
         let href = home_head_ref.clone();
         tokio::task::spawn_blocking(move || {
@@ -1981,16 +2026,16 @@ async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_z
         .unwrap();
     }
 
-    // Home fetches base, commits c1, and pushes `home/head` through Server 1 -> intentd-repos.
+    // Home fetches base, commits c1, and pushes `home/head` through intentd-repos.
     let bridge = write_git_bridge(dir.path());
     let home_checkout = dir.path().join("node-home-checkout");
     std::fs::create_dir_all(&home_checkout).unwrap();
     git(&home_checkout, &["init", "--initial-branch=main"]);
 
-    let upload_session = repo_host1
+    let upload_session = repo_host_seed
         .open_upload_pack_session(&repo_path, &home_remote)
         .await
-        .expect("open home upload-pack on server 1");
+        .expect("open home upload-pack");
     run_git_over_stream(
         &home_checkout,
         &bridge,
@@ -2016,10 +2061,10 @@ async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_z
     assert_ne!(home_commit_sha, initial_sha);
 
     let policy = home_remote.receive_policy();
-    let receive_session = repo_host1
+    let receive_session = repo_host_seed
         .open_receive_pack_session(&repo_path, &home_remote, &policy)
         .await
-        .expect("open home receive-pack on server 1");
+        .expect("open home receive-pack");
     run_git_over_stream(
         &home_checkout,
         &bridge,
@@ -2062,23 +2107,131 @@ async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_z
             pack.pack_sha
         );
     }
+    assert_no_repo_data(&seed_data_dir);
 
+    let (_, seed_epoch) = tenant_lease_row(&pool, &tenant).await;
+    served_seed
+        .fence()
+        .fire("test: hand off to real server process");
+    served_seed.stopped().await;
+
+    // -------------------------------------------------------------------------
+    // Phase 2: Real `intentd-server` OS child process (`srv-holder-1`) claims
+    // the cloud tenant via dynamic placement with `INTENTD_REPOS_URL`, then is
+    // killed with `SIGKILL`.
+    // -------------------------------------------------------------------------
+    add_tenant_placement(&pool, &pg_tenant, PlacementKind::Cloud)
+        .await
+        .expect("register cloud tenant in tenant_placement");
+
+    let server1_data_dir = dir.path().join("server1-data");
+    std::fs::create_dir_all(&server1_data_dir).unwrap();
+    let server1_log = dir.path().join("srv-holder-1.log");
+    let log_file = std::fs::File::create(&server1_log).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_intentd-server"));
+    cmd.env("INTENTD_POSTGRES_URL", &db_url)
+        .env_remove("INTENTD_POSTGRES_TENANTS")
+        .env(PLACEMENT_ENV, "dynamic")
+        .env(MAX_TENANTS_ENV, "4")
+        .env("INTENTD_SERVER_INSTANCE", "srv-holder-1")
+        .env("INTENTD_SERVER_INTERNAL_ADDR", "127.0.0.1:9")
+        .env("INTENTD_SERVER_WS_PORT", "0")
+        .env("INTENTD_DATA_DIR", &server1_data_dir)
+        .env(REPOS_URL_ENV, &repos_url)
+        .env(INTERNAL_PORT_ENV, "0")
+        .env(INTERNAL_CERT_ENV, &srv_cert_path)
+        .env(INTERNAL_KEY_ENV, &srv_key_path)
+        .env(INTERNAL_CA_ENV, &ca_cert_path)
+        .env("RUST_LOG", "info")
+        .env("NO_COLOR", "1")
+        .env(
+            "INTENTD_SECRETS_KEY",
+            "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU=",
+        )
+        .env("INTENTD_SECRETS_KEY_ID", "k1")
+        .env_remove(REPLICA_ENV)
+        .env_remove(REQUEST_WRITES_ENV)
+        .env_remove(HANDOFF_ENV)
+        .env_remove(REBALANCE_ENV)
+        .env(CLAIM_WAIT_ENV, "0")
+        .stdin(Stdio::null())
+        .stdout(log_file.try_clone().unwrap())
+        .stderr(log_file);
+    let mut holder1_child = GuardedChild::spawn(&mut cmd).expect("spawn real intentd-server");
+
+    // Wait for the real `intentd-server` child process to claim the cloud tenant lease.
+    let epoch1 = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(30)),
+        async {
+            loop {
+                if let Some((holder, token)) = try_tenant_lease_row(&pool, &tenant).await {
+                    if holder == "srv-holder-1" && token > seed_epoch {
+                        return token;
+                    }
+                }
+                if let Some(status) = holder1_child.try_wait().expect("poll srv-holder-1") {
+                    panic!(
+                        "real intentd-server child srv-holder-1 exited early ({status}); log:\n{}",
+                        std::fs::read_to_string(&server1_log).unwrap_or_default()
+                    );
+                }
+                // timing-guard: poll interval while waiting for child intentd-server to claim lease
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        },
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "real intentd-server child srv-holder-1 never claimed tenant lease; log:\n{}",
+            std::fs::read_to_string(&server1_log).unwrap_or_default()
+        )
+    });
+
+    let holder1_log_text = std::fs::read_to_string(&server1_log).unwrap_or_default();
+    assert!(
+        holder1_log_text.contains("cloud repository service client configured"),
+        "expected srv-holder-1 to configure intentd-repos client; log:\n{holder1_log_text}"
+    );
+
+    // While the real `srv-holder-1` process holds the lease, Server 2 is refused with NotOwner.
+    let server2_data_dir = dir.path().join("server2-data");
+    let contended = serve_tenant_with_kind_and_repos(
+        pool.clone(),
+        &tenant,
+        &server2_data_dir,
+        "srv-holder-2",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::Cloud,
+        Some(make_repos_client()),
+    )
+    .await;
+    assert!(
+        matches!(contended, Err(Error::NotOwner(_))),
+        "server 2 must be refused with NotOwner while real srv-holder-1 process holds the lease"
+    );
     assert_no_repo_data(&server1_data_dir);
 
-    // -------------------------------------------------------------------------
-    // Kill Server 1 and wipe the intentd-repos local replica cache so Server 2
-    // must hydrate packs from S3 and read refs from Postgres.
-    // -------------------------------------------------------------------------
-    served1.fence().fire("test: kill holder");
-    served1.stopped().await;
+    // SIGKILL the real `intentd-server` holder process (abrupt crash: lease is NOT released).
+    holder1_child
+        .kill_tree()
+        .expect("SIGKILL real intentd-server holder process");
+    let _ = holder1_child.wait();
 
+    // Wipe the intentd-repos local replica cache so Server 2 must hydrate packs from S3
+    // and read refs from Postgres.
     if repos_cache_dir.exists() {
         std::fs::remove_dir_all(&repos_cache_dir).expect("wipe repos replica cache");
     }
     std::fs::create_dir_all(&repos_cache_dir).expect("recreate empty repos cache");
 
     // -------------------------------------------------------------------------
-    // Server 2 takes over the tenant lease (cold data dir, higher epoch)
+    // Phase 3: Server 2 takes over the expired tenant lease (cold data dir,
+    // higher epoch), proves killed holder's epoch is fenced, pushes via
+    // intentd-repos, and creates + merges a PR against mock GitHub.
     // -------------------------------------------------------------------------
     let merge_sha = "1111111111111111111111111111111111111111".to_owned();
     let mock_github = MockGitHubServer::start(
@@ -2089,7 +2242,7 @@ async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_z
     .await;
 
     let mut served2 = tokio::time::timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(15)),
+        intentd_test_support::test_timeout(LEASE_TTL + Duration::from_secs(30)),
         async {
             loop {
                 match serve_tenant_with_kind_and_repos(
@@ -2097,7 +2250,7 @@ async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_z
                     &tenant,
                     &server2_data_dir,
                     "srv-holder-2",
-                    failover_lease,
+                    lease_timing(),
                     TenantSweepTiming::default(),
                     keyring(),
                     OrchestratorOnly::for_tests(),
@@ -2108,8 +2261,8 @@ async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_z
                 {
                     Ok(served) => break served,
                     Err(Error::NotOwner(_)) => {
-                        // timing-guard: poll interval while waiting for killed holder's lease to expire
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        // timing-guard: poll interval while waiting for SIGKILL'd holder's lease to expire
+                        tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                     Err(other) => panic!("server 2 unexpected error claiming lease: {other:?}"),
                 }
@@ -2117,18 +2270,24 @@ async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_z
         },
     )
     .await
-    .expect("server 2 timed out claiming tenant lease after server 1 died");
+    .expect("server 2 timed out claiming tenant lease after srv-holder-1 SIGKILL");
 
     let (holder2, epoch2) = tenant_lease_row(&pool, &tenant).await;
     assert_eq!(holder2, "srv-holder-2");
     assert!(
         epoch2 > epoch1,
-        "new holder epoch ({epoch2}) must exceed killed holder epoch ({epoch1})"
+        "new holder epoch ({epoch2}) must exceed SIGKILL'd holder epoch ({epoch1})"
     );
 
-    // Server 1's stale RepositoryHost (holding epoch1) is fenced by intentd-repos.
+    // A stale RepositoryHost carrying the SIGKILL'd holder's epoch (epoch1) is fenced by intentd-repos.
+    let stale_holder1_host = ReposServiceHost::new(
+        make_repos_client(),
+        &tenant,
+        epoch1,
+        tokio::runtime::Handle::current(),
+    );
     {
-        let stale_storage = repo_host1.git_storage();
+        let stale_storage = stale_holder1_host.git_storage();
         let rp = repo_path.clone();
         let stale_ref = format!("refs/intent/ws/{}/agents/zombie/base", ws.id.as_str());
         let commit_oid = git2::Oid::from_str(&home_commit_sha).unwrap();
@@ -2138,7 +2297,7 @@ async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_z
         })
         .await
         .unwrap()
-        .expect_err("killed holder's stale epoch must be fenced");
+        .expect_err("SIGKILL'd holder's stale epoch must be fenced");
         assert!(
             err.message().contains("fenced"),
             "expected fenced error for stale holder, got: {err}"
