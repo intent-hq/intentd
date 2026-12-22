@@ -114,7 +114,6 @@ const CLEAN_CEILING: &[(&str, usize, usize)] = &[
     ("auggie", 28_641, 26_715),
     ("claude-code", 28_920, 26_994),
     ("codex", 28_641, 26_715),
-    ("cortex", 28_641, 26_715),
     ("opencode", 28_641, 26_715),
     ("unsloth", 28_641, 26_715),
     ("pi", 28_641, 26_715),

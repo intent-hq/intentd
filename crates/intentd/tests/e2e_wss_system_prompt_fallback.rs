@@ -1,7 +1,7 @@
 //! WSS e2e for the `FirstTurnPrepend` system-prompt fallback (§18.1).
 //!
 //! The `mock` provider is registered with
-//! `InjectionMechanism::FirstTurnPrepend` (like cortex): it has no native
+//! `InjectionMechanism::FirstTurnPrepend` (like pi): it has no native
 //! system-prompt mechanism, so the daemon must deliver the assembled prompt by
 //! prepending it as a `<system>` block to the FIRST prompt of each fresh ACP
 //! session. This suite drives a specialist agent over the real WSS transport

@@ -203,19 +203,19 @@ exit 0
     assert!(legacy.get("providerId").is_none());
 
     let providers = success(&mut client, "providers.catalog", json!({})).await;
-    let cortex = providers["providers"]
+    let droid = providers["providers"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|p| p["id"] == "cortex")
+        .find(|p| p["id"] == "droid")
         .unwrap();
-    assert_eq!(cortex["visible"], false);
-    let hidden = success(&mut client, "models.list", json!({"providerId":"cortex"})).await;
+    assert_eq!(droid["visible"], false);
+    let hidden = success(&mut client, "models.list", json!({"providerId":"droid"})).await;
     assert_eq!(hidden["models"], json!([]));
     assert!(hidden["warning"]
         .as_str()
         .unwrap()
-        .contains("INTENTD_ENABLE_CORTEX"));
+        .contains("INTENTD_ENABLE_DROID"));
     let auth = success(
         &mut client,
         "host.providerAuthStatus",

@@ -35,9 +35,7 @@
 //! `force_refresh` bypasses the negative entry but still single-flights.
 //!
 //! The registry lists every provider with a daemon-side model source: auggie
-//! (rich CLI fetch), cortex (empty catalog — the provider CLI owns model
-//! selection), the
-//! ACP-probe sources (claude-code/codex/pi/droid), the native-CLI sources
+//! (rich CLI fetch), the ACP-probe sources (claude-code/codex/pi/droid), the native-CLI sources
 //! (opencode, grok), and the HTTP-fetch source (unsloth) via
 //! [`crate::provider_models`].
 
@@ -141,7 +139,7 @@ pub struct ModelFetchResult {
 /// One registered provider model source: how to probe it and which version
 /// key its cache entries are pinned to.
 pub struct ModelSource {
-    /// Provider id (`auggie`, `cortex`, …).
+    /// Provider id (`auggie`, `codex`, …).
     pub provider_id: &'static str,
     /// Cache version key (adapter pin such as `CLAUDE_AGENT_ACP_VERSION`
     /// where applicable; empty when the source has no version pin).
@@ -332,23 +330,6 @@ fn source_gated_reason(provider_id: &str) -> Option<String> {
     }
 }
 
-/// cortex source: registry-gated catalog. Cortex is gated behind
-/// `INTENTD_ENABLE_CORTEX` (hidden by default — not yet well-tested); a
-/// closed gate means an empty list + warning (mirroring the reference FE's
-/// default-deny). Cortex has no dynamic model discovery (and the static tier
-/// catalog is retired), so an open gate also serves an empty list — the
-/// provider CLI owns model selection.
-fn cortex_fetch() -> BoxFuture<'static, ModelFetchResult> {
-    Box::pin(async {
-        ModelFetchResult {
-            models: Some(Vec::new()),
-            warning: source_gated_reason("cortex")
-                .map(|reason| format!("Cortex not available ({reason})")),
-            warning_kind: None,
-        }
-    })
-}
-
 /// Adapt a completed [`crate::provider_models`] fetch into the cache's fetch
 /// result (same `Option<rows>` + warning semantics, so a probe failure flows
 /// into the cache's last-good/stale fallback).
@@ -451,11 +432,6 @@ static SOURCES: &[ModelSource] = &[
         provider_id: "auggie",
         version_key: auggie_catalog_version,
         fetch: auggie_fetch,
-    },
-    ModelSource {
-        provider_id: "cortex",
-        version_key: no_version,
-        fetch: cortex_fetch,
     },
     ModelSource {
         provider_id: "claude-code",
@@ -1438,7 +1414,7 @@ pub struct ResolvedModels {
 /// single-flighting, with no negative-window suppression (a blocking miss
 /// read serves the empty list inline, uncached, and re-probes likewise).
 /// This is acceptable while every registered empty-success source is a cheap
-/// env-var check (cortex/droid gating; unsloth converts empty to failure);
+/// env-var check (droid gating; unsloth converts empty to failure);
 /// a future source with a costly probe that can return empty success would
 /// need its own guard (e.g. converting empty to failure like unsloth does).
 pub async fn resolve_with_cache<F>(

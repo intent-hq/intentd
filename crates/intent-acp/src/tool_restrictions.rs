@@ -390,15 +390,7 @@ mod tests {
         // grok included: its `--disallowed-tools` flag is headless-only and
         // unreachable from `agent stdio`, so grok must resolve to nothing
         // even for orchestrators.
-        for id in [
-            "claude-code",
-            "codex",
-            "cortex",
-            "grok",
-            "opencode",
-            "pi",
-            "mock",
-        ] {
+        for id in ["claude-code", "codex", "grok", "opencode", "pi", "mock"] {
             assert!(
                 get_native_tools_to_remove(id, true, "interactive").is_empty(),
                 "{id} unexpectedly received native tools to remove"

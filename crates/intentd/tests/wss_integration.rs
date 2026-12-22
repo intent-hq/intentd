@@ -10855,8 +10855,8 @@ async fn wss_debug_sample_stacks_returns_report() {
 /// provider registry is compiled-in daemon data. Asserts the documented
 /// result shape: one row per `ACP_PROVIDERS` entry in registry order,
 /// daemon-evaluated `visible` with the raw gating fields passed through
-/// (env-var gates: mock, plus cortex/droid hidden by default behind
-/// `INTENTD_ENABLE_CORTEX` / `INTENTD_ENABLE_DROID`), and no default
+/// (env-var gates: mock, plus droid hidden by default behind
+/// `INTENTD_ENABLE_DROID`), and no default
 /// designation or tier metadata anywhere in the payload.
 #[intent_test_macros::daemon_test]
 async fn wss_providers_catalog_round_trip() {
@@ -10888,7 +10888,6 @@ async fn wss_providers_catalog_round_trip() {
             "auggie",
             "claude-code",
             "codex",
-            "cortex",
             "opencode",
             "unsloth",
             "pi",
@@ -10923,21 +10922,14 @@ async fn wss_providers_catalog_round_trip() {
         );
     }
 
-    // Gating: cortex and droid are hidden by default — visible: false with
-    // the raw requiresEnvVar passed through (the test daemon sets neither
-    // enable var); ungated providers are visible.
-    let cortex = &providers[3];
-    assert_eq!(cortex["shortName"], "Cortex");
-    assert_eq!(cortex["visible"], Value::Bool(false));
-    assert_eq!(
-        cortex["requiresEnvVar"].as_str(),
-        Some("INTENTD_ENABLE_CORTEX")
-    );
+    // Gating: droid is hidden by default — visible: false with the raw
+    // requiresEnvVar passed through (the test daemon does not set the enable
+    // var); ungated providers are visible.
+    let droid = &providers[6];
     assert!(
-        cortex.get("requiresFeatureCode").is_none(),
-        "cortex must carry no requiresFeatureCode: {resp}"
+        droid.get("requiresFeatureCode").is_none(),
+        "droid must carry no requiresFeatureCode: {resp}"
     );
-    let droid = &providers[7];
     assert_eq!(droid["shortName"], "Droid");
     assert_eq!(droid["visible"], Value::Bool(false));
     assert_eq!(
@@ -12232,8 +12224,8 @@ async fn wss_stats_get_rate_history_round_trip_with_seeded_store() {
 async fn wss_models_list_with_provider_id_and_force_refresh() {
     // models.list { providerId, forceRefresh } (§5.30): per-provider catalog
     // through the generic cache. Unknown providers degrade to the empty
-    // static fallback (`source: "static"` + warning, never an error); cortex
-    // is hidden by default (the test daemon sets no INTENTD_ENABLE_CORTEX)
+    // static fallback (`source: "static"` + warning, never an error); droid
+    // is hidden by default (the test daemon sets no INTENTD_ENABLE_DROID)
     // and serves a gated empty list with a warning under its own source tag.
     let srv = start(WsOptions::default()).await;
 
@@ -12265,13 +12257,13 @@ async fn wss_models_list_with_provider_id_and_force_refresh() {
     );
 
     let frame =
-        r#"{"jsonrpc":"2.0","id":9,"method":"models.list","params":{"providerId":"cortex"}}"#;
+        r#"{"jsonrpc":"2.0","id":9,"method":"models.list","params":{"providerId":"droid"}}"#;
     let resp = wss_call(srv.port, srv.cfg.clone(), frame).await;
     assert_eq!(resp["jsonrpc"], "2.0");
     assert_eq!(resp["id"], 9);
     assert!(resp.get("error").is_none(), "{resp}");
-    assert_eq!(resp["result"]["providerId"], "cortex");
-    assert_eq!(resp["result"]["source"], "cortex");
+    assert_eq!(resp["result"]["providerId"], "droid");
+    assert_eq!(resp["result"]["source"], "droid");
     assert!(resp["result"]["models"]
         .as_array()
         .expect("models")
@@ -12280,7 +12272,7 @@ async fn wss_models_list_with_provider_id_and_force_refresh() {
         .as_str()
         .expect("closed gate ⇒ warning");
     assert!(
-        warning.contains("INTENTD_ENABLE_CORTEX"),
+        warning.contains("INTENTD_ENABLE_DROID"),
         "gate warning names the env var: {resp}"
     );
     // Gated empty success is fresh, not stale: exactly the documented keys,

@@ -102,20 +102,6 @@
       }
     },
     {
-      "id": "cortex",
-      "command": "cortex-acp",
-      "fallbackNpxPackage": null,
-      "npxOnlyPackage": null,
-      "npxOnlyHonorsPathOverride": false,
-      "loginCommandHint": null,
-      "npxLoginCommandHint": null,
-      "requiresSecondaryBinary": null,
-      "installedCli": null,
-      "cliRequirement": null,
-      "cliVersionGate": null,
-      "profile": null
-    },
-    {
       "id": "opencode",
       "command": "opencode",
       "fallbackNpxPackage": "opencode-ai@1.19.6",

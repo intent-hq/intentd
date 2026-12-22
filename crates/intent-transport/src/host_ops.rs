@@ -569,7 +569,6 @@ pub(crate) const DEFAULT_TOOLS: &[&str] = &[
     "opencode",
     "codex",
     "codex-acp",
-    "cortex",
     "grok",
     "git",
     "code",

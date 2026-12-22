@@ -90,7 +90,7 @@ pub struct SpawnOptions<'a> {
     pub npx_fallback_package: Option<&'static str>,
     /// The `agents.acpNodeMaxOldSpaceMb` setting at spawn time: the V8
     /// `--max-old-space-size` cap (MB) injected via `NODE_OPTIONS` for
-    /// Node/Electron children (and npx spawns). `None` means unset — the
+    /// Node children (and npx spawns). `None` means unset — the
     /// built-in 8192 MB default applies. The `INTENTD_ACP_NODE_MAX_OLD_SPACE_MB`
     /// env var still overrides either. Native runtimes ignore it.
     pub node_max_old_space_mb: Option<u32>,
@@ -1360,15 +1360,7 @@ mod build_args_tests {
         // flag; the spawn layer must not leak an unknown flag to them. grok
         // is in this set: its `--disallowed-tools` flag is headless-only and
         // clap-rejected on `agent stdio`, so the registry leaves it unset.
-        for id in [
-            "claude-code",
-            "codex",
-            "cortex",
-            "grok",
-            "opencode",
-            "pi",
-            "mock",
-        ] {
+        for id in ["claude-code", "codex", "grok", "opencode", "pi", "mock"] {
             let provider = intent_providers::find_provider(id).unwrap();
             let mut opts = SpawnOptions::new(provider);
             opts.tools_to_remove = vec!["str-replace-editor"];

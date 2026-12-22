@@ -563,20 +563,6 @@ fn persistence_load_drops_stale_default_pseudo_row() {
     assert_eq!(reloaded.last_good("opencode", "pin@1"), Some(opencode));
 }
 
-/// cortex is hidden by default (gated on `INTENTD_ENABLE_CORTEX`, unset in
-/// the test environment): its source serves an empty list with a gating
-/// warning naming the env var — the default-deny shape.
-#[tokio::test]
-async fn cortex_source_serves_gated_empty_list_by_default() {
-    let r = (source_for("cortex").unwrap().fetch)().await;
-    assert_eq!(r.models, Some(Vec::new()));
-    let warning = r.warning.expect("gated cortex carries a warning");
-    assert!(
-        warning.contains("INTENTD_ENABLE_CORTEX"),
-        "gate warning names the env var: {warning}"
-    );
-}
-
 /// droid is hidden by default (gated on `INTENTD_ENABLE_DROID`, unset in the
 /// test environment): its source serves an empty list with a gating warning
 /// without probing the droid binary.
@@ -596,7 +582,6 @@ fn registry_covers_dynamic_providers() {
     for provider in [
         "antigravity",
         "auggie",
-        "cortex",
         "claude-code",
         "codex",
         "pi",
@@ -609,13 +594,16 @@ fn registry_covers_dynamic_providers() {
         assert!(source_for(provider).is_some(), "{provider} not registered");
     }
     assert!(source_for("no-such-provider").is_none());
+    assert!(
+        source_for("cortex").is_none(),
+        "removed provider (intent#3303)"
+    );
 }
 
 #[test]
 fn registry_version_keys_follow_adapter_pins() {
     let key = |provider: &str| (source_for(provider).unwrap().version_key)();
     assert_eq!(key("auggie"), AUGGIE_CATALOG_VERSION);
-    assert_eq!(key("cortex"), "");
     // Keyed on the full npx package spec (name + version), not just the
     // version constant, so a package rename also invalidates cache entries.
     assert_eq!(

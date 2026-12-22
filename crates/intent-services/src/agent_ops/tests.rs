@@ -7220,6 +7220,28 @@ async fn create_then_list_and_get_projects_agent_lite() {
     assert_eq!(got.model.as_deref(), Some("sonnet4.5"));
 }
 
+/// intent#3303: a stored agent whose provider was removed from the registry
+/// (`cortex`) still loads and lists, keeping its raw provider id.
+#[tokio::test]
+async fn agent_with_removed_provider_still_lists_and_gets() {
+    let (_t, svc, ws) = setup().await;
+    let id = create_agent(&svc, &ws, "Legacy").await;
+    assert!(intent_providers::find_provider("cortex").is_none());
+    sqlx::query("UPDATE agent_session SET provider='cortex' WHERE id=?")
+        .bind(id.as_str())
+        .execute(svc.store.write_pool())
+        .await
+        .expect("set removed provider");
+
+    let agents = svc.agent_list_op(ws.clone()).await.expect("list");
+    let row = agents.iter().find(|a| a.id == id).expect("listed");
+    assert_eq!(row.provider.as_deref(), Some("cortex"));
+
+    let got = svc.agent_get_op(id.clone(), None).await.expect("get");
+    assert_eq!(got.provider.as_deref(), Some("cortex"));
+    assert!(got.provider_replacement_required.is_none());
+}
+
 /// monorepo#940: `sessionCorrupted` is derived on emit over the persisted
 /// (status, `stop_reason`) — a client rehydrating via `agent.get`/`agent.list`/
 /// `agent.getSession` after the failure event still sees the flag, and an
@@ -10776,9 +10798,9 @@ async fn create_rejects_bare_model_owned_by_other_provider() {
         now,
     );
     svc.models_catalog.test_store(
-        "cortex",
+        "opencode",
         "",
-        vec![json!({ "id": "claude-sonnet-4-5", "name": "Sonnet", "provider": "cortex" })],
+        vec![json!({ "id": "claude-sonnet-4-5", "name": "Sonnet", "provider": "opencode" })],
         now,
     );
     svc.models_catalog.test_store(
@@ -10818,7 +10840,7 @@ async fn create_rejects_bare_model_owned_by_other_provider() {
     );
     // Derived-default path (no provider param, no settings): the guard runs
     // against the first registered provider (auggie), whose cache disproves
-    // ownership of the cortex-claimed id the same way.
+    // ownership of the opencode-claimed id the same way.
     let err = svc
         .agent_create_op(
             ws.clone(),
@@ -10831,10 +10853,10 @@ async fn create_rejects_bare_model_owned_by_other_provider() {
             AgentCreateExtra::default(),
         )
         .await
-        .expect_err("bare cortex model with defaulted provider must be rejected");
+        .expect_err("bare opencode model with defaulted provider must be rejected");
     assert!(matches!(err, Error::InvalidParams(_)), "got: {err:?}");
     assert!(
-        err.to_string().contains("cortex"),
+        err.to_string().contains("opencode"),
         "owning provider must be named: {err}"
     );
     // No rejection persisted a session row.
@@ -21279,24 +21301,18 @@ async fn models_list_unknown_provider_degrades_to_static_never_errors() {
     assert!(res["warning"].is_string());
 }
 
+/// intent#3303: `models.list` for the removed `cortex` provider (an older
+/// client may still ask) serves the static empty shape, never an error.
 #[tokio::test]
-async fn models_list_cortex_gate_is_closed_and_serves_empty_list_with_warning() {
+async fn models_list_removed_provider_serves_static_empty_list() {
     let (_t, svc, _ws) = setup().await;
-    // cortex is hidden by default (INTENTD_ENABLE_CORTEX unset in the test
-    // environment): empty list with a gating warning naming the env var,
-    // under its own source tag.
     let res = svc
         .models_list_op(Some("cortex".to_string()), true)
         .await
         .expect("models.list cortex");
     assert_eq!(res["providerId"], "cortex");
-    assert_eq!(res["source"], "cortex");
+    assert_eq!(res["source"], "static");
     assert!(res["models"].as_array().unwrap().is_empty());
-    let warning = res["warning"].as_str().expect("closed gate ⇒ warning");
-    assert!(
-        warning.contains("INTENTD_ENABLE_CORTEX"),
-        "gate warning names the env var: {res}"
-    );
 }
 
 /// Seed the unified model cache under the current Auggie catalog key.

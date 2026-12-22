@@ -185,20 +185,20 @@ mod tests {
 
     #[test]
     fn feature_gating_still_applies() {
-        // Cortex is gated off unless INTENTD_ENABLE_CORTEX is set; the
+        // Droid is gated off unless INTENTD_ENABLE_DROID is set; the
         // marker replaces only the installation check.
-        assert!(std::env::var_os("INTENTD_ENABLE_CORTEX").is_none());
+        assert!(std::env::var_os("INTENTD_ENABLE_DROID").is_none());
         let mut providers = ProvidersSettings::default();
         providers
             .paths
-            .insert("cortex".to_string(), MARKER.to_string());
+            .insert("droid".to_string(), MARKER.to_string());
         let err = crate::agent_ops::ensure_provider_available(
             "agent.create",
-            "cortex",
+            "droid",
             &settings_of(&providers),
         )
         .expect_err("gated provider rejected");
-        assert!(err.to_string().contains("INTENTD_ENABLE_CORTEX"), "{err}");
+        assert!(err.to_string().contains("INTENTD_ENABLE_DROID"), "{err}");
     }
 
     #[test]

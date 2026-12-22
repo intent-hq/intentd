@@ -45,7 +45,6 @@ PROVIDER_CLIS=(
   claude-agent-acp
   codex
   codex-acp
-  cortex-acp
   cursor-agent
   droid
   dsh

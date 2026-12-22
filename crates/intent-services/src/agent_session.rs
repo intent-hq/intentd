@@ -3402,7 +3402,7 @@ fn select_entry<'a>(
 /// delegated agents; may be user-assigned or renamed), and the session
 /// specialist's resolved orchestrator role (§18.4). Returns
 /// `None` for providers that do not use `_meta` injection (auggie, droid,
-/// opencode, cortex, pi, grok, mock use other mechanisms).
+/// opencode, pi, grok, mock use other mechanisms).
 /// Provider-specific shapes:
 /// - claude-code: `{ "claudeCode": { "options": { "disallowedTools": [...] } }, "systemPrompt": "<prompt>"? }`
 ///   (disallowedTools always present; systemPrompt present only when non-blank

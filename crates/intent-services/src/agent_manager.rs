@@ -3480,7 +3480,7 @@ pub struct AgentManager {
     setup_failure_notified: Arc<Mutex<HashSet<AgentId>>>,
     /// Agents whose NEXT turn must carry the assembled system prompt prepended
     /// as a `<system>` block — the `FirstTurnPrepend` fallback (§18.1) for
-    /// providers with no (usable) native injection mechanism (codex, cortex,
+    /// providers with no (usable) native injection mechanism (codex,
     /// pi, grok, mock). Set when a
     /// FRESH ACP session is opened (`session/new`, brand-new or recreate) for a
     /// provider whose `injection_mechanism` is
@@ -7302,7 +7302,7 @@ impl AgentManager {
             .prepare_sender_machine_hint(agent_id, options, sender_recreated)
             .await;
         // FirstTurnPrepend fallback (§18.1): for providers with no (usable)
-        // native system-prompt mechanism (codex, cortex, pi, grok, mock), the
+        // native system-prompt mechanism (codex, pi, grok, mock), the
         // assembled system prompt is delivered as the OUTERMOST `<system>`
         // block on the first prompt of each fresh ACP session — before
         // context/naming/reminder/user content. Armed by `start_session` on

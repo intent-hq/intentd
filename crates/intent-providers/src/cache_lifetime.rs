@@ -110,12 +110,6 @@ const TABLE: &[Entry] = &[
         model_prefix: "",
         lifetime: Some(minutes(5)),
     },
-    // Hidden provider; its adapter was not available to audit.
-    Entry {
-        provider: "cortex",
-        model_prefix: "",
-        lifetime: None,
-    },
 ];
 
 /// The known prompt-cache lifetime for `provider` (a registered id or a profile
@@ -156,7 +150,6 @@ mod tests {
             ("droid", Some("claude-opus-5"), None),
             ("cursor", Some("auto"), None),
             ("auggie", Some("sonnet5"), None),
-            ("cortex", Some("claude-sonnet-5"), None),
             ("mock", Some(MOCK_LONG_CACHE_MODEL), Some(60)),
             ("mock", Some("default"), Some(5)),
         ];

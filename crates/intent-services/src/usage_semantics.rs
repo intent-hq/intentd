@@ -70,14 +70,14 @@ impl UsageReportSemantics {
 /// - `grok` bills per prompt via `_meta.usage` (#3803, synthesized by
 ///   [`prompt_meta_usage_bill`]) → `PerTurn`
 /// - `codex` (#3795), `opencode`, `unsloth` (#3801) report the last request → `LastRequest`
-/// - `pi`, `auggie`, `droid`, `cortex` never report → `NoReport`
+/// - `pi`, `auggie`, `droid` never report → `NoReport`
 /// - everything else (incl. `mock`) → `Cumulative`
 pub(crate) fn usage_report_semantics(provider_id: Option<&str>) -> UsageReportSemantics {
     let normalized = provider_id.map(|p| p.trim().to_ascii_lowercase());
     match normalized.as_deref() {
         Some("claude-code" | "grok") => UsageReportSemantics::PerTurn,
         Some("codex" | "opencode" | "unsloth") => UsageReportSemantics::LastRequest,
-        Some("pi" | "auggie" | "droid" | "cortex") => UsageReportSemantics::NoReport,
+        Some("pi" | "auggie" | "droid") => UsageReportSemantics::NoReport,
         _ => UsageReportSemantics::Cumulative,
     }
 }
@@ -220,7 +220,7 @@ mod tests {
                 "{id}"
             );
         }
-        for id in ["pi", "auggie", "droid", "cortex"] {
+        for id in ["pi", "auggie", "droid"] {
             assert_eq!(
                 usage_report_semantics(Some(id)),
                 UsageReportSemantics::NoReport,
@@ -253,7 +253,6 @@ mod tests {
             "pi",
             "auggie",
             "droid",
-            "cortex",
             "mock",
         ] {
             assert!(!reads_prompt_meta_usage(Some(id)), "{id}");
@@ -273,7 +272,6 @@ mod tests {
             "pi",
             "auggie",
             "droid",
-            "cortex",
             "mock",
         ] {
             assert!(!reports_thought_subset_of_output(Some(id)), "{id}");
