@@ -40,6 +40,13 @@ pub const MAX_CONCURRENT_ADAPTERS_LIMIT: u32 = 64;
 /// unlimited value.
 pub const DEFAULT_MAX_TOP_LEVEL_AGENTS: u32 = 20;
 
+/// Default cap on live (non-deleted, non-retired) direct sub-agents per parent
+/// agent in a workspace (`agents.maxSubAgents`), enforced on sub-agent
+/// delegation and creation paths (`agent.delegate`, `agent.create` with a
+/// parent, `agent.wakeOrCreate` create branch) as a runaway-spawn guard.
+/// Minimum 1 — there is no unlimited value.
+pub const DEFAULT_MAX_SUB_AGENTS: u32 = 50;
+
 /// Default maximum sub-agent delegation depth (`agents.maxDelegationDepth`).
 /// Depth 0 = top-level (user-created or peer) agent, depth 1 = child, depth 2 =
 /// grandchild. Setting `0` disables sub-agent delegation completely. Read live

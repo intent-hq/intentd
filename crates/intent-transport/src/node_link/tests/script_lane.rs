@@ -21,6 +21,7 @@ fn start_frame(agent_id: &AgentId) -> LinkFrame {
         mode: intent_core::ScriptMode::Command,
         cwd: None,
         env: vec![],
+        secret_env: vec![],
     })
 }
 

@@ -99,7 +99,9 @@ fn the_daemon_to_daemon_link_speaks_protocols_7_to_16() {
     // delegated node invites, 26 agent background workers, 27 steering a
     // running turn, 28 resending a steer whose answer was lost; a
     // protocol-7 peer still binds and runs agents.
-    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 29 });
+    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 30 });
+    assert_eq!(SCRIPT_SECRETS_PROTOCOL, 30);
+    assert_eq!(PTY_TARGETS_PROTOCOL, 29);
     assert_eq!(STEERING_PROTOCOL, 27);
     assert_eq!(STEER_RESEND_PROTOCOL, 28);
     assert_eq!(SETUP_RETRY_PROTOCOL, 22);
@@ -1215,7 +1217,7 @@ fn home_call_wire_shapes() {
     sorted.sort_unstable();
     sorted.dedup();
     assert_eq!(sorted, HOME_METHODS, "sorted and unique");
-    assert_eq!(HOME_METHODS.len(), 48);
+    assert_eq!(HOME_METHODS.len(), 51);
 }
 
 fn home_open() -> HomeOpen {
@@ -1381,6 +1383,7 @@ fn script_start() -> ScriptStartCommand {
             key: "API_TOKEN".into(),
             value: "canary-script-secret".into(),
         }],
+        secret_env: Vec::new(),
     }
 }
 
@@ -3324,6 +3327,7 @@ fn script_frames_name_an_agent_or_a_home_and_a_home_needs_protocol_19() {
         mode: crate::ScriptMode::Command,
         cwd: Some("web".into()),
         env: Vec::new(),
+        secret_env: Vec::new(),
     };
     let wire = serde_json::to_value(LinkFrame::ScriptStart(start.clone())).unwrap();
     assert_eq!(wire["workspaceId"], "ws-1");
@@ -3399,9 +3403,30 @@ fn script_frames_name_an_agent_or_a_home_and_a_home_needs_protocol_19() {
     let wire = serde_json::to_value(LinkFrame::ScriptStart(agent_start.clone())).unwrap();
     assert_eq!(wire["agentId"], "a1");
     assert!(wire.get("homeId").is_none());
+    assert!(wire.get("secretEnv").is_none());
     assert_eq!(
-        LinkFrame::ScriptStart(agent_start).min_protocol(),
+        LinkFrame::ScriptStart(agent_start.clone()).min_protocol(),
         SCRIPT_PROTOCOL
+    );
+
+    // nodeProtocol 30: per-run secretEnv names travel on scriptStart and bump min_protocol.
+    let secret_start = ScriptStartCommand {
+        secret_env: vec![ScriptSecretEnvVar {
+            variable: "OPENAI_API_KEY".into(),
+            secret_name: "MY_KEY".into(),
+        }],
+        ..agent_start
+    };
+    let secret_frame = LinkFrame::ScriptStart(secret_start.clone());
+    assert_eq!(secret_frame.min_protocol(), SCRIPT_SECRETS_PROTOCOL);
+    let wire = serde_json::to_value(&secret_frame).unwrap();
+    assert_eq!(
+        wire["secretEnv"],
+        json!([{ "variable": "OPENAI_API_KEY", "secretName": "MY_KEY" }])
+    );
+    assert_eq!(
+        serde_json::from_value::<LinkFrame>(wire).unwrap(),
+        secret_frame
     );
 }
 

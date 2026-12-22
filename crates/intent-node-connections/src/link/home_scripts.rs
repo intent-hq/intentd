@@ -319,6 +319,7 @@ pub fn start_on(
             .into_iter()
             .map(|(key, value)| ScriptEnvVar { key, value })
             .collect(),
+        secret_env: Vec::new(),
     }));
     let forwarder = shared.weak();
     let binding = link.binding().clone();

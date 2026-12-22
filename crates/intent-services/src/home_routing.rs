@@ -46,6 +46,9 @@ const REPO_PATH_METHODS: &[&str] = &["git.pull", "git.getBranches", "git.branchS
 /// here, and the placement then sends them on through
 /// [`Services::place_on_home`].
 const NOT_ROUTED: &[&str] = &[
+    "accept-changes.execute",
+    "accept-changes.getStatus",
+    "accept-changes.prepare",
     "file.attachmentUpload.abort",
     "file.attachmentUpload.begin",
     "file.attachmentUpload.chunk",
@@ -874,30 +877,78 @@ impl Services {
         let port = self.feature_remote_launch_port();
         if method == "git.push" {
             // The hub pushes what the home has committed: have the home
-            // push first, then push from here.
-            port.push_home(self, home, workspace_id).await?;
+            // push first, then push from here. Cloud `git_push` synchronizes
+            // the home itself so direct callers get the same guarantee without
+            // pushing twice.
+            if self.repository_host().holds_local_mirror() {
+                port.push_home(self, home, workspace_id).await?;
+            }
             return Ok(None);
         }
         let workspace = self.store.get_workspace(workspace_id).await?;
-        let worktree = crate::git_ops::worktree_path(&workspace)
-            .ok_or_else(|| Error::InvalidParams("the workspace has no checkout".to_owned()))?;
-        if REPO_PATH_METHODS.contains(&method) && !names_checkout(&worktree, params) {
-            return Ok(None);
-        }
+        let has_local_mirror = self.repository_host().holds_local_mirror();
+        let worktree = match crate::git_ops::worktree_path(&workspace) {
+            Some(wt) => Some(wt),
+            None if !has_local_mirror
+                && workspace
+                    .repo_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty()) =>
+            {
+                None
+            }
+            None => {
+                return Err(Error::InvalidParams(
+                    "the workspace has no checkout".to_owned(),
+                ));
+            }
+        };
+        let path_base = worktree.as_deref().unwrap_or_else(|| Path::new(""));
+        let strip_cloud_repo_path = if REPO_PATH_METHODS.contains(&method) {
+            if let Some(wt) = worktree.as_deref() {
+                if !names_checkout(wt, params) {
+                    return Ok(None);
+                }
+                false
+            } else {
+                // Cloud workspace with no local mirror: accept absent/relative
+                // `repoPath` or the workspace's own virtual `intent-repo://<id>`,
+                // and strip it so the home defaults to its own checkout.
+                match params
+                    .get("repoPath")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                {
+                    None | Some("" | ".") => true,
+                    Some(rp)
+                        if workspace.repo_id.as_deref().is_some_and(|id| {
+                            intent_git::node_git::parse_cloud_repo_id(Path::new(rp)) == Some(id)
+                        }) =>
+                    {
+                        true
+                    }
+                    Some(_) => return Ok(None),
+                }
+            }
+        } else {
+            false
+        };
         // Attachments placed through the orchestrator (creation-time or via
         // `place_on_home`) are mirrored locally on the orchestrator. Serve
         // read-only attachment lookups directly from the orchestrator without
         // round-tripping to the runner or booting a stopped cloud home, unless
         // invalidated by runner-side activity on the attached home.
-        if self
-            .orchestrator_holds_attachment_for_call(workspace_id, home, &worktree, method, params)
-            .await
-        {
-            return Ok(None);
+        if let Some(wt) = worktree.as_deref() {
+            if self
+                .orchestrator_holds_attachment_for_call(workspace_id, home, wt, method, params)
+                .await
+            {
+                return Ok(None);
+            }
         }
         if method == EXEC_STREAM {
             return self
-                .home_exec_stream(workspace_id, &home.home_id, &worktree, params)
+                .home_exec_stream(workspace_id, &home.home_id, path_base, params)
                 .await
                 .map(|request_id| Some(Ok(json!({ "requestId": request_id }))));
         }
@@ -914,8 +965,14 @@ impl Services {
         // `file.delete` / `file.write` / `file.rename` always act on the
         // primary checkout on the home (ignoring `gitRootId`), so compute
         // eviction targets from the caller's original params unconditionally.
-        let evict_plan = local_attachment_eviction_plan(&worktree, method, params);
-        let root_path = self.home_root_path(&workspace, &worktree, params).await?;
+        let evict_plan = worktree
+            .as_deref()
+            .map(|wt| local_attachment_eviction_plan(wt, method, params))
+            .unwrap_or_default();
+        let root_path = match worktree.as_deref() {
+            Some(wt) => self.home_root_path(&workspace, wt, params).await?,
+            None => None,
+        };
         let root_named = root_path.is_some();
         if method == "git.agentCommit" {
             self.check_home_commit(workspace_id, params).await?;
@@ -925,28 +982,32 @@ impl Services {
         // one maps against it, as a local call's does.
         let mut params = params.clone();
         params.remove(GIT_ROOT_PATH_PARAM);
+        if strip_cloud_repo_path {
+            params.remove("repoPath");
+        }
         let base = root_path
             .as_ref()
-            .map_or(worktree.as_path(), |(root, _)| root);
+            .map_or(path_base, |(root, _)| root.as_path());
         let mut params = home_params(base, params)?;
         if let Some((_, rel)) = root_path {
             params.insert(GIT_ROOT_PATH_PARAM.into(), Value::String(rel));
         }
         if method == "git.agentCommit" {
-            // The home commits as a remote agent's launch would: with the
-            // identity this backend's git config gives the workspace.
-            let checkout = worktree.clone();
-            let identity = tokio::task::spawn_blocking(move || {
-                intent_git::identity::commit_identity(&checkout)
-            })
-            .await
-            .ok()
-            .flatten();
-            if let Some((name, email)) = identity {
-                params.insert(
-                    "gitIdentity".into(),
-                    json!({ "name": name, "email": email }),
-                );
+            if let Some(checkout) = worktree.clone() {
+                // The home commits as a remote agent's launch would: with the
+                // identity this backend's git config gives the workspace.
+                let identity = tokio::task::spawn_blocking(move || {
+                    intent_git::identity::commit_identity(&checkout)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some((name, email)) = identity {
+                    params.insert(
+                        "gitIdentity".into(),
+                        json!({ "name": name, "email": email }),
+                    );
+                }
             }
         }
         // A search runs on the home under the id the client cancels it by
@@ -981,18 +1042,20 @@ impl Services {
             None => call.await?,
         };
         if result.is_ok() {
-            if evict_plan.evict_dir {
-                evict_local_attachments_dir(&worktree).await;
-                self.attached_attachment_invalidations
-                    .clear_fresh(workspace_id, &home.home_id);
-            } else {
-                for norm_rel in evict_plan.files {
-                    evict_local_attachment_file(&worktree, &norm_rel).await;
-                    self.attached_attachment_invalidations.invalidate_path(
-                        workspace_id,
-                        &home.home_id,
-                        &norm_rel,
-                    );
+            if let Some(wt) = worktree.as_deref() {
+                if evict_plan.evict_dir {
+                    evict_local_attachments_dir(wt).await;
+                    self.attached_attachment_invalidations
+                        .clear_fresh(workspace_id, &home.home_id);
+                } else {
+                    for norm_rel in evict_plan.files {
+                        evict_local_attachment_file(wt, &norm_rel).await;
+                        self.attached_attachment_invalidations.invalidate_path(
+                            workspace_id,
+                            &home.home_id,
+                            &norm_rel,
+                        );
+                    }
                 }
             }
         }
@@ -1255,6 +1318,9 @@ impl Services {
         source: &crate::file_ops::AttachmentSource<'_>,
         mime_type: Option<&str>,
     ) {
+        if !self.repository_host().holds_local_mirror() {
+            return;
+        }
         if let Err(error) = self
             .keep_home_placement_inner(workspace_id, home_id, node_id, placed, source, mime_type)
             .await

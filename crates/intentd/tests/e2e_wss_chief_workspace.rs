@@ -78,7 +78,9 @@ struct Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = self.child.kill_tree();
+        let _ = self
+            .child
+            .terminate(common::test_timeout(Duration::from_secs(3)));
     }
 }
 

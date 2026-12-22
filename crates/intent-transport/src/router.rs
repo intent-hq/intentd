@@ -1717,6 +1717,19 @@ async fn workspace_methods(
             let ws = api.get_workspace(id).await.map_err(workspace_err)?;
             Ok(json!({ "workspace": ws }))
         }
+        "workspace.listPullRequests" => {
+            let id = require_workspace_id(params)?;
+            let (limit, next_token) = list_page_params(params)?;
+            let page = api
+                .list_workspace_pull_requests(id, limit, next_token)
+                .await
+                .map_err(workspace_err)?;
+            Ok(json!({
+                "pullRequests": page.pull_requests,
+                "total": page.total,
+                "nextToken": page.next_token,
+            }))
+        }
         "workspace.create" => {
             // Agent ids are server-assigned: reject stale clients that still
             // send `initialAgent.agentId` before any provisioning runs.
@@ -7052,6 +7065,11 @@ async fn script_methods(
         | "script.run"
             if params.contains_key("remoteAgentId") =>
         {
+            if params.contains_key("secretEnv") {
+                return Err(invalid_params(
+                    "Invalid parameter: secretEnv is only available to agents through ws.script.start / ws.script.run",
+                ));
+            }
             // A remote agent's machine run (`remoteScripts: 1`): status,
             // output, stop and restart of an existing run; start and run
             // are the remote agent's own. Guests keep the home run's narrow
@@ -7079,6 +7097,11 @@ async fn script_methods(
                 .map_err(domain_to_rpc)
         }
         "script.start" => {
+            if params.contains_key("secretEnv") {
+                return Err(invalid_params(
+                    "Invalid parameter: secretEnv is only available to agents through ws.script.start / ws.script.run",
+                ));
+            }
             if matches!(
                 intent_core::current_caller(),
                 Some(intent_core::Caller::Wire {
@@ -7184,6 +7207,11 @@ async fn script_methods(
             }) {
                 return Err(invalid_params(
                     "saved script run accepts only IDs and output/timeout options",
+                ));
+            }
+            if params.contains_key("secretEnv") {
+                return Err(invalid_params(
+                    "Invalid parameter: secretEnv is only available to agents through ws.script.start / ws.script.run",
                 ));
             }
             let ws = require_ws_note(params)?;

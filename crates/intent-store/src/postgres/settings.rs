@@ -67,6 +67,29 @@ impl PgStore {
         Ok(removed > 0)
     }
 
+    pub async fn reserve_setting_counter(&self, key: &str, count: i64) -> Result<i64> {
+        let mut tx = self.begin_write().await?;
+        // The guard leaves a value that is not a plain non-negative integer
+        // untouched; an overflowing sum fails the statement.
+        let value: Option<String> = sqlx::query_scalar(
+            "INSERT INTO settings (tenant_id, key, value) VALUES ($1, $2, $3::text) \
+             ON CONFLICT (tenant_id, key) \
+             DO UPDATE SET value = (settings.value::bigint + $3)::text \
+             WHERE settings.value ~ '^(0|[1-9][0-9]{0,18})$' \
+             RETURNING value",
+        )
+        .bind(self.tenant())
+        .bind(key)
+        .bind(count)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        let value =
+            value.ok_or_else(|| Error::Internal(format!("reserve {key}: not a counter")))?;
+        tx.commit().await.map_err(db)?;
+        value.parse().map_err(db)
+    }
+
     pub async fn restore_setting_if_unchanged(
         &self,
         key: &str,

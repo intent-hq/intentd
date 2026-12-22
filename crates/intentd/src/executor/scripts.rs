@@ -277,12 +277,25 @@ impl ScriptProcesses {
     /// the agent's, or the home checkout; `None` when the owner is unknown
     /// or its checkout is gone), started by the link binding `generation`.
     /// Every outcome is reported on `link`.
+    #[cfg(test)]
     pub(super) async fn start(
         &self,
         link: &NodeLink,
         generation: NodeCounter,
         checkout: Option<&Path>,
         command: ScriptStartCommand,
+    ) {
+        self.start_with_secrets(link, generation, checkout, command, None)
+            .await;
+    }
+
+    pub(super) async fn start_with_secrets(
+        &self,
+        link: &NodeLink,
+        generation: NodeCounter,
+        checkout: Option<&Path>,
+        command: ScriptStartCommand,
+        secrets: Option<&intent_services::secret_requests::HeldSecrets>,
     ) {
         let key = key(&command.owner, &command.script_id, &command.spawn_id);
         let refuse =
@@ -356,6 +369,62 @@ impl ScriptProcesses {
                 .iter()
                 .map(|var| (var.key.as_str(), var.value.as_str())),
         );
+        if !command.secret_env.is_empty() {
+            if command.mode != intent_core::ScriptMode::Command {
+                let _ = link
+                    .send(&refuse(
+                        START_FAILED,
+                        "secretEnv is only supported on command-mode scripts, not service scripts",
+                    ))
+                    .await;
+                return;
+            }
+            let CheckoutOwner::Agent(agent_id) = &command.owner else {
+                let _ = link
+                    .send(&refuse(
+                        START_FAILED,
+                        "secretEnv on scriptStart requires an agent-owned run",
+                    ))
+                    .await;
+                return;
+            };
+            let Some(secrets) = secrets else {
+                let _ = link
+                    .send(&refuse(
+                        START_FAILED,
+                        "secret store is not available for remote script runs",
+                    ))
+                    .await;
+                return;
+            };
+            let names: Vec<&str> = command
+                .secret_env
+                .iter()
+                .map(|var| var.secret_name.as_str())
+                .collect();
+            let resolved = match secrets.resolve(agent_id, &names) {
+                Ok(resolved) => resolved,
+                Err(missing) => {
+                    let msg =
+                        intent_services::secret_requests::remote_unavailable(&missing).to_string();
+                    let _ = link.send(&exited(&key, None, Some(msg))).await;
+                    return;
+                }
+            };
+            let by_name: HashMap<&str, &str> = resolved
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            for var in &command.secret_env {
+                spec.env.push((
+                    var.variable.clone(),
+                    by_name[var.secret_name.as_str()].to_owned(),
+                ));
+            }
+            spec.output_filter = Some(intent_services::secret_requests::streaming_output_filter(
+                resolved,
+            ));
+        }
         spec.env_remove = scrubbed_env_vars_except(&spec.env);
         spec.cwd = Some(cwd);
         spec.listed = false;

@@ -476,6 +476,7 @@ workspace.import.commit deadline=630s on-client-gone=finish budget=capped:600s
 workspace.initializeRepository deadline=60s on-client-gone=finish
 workspace.invite.create deadline=60s on-client-gone=finish
 workspace.list deadline=60s on-client-gone=drop
+workspace.listPullRequests deadline=60s on-client-gone=drop
 workspace.localChanges deadline=60s on-client-gone=drop
 workspace.members.leave deadline=60s on-client-gone=finish
 workspace.members.list deadline=60s on-client-gone=drop

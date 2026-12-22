@@ -27,7 +27,7 @@ use crate::model::{
     TaskMarkAsTaskResult, TaskRemoveAgentFromAllTasksResult, TaskSetRelationsResult,
     TaskUpdateNoteStatusResult, TaskUpdateResult, TaskUpdateStatusResult, TokenUsage, Workspace,
     WorkspaceCreate, WorkspaceCreateResult, WorkspaceEventSummary, WorkspaceListFilter,
-    WorkspaceSetupStatus, WorkspaceTask, WorkspaceUpdate,
+    WorkspacePullRequestsPage, WorkspaceSetupStatus, WorkspaceTask, WorkspaceUpdate,
 };
 use crate::repo_ref::RepoRef;
 
@@ -663,6 +663,23 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::get_workspace not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// Paged read of a workspace's full merged pull-request pool (workspace +
+    /// secondary git roots + non-cancelled PR monitors, unslimmed detail
+    /// entries, lifecycle-priority order; PROTOCOL §5.1).
+    fn list_workspace_pull_requests(
+        &self,
+        id: WorkspaceId,
+        limit: Option<i64>,
+        next_token: Option<String>,
+    ) -> BoxFuture<'_, Result<WorkspacePullRequestsPage>> {
+        let _ = (id, limit, next_token);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::list_workspace_pull_requests not implemented".to_string(),
             ))
         })
     }
@@ -10616,6 +10633,53 @@ pub trait WorkspaceApi: Send + Sync {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let _ = agent_id;
         self.host_exec(workspace_id, params)
+    }
+
+    /// `ws.script.start` with `secretEnv` from a top-level agent's own turn
+    /// (PROTOCOL §5.56): resolves `secretEnv` from `agent_id`'s memory-held
+    /// secrets, enforces command-mode and non-live preconditions before
+    /// admission, injects values in memory only, and redacts PTY output before
+    /// scrollback, disk logs, or events.
+    fn agent_script_start(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        script_id: String,
+        secret_env: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id, script_id, secret_env);
+        Box::pin(async {
+            Err(Error::Unsupported(
+                "secretEnv on ws.script.start is not supported by this daemon".to_string(),
+            ))
+        })
+    }
+
+    /// `ws.script.run` with `secretEnv` from a top-level agent's own turn
+    /// (PROTOCOL §5.56): same resolution and streaming PTY redaction as
+    /// [`WorkspaceApi::agent_script_start`].
+    fn agent_script_run(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        script_id: String,
+        max_lines: Option<i64>,
+        timeout_seconds: Option<i64>,
+        secret_env: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (
+            workspace_id,
+            agent_id,
+            script_id,
+            max_lines,
+            timeout_seconds,
+            secret_env,
+        );
+        Box::pin(async {
+            Err(Error::Unsupported(
+                "secretEnv on ws.script.run is not supported by this daemon".to_string(),
+            ))
+        })
     }
 
     /// `ws.secret.request` (MCP-only, PROTOCOL §5.56): record a pending

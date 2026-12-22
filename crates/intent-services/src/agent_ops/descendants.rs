@@ -169,7 +169,9 @@ impl Services {
         if fresh.retired_at.is_some() {
             return Ok(false);
         }
-        let transitioned = self.retire_one_session(&fresh, Some(reason), false).await?;
+        let transitioned = self
+            .retire_one_session(&fresh, Some(reason), None, false)
+            .await?;
         // The retire mark fences new turns; this ends the running one
         // (`retire_one_session` aborts the worker only for wire callers).
         if let Some(manager) = self.agent_manager() {

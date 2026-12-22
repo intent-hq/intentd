@@ -461,6 +461,10 @@ impl AcpPromptAdmission for MonitorPromptAdmission {
             self.destination
                 .run(Box::pin(async move {
                     let services = self.authority.original_services()?;
+                    #[cfg(test)]
+                    if let Some(manager) = services.agent_manager() {
+                        manager.pause_monitor_admission().await;
+                    }
                     self.authority.validate(&services).await?;
                     self.authority
                         .check_destination(self.destination.original().read())?;

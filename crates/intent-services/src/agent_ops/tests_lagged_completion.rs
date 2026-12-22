@@ -82,7 +82,10 @@ async fn delegate(svc: &Services, ws: &WorkspaceId, parent: &AgentId) -> AgentId
     let resp = svc
         .agent_delegate_op(
             ws.clone(),
-            AgentDelegateInput::default(),
+            AgentDelegateInput {
+                task_text: Some("work".into()),
+                ..Default::default()
+            },
             Some(parent.clone()),
         )
         .await

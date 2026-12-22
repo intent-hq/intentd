@@ -120,8 +120,8 @@ pub use caller::{
     queue_attribution_visible_to, queue_attribution_with, queue_contents_visible_to,
     queue_entry_attribution, queue_processing_event_attribution, queue_processing_event_metadata,
     queue_visible_to, redact_self_queue_events, spawn_daemon, spawn_daemon_carrying_scope,
-    spawn_detached, with_caller, Caller, QueueAttribution, QUEUE_AUTHOR_UNKNOWN_HUMAN_KEY,
-    SELF_QUEUE_DELIVERY_MESSAGE,
+    spawn_detached, spawn_with_current_caller_carrying_scope, with_caller, Caller,
+    QueueAttribution, QUEUE_AUTHOR_UNKNOWN_HUMAN_KEY, SELF_QUEUE_DELIVERY_MESSAGE,
 };
 pub use chief_cwd::{chief_cwd_root, create_chief_cwd_dir, sweep_chief_cwd};
 pub use clock::{
@@ -247,13 +247,14 @@ pub use model::{
     WorkspaceInvite, WorkspaceMember, WorkspaceMembership, WorkspaceRole,
 };
 pub use model::{
-    WorkspacePage, WORKSPACE_LIST_BUDGET_BYTES, WORKSPACE_LIST_DEFAULT_LIMIT,
-    WORKSPACE_LIST_MAX_LIMIT,
+    WorkspacePage, WorkspacePullRequestsPage, WORKSPACE_LIST_BUDGET_BYTES,
+    WORKSPACE_LIST_DEFAULT_LIMIT, WORKSPACE_LIST_MAX_LIMIT, WORKSPACE_PULL_REQUESTS_BUDGET_BYTES,
+    WORKSPACE_PULL_REQUESTS_DEFAULT_LIMIT, WORKSPACE_PULL_REQUESTS_MAX_LIMIT,
 };
 pub use model::{NEWEST_HARNESS_VERSION, STAGED_HARNESS_VERSION};
 pub use model::{
-    WORKSPACE_LIST_PR_CAP, WORKSPACE_LIST_PR_KEYS, WORKSPACE_LIST_ROW_BUDGET_BYTES,
-    WORKSPACE_LIST_ROW_KEYS,
+    WORKSPACE_AGENT_SUMMARY_CAP, WORKSPACE_LIST_PR_CAP, WORKSPACE_LIST_PR_KEYS,
+    WORKSPACE_LIST_ROW_BUDGET_BYTES, WORKSPACE_LIST_ROW_KEYS,
 };
 pub use native_review::{
     NativeReviewBranchIdentity, NativeReviewBranchTarget, NativeReviewDetails,

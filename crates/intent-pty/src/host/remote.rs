@@ -49,6 +49,8 @@ pub struct RemoteSpec {
     pub scrollback_bytes: usize,
     /// Receives every output chunk, as [`super::SpawnSpec::output_sink`].
     pub output_sink: Option<super::OutputSink>,
+    /// Optional byte-stream transform, as [`super::SpawnSpec::output_filter`].
+    pub output_filter: Option<super::OutputFilter>,
 }
 
 impl RemoteSpec {
@@ -63,6 +65,7 @@ impl RemoteSpec {
             size: PtySize::default(),
             scrollback_bytes: DEFAULT_SCROLLBACK_BYTES,
             output_sink: None,
+            output_filter: None,
         }
     }
 }
@@ -74,6 +77,7 @@ pub(super) struct RemoteHandle {
     io: Arc<dyn RemotePty>,
     exit: ExitSlot,
     sink: Option<super::OutputSink>,
+    filter: Option<super::OutputFilter>,
     /// Why the process ended without an exit status, when the caller knows
     /// ([`PtyHost::remote_lost`]).
     lost: Mutex<Option<String>>,
@@ -291,6 +295,7 @@ impl PtyHost {
                 io,
                 exit,
                 sink: spec.output_sink,
+                filter: spec.output_filter,
                 lost: Mutex::default(),
             }),
             leaf: None,
@@ -314,10 +319,18 @@ impl PtyHost {
     /// `Error::NotFound` for an unknown or released terminal.
     pub fn push_remote_output(&self, id: PtyId, bytes: &[u8]) -> Result<()> {
         let session = self.get(id)?;
-        if let Some(sink) = session.remote.as_ref().and_then(|r| r.sink.as_ref()) {
-            sink.write(bytes);
+        let filtered = session
+            .remote
+            .as_ref()
+            .and_then(|r| r.filter.as_ref())
+            .map(|filter| filter.push(bytes));
+        let out = filtered.as_deref().unwrap_or(bytes);
+        if !out.is_empty() {
+            if let Some(sink) = session.remote.as_ref().and_then(|r| r.sink.as_ref()) {
+                sink.write(out);
+            }
+            publish_output(&session.fanout, out);
         }
-        publish_output(&session.fanout, bytes);
         Ok(())
     }
 
@@ -338,9 +351,19 @@ impl PtyHost {
         memory_limit: bool,
     ) -> Result<()> {
         let session = self.get(id)?;
-        let Some(slot) = session.remote.as_ref().map(|remote| &remote.exit) else {
+        let Some(remote) = session.remote.as_ref() else {
             return Err(internal("not a remote terminal"));
         };
+        if let Some(filter) = &remote.filter {
+            let tail = filter.finish();
+            if !tail.is_empty() {
+                if let Some(sink) = &remote.sink {
+                    sink.write(&tail);
+                }
+                publish_output(&session.fanout, &tail);
+            }
+        }
+        let slot = &remote.exit;
         let exit = match exit_code.and_then(|code| u32::try_from(code).ok()) {
             Some(code) => PtyExit {
                 exit_code: code,
@@ -509,6 +532,46 @@ mod tests {
         host.push_remote_output(id, b"first ").unwrap();
         host.push_remote_output(id, b"second\n").unwrap();
         assert_eq!(*seen.lock().unwrap(), b"first second\n");
+    }
+
+    #[tokio::test]
+    async fn a_remote_pty_applies_output_filter_before_sink_and_scrollback() {
+        struct UpperFilter(Vec<u8>);
+        impl crate::OutputTransform for UpperFilter {
+            fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
+                self.0.extend_from_slice(bytes);
+                if self.0.len() <= 2 {
+                    return Vec::new();
+                }
+                let emit = self.0.len() - 2;
+                let out = self.0[..emit].to_ascii_uppercase();
+                self.0.drain(..emit);
+                out
+            }
+            fn finish(&mut self) -> Vec<u8> {
+                std::mem::take(&mut self.0).to_ascii_uppercase()
+            }
+        }
+
+        let host = PtyHost::new();
+        let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let mut spec = RemoteSpec::new("ws-1");
+        spec.listed = false;
+        let sink = seen.clone();
+        spec.output_sink = Some(crate::OutputSink::new(move |bytes| {
+            sink.lock().unwrap().extend_from_slice(bytes);
+        }));
+        spec.output_filter = Some(crate::OutputFilter::new(UpperFilter(Vec::new())));
+        let id = host
+            .spawn_remote(spec, Arc::new(Recorder::default()))
+            .unwrap();
+        host.push_remote_output(id, b"ab").unwrap();
+        assert!(seen.lock().unwrap().is_empty(), "held back across chunks");
+        host.push_remote_output(id, b"cd").unwrap();
+        assert_eq!(*seen.lock().unwrap(), b"AB");
+        host.remote_exited(id, Some(0), false).unwrap();
+        assert_eq!(*seen.lock().unwrap(), b"ABCD");
+        assert_eq!(host.scrollback(id).unwrap(), b"ABCD");
     }
 
     /// A remote process lost without an exit status keeps the reason, and

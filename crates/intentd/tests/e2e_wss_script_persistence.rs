@@ -1143,7 +1143,14 @@ async fn durable_command_evidence_survives_daemon_restart_over_wss() {
     .await
     .expect("command ready");
     drop(ws);
-    daemon.kill_tree().unwrap();
+    // Simulate a sudden daemon crash (process group only, like durable_command.rs):
+    // `kill_tree()` sweeps all descendants including setsid'd workers, whereas
+    // this test verifies the independent `command-worker` survives daemon death.
+    daemon
+        .child_mut()
+        .signal_group(nix::sys::signal::Signal::SIGKILL)
+        .unwrap();
+    daemon.child_mut().wait().unwrap();
     drop(daemon);
     let (child, port, cfg) = boot(data.path()).await;
     let _daemon = common::DaemonGuard::process_only(child);

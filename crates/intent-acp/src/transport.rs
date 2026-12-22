@@ -86,6 +86,38 @@ fn retain_config_options(configs: &SessionConfigOptions, session_id: Option<&str
 /// reserved. The ordinary response timeout still begins only after queueing.
 pub const PROMPT_ADMISSION_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Test-only stand-in for [`PROMPT_ADMISSION_TIMEOUT`] on one connection
+/// ([`Connection::set_admission_deadline`]): a prompt admission runs out only
+/// when the test calls [`AdmissionDeadline::expire`], never by the clock.
+/// Without it, a test asserting a prompt with a required admission (a
+/// monitor wake) races one second of wall time, which a loaded host loses.
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Clone, Debug)]
+pub struct AdmissionDeadline(Arc<tokio::sync::Semaphore>);
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Default for AdmissionDeadline {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(0)))
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl AdmissionDeadline {
+    /// The next admission still running (or the next to start) runs out,
+    /// exactly as if its budget had elapsed.
+    pub fn expire(&self) {
+        self.0.add_permits(1);
+    }
+
+    async fn expired(&self) {
+        // The semaphore is never closed, so acquire only waits.
+        if let Ok(permit) = self.0.acquire().await {
+            permit.forget();
+        }
+    }
+}
+
 const PROMPT_OPEN: u8 = 0;
 const PROMPT_QUEUED: u8 = 1;
 const PROMPT_RETIRED: u8 = 2;
@@ -870,6 +902,8 @@ pub struct Connection {
     stderr_settled: watch::Receiver<bool>,
     stderr_captured: Arc<AtomicBool>,
     tasks: Vec<JoinHandle<()>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    admission_deadline: Mutex<Option<AdmissionDeadline>>,
 }
 
 impl Connection {
@@ -1078,7 +1112,38 @@ impl Connection {
             stderr_settled,
             stderr_captured,
             tasks,
+            #[cfg(any(test, feature = "test-hooks"))]
+            admission_deadline: Mutex::new(None),
         }
+    }
+
+    /// Test-only: prompt admissions on this connection run out when
+    /// `deadline` is expired instead of after [`PROMPT_ADMISSION_TIMEOUT`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_admission_deadline(&self, deadline: AdmissionDeadline) {
+        *self.admission_deadline.lock().unwrap() = Some(deadline);
+    }
+
+    /// `admission` within its budget: `None` once the budget runs out.
+    async fn admission_within<T>(&self, admission: impl Future<Output = T>) -> Option<T> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            let deadline = self.admission_deadline.lock().unwrap().clone();
+            if let Some(deadline) = deadline {
+                return tokio::select! {
+                    biased;
+                    outcome = admission => Some(outcome),
+                    () = deadline.expired() => None,
+                };
+            }
+        }
+        tokio::time::timeout(PROMPT_ADMISSION_TIMEOUT, admission)
+            .await
+            .ok()
     }
 
     /// Historical callback attribution belonging only to this connection.
@@ -1558,9 +1623,9 @@ impl Connection {
                     () = self.writer_tx.closed() => {
                         return Err(AcpError::Transport("writer task closed".into()));
                     }
-                    outcome = tokio::time::timeout(PROMPT_ADMISSION_TIMEOUT, future) => outcome,
+                    outcome = self.admission_within(future) => outcome,
                 };
-                if let Ok(Some(AcpPromptAdmissionOutcome::Transferred(receipt))) = outcome {
+                if let Some(Some(AcpPromptAdmissionOutcome::Transferred(receipt))) = outcome {
                     // A foreign claim is never authority. Slot consumption below
                     // remains factual even after a bad receipt or policy panic.
                     let _original_receipt = Arc::ptr_eq(&boundary.0, &receipt.0);

@@ -70,6 +70,26 @@ pub struct WorkspacePage {
     pub next_token: Option<String>,
 }
 
+/// Default `workspace.listPullRequests` page size when `limit` is omitted
+/// (PROTOCOL §5.1 "Paged pull requests").
+pub const WORKSPACE_PULL_REQUESTS_DEFAULT_LIMIT: usize = 50;
+/// Maximum `workspace.listPullRequests` page size; larger `limit` values clamp down.
+pub const WORKSPACE_PULL_REQUESTS_MAX_LIMIT: usize = 200;
+/// Serialized-size ceiling of one `workspace.listPullRequests` page's rows
+/// (shared 480,000-byte page budget, under the 512,000-byte soft limit).
+pub const WORKSPACE_PULL_REQUESTS_BUDGET_BYTES: usize = 480_000;
+
+/// One page of a paged `workspace.listPullRequests` read (PROTOCOL §5.1).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WorkspacePullRequestsPage {
+    /// The page's unslimmed merged pull requests in lifecycle-priority order.
+    pub pull_requests: Vec<PullRequestInfo>,
+    /// Total number of pull requests in the full merged pool.
+    pub total: usize,
+    /// Opaque token for the next page; `None` after the last page.
+    pub next_token: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WorkspaceListFilter {
     /// Include archived (non-retired) workspaces.
@@ -709,12 +729,10 @@ pub struct WorkspaceMembership {
 /// decision.
 pub const WORKSPACE_LIST_ROW_BUDGET_BYTES: usize = 7_680;
 
-/// Maximum number of `pullRequests[]` entries a `workspace.list` row (and
-/// the identical lite `workspace.subscribe` seq-0 row) carries after
-/// [`Workspace::slim_for_list`]. The pool's length is unbounded in
-/// production (every PR ever opened from the workspace's branch, plus the
-/// folded git-root PRs) — unlike the active row's `agentSummary`, which is
-/// deliberately left uncapped, it is cheap to bound here — and
+/// Maximum number of `pullRequests[]` entries a `workspace.list` or
+/// `workspace.get` row carries after capping. The pool's length is unbounded
+/// in production (every PR ever opened from the workspace's branch, plus the
+/// folded git-root and PR-monitor entries), and
 /// [`WORKSPACE_LIST_ROW_BUDGET_BYTES`] was sized from a five-entry pool
 /// (≈ 390 B per slimmed entry). Survivors prioritize draft, open, merged,
 /// then closed PRs. Within each lifecycle state, the
@@ -722,11 +740,18 @@ pub const WORKSPACE_LIST_ROW_BUDGET_BYTES: usize = 7_680;
 /// ([`PullRequestInfo::same_pull_request`]; PR numbers collide across the
 /// repositories the merged pool spans, and a blank-URL entry never stands
 /// in for an active PR that has a URL) — comes first, followed by recency
-/// (`updatedAt` descending, `number` descending on ties). A terminal active
-/// PR cannot displace unfinished PRs; `activePullRequest` itself remains
-/// available separately. A truncated row reports the pre-cap length as
-/// `pullRequestsTotal`. `workspace.get` serves the full pool.
+/// (`updatedAt` descending, `number` descending, `url` ascending on ties).
+/// A terminal active PR cannot displace unfinished PRs; `activePullRequest`
+/// itself remains available separately. A truncated row reports the pre-cap
+/// length as `pullRequestsTotal`. `workspace.listPullRequests` serves the
+/// full merged pool paged.
 pub const WORKSPACE_LIST_PR_CAP: usize = 5;
+
+/// Maximum number of entries in [`WorkspaceAgentSummary::agents`] and
+/// [`WorkspaceAgentSummary::agent_ids`] on `workspace.get` and active
+/// `workspace.list` rows (PROTOCOL §5.1). [`WorkspaceAgentSummary::count`]
+/// always carries the true total of live (non-deleted, non-retired) sessions.
+pub const WORKSPACE_AGENT_SUMMARY_CAP: usize = 50;
 
 /// Reserved [`Workspace::label`] value for the built-in Pinned label.
 pub const WORKSPACE_LABEL_PINNED: &str = "pinned";
@@ -853,54 +878,67 @@ impl Workspace {
         self.status == WorkspaceStatus::Retired
     }
 
+    /// Sort a merged pull-request pool into deterministic lifecycle-priority
+    /// order: draft, open (including queued/conflicted), merged, then closed;
+    /// within each state the entry matching `active` leads, followed by
+    /// `updatedAt` descending, `number` descending, and `url` ascending.
+    pub fn sort_pull_requests_by_priority(
+        prs: &mut [PullRequestInfo],
+        active: Option<&PullRequestInfo>,
+    ) {
+        let priority = |pr: &PullRequestInfo| match pr.status {
+            PullRequestStatus::Draft => 0,
+            PullRequestStatus::Open if pr.is_draft == Some(true) => 0,
+            PullRequestStatus::Open => 1,
+            PullRequestStatus::Merged => 2,
+            PullRequestStatus::Closed => 3,
+        };
+        let is_active = |pr: &PullRequestInfo| active.is_some_and(|a| pr.same_pull_request(a));
+        prs.sort_by(|a, b| {
+            priority(a)
+                .cmp(&priority(b))
+                .then_with(|| is_active(b).cmp(&is_active(a)))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| b.number.cmp(&a.number))
+                .then_with(|| a.url.cmp(&b.url))
+        });
+    }
+
+    /// Cap `pullRequests` to [`WORKSPACE_LIST_PR_CAP`] entries using
+    /// [`Self::sort_pull_requests_by_priority`], recording the pre-cap pool
+    /// length in `pullRequestsTotal` when truncated. Preserves any already
+    /// recorded larger `pullRequestsTotal` (for example when `slim_for_list`
+    /// runs on a `workspace.get` row in `workspace_delta`).
+    pub fn cap_pull_requests(&mut self) {
+        let active = self.active_pull_request.as_ref();
+        if let Some(prs) = self.pull_requests.as_mut() {
+            if prs.len() > WORKSPACE_LIST_PR_CAP {
+                let len_u32 = u32::try_from(prs.len()).unwrap_or(u32::MAX);
+                self.pull_requests_total = Some(
+                    self.pull_requests_total
+                        .map_or(len_u32, |prev| prev.max(len_u32)),
+                );
+                Self::sort_pull_requests_by_priority(prs, active);
+                prs.truncate(WORKSPACE_LIST_PR_CAP);
+            }
+        }
+    }
+
+    /// Detail-frame bounding for `workspace.get`: omit `tokenUsage` (served
+    /// solely by `workspace.getTokenUsage` + `workspace:tokenUsage-changed`)
+    /// and `diskUsage` (`workspace.diskUsage`), and cap `pullRequests` to
+    /// [`WORKSPACE_LIST_PR_CAP`] with `pullRequestsTotal` when truncated
+    /// (full pool on `workspace.listPullRequests`). Detail-only fields
+    /// (`setupScript`, `contextLinks`, per-PR `headSha`/`author`, and
+    /// `agentSummary` on archived rows) stay intact.
+    pub fn slim_for_detail(&mut self) {
+        self.token_usage = None;
+        self.disk_usage = None;
+        self.cap_pull_requests();
+    }
+
     /// List-frame slimming for `workspace.list` and the lite
-    /// `workspace.subscribe` seq-0 snapshot (monorepo#3041, extended): drop
-    /// the detail-only fields so a list row stays within the documented
-    /// worst-case-realistic fixture budget
-    /// ([`WORKSPACE_LIST_ROW_BUDGET_BYTES`] — ten agents, a capped PR pool)
-    /// rather than growing with everything a workspace has accumulated; an
-    /// ACTIVE row's `agentSummary` is deliberately left uncapped, so the
-    /// budget is a fixture bound, not a universal per-row ceiling.
-    /// `workspace.get` never calls
-    /// this and keeps serving every field. Following the v4.2 `diskUsage`
-    /// precedent, every stripped field is optional on the wire and simply
-    /// absent on list rows (never `null`) — no wire-shape change.
-    ///
-    /// - `tokenUsage`: clients read it via `workspace.getTokenUsage` + the
-    ///   tokenUsage-changed event, never off list rows; dominated large
-    ///   frames (~26% of a real 180-workspace payload).
-    /// - `agentSummary` on ARCHIVED rows: archived workspaces render no
-    ///   HUD/coverflow agent cards, yet their accumulated sessions made
-    ///   archived rows the bulk of the aggregate (~65% of `agentSummary`
-    ///   bytes measured). Active rows keep the full summary.
-    /// - `setupScript`: an unbounded script body read only by the open
-    ///   workspace's chat/setup surfaces; `workspace.getSetupScript` is the
-    ///   dedicated read.
-    /// - `contextLinks`: consumed once, when a client opens the workspace
-    ///   and seeds its layout from the linked pages — `workspace.get`
-    ///   serves it there.
-    /// - `diskUsage` and `diffSummary.files`: never populated on the list
-    ///   path today (`workspace.diskUsage` / the diff RPCs serve them);
-    ///   cleared here so the guarantee holds by construction.
-    /// - `activePullRequest` / `pullRequests[]` entries: per-PR detail
-    ///   fields via [`PullRequestInfo::slim_for_list`].
-    /// - `pullRequests[]` length: capped at [`WORKSPACE_LIST_PR_CAP`]
-    ///   entries — draft, open, merged, then closed; within each state the
-    ///   `activePullRequest` match leads, then `updatedAt` desc and `number`
-    ///   desc break ties (see [`WORKSPACE_LIST_PR_CAP`]) — with the pre-cap length
-    ///   reported as `pullRequestsTotal`. A pool within the cap is left
-    ///   untouched (no reorder, `pullRequestsTotal` absent).
-    ///   `activePullRequest` itself is never removed (only slimmed, above).
-    ///
-    /// Fixed-size scalars stay even when only detail surfaces read them
-    /// (`baseCommitSha`, `path` / `repositoryPath` / `worktreePath`): a
-    /// 40-hex SHA buys nothing per row, and the FE store hydrates open
-    /// workspaces from list rows.
-    ///
-    /// Applied as the FINAL pass over the merged list — after enrichment
-    /// and after the emit-path PR merge — so a row degraded by an
-    /// enrichment failure, and externally merged PR entries, are slimmed
-    /// the same way.
+    /// `workspace.subscribe` seq-0 snapshot (monorepo#3041, extended).
     pub fn slim_for_list(&mut self) {
         self.token_usage = None;
         if self.archived {
@@ -919,30 +957,8 @@ impl Workspace {
             for pr in prs.iter_mut() {
                 pr.slim_for_list();
             }
-            if prs.len() > WORKSPACE_LIST_PR_CAP {
-                self.pull_requests_total = Some(u32::try_from(prs.len()).unwrap_or(u32::MAX));
-                let priority = |pr: &PullRequestInfo| match pr.status {
-                    PullRequestStatus::Draft => 0,
-                    PullRequestStatus::Open if pr.is_draft == Some(true) => 0,
-                    PullRequestStatus::Open => 1,
-                    PullRequestStatus::Merged => 2,
-                    PullRequestStatus::Closed => 3,
-                };
-                let is_active = |pr: &PullRequestInfo| {
-                    self.active_pull_request
-                        .as_ref()
-                        .is_some_and(|active| pr.same_pull_request(active))
-                };
-                prs.sort_by(|a, b| {
-                    priority(a)
-                        .cmp(&priority(b))
-                        .then_with(|| is_active(b).cmp(&is_active(a)))
-                        .then_with(|| b.updated_at.cmp(&a.updated_at))
-                        .then_with(|| b.number.cmp(&a.number))
-                });
-                prs.truncate(WORKSPACE_LIST_PR_CAP);
-            }
         }
+        self.cap_pull_requests();
     }
 
     /// The workspace's on-disk root: `path`, else `worktreePath`, else
@@ -8172,6 +8188,34 @@ mod tests {
             assert!(v.get("pullRequestsTotal").is_none());
         }
         assert!(WORKSPACE_LIST_ROW_KEYS.contains(&"pullRequestsTotal"));
+    }
+
+    #[test]
+    fn workspace_slim_for_detail_omits_token_usage_and_caps_prs_keeping_detail_fields() {
+        let mut row = list_cap_workspace(8, Some(1));
+        row.token_usage = Some(TokenUsage::default());
+        row.setup_script = Some(SetupScript {
+            script: "npm test".into(),
+            project_type: None,
+            updated_at: 1,
+            generated_by: Some(SetupScriptGeneratedBy::User),
+        });
+        row.slim_for_detail();
+        assert!(row.token_usage.is_none(), "detail omits tokenUsage");
+        assert!(row.setup_script.is_some(), "detail keeps setupScript");
+        assert_eq!(row.pull_requests_total, Some(8));
+        let prs = row.pull_requests.as_ref().unwrap();
+        assert_eq!(prs.len(), WORKSPACE_LIST_PR_CAP);
+        assert!(
+            prs[0].head_sha.is_some() && prs[0].author.is_some(),
+            "detail keeps per-PR headSha/author"
+        );
+        // Running slim_for_list after slim_for_detail (workspace_delta path)
+        // must preserve the pre-cap pullRequestsTotal rather than losing it.
+        row.slim_for_list();
+        assert_eq!(row.pull_requests_total, Some(8));
+        assert!(row.setup_script.is_none());
+        assert!(row.pull_requests.as_ref().unwrap()[0].head_sha.is_none());
     }
 
     /// [`last_tool_use_preview`] derivation: the LAST `tool_use` block wins,

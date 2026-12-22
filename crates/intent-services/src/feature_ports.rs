@@ -424,6 +424,21 @@ pub trait RuntimePort: Send + Sync + 'static {
         script_id: String,
     ) -> BoxFuture<'a, Result<serde_json::Value>>;
 
+    fn script_start_with_secrets<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: WorkspaceId,
+        script_id: String,
+        secrets: crate::secret_requests::ScriptSecretRun,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        let _ = (svc, workspace_id, script_id, secrets);
+        Box::pin(async {
+            Err(Error::Unsupported(
+                "secretEnv on ws.script.start is not supported by this daemon".to_string(),
+            ))
+        })
+    }
+
     fn script_start_monitor<'a>(
         &'a self,
         svc: &'a Services,
@@ -480,6 +495,30 @@ pub trait RuntimePort: Send + Sync + 'static {
         max_lines: Option<i64>,
         timeout_seconds: Option<i64>,
     ) -> BoxFuture<'a, Result<serde_json::Value>>;
+
+    fn script_run_with_secrets<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: WorkspaceId,
+        script_id: String,
+        max_lines: Option<i64>,
+        timeout_seconds: Option<i64>,
+        secrets: crate::secret_requests::ScriptSecretRun,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        let _ = (
+            svc,
+            workspace_id,
+            script_id,
+            max_lines,
+            timeout_seconds,
+            secrets,
+        );
+        Box::pin(async {
+            Err(Error::Unsupported(
+                "secretEnv on ws.script.run is not supported by this daemon".to_string(),
+            ))
+        })
+    }
 
     /// `hook.schedule`: validate + immediate real run + persist + spawn the
     /// per-hook scheduler task (see `hook_manager`).
@@ -2394,6 +2433,10 @@ pub struct RemoteScriptCaller {
     pub agent_id: AgentId,
     /// Its machine: the `remoteMachines` row id.
     pub node_id: String,
+    /// Whether agent secret requests (PROTOCOL §5.56) are effective for this
+    /// caller: `agentFeatures.secretRequests && agentFeatures.hostExec`,
+    /// top-level caller, non-chief workspace.
+    pub secret_requests_effective: bool,
 }
 
 /// Sends one script frame on a machine's link.

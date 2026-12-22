@@ -49,6 +49,8 @@ mod mcp;
 pub mod nats_ready;
 pub mod placement;
 pub mod process;
+#[cfg(feature = "postgres")]
+pub mod provider_profiles;
 pub mod repos;
 #[cfg(feature = "postgres")]
 pub mod secrets;

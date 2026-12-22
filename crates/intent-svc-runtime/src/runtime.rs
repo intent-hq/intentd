@@ -708,6 +708,24 @@ impl RuntimePort for RuntimeFeature {
         })
     }
 
+    fn script_start_with_secrets<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: WorkspaceId,
+        script_id: String,
+        secrets: intent_services::secret_requests::ScriptSecretRun,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        let mgr = svc.script_manager();
+        Box::pin(async move {
+            svc.require_saved_script_operator(&workspace_id, &script_id, "script.start")
+                .await?;
+            mgr.require_run_off_server(&workspace_id, "script.start")
+                .await?;
+            mgr.start_with_secrets(&workspace_id, &script_id, secrets)
+                .await
+        })
+    }
+
     fn script_start_monitor<'a>(
         &'a self,
         svc: &'a Services,
@@ -856,6 +874,37 @@ impl RuntimePort for RuntimeFeature {
                 .await?;
             let result = mgr
                 .run(&workspace_id, &script_id, max_lines, timeout_seconds)
+                .await?;
+            // A command may finish after the owner downgraded this open socket.
+            svc.require_saved_script_operator(&workspace_id, &script_id, "script.run")
+                .await?;
+            Ok(result)
+        })
+    }
+
+    fn script_run_with_secrets<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: WorkspaceId,
+        script_id: String,
+        max_lines: Option<i64>,
+        timeout_seconds: Option<i64>,
+        secrets: intent_services::secret_requests::ScriptSecretRun,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        let mgr = svc.script_manager();
+        Box::pin(async move {
+            svc.require_saved_script_operator(&workspace_id, &script_id, "script.run")
+                .await?;
+            mgr.require_run_off_server(&workspace_id, "script.run")
+                .await?;
+            let result = mgr
+                .run_with_secrets(
+                    &workspace_id,
+                    &script_id,
+                    max_lines,
+                    timeout_seconds,
+                    secrets,
+                )
                 .await?;
             // A command may finish after the owner downgraded this open socket.
             svc.require_saved_script_operator(&workspace_id, &script_id, "script.run")

@@ -114,3 +114,36 @@ fn a_floor_near_the_limit_is_refused_and_never_wrapped() {
     assert!(ids.persist_in(dir.path()).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), near);
 }
+
+#[test]
+fn a_leased_range_is_used_then_refused() {
+    let ids = IdAllocator::default();
+    ids.lease_range(100, 103).unwrap();
+    let got: Vec<u64> = (0..3).map(|_| ids.next().unwrap()).collect();
+    assert_eq!(got, [100, 101, 102]);
+    assert!(
+        ids.next().is_err(),
+        "handed out an id past the leased range"
+    );
+}
+
+#[test]
+fn a_leased_range_never_goes_back_or_reissues_an_id() {
+    let ids = IdAllocator::default();
+    assert!(ids.lease_range(5, 5).is_err(), "accepted an empty range");
+    assert!(ids.lease_range(9, 3).is_err(), "accepted an inverted range");
+    assert_eq!(
+        ids.next().unwrap(),
+        0,
+        "a refused range changed the allocator"
+    );
+    ids.lease_range(0, 10).unwrap();
+    assert_eq!(ids.next().unwrap(), 1, "the range reissued an id");
+    assert!(
+        ids.lease_range(0, 2).is_err(),
+        "accepted a range already used up"
+    );
+    ids.lease_range(u64::MAX - 1, u64::MAX).unwrap();
+    assert_eq!(ids.next().unwrap(), u64::MAX - 1);
+    assert!(ids.next().is_err());
+}

@@ -363,6 +363,29 @@ where
     }))
 }
 
+/// [`spawn_with_current_caller`] for a task that finishes the current
+/// request's own work and that the caller awaits (so dropping the waiter on
+/// timeout or disconnect detaches the commit/cleanup tail instead of leaving
+/// half-applied state): carries the request-write scope
+/// ([`crate::request_scope::carry`]), so it is not a tripwire hit.
+pub fn spawn_with_current_caller_carrying_scope<F>(f: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let caller = current_caller();
+    let credential = current_wire_credential();
+    tokio::spawn(crate::request_scope::carry(with_wire_credential(
+        credential,
+        async move {
+            match caller {
+                Some(caller) => with_caller(caller, f).await,
+                None => f.await,
+            }
+        },
+    )))
+}
+
 /// Who a queued-message entry is attributed to under the per-user queue
 /// visibility rule (multiplayer): the three tiers of the `agent.getQueue`
 /// contract, resolved by [`queue_attribution_with`] from the entry's

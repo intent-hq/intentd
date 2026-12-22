@@ -22,7 +22,8 @@ use std::time::Duration;
 
 use intent_core::machines::{MachineUpdateRequired, UpdateSide};
 use intent_core::node_link::{
-    LinkFrame, ScriptEnvVar, ScriptExited, ScriptProcessRef, ScriptStartCommand, SCRIPT_PROTOCOL,
+    LinkFrame, ScriptEnvVar, ScriptExited, ScriptProcessRef, ScriptSecretEnvVar,
+    ScriptStartCommand, SCRIPT_PROTOCOL, SCRIPT_SECRETS_PROTOCOL,
 };
 use intent_core::{
     now_iso, AgentId, BoxFuture, Error, Result, Script, ScriptLastRun, ScriptMode,
@@ -235,7 +236,12 @@ fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-fn start_frame(place: &RunPlace, def: &Script, spawn_id: &str) -> LinkFrame {
+fn start_frame(
+    place: &RunPlace,
+    def: &Script,
+    spawn_id: &str,
+    secret_env: Vec<ScriptSecretEnvVar>,
+) -> LinkFrame {
     LinkFrame::ScriptStart(ScriptStartCommand {
         owner: place.agent_id.clone().into(),
         script_id: place.script_id.clone(),
@@ -252,6 +258,7 @@ fn start_frame(place: &RunPlace, def: &Script, spawn_id: &str) -> LinkFrame {
                 value: value.clone(),
             })
             .collect(),
+        secret_env,
     })
 }
 
@@ -421,7 +428,19 @@ impl MachineRuns {
         def: &Script,
         started_by: Option<ScriptStartedBy>,
     ) -> Result<ScriptRuntimeState> {
-        self.start_run(place, def, started_by, false).await
+        self.start_run(place, def, started_by, false, Vec::new())
+            .await
+    }
+
+    pub(crate) async fn start_with_secrets(
+        &self,
+        place: &RunPlace,
+        def: &Script,
+        started_by: Option<ScriptStartedBy>,
+        secret_env: Vec<ScriptSecretEnvVar>,
+    ) -> Result<ScriptRuntimeState> {
+        self.start_run(place, def, started_by, false, secret_env)
+            .await
     }
 
     /// [`Self::start`]; with `existing`, a run removed meanwhile is
@@ -432,6 +451,7 @@ impl MachineRuns {
         def: &Script,
         started_by: Option<ScriptStartedBy>,
         existing: bool,
+        secret_env: Vec<ScriptSecretEnvVar>,
     ) -> Result<ScriptRuntimeState> {
         if self
             .inner
@@ -441,10 +461,37 @@ impl MachineRuns {
             return Err(shutting_down_err());
         }
         self.refuse_if_ending(place)?;
+        let has_secrets = !secret_env.is_empty();
+        if has_secrets && def.mode != ScriptMode::Command {
+            return Err(Error::InvalidParams(
+                "secretEnv is only supported on command-mode scripts, not service scripts".into(),
+            ));
+        }
         if let Some(state) = self.state(place).filter(is_live) {
+            if has_secrets {
+                return Err(Error::InvalidParams(
+                    "script is already running; stop it before starting a run with secretEnv"
+                        .into(),
+                ));
+            }
             return Ok(state);
         }
         let link = self.link(place).await?;
+        if has_secrets && link.protocol < SCRIPT_SECRETS_PROTOCOL {
+            return Err(Error::MachineUpdateRequired(Box::new(
+                MachineUpdateRequired {
+                    machine_name: link.machine_name.clone(),
+                    machine_version: link.machine_version.clone(),
+                    backend_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    update: UpdateSide::Machine,
+                    hint: Some(
+                        "Passing secretEnv to ws.script.start / ws.script.run needs the machine on a newer Intent."
+                            .to_owned(),
+                    ),
+                    reason: None,
+                },
+            )));
+        }
         let spawn_id = new_id();
         let state = {
             let mut runs = lock(&self.inner.runs);
@@ -465,6 +512,12 @@ impl MachineRuns {
             // Another start may have won while the link was looked up: it
             // owns the process, so report its run instead of a second one.
             if let Some(live) = runs.get(place).map(|run| &run.state).filter(|s| is_live(s)) {
+                if has_secrets {
+                    return Err(Error::InvalidParams(
+                        "script is already running; stop it before starting a run with secretEnv"
+                            .into(),
+                    ));
+                }
                 return Ok(live.clone());
             }
             let run = runs.entry(place.clone()).or_insert_with(|| Run {
@@ -502,7 +555,7 @@ impl MachineRuns {
             };
             run.state.clone()
         };
-        if let Err(error) = (link.send)(start_frame(place, def, &spawn_id)).await {
+        if let Err(error) = (link.send)(start_frame(place, def, &spawn_id, secret_env)).await {
             self.settle(
                 place,
                 &spawn_id,
@@ -655,7 +708,8 @@ impl MachineRuns {
             self.stop_because(place, "the run was restarted", StopWhen::Always)
                 .await?;
         }
-        self.start_run(place, def, started_by, true).await
+        self.start_run(place, def, started_by, true, Vec::new())
+            .await
     }
 
     /// Start a command run and wait for it to end (or `timeout`).
@@ -663,6 +717,7 @@ impl MachineRuns {
     /// # Errors
     ///
     /// As [`Self::start`].
+    #[cfg(test)]
     pub(crate) async fn run(
         &self,
         place: &RunPlace,
@@ -671,8 +726,23 @@ impl MachineRuns {
         max_lines: usize,
         started_by: Option<ScriptStartedBy>,
     ) -> Result<Value> {
+        self.run_with_secrets(place, def, timeout, max_lines, started_by, Vec::new())
+            .await
+    }
+
+    pub(crate) async fn run_with_secrets(
+        &self,
+        place: &RunPlace,
+        def: &Script,
+        timeout: Duration,
+        max_lines: usize,
+        started_by: Option<ScriptStartedBy>,
+        secret_env: Vec<ScriptSecretEnvVar>,
+    ) -> Result<Value> {
         let mut settled = self.inner.settled.subscribe();
-        let state = self.start(place, def, started_by).await?;
+        let state = self
+            .start_with_secrets(place, def, started_by, secret_env)
+            .await?;
         let run_id = state.run_id.clone();
         let done = tokio::time::timeout(timeout, async {
             loop {
@@ -1111,7 +1181,7 @@ impl MachineRuns {
                 return;
             }
         };
-        if (link.send)(start_frame(place, &def, &spawn_id))
+        if (link.send)(start_frame(place, &def, &spawn_id, Vec::new()))
             .await
             .is_err()
         {

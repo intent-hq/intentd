@@ -59,3 +59,62 @@ parity_test!(agent_creation_preferences_default_to_empty, |store| {
         serde_json::json!({})
     );
 });
+
+// Each reservation continues past the last, per tenant: a tenant that
+// restarts on another server instance never gets back a block it already
+// had. The decoy reserves first, so a missing tenant filter would hand the
+// subject the decoy's counter.
+parity_test!(
+    reserve_setting_counter_never_repeats_a_block,
+    |store, tenant| {
+        if tenant == "decoy" {
+            assert_eq!(
+                store
+                    .reserve_setting_counter("pty.idFloor", 7)
+                    .await
+                    .unwrap(),
+                7
+            );
+            return;
+        }
+        assert_eq!(
+            store
+                .reserve_setting_counter("pty.idFloor", 100)
+                .await
+                .unwrap(),
+            100
+        );
+        assert_eq!(
+            store
+                .reserve_setting_counter("pty.idFloor", 100)
+                .await
+                .unwrap(),
+            200
+        );
+    }
+);
+
+// A value that is not a counter, or one the count would overflow, is an
+// error and is left untouched. A negative value is not a counter: adding to
+// it would hand out a range starting below ids already given out.
+parity_test!(reserve_setting_counter_refuses_a_corrupt_value, |store| {
+    let max = i64::MAX.to_string();
+    for corrupt in ["\"text\"", "-5", "-200", "1.5", max.as_str()] {
+        store.set_setting("pty.idFloor", corrupt).await.unwrap();
+        assert!(
+            store
+                .reserve_setting_counter("pty.idFloor", 100)
+                .await
+                .is_err(),
+            "{corrupt}"
+        );
+        assert_eq!(
+            store.get_setting("pty.idFloor").await.unwrap().as_deref(),
+            Some(corrupt)
+        );
+    }
+    assert!(store
+        .reserve_setting_counter("pty.idFloor", 0)
+        .await
+        .is_err());
+});

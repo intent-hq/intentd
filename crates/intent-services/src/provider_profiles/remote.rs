@@ -15,7 +15,6 @@
 //!   runs there.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use intent_core::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -23,9 +22,8 @@ use serde_json::{json, Value};
 
 use super::{
     is_folder_path_key, is_qualified_ref, load_env, may_have_overlay, parse_profile_ref,
-    unreadable, write_atomic, FieldError, ProviderProfileStore, RemoteCompatibility, StoredEnv,
-    DEFAULT_NAME, PROFILE_BASE_PROVIDERS, PROFILE_NOT_REMOTE_COMPATIBLE,
-    REMOTE_INCOMPATIBLE_ACCOUNT_FOLDER,
+    unreadable, FieldError, ProviderProfileStore, RemoteCompatibility, StoredEnv, DEFAULT_NAME,
+    PROFILE_BASE_PROVIDERS, PROFILE_NOT_REMOTE_COMPATIBLE, REMOTE_INCOMPATIBLE_ACCOUNT_FOLDER,
 };
 use crate::Services;
 
@@ -92,26 +90,20 @@ fn default_remote_launch(compat: &RemoteCompatibility) -> &'static str {
     }
 }
 
-pub(super) fn load_choices(path: &Path) -> Option<RemoteChoices> {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            let parsed = serde_json::from_slice::<RemoteChoices>(&bytes)
-                .ok()
-                .filter(|c| c.version == CHOICES_VERSION);
-            if parsed.is_none() {
-                tracing::warn!(path = %path.display(), "remote-compatible choices file is malformed or has an unknown version; every configuration reads as not marked until it is fixed");
-            }
-            parsed
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(RemoteChoices {
+pub(super) fn decode_choices(bytes: Option<&[u8]>, source: &str) -> Option<RemoteChoices> {
+    let Some(bytes) = bytes else {
+        return Some(RemoteChoices {
             version: CHOICES_VERSION,
             ..RemoteChoices::default()
-        }),
-        Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e, "remote-compatible choices file is unreadable");
-            None
-        }
+        });
+    };
+    let parsed = serde_json::from_slice::<RemoteChoices>(bytes)
+        .ok()
+        .filter(|c| c.version == CHOICES_VERSION);
+    if parsed.is_none() {
+        tracing::warn!(source = %source, "remote-compatible choices document is malformed or has an unknown version; every configuration reads as not marked until it is fixed");
     }
+    parsed
 }
 
 impl ProviderProfileStore {
@@ -140,11 +132,11 @@ impl ProviderProfileStore {
     /// Atomically persist `next`. Callers hold the mutation lock.
     pub(super) fn persist_choices(&self, mut next: RemoteChoices) -> Result<()> {
         next.version = CHOICES_VERSION;
-        if let Some(path) = &self.choices_path {
+        if let Some(backend) = &self.backend {
             let bytes = serde_json::to_vec_pretty(&next).map_err(|e| {
                 Error::Internal(format!("encode remote-compatible choices failed: {e}"))
             })?;
-            write_atomic(path, &bytes)?;
+            backend.save_remote_choices(&bytes)?;
         }
         *self.choices.write().unwrap() = Some(next);
         Ok(())
@@ -642,7 +634,12 @@ impl Services {
                 next.defaults.insert((*base).to_owned(), eligible);
             }
         }
-        if next != previous || store.choices_path.as_ref().is_some_and(|p| !p.exists()) {
+        if next != previous
+            || store
+                .backend
+                .as_ref()
+                .is_some_and(|backend| !backend.has_remote_choices())
+        {
             if let Err(e) = store.persist_choices(next) {
                 tracing::warn!(error = %e, "remote-compatible choice migration failed; reads keep today's rule");
             }

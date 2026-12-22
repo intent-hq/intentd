@@ -67,6 +67,7 @@ pub use lease::{
 };
 pub use neki_topology::{neki_topology_gap, NekiTopologyGap};
 pub(crate) use notes::PgNoteWriteTx;
+pub use provider_profiles::TenantProviderProfilesStore;
 pub use secrets::{SecretKeyring, TenantSecretStore, SECRET_KEY_LEN};
 pub use server_process::{
     deregister_server_process, incompatible_server_processes, live_lease_holder_process,
@@ -124,6 +125,7 @@ mod notes;
 pub(crate) mod pr_monitors;
 mod presence_focus;
 mod principals;
+mod provider_profiles;
 mod provision;
 mod purge;
 mod quotas;

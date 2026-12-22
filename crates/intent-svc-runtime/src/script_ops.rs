@@ -1289,7 +1289,7 @@ impl ScriptManager {
             if archived || (on_home && !marked) {
                 continue;
             }
-            if let Err(error) = self.start_as(&ws, &id, StartKind::Restore).await {
+            if let Err(error) = self.start_as(&ws, &id, StartKind::Restore, None).await {
                 tracing::warn!(workspace = %ws, script = %id, %error, "boot start of service failed");
             }
         }
@@ -2369,7 +2369,21 @@ impl ScriptManager {
     /// happen synchronously, before replying, so status observes `starting`.
     /// The supervisor publishes `starting` before the first running/exit state.
     pub(crate) async fn start(&self, workspace_id: &WorkspaceId, script_id: &str) -> Result<Value> {
-        self.start_as(workspace_id, script_id, StartKind::Client)
+        self.start_as(workspace_id, script_id, StartKind::Client, None)
+            .await
+    }
+
+    /// Start a command-mode script with per-run `secretEnv` values resolved
+    /// from the calling agent's memory-only vault (PROTOCOL §5.56).
+    ///
+    /// Rejects service scripts and already-running scripts before admission.
+    pub(crate) async fn start_with_secrets(
+        &self,
+        workspace_id: &WorkspaceId,
+        script_id: &str,
+        secrets: intent_services::secret_requests::ScriptSecretRun,
+    ) -> Result<Value> {
+        self.start_as(workspace_id, script_id, StartKind::Client, Some(secrets))
             .await
     }
 
@@ -2383,7 +2397,7 @@ impl ScriptManager {
         script_id: &str,
     ) -> Result<Option<Value>> {
         let reply = self
-            .start_as(workspace_id, script_id, StartKind::AutoStart)
+            .start_as(workspace_id, script_id, StartKind::AutoStart, None)
             .await?;
         Ok((!reply.is_null()).then_some(reply))
     }
@@ -2398,13 +2412,47 @@ impl ScriptManager {
         reply
     }
 
+    fn ensure_command_mode(&self, ws: &WorkspaceId, id: &str) -> Result<()> {
+        let scripts = self.scripts.lock().unwrap();
+        let m = scripts
+            .get(&(ws.clone(), id.to_owned()))
+            .ok_or_else(|| Error::NotFound(format!("script {id}")))?;
+        if m.def.mode != ScriptMode::Command {
+            return Err(Error::InvalidParams(
+                "secretEnv is only supported on command-mode scripts, not service scripts".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn reject_home_secrets(&self, ws: &WorkspaceId) -> Result<()> {
+        if self.runs_on_home(ws).await? {
+            return Err(Error::InvalidParams(
+                "secretEnv is not supported for scripts running on a remote workspace home; secret values never cross the node link"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn start_as(
         &self,
         workspace_id: &WorkspaceId,
         script_id: &str,
         kind: StartKind,
+        secrets: Option<intent_services::secret_requests::ScriptSecretRun>,
     ) -> Result<Value> {
         self.ensure_known(workspace_id, script_id).await?;
+        if secrets.is_some() {
+            self.ensure_command_mode(workspace_id, script_id)?;
+            self.reject_home_secrets(workspace_id).await?;
+            if self.is_live(workspace_id, script_id)? {
+                return Err(Error::InvalidParams(
+                    "script is already running; stop it before starting a run with secretEnv"
+                        .into(),
+                ));
+            }
+        }
         // A daemon start never trusts a lock-free "live" reading: an archive
         // stop may hold the lock and end that run, so it re-checks under it.
         if kind == StartKind::Client && self.is_live(workspace_id, script_id)? {
@@ -2416,7 +2464,7 @@ impl ScriptManager {
         let mgr = self.clone();
         let ws = workspace_id.clone();
         let id = script_id.to_owned();
-        self.spawn_admission(async move { mgr.start_owned(&ws, &id, kind).await })
+        self.spawn_admission(async move { mgr.start_owned(&ws, &id, kind, secrets).await })
             .await
             .map_err(|e| Error::Internal(format!("script start admission failed: {e}")))?
     }
@@ -2426,6 +2474,7 @@ impl ScriptManager {
         workspace_id: &WorkspaceId,
         script_id: &str,
         kind: StartKind,
+        secrets: Option<intent_services::secret_requests::ScriptSecretRun>,
     ) -> Result<Value> {
         self.signal_admission_wait();
         let lock = self.locks.definition_lock(script_id);
@@ -2440,6 +2489,16 @@ impl ScriptManager {
                 if !svc.workspace_accepts_auto_start(workspace_id).await? {
                     return Ok(Value::Null);
                 }
+            }
+        }
+        if secrets.is_some() {
+            self.ensure_command_mode(workspace_id, script_id)?;
+            self.reject_home_secrets(workspace_id).await?;
+            if self.is_live(workspace_id, script_id)? {
+                return Err(Error::InvalidParams(
+                    "script is already running; stop it before starting a run with secretEnv"
+                        .into(),
+                ));
             }
         }
         if self.is_live(workspace_id, script_id)? {
@@ -2465,7 +2524,7 @@ impl ScriptManager {
             .await?;
         let publication = self.locks.publication_lock(script_id);
         let _publishing = publication.lock().await;
-        self.start_inner(workspace_id, script_id, kind == StartKind::Restore)
+        self.start_inner(workspace_id, script_id, kind == StartKind::Restore, secrets)
     }
 
     /// A stop, upsert, autoStart toggle-off or archive racing boot hydration
@@ -2481,6 +2540,7 @@ impl ScriptManager {
         workspace_id: &WorkspaceId,
         script_id: &str,
         restoring: bool,
+        secrets: Option<intent_services::secret_requests::ScriptSecretRun>,
     ) -> Result<Value> {
         let key = (workspace_id.clone(), script_id.to_string());
         let mut guard = self.scripts.lock().unwrap();
@@ -2528,7 +2588,8 @@ impl ScriptManager {
             if launching.is_some() {
                 mgr.emit_state_for(&ws, &sid, generation).await;
             }
-            mgr.supervise(ws, sid, def, generation, restoring).await;
+            mgr.supervise(ws, sid, def, generation, restoring, secrets)
+                .await;
         }));
         let run_id = m.state.run_id.clone();
         drop(guard);
@@ -2919,7 +2980,7 @@ impl ScriptManager {
         };
         self.emit_state_locked(workspace_id, script_id, &state)
             .await;
-        self.start_inner(workspace_id, script_id, false)
+        self.start_inner(workspace_id, script_id, false, None)
     }
 
     /// `script.run`: run a command-mode script to completion (optional timeout),
@@ -2939,7 +3000,47 @@ impl ScriptManager {
         max_lines: Option<i64>,
         timeout_seconds: Option<i64>,
     ) -> Result<Value> {
+        self.run_inner(workspace_id, script_id, max_lines, timeout_seconds, None)
+            .await
+    }
+
+    pub(crate) async fn run_with_secrets(
+        &self,
+        workspace_id: &WorkspaceId,
+        script_id: &str,
+        max_lines: Option<i64>,
+        timeout_seconds: Option<i64>,
+        secrets: intent_services::secret_requests::ScriptSecretRun,
+    ) -> Result<Value> {
+        self.run_inner(
+            workspace_id,
+            script_id,
+            max_lines,
+            timeout_seconds,
+            Some(secrets),
+        )
+        .await
+    }
+
+    async fn run_inner(
+        &self,
+        workspace_id: &WorkspaceId,
+        script_id: &str,
+        max_lines: Option<i64>,
+        timeout_seconds: Option<i64>,
+        secrets: Option<intent_services::secret_requests::ScriptSecretRun>,
+    ) -> Result<Value> {
         self.ensure_known(workspace_id, script_id).await?;
+        if secrets.is_some() {
+            self.ensure_command_mode(workspace_id, script_id)?;
+            self.reject_home_secrets(workspace_id).await?;
+            if self.is_live(workspace_id, script_id)? {
+                return Err(Error::InvalidParams(
+                    "script is already running; stop it before starting a run with secretEnv"
+                        .into(),
+                ));
+            }
+        }
         if self.is_live(workspace_id, script_id)? {
             return Ok(
                 json!({"output": "", "warning": "Script is already running; wait for it to finish or use script.stop."}),
@@ -2950,6 +3051,15 @@ impl ScriptManager {
         let lock = self.locks.definition_lock(script_id);
         let admission = lock.lock_owned().await;
         self.require_admission(workspace_id, script_id).await?;
+        if secrets.is_some() {
+            self.ensure_command_mode(workspace_id, script_id)?;
+            if self.is_live(workspace_id, script_id)? {
+                return Err(Error::InvalidParams(
+                    "script is already running; stop it before starting a run with secretEnv"
+                        .into(),
+                ));
+            }
+        }
         if self.is_live(workspace_id, script_id)? {
             return Ok(
                 json!({"output": "", "warning": "Script is already running; wait for it to finish or use script.stop."}),
@@ -3083,13 +3193,15 @@ impl ScriptManager {
                 return Err(e);
             }
         };
+        let launch = match self.launch_for(&ws, &def, &target, secrets) {
+            Ok(launch) => launch,
+            Err(e) => {
+                let _ = self.fail_run(reservation, e.to_string()).await;
+                return Err(e);
+            }
+        };
         let pty_id = match self
-            .spawn_monitored(
-                &ws,
-                script_id,
-                generation,
-                self.launch_for(&ws, &def, &target),
-            )
+            .spawn_monitored(&ws, script_id, generation, launch)
             .await
         {
             Ok(id) => id,
@@ -3193,6 +3305,7 @@ impl ScriptManager {
         def: Script,
         generation: u64,
         mut restoring: bool,
+        mut secrets: Option<intent_services::secret_requests::ScriptSecretRun>,
     ) {
         let detect = def.mode == ScriptMode::Service;
         let mut prev: Option<PtyId> = None;
@@ -3210,13 +3323,16 @@ impl ScriptManager {
                     return;
                 }
             };
+            let launch = match self.launch_for(&ws, &def, &target, secrets.take()) {
+                Ok(launch) => launch,
+                Err(e) => {
+                    self.fail(&ws, &script_id, generation, &e.to_string(), restoring)
+                        .await;
+                    return;
+                }
+            };
             let pty_id = match self
-                .spawn_monitored(
-                    &ws,
-                    &script_id,
-                    generation,
-                    self.launch_for(&ws, &def, &target),
-                )
+                .spawn_monitored(&ws, &script_id, generation, launch)
                 .await
             {
                 Ok(id) => id,
@@ -5762,7 +5878,9 @@ mod tests {
                     m.def.auto_start = Some(false);
                 }
             }
-            mgr.start_as(&h.ws, &id, StartKind::Restore).await.unwrap();
+            mgr.start_as(&h.ws, &id, StartKind::Restore, None)
+                .await
+                .unwrap();
             let idle = mgr.status(&h.ws, &id).unwrap();
             assert_eq!(
                 idle["status"], "idle",

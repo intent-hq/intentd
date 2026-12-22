@@ -783,6 +783,7 @@ fn script_start_frame() -> LinkFrame {
             key: "DATABASE_URL".into(),
             value: "postgres://u:canary-db@h/db".into(),
         }],
+        secret_env: Vec::new(),
     })
 }
 

@@ -658,6 +658,13 @@ impl Services {
                     .filter(|p| !p.is_empty())
                     .map(str::to_string)
                     .collect();
+            if let Some(repo_id) = ws.repo_id.as_deref().filter(|id| !id.is_empty()) {
+                candidates.push(
+                    intent_git::node_git::cloud_repo_path(repo_id)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
             candidates.extend(
                 self.store
                     .list_workspace_git_roots(workspace_id)

@@ -45,7 +45,9 @@ struct Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = self.child.kill_tree();
+        let _ = self
+            .child
+            .terminate(common::test_timeout(Duration::from_secs(3)));
     }
 }
 
@@ -3408,13 +3410,13 @@ async fn prepare_provider_adapters_acknowledges_pending_work_over_wss() {
 if [ "$1" = --version ]; then
   printf started > "$PREPARATION_PROBE_STARTED"
   # // timing-guard: version probe is held until acknowledgement arrives
-  while [ ! -f "$PREPARATION_PROBE_RELEASE" ]; do /bin/sleep 0.01; done
+  while [ ! -f "$PREPARATION_PROBE_RELEASE" ] && [ -d "$(dirname "$PREPARATION_PROBE_RELEASE")" ]; do /bin/sleep 0.01; done
   printf '10.0.0\n'; exit
 fi
 printf '%s\n' "$@" > "$PREPARATION_REPORT"
 printf '%s' "$$" > "$PREPARATION_STARTED"
 # // timing-guard: hold fake npm until the test observes prompt acknowledgements
-while [ ! -f "$PREPARATION_RELEASE" ]; do /bin/sleep 0.01; done
+while [ ! -f "$PREPARATION_RELEASE" ] && [ -d "$(dirname "$PREPARATION_RELEASE")" ]; do /bin/sleep 0.01; done
 exit 1
 "#,
     )

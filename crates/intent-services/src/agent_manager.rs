@@ -3644,6 +3644,15 @@ pub struct AgentManager {
     /// Named pause points and store faults for interleaving tests.
     #[cfg(test)]
     turn_schedule: turn_schedule::TurnSchedule,
+    /// Test seam: holds a monitor wake's prompt admission inside its budget
+    /// ([`AgentManager::hold_monitor_admission`]).
+    #[cfg(test)]
+    monitor_admission_pause: Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
+    /// Test seam: every connection this manager opens a session on gets this
+    /// prompt admission deadline instead of the 1 s clock
+    /// ([`AgentManager::set_admission_deadline`]).
+    #[cfg(test)]
+    admission_deadline: Mutex<Option<intent_acp::transport::AdmissionDeadline>>,
 }
 
 fn spawn_unsloth_status_publisher(
@@ -4087,6 +4096,10 @@ impl AgentManager {
             concurrent_steer_outcomes: Mutex::new(None),
             #[cfg(test)]
             turn_schedule: turn_schedule::TurnSchedule::default(),
+            #[cfg(test)]
+            monitor_admission_pause: Mutex::new(None),
+            #[cfg(test)]
+            admission_deadline: Mutex::new(None),
         }
     }
 
@@ -4113,6 +4126,37 @@ impl AgentManager {
         let gate = intentd_test_support::PausePoint::new("send-now hand-back");
         *self.send_now_handback_gate.lock().unwrap() = Some(gate.clone());
         gate
+    }
+
+    /// Hold the next monitor wake's prompt admission (in
+    /// `MonitorPromptAdmission::admit`, inside the admission budget) until
+    /// the returned pause point is released.
+    #[cfg(all(test, unix))] // callers: the unix-only normal_launch tests
+    pub(crate) fn hold_monitor_admission(&self) -> Arc<intentd_test_support::PausePoint> {
+        let pause = intentd_test_support::PausePoint::new("monitor prompt admission");
+        *self.monitor_admission_pause.lock().unwrap() = Some(pause.clone());
+        pause
+    }
+
+    /// Prompt admissions on every connection this manager opens a session
+    /// on from now on run out only when `deadline` is expired, never by the
+    /// clock. Production keeps `PROMPT_ADMISSION_TIMEOUT`.
+    #[cfg(all(test, unix))] // callers: the unix-only normal_launch tests
+    pub(crate) fn set_admission_deadline(
+        &self,
+        deadline: intent_acp::transport::AdmissionDeadline,
+    ) {
+        *self.admission_deadline.lock().unwrap() = Some(deadline);
+    }
+
+    /// Pause while [`Self::hold_monitor_admission`] is armed; a no-op
+    /// otherwise.
+    #[cfg(test)]
+    pub(crate) async fn pause_monitor_admission(&self) {
+        let pause = self.monitor_admission_pause.lock().unwrap().clone();
+        if let Some(pause) = pause {
+            pause.pause().await;
+        }
     }
 
     /// Pause at the hand-back seam while its gate is armed; a no-op
@@ -5654,6 +5698,13 @@ impl AgentManager {
                 handle.spawned_policy,
             )
         };
+        #[cfg(test)]
+        {
+            let deadline = self.admission_deadline.lock().unwrap().clone();
+            if let Some(deadline) = deadline {
+                conn.set_admission_deadline(deadline);
+            }
+        }
         // Pause the idle wake listener for the whole session-open (monorepo#855):
         // a `session/load` replay burst must be drained by the resume path
         // below, never opened as an implicit harness-wake turn. The guard
