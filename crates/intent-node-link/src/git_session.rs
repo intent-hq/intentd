@@ -1373,14 +1373,12 @@ mod access_code_tests {
         let _ = task.await;
 
         // Input must be closed (remote sees EOF on stdin).
+        let wait = intentd_test_support::test_timeout(std::time::Duration::from_secs(2));
         let mut buf = [0u8; 16];
-        let n = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            stdin_reader.read(&mut buf),
-        )
-        .await
-        .expect("stdin EOF timeout")
-        .expect("stdin read");
+        let n = tokio::time::timeout(wait, stdin_reader.read(&mut buf))
+            .await
+            .expect("stdin EOF timeout")
+            .expect("stdin read");
         assert_eq!(n, 0, "aborting the session must close remote stdin");
 
         // Both ReceiveHold::guard and the MAX_SESSIONS slot must remain held
@@ -1402,15 +1400,12 @@ mod access_code_tests {
         let _ = finish_tx.send(true);
 
         // Both guards must now be released promptly.
-        tokio::time::timeout(std::time::Duration::from_secs(2), notified)
+        tokio::time::timeout(wait, notified)
             .await
             .expect("ReceiveHold::guard must be released once remote stream finishes");
-        let _reacquired = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            Arc::clone(&sem).acquire_owned(),
-        )
-        .await
-        .expect("session slot permit must be released once remote stream finishes")
-        .expect("semaphore open");
+        let _reacquired = tokio::time::timeout(wait, Arc::clone(&sem).acquire_owned())
+            .await
+            .expect("session slot permit must be released once remote stream finishes")
+            .expect("semaphore open");
     }
 }
