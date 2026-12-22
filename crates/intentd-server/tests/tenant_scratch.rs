@@ -95,3 +95,47 @@ async fn tenant_scratch_is_wiped_at_open_and_deleted_on_close() {
 
     assert!(!scratch.exists(), "scratch dir deleted on close");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tenant_scratch_is_deleted_when_stopped_via_watch_report() {
+    let Some(pool) = pool().await else { return };
+    let data_dir = tempfile::tempdir().unwrap();
+    let run = uuid::Uuid::new_v4().simple().to_string();
+    let tenant = format!("scratch-watch-{run}");
+
+    let tdir = tenant_dir(data_dir.path(), &tenant);
+    let scratch = tenant_scratch_dir(&tdir);
+
+    let mut served = tokio::time::timeout(
+        wait(),
+        serve_tenant(
+            pool.clone(),
+            &tenant,
+            data_dir.path(),
+            &format!("orchestrator-{run}"),
+            lease_timing(),
+            keyring(),
+            OrchestratorOnly::for_tests(),
+        ),
+    )
+    .await
+    .expect("serving starts")
+    .expect("serve tenant");
+
+    let live_file = scratch.join("live.tmp");
+    std::fs::write(&live_file, b"ephemeral").unwrap();
+    assert!(live_file.exists());
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    served.watch_report(move |_report| {
+        let _ = tx.send(());
+    });
+    assert!(served.fence().fire("handoff"));
+    tokio::time::timeout(wait(), rx)
+        .await
+        .expect("watch_report fires")
+        .expect("sender alive");
+    assert!(served.lease().release().await.expect("release"));
+
+    assert!(!scratch.exists(), "scratch dir deleted via watch_report");
+}

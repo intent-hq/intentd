@@ -460,12 +460,16 @@ async fn try_serve_tenant_with(
     let lease = TenantLeaseKeeper::spawn_with_margin(store.clone(), lease, timing.margin);
     let fence = lease.fence();
     let dir = crate::tenant_dir(data_dir, tenant);
-    // Until the tenant's work starts, a failure gives the lease back.
+    // Until the tenant's work starts, a failure gives the lease back and
+    // cleans up any scratch directory created during open.
     macro_rules! or_give_back {
         ($result:expr) => {
             match $result {
                 Ok(value) => value,
-                Err(error) => return Err(give_back(tenant, &fence, &lease, error).await),
+                Err(error) => {
+                    crate::remove_tenant_scratch(&dir);
+                    return Err(give_back(tenant, &fence, &lease, error).await);
+                }
             }
         };
     }
@@ -536,7 +540,7 @@ async fn try_serve_tenant_with(
     }
     let runtime = TenantRuntime::start_with_sweeps(
         &services,
-        &dir,
+        &scratch,
         &admission,
         &admission,
         &mut runner,
@@ -789,13 +793,9 @@ fn follow_settings(services: &Services, fence: &TenantFence) -> SettingsFollower
 ///
 /// Both `TenantKind::SelfHosted` and `TenantKind::Cloud` use the local
 /// implementations today (step O4, no behaviour change); steps O6 and O7 swap
-/// `TenantKind::Cloud` to S3-backed object implementations here.
-fn apply_tenant_storage_ports(
-    services: Services,
-    kind: TenantKind,
-    dir: &Path,
-    scratch: &Path,
-) -> Services {
+/// `TenantKind::Cloud` to S3-backed object implementations here (and route
+/// cloud live script logs to `scratch` once O7 snapshots them to S3).
+fn apply_tenant_storage_ports(services: Services, kind: TenantKind, dir: &Path) -> Services {
     match kind {
         TenantKind::SelfHosted | TenantKind::Cloud => services
             .with_attachment_blobs(Arc::new(
@@ -808,9 +808,7 @@ fn apply_tenant_storage_ports(
                 intent_services::storage_ports::LocalAppBundles::new(dir.join("apps")),
             ))
             .with_script_output_archive(Arc::new(
-                intent_services::storage_ports::LocalScriptOutputArchive::new(
-                    scratch.to_path_buf(),
-                ),
+                intent_services::storage_ports::LocalScriptOutputArchive::new(dir.to_path_buf()),
             )),
     }
 }
@@ -909,10 +907,10 @@ fn tenant_services(
         .with_models_cache_dir(&scratch)
         .with_provider_profiles_dir(dir)
         .with_apps_dir(dir)
-        .with_script_output_dir(&scratch)
+        .with_script_output_dir(dir)
         .with_orchestrator_mode(true)
         .with_tenant_kind(kind);
-    let services = intent_app::compose(apply_tenant_storage_ports(services, kind, dir, &scratch));
+    let services = intent_app::compose(apply_tenant_storage_ports(services, kind, dir));
 
     // No process starts on this host for a tenant: its hub refuses stdio
     // MCP servers (`crate::mcp`).
@@ -1813,9 +1811,9 @@ impl ServedTenant {
             .services
             .store()
             .move_tenant_state(TenantState::Closed)
-            .await?;
+            .await;
         crate::remove_tenant_scratch(&self.dir);
-        Ok(moved)
+        moved
     }
 
     /// Wait until the tenant's fence fired and its work stopped. Once
@@ -1848,7 +1846,11 @@ impl ServedTenant {
     /// on a task of its own ([`crate::watch_report`]).
     pub fn watch_report(&mut self, on_stop: impl FnOnce(SelfFenceReport) + Send + 'static) {
         if let Some(report) = self.report.take() {
-            crate::watch_report(report, on_stop);
+            let dir = self.dir.clone();
+            crate::watch_report(report, move |report| {
+                crate::remove_tenant_scratch(&dir);
+                on_stop(report);
+            });
         }
     }
 }

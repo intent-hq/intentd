@@ -61,6 +61,16 @@ const SKILLS_WATCHER_CLOUD_GATE: Gate = Gate::Text(
     "if tenant.is_cloud()",
 );
 const APP_FS_READ: Gate = Gate::Text(CATALOG, "(\"app.fs.read\", CloudRefusal::HeadExecution)");
+const APP_FS_WRITE: Gate = Gate::Text(CATALOG, "(\"app.fs.write\", CloudRefusal::HeadExecution)");
+const APP_FS_DELETE: Gate = Gate::Text(CATALOG, "(\"app.fs.delete\", CloudRefusal::HeadExecution)");
+const APP_FS_LIST: Gate = Gate::Text(CATALOG, "(\"app.fs.list\", CloudRefusal::HeadExecution)");
+const APP_FS_MKDIR: Gate = Gate::Text(CATALOG, "(\"app.fs.mkdir\", CloudRefusal::HeadExecution)");
+const APP_FS_STAT: Gate = Gate::Text(CATALOG, "(\"app.fs.stat\", CloudRefusal::HeadExecution)");
+const CLAUDE_AUTH_START: Gate = Gate::Fn(
+    "crates/intent-services/src/claude_auth_flow.rs",
+    "provider_auth_flow_start_impl",
+    "self.refuse_in_orchestrator_mode(",
+);
 const HOST_FIND_BINARY: Gate = Gate::Text(
     CATALOG,
     "(\"host.findBinary\", CloudRefusal::HeadExecution)",
@@ -161,7 +171,14 @@ const SITES: &[(&str, CloudClass)] = &[
     ),
     (
         "crates/intent-services/src/app_ops/paths.rs",
-        CloudClass::NotOnServer(&[APP_FS_READ]),
+        CloudClass::NotOnServer(&[
+            APP_FS_READ,
+            APP_FS_WRITE,
+            APP_FS_DELETE,
+            APP_FS_LIST,
+            APP_FS_MKDIR,
+            APP_FS_STAT,
+        ]),
     ),
     (
         "crates/intent-services/src/attachment_upload.rs",
@@ -177,7 +194,7 @@ const SITES: &[(&str, CloudClass)] = &[
     ),
     (
         "crates/intent-services/src/claude_auth_flow.rs",
-        CloudClass::NotOnServer(&[ORCHESTRATOR_MODE, NO_LOCAL_PROVIDER_SPAWN]),
+        CloudClass::NotOnServer(&[ORCHESTRATOR_MODE, CLAUDE_AUTH_START]),
     ),
     (
         "crates/intent-services/src/events/skills_watcher.rs",
@@ -242,6 +259,18 @@ const SITES: &[(&str, CloudClass)] = &[
     (
         "crates/intent-svc-runtime/src/script_output_store.rs",
         CloudClass::Object("script-output"),
+    ),
+    (
+        "crates/intent-svc-transfer/src/transfer.rs",
+        CloudClass::Object("note-assets"),
+    ),
+    (
+        "crates/intent-svc-transfer/src/transfer_export.rs",
+        CloudClass::Scratch,
+    ),
+    (
+        "crates/intent-svc-transfer/src/transfer_import.rs",
+        CloudClass::Scratch,
     ),
     (
         "crates/intent-svc-transfer/src/transfer_materialize.rs",
@@ -324,7 +353,14 @@ fn touches_disk_root(src: &str, whole: bool) -> bool {
     let single_ident = tokens.iter().any(|t| {
         matches!(
             t.text.as_str(),
-            "assets_root" | "workspaces_root" | "chief_cwd_root"
+            "assets_root"
+                | "workspaces_root"
+                | "chief_cwd_root"
+                | "feature_assets_root"
+                | "feature_workspaces_root"
+                | "feature_scratch_root"
+                | "default_workspaces_root"
+                | "default_apps_root"
         ) && !text.in_test(t.start)
     });
     if single_ident {
@@ -483,6 +519,14 @@ fn detector_and_audit_reject_unlisted_sites_and_broken_gates() {
     ));
     assert!(touches_disk_root(
         "fn f() { let _ = dirs::home_dir(); }",
+        false
+    ));
+    assert!(touches_disk_root(
+        "fn f() { let _ = self.feature_assets_root(); }",
+        false
+    ));
+    assert!(touches_disk_root(
+        "fn f() { let _ = default_workspaces_root(); }",
         false
     ));
 
