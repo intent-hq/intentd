@@ -390,6 +390,7 @@ pub struct ScriptManager {
     settings: Option<Arc<intent_services::feature_api::SettingsRegistry>>,
     tasks: Arc<intent_services::feature_api::delivery_tasks::DeliveryTasks>,
     output_store: ScriptOutputStore,
+    output_archive: Arc<dyn intent_services::feature_api::ScriptOutputArchive>,
     /// Remote agents' machine runs (`remoteScripts: 1`), set up once the
     /// owner's services are attached.
     machine_runs: Arc<std::sync::OnceLock<machine_runs::MachineRuns>>,
@@ -567,6 +568,9 @@ impl ScriptManager {
                 &std::env::temp_dir().join(format!("intentd-{}", uuid::Uuid::new_v4())),
                 intent_core::config::DEFAULT_SCRIPT_OUTPUT_MAX_BYTES_PER_RUN,
             ),
+            output_archive: Arc::new(
+                intent_services::feature_api::LocalScriptOutputArchive::default(),
+            ),
             machine_runs: Arc::default(),
             home_ptys: Arc::default(),
         }
@@ -575,6 +579,52 @@ impl ScriptManager {
     pub(crate) fn with_output_store(mut self, store: ScriptOutputStore) -> Self {
         self.output_store = store;
         self
+    }
+
+    pub(crate) fn with_output_archive(
+        mut self,
+        archive: Arc<dyn intent_services::feature_api::ScriptOutputArchive>,
+    ) -> Self {
+        self.output_archive = archive;
+        self
+    }
+
+    /// Upload the run's current compacted live log to durable snapshot archive
+    /// storage (A7 §3.4). Best-effort: failures are logged and never fail the
+    /// script run.
+    async fn upload_output_snapshot(&self, ws: &WorkspaceId, script_id: &str, run_id: &str) {
+        if !self.output_archive.is_archive_enabled() {
+            return;
+        }
+        let store = self.output_store.clone();
+        let (ws_str, sc_str, run_str) = (
+            ws.as_str().to_owned(),
+            script_id.to_owned(),
+            run_id.to_owned(),
+        );
+        let bytes = match tokio::task::spawn_blocking(move || {
+            store.read_all_bytes(&ws_str, &sc_str, &run_str)
+        })
+        .await
+        {
+            Ok(Ok(Some(bytes))) if !bytes.is_empty() => bytes,
+            Ok(Ok(_)) => return,
+            Ok(Err(error)) => {
+                tracing::warn!(workspace = %ws, script = %script_id, run = %run_id, %error, "script output snapshot read failed");
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(workspace = %ws, script = %script_id, run = %run_id, %error, "script output snapshot read task failed");
+                return;
+            }
+        };
+        if let Err(error) = self
+            .output_archive
+            .put_snapshot(ws.as_str(), script_id, run_id, bytes)
+            .await
+        {
+            tracing::warn!(workspace = %ws, script = %script_id, run = %run_id, %error, "script output snapshot upload failed");
+        }
     }
 
     /// Open the run's on-disk log with the cap read live from settings, and
@@ -1998,6 +2048,13 @@ impl ScriptManager {
                 tracing::warn!(workspace = %workspace_id, script = %script_id, error = %e, "script output delete task failed");
             }
         }
+        if let Err(e) = self
+            .output_archive
+            .delete_script(workspace_id.as_str(), script_id)
+            .await
+        {
+            tracing::warn!(workspace = %workspace_id, script = %script_id, error = %e, "script output archive delete failed");
+        }
     }
 
     /// Close one workspace's scripts for deletion: refuse new launches,
@@ -2255,26 +2312,74 @@ impl ScriptManager {
         let store = self.output_store.clone();
         let ws = workspace_id.as_str().to_owned();
         let id = script_id.to_owned();
+        let run_for_local = run.clone();
         let token = page_token.cloned();
-        tokio::task::spawn_blocking(move || {
+        let local_result = tokio::task::spawn_blocking(move || -> Result<Option<Value>> {
+            if !store.exists(&ws, &id, &run_for_local)? {
+                return Ok(None);
+            }
             if paginate {
-                return store.paginate(&ws, &id, &run, max_lines, token.as_deref());
+                return store
+                    .paginate(&ws, &id, &run_for_local, max_lines, token.as_deref())
+                    .map(Some);
             }
             let line_count = clamp_line_count(max_lines, 100);
-            let Some(tail) = store.tail(&ws, &id, &run, line_count)? else {
-                return Ok(Value::String("No output yet.".to_string()));
+            let Some(tail) = store.tail(&ws, &id, &run_for_local, line_count)? else {
+                return Ok(None);
             };
             if !tail.has_output {
-                return Ok(Value::String("No output yet.".to_string()));
+                return Ok(Some(Value::String("No output yet.".to_string())));
             }
-            Ok(Value::String(format_output_tail(
+            Ok(Some(Value::String(format_output_tail(
                 &tail.text,
                 tail.total_lines,
                 line_count,
-            )))
+            ))))
         })
         .await
-        .map_err(|e| Error::Internal(format!("script output read failed: {e}")))?
+        .map_err(|e| Error::Internal(format!("script output read failed: {e}")))??;
+        if let Some(value) = local_result {
+            return Ok(value);
+        }
+        // No local log on this holder (e.g. after failover): fall back to the
+        // latest archived snapshot when object-backed archiving is active.
+        if self.output_archive.is_archive_enabled() {
+            if let Some(bytes) = self
+                .output_archive
+                .get_snapshot(workspace_id.as_str(), script_id, &run)
+                .await?
+            {
+                if paginate {
+                    let text = String::from_utf8_lossy(&bytes);
+                    return Ok(
+                        intent_services::feature_api::pagination::paginate_text_lines(
+                            &text,
+                            max_lines,
+                            page_token.map(std::string::String::as_str),
+                        ),
+                    );
+                }
+                let line_count = clamp_line_count(max_lines, 100);
+                let tail = crate::script_output_store::tail_from_bytes(&bytes, line_count);
+                if !tail.has_output {
+                    return Ok(Value::String("No output yet.".to_string()));
+                }
+                return Ok(Value::String(format_output_tail(
+                    &tail.text,
+                    tail.total_lines,
+                    line_count,
+                )));
+            }
+        }
+        Ok(if paginate {
+            intent_services::feature_api::pagination::paginate_text_lines(
+                "",
+                max_lines,
+                page_token.map(std::string::String::as_str),
+            )
+        } else {
+            Value::String("No output yet.".to_string())
+        })
     }
 
     /// `script.output` with `cursor: true` (§5.8 output cursors): the latest
@@ -2307,11 +2412,24 @@ impl ScriptManager {
             run.clone(),
         );
         let line_count = clamp_line_count(max_lines, 100);
-        let tail = tokio::task::spawn_blocking(move || {
+        let mut tail = tokio::task::spawn_blocking(move || {
             store.cursor_tail(&ws, &id, &run_id, line_count, OUTPUT_CURSOR_MAX_BYTES)
         })
         .await
         .map_err(|e| Error::Internal(format!("script output read failed: {e}")))??;
+        if tail.is_none() && self.output_archive.is_archive_enabled() {
+            if let Some(bytes) = self
+                .output_archive
+                .get_snapshot(workspace_id.as_str(), script_id, &run)
+                .await?
+            {
+                tail = Some(crate::script_output_store::cursor_tail_from_bytes(
+                    &bytes,
+                    line_count,
+                    OUTPUT_CURSOR_MAX_BYTES,
+                ));
+            }
+        }
         let (data, start, end, log_start, total_lines) = tail.map_or_else(
             || (String::new(), 0, 0, 0, 0),
             |t| {
@@ -2341,13 +2459,34 @@ impl ScriptManager {
             return String::new();
         };
         let store = self.output_store.clone();
-        let (ws, id) = (ws.as_str().to_owned(), id.to_owned());
+        let (ws_str, id_str, run_for_local) = (ws.as_str().to_owned(), id.to_owned(), run.clone());
         let bytes = tokio::task::spawn_blocking(move || {
-            store.tail_bytes(&ws, &id, &run, RUN_RESULT_OUTPUT_BYTES)
+            store.tail_bytes(&ws_str, &id_str, &run_for_local, RUN_RESULT_OUTPUT_BYTES)
         })
         .await;
         match bytes {
-            Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes.unwrap_or_default()).into_owned(),
+            Ok(Ok(Some(bytes))) => String::from_utf8_lossy(&bytes).into_owned(),
+            Ok(Ok(None)) => {
+                if self.output_archive.is_archive_enabled() {
+                    match self
+                        .output_archive
+                        .get_snapshot(ws.as_str(), id, &run)
+                        .await
+                    {
+                        Ok(Some(snap)) => {
+                            let max_len =
+                                usize::try_from(RUN_RESULT_OUTPUT_BYTES).unwrap_or(usize::MAX);
+                            let start = snap.len().saturating_sub(max_len);
+                            return String::from_utf8_lossy(&snap[start..]).into_owned();
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "script run snapshot output read failed");
+                        }
+                    }
+                }
+                String::new()
+            }
             Ok(Err(error)) => {
                 tracing::warn!(%error, "script run output read failed");
                 String::new()
@@ -3469,7 +3608,24 @@ impl ScriptManager {
         pty_id: PtyId,
         detect_url: bool,
     ) -> (Option<PtyExit>, Instant) {
+        const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(60);
+        const SNAPSHOT_BYTES_THRESHOLD: u64 = 1024 * 1024;
+
+        let snapshot_run_id = if self.output_archive.is_archive_enabled() {
+            self.scripts
+                .lock()
+                .unwrap()
+                .get(&(ws.clone(), script_id.to_string()))
+                .and_then(|m| m.state.run_id.clone())
+        } else {
+            None
+        };
+        let mut bytes_since_snapshot: u64 = 0;
+
         let Ok(attachment) = self.pty.attach(pty_id) else {
+            if let Some(run_id) = snapshot_run_id.as_deref() {
+                self.upload_output_snapshot(ws, script_id, run_id).await;
+            }
             return (self.pty.try_exit(pty_id).ok().flatten(), Instant::now());
         };
         let mut live = attachment.live;
@@ -3483,9 +3639,22 @@ impl ScriptManager {
                     .try_detect_url(ws, script_id, generation, &attachment.backlog)
                     .await;
             }
+            if let Some(run_id) = snapshot_run_id.as_deref() {
+                bytes_since_snapshot =
+                    bytes_since_snapshot.saturating_add(attachment.backlog.len() as u64);
+                if bytes_since_snapshot >= SNAPSHOT_BYTES_THRESHOLD {
+                    self.upload_output_snapshot(ws, script_id, run_id).await;
+                    bytes_since_snapshot = 0;
+                }
+            }
         }
         let mut poll = tokio::time::interval_at(tokio::time::Instant::now() + EXIT_POLL, EXIT_POLL);
         poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut snapshot_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + SNAPSHOT_INTERVAL,
+            SNAPSHOT_INTERVAL,
+        );
+        snapshot_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         // A service's served ports: the first read soon after launch, then
         // every `SERVED_PORTS_POLL`. A home run's process is on another
         // machine, so it never reports any.
@@ -3506,12 +3675,27 @@ impl ScriptManager {
                 _ = ports_poll.tick(), if track_ports => {
                     self.refresh_served_ports(ws, script_id, generation, pty_id).await;
                 }
+                _ = snapshot_tick.tick(), if snapshot_run_id.is_some() && bytes_since_snapshot > 0 => {
+                    if let Some(run_id) = snapshot_run_id.as_deref() {
+                        self.upload_output_snapshot(ws, script_id, run_id).await;
+                        bytes_since_snapshot = 0;
+                    }
+                }
                 recv = live.recv() => match recv {
                     Ok(chunk) => {
                         self.observe_monitor_chunk(ws,script_id,pty_id,&chunk).await;
                         self.emit_output_for(ws, script_id, generation, pty_id, &chunk);
                         if !url_done {
                             url_done = self.try_detect_url(ws, script_id, generation, &chunk).await;
+                        }
+                        if let Some(run_id) = snapshot_run_id.as_deref() {
+                            bytes_since_snapshot =
+                                bytes_since_snapshot.saturating_add(chunk.len() as u64);
+                            if bytes_since_snapshot >= SNAPSHOT_BYTES_THRESHOLD {
+                                self.upload_output_snapshot(ws, script_id, run_id).await;
+                                bytes_since_snapshot = 0;
+                                snapshot_tick.reset();
+                            }
                         }
                     }
                     Err(RecvError::Lagged(_)) => {self.monitor_gap(ws,script_id,pty_id).await;},
@@ -3538,6 +3722,9 @@ impl ScriptManager {
         }
         if !live.is_empty() {
             self.monitor_gap(ws, script_id, pty_id).await;
+        }
+        if let Some(run_id) = snapshot_run_id.as_deref() {
+            self.upload_output_snapshot(ws, script_id, run_id).await;
         }
         if let Err(error) = self
             .monitor_output(

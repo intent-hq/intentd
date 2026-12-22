@@ -12,27 +12,39 @@
 //!   object storage is not configured on the server
 //! - Lightweight readiness state reported on `GET /ready`.
 
-use std::path::Path;
+#[cfg(feature = "postgres")]
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(feature = "postgres")]
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use intent_core::blob::{BlobStorage, LocalBlobStorage};
 use intent_core::{BoxFuture, Error, Result, WorkspaceId};
 #[cfg(feature = "postgres")]
 use intent_object_store::{
-    ByteRange, ObjectKind, ObjectStoreError, PutBody, PutOptions, TenantId as ObjTenantId,
-    TenantStore,
+    ByteRange, ListOptions, ObjectKind, ObjectStoreError, PutBody, PutCondition, PutOptions,
+    TenantId as ObjTenantId, TenantStore,
 };
 use intent_object_store::{
     ObjectStore, S3ObjectStore, S3ObjectStoreConfig, StaticCredentials, TenantRoleConfig,
 };
+#[cfg(feature = "postgres")]
+use intent_services::feature_api::LiveRunCheck;
 use intent_services::feature_api::{
-    AssetBlobChunk, AssetBlobData, AssetBlobSummary, AssetBlobs, AttachmentBlobBytes,
-    AttachmentBlobs, ImportedAttachmentBlob, KeptAttachmentBlob, PlacedAttachmentBlob,
-    SavedAssetBlob, UploadStagingBudget, DEFAULT_UPLOAD_STAGING_BUDGET_BYTES,
+    AppBundleFile, AppBundles, AssetBlobChunk, AssetBlobData, AssetBlobSummary, AssetBlobs,
+    AttachmentBlobBytes, AttachmentBlobs, ImportedAttachmentBlob, KeptAttachmentBlob,
+    PlacedAttachmentBlob, SavedAssetBlob, ScriptOutputArchive, UploadStagingBudget,
+    DEFAULT_UPLOAD_STAGING_BUDGET_BYTES,
 };
 
 #[cfg(feature = "postgres")]
-use intent_store::postgres::{NoteAssetRecord, ObjectQuotaOutcome, TenantObjectStore};
+use intent_store::postgres::{
+    NoteAssetRecord, ObjectQuotaOutcome, ScriptOutputSnapshotRecord, SnapshotPointerMove,
+    TenantObjectStore,
+};
 
 /// S3 bucket name (`intent-<env>-objects`).
 pub const S3_BUCKET_ENV: &str = "INTENTD_OBJECTS_S3_BUCKET";
@@ -157,6 +169,115 @@ impl ObjectStorageConfig {
     }
 }
 
+/// Default per-process app bundle LRU capacity in bytes (32 MiB, A7 §3.3).
+const APP_BUNDLE_LRU_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum number of cached app bundle file objects per process.
+const APP_BUNDLE_LRU_MAX_ENTRIES: usize = 256;
+/// Largest single bundle file eligible for the per-process LRU cache (2 MiB).
+const APP_BUNDLE_LRU_MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+struct AppBundleLruState {
+    entries: HashMap<String, (Vec<u8>, u64)>,
+    total_bytes: usize,
+    tick: u64,
+}
+
+/// Small bounded per-process LRU cache for immutable app bundle objects keyed
+/// by full tenant-scoped object key (`tenants/<t>/apps/<app>/<hash>/<sha256>`).
+#[derive(Debug)]
+struct AppBundleLru {
+    max_bytes: usize,
+    max_entries: usize,
+    max_entry_bytes: usize,
+    state: Mutex<AppBundleLruState>,
+}
+
+impl AppBundleLru {
+    fn new(max_bytes: usize, max_entries: usize, max_entry_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            max_entries,
+            max_entry_bytes,
+            state: Mutex::new(AppBundleLruState::default()),
+        }
+    }
+
+    #[cfg_attr(
+        not(feature = "postgres"),
+        expect(dead_code, reason = "used by ObjectAppBundles under postgres feature")
+    )]
+    fn get(&self, key: &str) -> Option<Vec<u8>> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.tick = guard.tick.wrapping_add(1);
+        let tick = guard.tick;
+        let entry = guard.entries.get_mut(key)?;
+        entry.1 = tick;
+        Some(entry.0.clone())
+    }
+
+    #[cfg_attr(
+        not(feature = "postgres"),
+        expect(dead_code, reason = "used by ObjectAppBundles under postgres feature")
+    )]
+    fn insert(&self, key: String, bytes: Vec<u8>) {
+        if bytes.len() > self.max_entry_bytes || bytes.len() > self.max_bytes {
+            return;
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((old, _)) = guard.entries.remove(&key) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(old.len());
+        }
+        while (guard.entries.len() >= self.max_entries
+            || guard.total_bytes.saturating_add(bytes.len()) > self.max_bytes)
+            && !guard.entries.is_empty()
+        {
+            let Some(oldest_key) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((evicted, _)) = guard.entries.remove(&oldest_key) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+        guard.tick = guard.tick.wrapping_add(1);
+        let tick = guard.tick;
+        guard.total_bytes = guard.total_bytes.saturating_add(bytes.len());
+        guard.entries.insert(key, (bytes, tick));
+    }
+
+    #[cfg_attr(
+        not(feature = "postgres"),
+        expect(dead_code, reason = "used by ObjectAppBundles under postgres feature")
+    )]
+    fn evict_prefix(&self, prefix: &str) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut removed_bytes = 0usize;
+        guard.entries.retain(|k, (v, _)| {
+            if k.starts_with(prefix) {
+                removed_bytes = removed_bytes.saturating_add(v.len());
+                false
+            } else {
+                true
+            }
+        });
+        guard.total_bytes = guard.total_bytes.saturating_sub(removed_bytes);
+    }
+}
+
 /// Process-wide object storage backend shared by all cloud tenants on one
 /// `intentd-server` instance.
 pub struct ObjectStorageBackend {
@@ -167,6 +288,11 @@ pub struct ObjectStorageBackend {
     store: Arc<dyn ObjectStore>,
     quota_bytes: u64,
     staging_budget: Arc<UploadStagingBudget>,
+    #[cfg_attr(
+        not(feature = "postgres"),
+        expect(dead_code, reason = "used by ObjectAppBundles under postgres feature")
+    )]
+    app_bundle_lru: AppBundleLru,
     healthy: AtomicBool,
 }
 
@@ -188,6 +314,11 @@ impl ObjectStorageBackend {
             store,
             quota_bytes,
             staging_budget: UploadStagingBudget::new(staging_budget_bytes),
+            app_bundle_lru: AppBundleLru::new(
+                APP_BUNDLE_LRU_MAX_BYTES,
+                APP_BUNDLE_LRU_MAX_ENTRIES,
+                APP_BUNDLE_LRU_MAX_ENTRY_BYTES,
+            ),
             healthy: AtomicBool::new(true),
         }
     }
@@ -275,6 +406,50 @@ impl ObjectStorageBackend {
             backend: Arc::clone(self),
             tenant_store,
             object_store,
+        }))
+    }
+
+    /// Build a tenant-scoped [`ObjectAppBundles`] port (A7 §3.3).
+    ///
+    /// # Errors
+    /// When `tenant` is not a valid object-store tenant identifier.
+    #[cfg(feature = "postgres")]
+    pub fn app_bundles(
+        self: &Arc<Self>,
+        tenant: &str,
+        object_store: TenantObjectStore,
+    ) -> Result<Arc<ObjectAppBundles>> {
+        let tenant_id = ObjTenantId::new(tenant)
+            .map_err(|e| Error::Internal(format!("invalid object-store tenant id: {e}")))?;
+        let tenant_store = TenantStore::new(Arc::clone(&self.store), tenant_id);
+        Ok(Arc::new(ObjectAppBundles {
+            backend: Arc::clone(self),
+            tenant_store,
+            object_store,
+        }))
+    }
+
+    /// Build a tenant-scoped [`ObjectScriptOutputArchive`] port (A7 §3.4).
+    /// Live logs stay under `<scratch_dir>/script-output`.
+    ///
+    /// # Errors
+    /// When `tenant` is not a valid object-store tenant identifier.
+    #[cfg(feature = "postgres")]
+    pub fn script_output_archive(
+        self: &Arc<Self>,
+        tenant: &str,
+        scratch_dir: &Path,
+        object_store: TenantObjectStore,
+    ) -> Result<Arc<ObjectScriptOutputArchive>> {
+        let tenant_id = ObjTenantId::new(tenant)
+            .map_err(|e| Error::Internal(format!("invalid object-store tenant id: {e}")))?;
+        let tenant_store = TenantStore::new(Arc::clone(&self.store), tenant_id);
+        Ok(Arc::new(ObjectScriptOutputArchive {
+            backend: Arc::clone(self),
+            tenant_store,
+            object_store,
+            live_dir: scratch_dir.join("script-output"),
+            run_seqs: Mutex::new(HashMap::new()),
         }))
     }
 }
@@ -1227,6 +1402,753 @@ impl AssetBlobs for ObjectAssetBlobs {
                     .release_object_usage(u64::try_from(removed.size).unwrap_or(0))
                     .await;
             }
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AppBundles (A7 §3.3)
+// ---------------------------------------------------------------------------
+
+/// Fail-closed [`AppBundles`] installed for cloud tenants when object storage
+/// is not configured on the server (A7 design §5.4, `methods/apps.md`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnconfiguredCloudAppBundles;
+
+impl AppBundles for UnconfiguredCloudAppBundles {
+    fn is_object_backed(&self) -> bool {
+        true
+    }
+
+    fn write_bundle<'a>(
+        &'a self,
+        _app_id: &'a str,
+        _bundle_hash: &'a str,
+        _files: Vec<AppBundleFile>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Err(unconfigured_err()) })
+    }
+
+    fn read_file<'a>(
+        &'a self,
+        _app_id: &'a str,
+        _bundle_hash: &'a str,
+        _path: &'a str,
+        _file_sha256: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+        Box::pin(async { Err(unconfigured_err()) })
+    }
+
+    fn delete_bundle<'a>(&'a self, _app_id: &'a str, _bundle_hash: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn delete_app<'a>(&'a self, _app_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// Fail-closed [`ScriptOutputArchive`] installed for cloud tenants when object
+/// storage is not configured on the server: live logs still stay inside
+/// `<tenant>/scratch/script-output` (never durable disk) and archiving is off.
+#[derive(Debug, Clone)]
+pub struct UnconfiguredCloudScriptOutputArchive {
+    live_dir: PathBuf,
+}
+
+impl UnconfiguredCloudScriptOutputArchive {
+    #[must_use]
+    pub fn new(scratch_dir: &Path) -> Self {
+        Self {
+            live_dir: scratch_dir.join("script-output"),
+        }
+    }
+}
+
+impl ScriptOutputArchive for UnconfiguredCloudScriptOutputArchive {
+    fn live_storage(&self) -> Arc<dyn BlobStorage> {
+        Arc::new(LocalBlobStorage::new(self.live_dir.clone()))
+    }
+
+    fn put_snapshot<'a>(
+        &'a self,
+        _workspace_id: &'a str,
+        _script_id: &'a str,
+        _run_id: &'a str,
+        _bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn get_snapshot<'a>(
+        &'a self,
+        _workspace_id: &'a str,
+        _script_id: &'a str,
+        _run_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn delete_run<'a>(
+        &'a self,
+        _workspace_id: &'a str,
+        _script_id: &'a str,
+        _run_id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn delete_script<'a>(
+        &'a self,
+        _workspace_id: &'a str,
+        _script_id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn delete_workspace<'a>(&'a self, _workspace_id: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[cfg(feature = "postgres")]
+fn bundle_hash_hex(bundle_hash: &str) -> &str {
+    bundle_hash.strip_prefix("sha256:").unwrap_or(bundle_hash)
+}
+
+#[cfg(feature = "postgres")]
+async fn sum_prefix_bytes(
+    tenant_store: &TenantStore,
+    prefix: &intent_object_store::KeyPrefix,
+) -> std::result::Result<u64, ObjectStoreError> {
+    let mut total: u64 = 0;
+    let mut token: Option<String> = None;
+    loop {
+        let page = tenant_store
+            .list(
+                prefix,
+                ListOptions {
+                    continuation_token: token,
+                    max_keys: Some(1000),
+                },
+            )
+            .await?;
+        for obj in &page.objects {
+            total = total.saturating_add(obj.size);
+        }
+        match page.next_continuation_token {
+            Some(next) => token = Some(next),
+            None => break,
+        }
+    }
+    Ok(total)
+}
+
+/// S3 + Postgres [`AppBundles`] implementation for cloud tenants (A7 §3.3).
+///
+/// Files are stored at `tenants/<tenant>/apps/<app>/<hash_hex>/<file_sha256>`;
+/// the app record holds the `path -> sha256` mapping so bundle filenames with
+/// spaces or non-ASCII characters never appear in S3 keys.
+#[cfg(feature = "postgres")]
+pub struct ObjectAppBundles {
+    backend: Arc<ObjectStorageBackend>,
+    tenant_store: TenantStore,
+    object_store: TenantObjectStore,
+}
+
+#[cfg(feature = "postgres")]
+impl ObjectAppBundles {
+    async fn reserve_quota(&self, bytes: u64) -> Result<()> {
+        match self
+            .object_store
+            .try_reserve_object_usage(bytes, self.backend.quota_bytes)
+            .await?
+        {
+            ObjectQuotaOutcome::Admitted { .. } => Ok(()),
+            ObjectQuotaOutcome::Exceeded {
+                used_bytes,
+                quota_bytes,
+                ..
+            } => Err(Error::StorageQuota {
+                current: used_bytes,
+                max: quota_bytes,
+            }),
+        }
+    }
+
+    async fn release_quota(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let delta = -i64::try_from(bytes).unwrap_or(i64::MAX);
+        if let Err(err) = self.object_store.adjust_object_usage(delta, None).await {
+            tracing::warn!(bytes, error = %err, "failed to release app bundle quota");
+        }
+    }
+
+    async fn delete_prefix_and_release_quota(&self, prefix: &intent_object_store::KeyPrefix) {
+        self.backend.app_bundle_lru.evict_prefix(prefix.as_str());
+        let bytes = match sum_prefix_bytes(&self.tenant_store, prefix).await {
+            Ok(b) => b,
+            Err(err) => {
+                tracing::warn!(prefix = %prefix, error = %err, "failed to measure app bundle prefix before delete");
+                0
+            }
+        };
+        match self.tenant_store.delete_prefix(prefix).await {
+            Ok(_) => {
+                self.backend.set_healthy(true);
+                self.release_quota(bytes).await;
+            }
+            Err(err) => {
+                tracing::warn!(prefix = %prefix, error = %err, "failed to delete app bundle prefix from object storage");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl AppBundles for ObjectAppBundles {
+    fn is_object_backed(&self) -> bool {
+        true
+    }
+
+    fn write_bundle<'a>(
+        &'a self,
+        app_id: &'a str,
+        bundle_hash: &'a str,
+        files: Vec<AppBundleFile>,
+    ) -> BoxFuture<'a, Result<()>> {
+        let app_id = app_id.to_owned();
+        let hash_hex = bundle_hash_hex(bundle_hash).to_owned();
+        Box::pin(async move {
+            use sha2::Digest as _;
+
+            // Deduplicate identical file bodies within the bundle so each
+            // `<file_sha256>` object is uploaded and quota-counted once.
+            let mut unique: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            for file in files {
+                let sha = hex_sha256(sha2::Sha256::digest(&file.bytes).into());
+                unique.entry(sha).or_insert(file.bytes);
+            }
+
+            let mut uploaded: Vec<(intent_object_store::ObjectKey, u64)> = Vec::new();
+            for (sha, bytes) in unique {
+                let size = bytes.len() as u64;
+                let key = self
+                    .tenant_store
+                    .key(ObjectKind::Apps, &[&app_id, &hash_hex, &sha])
+                    .map_err(|e| map_store_error(&self.backend, e, "build app bundle key"))?;
+                if let Err(err) = self.reserve_quota(size).await {
+                    for (prev_key, prev_size) in uploaded {
+                        let _ = self.tenant_store.delete(&prev_key).await;
+                        self.release_quota(prev_size).await;
+                    }
+                    return Err(err);
+                }
+                let put_res = self
+                    .tenant_store
+                    .put(
+                        &key,
+                        PutBody::from_bytes(bytes),
+                        PutOptions {
+                            condition: PutCondition::IfNoneMatchAny,
+                            ..PutOptions::default()
+                        },
+                    )
+                    .await;
+                match put_res {
+                    Ok(_) => {
+                        self.backend.set_healthy(true);
+                        uploaded.push((key, size));
+                    }
+                    Err(ObjectStoreError::PreconditionFailed { .. }) => {
+                        // Idempotent re-write of an existing bundle object:
+                        // release the duplicate reservation.
+                        self.backend.set_healthy(true);
+                        self.release_quota(size).await;
+                    }
+                    Err(err) => {
+                        self.release_quota(size).await;
+                        for (prev_key, prev_size) in uploaded {
+                            let _ = self.tenant_store.delete(&prev_key).await;
+                            self.release_quota(prev_size).await;
+                        }
+                        return Err(map_store_error(&self.backend, err, "put app bundle file"));
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn read_file<'a>(
+        &'a self,
+        app_id: &'a str,
+        bundle_hash: &'a str,
+        _path: &'a str,
+        file_sha256: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+        let app_id = app_id.to_owned();
+        let hash_hex = bundle_hash_hex(bundle_hash).to_owned();
+        let file_sha256 = file_sha256.map(str::to_owned);
+        Box::pin(async move {
+            let Some(sha) = file_sha256 else {
+                return Ok(None);
+            };
+            let key = self
+                .tenant_store
+                .key(ObjectKind::Apps, &[&app_id, &hash_hex, &sha])
+                .map_err(|e| map_store_error(&self.backend, e, "build app bundle key"))?;
+            if let Some(hit) = self.backend.app_bundle_lru.get(key.as_str()) {
+                return Ok(Some(hit));
+            }
+            match self.tenant_store.get(&key, None).await {
+                Ok(resp) => {
+                    let bytes = resp
+                        .collect_bytes()
+                        .await
+                        .map_err(|e| map_store_error(&self.backend, e, "read app bundle file"))?
+                        .to_vec();
+                    self.backend.set_healthy(true);
+                    self.backend
+                        .app_bundle_lru
+                        .insert(key.as_str().to_owned(), bytes.clone());
+                    Ok(Some(bytes))
+                }
+                Err(ObjectStoreError::NotFound { .. }) => Ok(None),
+                Err(err) => Err(map_store_error(&self.backend, err, "get app bundle file")),
+            }
+        })
+    }
+
+    fn delete_bundle<'a>(&'a self, app_id: &'a str, bundle_hash: &'a str) -> BoxFuture<'a, ()> {
+        let app_id = app_id.to_owned();
+        let hash_hex = bundle_hash_hex(bundle_hash).to_owned();
+        Box::pin(async move {
+            match self
+                .tenant_store
+                .prefix(ObjectKind::Apps, &[&app_id, &hash_hex])
+            {
+                Ok(prefix) => self.delete_prefix_and_release_quota(&prefix).await,
+                Err(err) => {
+                    tracing::warn!(app_id = %app_id, error = %err, "invalid app bundle delete prefix");
+                }
+            }
+        })
+    }
+
+    fn delete_app<'a>(&'a self, app_id: &'a str) -> BoxFuture<'a, ()> {
+        let app_id = app_id.to_owned();
+        Box::pin(async move {
+            match self.tenant_store.prefix(ObjectKind::Apps, &[&app_id]) {
+                Ok(prefix) => self.delete_prefix_and_release_quota(&prefix).await,
+                Err(err) => {
+                    tracing::warn!(app_id = %app_id, error = %err, "invalid app delete prefix");
+                }
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ScriptOutputArchive (A7 §3.4)
+// ---------------------------------------------------------------------------
+
+/// Format a [`SystemTime`] as an RFC3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`)
+/// for lexicographical comparison against `script_output_snapshot.updated_at`.
+#[cfg(feature = "postgres")]
+fn format_utc_rfc3339(time: SystemTime) -> String {
+    let secs = time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (secs / 86_400).cast_signed();
+    let sod = secs % 86_400;
+    let hour = sod / 3600;
+    let minute = (sod % 3600) / 60;
+    let second = sod % 60;
+    // Howard Hinnant's civil-from-days algorithm (UTC proleptic Gregorian).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097).cast_unsigned();
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe.cast_signed() + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// S3 + Postgres [`ScriptOutputArchive`] implementation for cloud tenants (A7 §3.4).
+///
+/// Live append logs stay under `<tenant>/scratch/script-output`; compacted
+/// snapshots are uploaded to `tenants/<tenant>/script-output/<ws>/<script>/<run>/<seq>.log`
+/// with a fenced `script_output_snapshot` pointer row in Postgres.
+#[cfg(feature = "postgres")]
+pub struct ObjectScriptOutputArchive {
+    backend: Arc<ObjectStorageBackend>,
+    tenant_store: TenantStore,
+    object_store: TenantObjectStore,
+    live_dir: PathBuf,
+    run_seqs: Mutex<HashMap<(String, String, String), i64>>,
+}
+
+#[cfg(feature = "postgres")]
+impl ObjectScriptOutputArchive {
+    async fn reserve_quota(&self, bytes: u64) -> Result<()> {
+        match self
+            .object_store
+            .try_reserve_object_usage(bytes, self.backend.quota_bytes)
+            .await?
+        {
+            ObjectQuotaOutcome::Admitted { .. } => Ok(()),
+            ObjectQuotaOutcome::Exceeded {
+                used_bytes,
+                quota_bytes,
+                ..
+            } => Err(Error::StorageQuota {
+                current: used_bytes,
+                max: quota_bytes,
+            }),
+        }
+    }
+
+    async fn release_quota(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let delta = -i64::try_from(bytes).unwrap_or(i64::MAX);
+        if let Err(err) = self.object_store.adjust_object_usage(delta, None).await {
+            tracing::warn!(bytes, error = %err, "failed to release script output snapshot quota");
+        }
+    }
+
+    async fn delete_snapshot_object(&self, ws: &str, script_id: &str, run_id: &str, seq: i64) {
+        let seg = format!("{seq}.log");
+        match self
+            .tenant_store
+            .key(ObjectKind::ScriptOutput, &[ws, script_id, run_id, &seg])
+        {
+            Ok(key) => {
+                if let Err(err) = self.tenant_store.delete(&key).await {
+                    tracing::warn!(key = %key, error = %err, "failed to delete superseded script output snapshot");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "invalid superseded script output snapshot key");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl ScriptOutputArchive for ObjectScriptOutputArchive {
+    fn is_archive_enabled(&self) -> bool {
+        true
+    }
+
+    fn live_storage(&self) -> Arc<dyn BlobStorage> {
+        Arc::new(LocalBlobStorage::new(self.live_dir.clone()))
+    }
+
+    fn put_snapshot<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        script_id: &'a str,
+        run_id: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<()>> {
+        let ws = WorkspaceId::from_string(workspace_id.to_owned());
+        let ws_str = workspace_id.to_owned();
+        let script_id = script_id.to_owned();
+        let run_id = run_id.to_owned();
+        Box::pin(async move {
+            let db_seq = self
+                .object_store
+                .get_script_output_snapshot(&ws, &script_id, &run_id)
+                .await?
+                .map_or(0, |r| r.seq);
+            let next_seq = {
+                let mut seqs = self
+                    .run_seqs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let entry = seqs
+                    .entry((ws_str.clone(), script_id.clone(), run_id.clone()))
+                    .or_insert(0);
+                let next = (*entry).max(db_seq).saturating_add(1);
+                *entry = next;
+                next
+            };
+
+            let byte_count = bytes.len() as u64;
+            let row_bytes = i64::try_from(byte_count)
+                .map_err(|_| Error::InvalidParams("script output snapshot too large".into()))?;
+            let seg = format!("{next_seq}.log");
+            let key = self
+                .tenant_store
+                .key(
+                    ObjectKind::ScriptOutput,
+                    &[&ws_str, &script_id, &run_id, &seg],
+                )
+                .map_err(|e| map_store_error(&self.backend, e, "build script output key"))?;
+
+            self.reserve_quota(byte_count).await?;
+            if let Err(err) = self
+                .tenant_store
+                .put(&key, PutBody::from_bytes(bytes), PutOptions::default())
+                .await
+            {
+                self.release_quota(byte_count).await;
+                return Err(map_store_error(
+                    &self.backend,
+                    err,
+                    "put script output snapshot",
+                ));
+            }
+            self.backend.set_healthy(true);
+
+            let record = ScriptOutputSnapshotRecord {
+                workspace_id: ws,
+                script_id: script_id.clone(),
+                run_id: run_id.clone(),
+                seq: next_seq,
+                bytes: row_bytes,
+                object_key: key.as_str().to_owned(),
+                updated_at: intent_core::now_iso(),
+            };
+            match self.object_store.move_script_output_snapshot(&record).await {
+                Ok(SnapshotPointerMove::Inserted) => Ok(()),
+                Ok(SnapshotPointerMove::Moved { previous }) => {
+                    self.delete_snapshot_object(&ws_str, &script_id, &run_id, previous.seq)
+                        .await;
+                    self.release_quota(u64::try_from(previous.bytes).unwrap_or(0))
+                        .await;
+                    Ok(())
+                }
+                Ok(SnapshotPointerMove::Stale { .. }) => {
+                    let _ = self.tenant_store.delete(&key).await;
+                    self.release_quota(byte_count).await;
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = self.tenant_store.delete(&key).await;
+                    self.release_quota(byte_count).await;
+                    Err(err)
+                }
+            }
+        })
+    }
+
+    fn get_snapshot<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        script_id: &'a str,
+        run_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+        let ws = WorkspaceId::from_string(workspace_id.to_owned());
+        let ws_str = workspace_id.to_owned();
+        let script_id = script_id.to_owned();
+        let run_id = run_id.to_owned();
+        Box::pin(async move {
+            let Some(row) = self
+                .object_store
+                .get_script_output_snapshot(&ws, &script_id, &run_id)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let seg = format!("{}.log", row.seq);
+            let key = self
+                .tenant_store
+                .key(
+                    ObjectKind::ScriptOutput,
+                    &[&ws_str, &script_id, &run_id, &seg],
+                )
+                .map_err(|e| map_store_error(&self.backend, e, "build script output key"))?;
+            match self.tenant_store.get(&key, None).await {
+                Ok(resp) => {
+                    let bytes = resp
+                        .collect_bytes()
+                        .await
+                        .map_err(|e| {
+                            map_store_error(&self.backend, e, "read script output snapshot")
+                        })?
+                        .to_vec();
+                    self.backend.set_healthy(true);
+                    Ok(Some(bytes))
+                }
+                Err(ObjectStoreError::NotFound { .. }) => Ok(None),
+                Err(err) => Err(map_store_error(
+                    &self.backend,
+                    err,
+                    "get script output snapshot",
+                )),
+            }
+        })
+    }
+
+    fn delete_run<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        script_id: &'a str,
+        run_id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        let ws = WorkspaceId::from_string(workspace_id.to_owned());
+        let ws_str = workspace_id.to_owned();
+        let script_id = script_id.to_owned();
+        let run_id = run_id.to_owned();
+        Box::pin(async move {
+            self.run_seqs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(ws_str.clone(), script_id.clone(), run_id.clone()));
+            let removed = self
+                .object_store
+                .delete_script_output_snapshot(&ws, &script_id, &run_id)
+                .await?;
+            let prefix = self
+                .tenant_store
+                .prefix(ObjectKind::ScriptOutput, &[&ws_str, &script_id, &run_id])
+                .map_err(|e| map_store_error(&self.backend, e, "build script output prefix"))?;
+            self.tenant_store
+                .delete_prefix(&prefix)
+                .await
+                .map_err(|e| map_store_error(&self.backend, e, "delete script output run"))?;
+            self.backend.set_healthy(true);
+            if let Some(row) = removed {
+                self.release_quota(u64::try_from(row.bytes).unwrap_or(0))
+                    .await;
+            }
+            Ok(())
+        })
+    }
+
+    fn delete_script<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        script_id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        let ws = WorkspaceId::from_string(workspace_id.to_owned());
+        let ws_str = workspace_id.to_owned();
+        let script_id = script_id.to_owned();
+        Box::pin(async move {
+            self.run_seqs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(w, s, _), _| w != &ws_str || s != &script_id);
+            let rows = self
+                .object_store
+                .list_script_output_snapshots(&ws, Some(&script_id))
+                .await?;
+            let mut freed_bytes: u64 = 0;
+            for row in rows {
+                if let Some(deleted) = self
+                    .object_store
+                    .delete_script_output_snapshot(&ws, &script_id, &row.run_id)
+                    .await?
+                {
+                    freed_bytes =
+                        freed_bytes.saturating_add(u64::try_from(deleted.bytes).unwrap_or(0));
+                }
+            }
+            let prefix = self
+                .tenant_store
+                .prefix(ObjectKind::ScriptOutput, &[&ws_str, &script_id])
+                .map_err(|e| map_store_error(&self.backend, e, "build script output prefix"))?;
+            self.tenant_store
+                .delete_prefix(&prefix)
+                .await
+                .map_err(|e| map_store_error(&self.backend, e, "delete script output script"))?;
+            self.backend.set_healthy(true);
+            self.release_quota(freed_bytes).await;
+            Ok(())
+        })
+    }
+
+    fn delete_workspace<'a>(&'a self, workspace_id: &'a str) -> BoxFuture<'a, Result<()>> {
+        let ws = WorkspaceId::from_string(workspace_id.to_owned());
+        let ws_str = workspace_id.to_owned();
+        Box::pin(async move {
+            self.run_seqs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(w, _, _), _| w != &ws_str);
+            let deleted = self
+                .object_store
+                .delete_workspace_script_output_snapshots(&ws)
+                .await?;
+            let freed_bytes: u64 = deleted
+                .iter()
+                .map(|r| u64::try_from(r.bytes).unwrap_or(0))
+                .sum();
+            let prefix = self
+                .tenant_store
+                .prefix(ObjectKind::ScriptOutput, &[&ws_str])
+                .map_err(|e| map_store_error(&self.backend, e, "build script output prefix"))?;
+            self.tenant_store
+                .delete_prefix(&prefix)
+                .await
+                .map_err(|e| map_store_error(&self.backend, e, "delete script output workspace"))?;
+            self.backend.set_healthy(true);
+            self.release_quota(freed_bytes).await;
+            Ok(())
+        })
+    }
+
+    fn sweep_expired<'a>(
+        &'a self,
+        max_age: Duration,
+        is_live: LiveRunCheck<'a>,
+    ) -> BoxFuture<'a, (usize, usize, usize)> {
+        Box::pin(async move {
+            if max_age.is_zero() {
+                return (0, 0, 0);
+            }
+            let Some(cutoff) = SystemTime::now().checked_sub(max_age) else {
+                return (0, 0, 0);
+            };
+            let cutoff_iso = format_utc_rfc3339(cutoff);
+            let expired = match self
+                .object_store
+                .list_expired_script_output_snapshots(&cutoff_iso)
+                .await
+            {
+                Ok(rows) => rows,
+                Err(err) => {
+                    tracing::warn!(error = %err, "script output snapshot expiry query failed");
+                    return (0, 0, 1);
+                }
+            };
+            let mut deleted = 0usize;
+            let mut skipped_live = 0usize;
+            let mut failed = 0usize;
+            for row in expired {
+                if is_live(row.workspace_id.as_str(), &row.script_id, &row.run_id) {
+                    skipped_live += 1;
+                    continue;
+                }
+                match self
+                    .delete_run(row.workspace_id.as_str(), &row.script_id, &row.run_id)
+                    .await
+                {
+                    Ok(()) => deleted += 1,
+                    Err(err) => {
+                        tracing::warn!(
+                            workspace = %row.workspace_id,
+                            script = %row.script_id,
+                            run = %row.run_id,
+                            error = %err,
+                            "script output snapshot expiry delete failed"
+                        );
+                        failed += 1;
+                    }
+                }
+            }
+            (deleted, skipped_live, failed)
         })
     }
 }

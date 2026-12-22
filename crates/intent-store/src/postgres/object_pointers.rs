@@ -393,6 +393,26 @@ impl PgStore {
         Ok(rows.iter().map(row_to_snapshot).collect())
     }
 
+    async fn list_expired_script_output_snapshots(
+        &self,
+        cutoff_iso: &str,
+    ) -> Result<Vec<ScriptOutputSnapshotRecord>> {
+        let mut tx = self.begin().await?;
+        let rows = sqlx::query(
+            "SELECT workspace_id, script_id, run_id, seq, bytes, object_key, updated_at \
+             FROM script_output_snapshot \
+             WHERE tenant_id = $1 AND updated_at < $2 \
+             ORDER BY workspace_id COLLATE \"C\", script_id COLLATE \"C\", run_id COLLATE \"C\"",
+        )
+        .bind(self.tenant())
+        .bind(cutoff_iso)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(rows.iter().map(row_to_snapshot).collect())
+    }
+
     async fn delete_script_output_snapshot(
         &self,
         workspace_id: &WorkspaceId,
@@ -721,6 +741,20 @@ impl TenantObjectStore {
     ) -> Result<Vec<ScriptOutputSnapshotRecord>> {
         self.store
             .list_script_output_snapshots(workspace_id, script_id)
+            .await
+    }
+
+    /// List all `script_output_snapshot` pointers for this tenant whose
+    /// `updated_at` RFC3339 UTC timestamp is strictly older than `cutoff_iso`.
+    ///
+    /// # Errors
+    /// `Error::Internal` on database error.
+    pub async fn list_expired_script_output_snapshots(
+        &self,
+        cutoff_iso: &str,
+    ) -> Result<Vec<ScriptOutputSnapshotRecord>> {
+        self.store
+            .list_expired_script_output_snapshots(cutoff_iso)
             .await
     }
 

@@ -49,7 +49,8 @@ impl ScriptOutputCleanupExt for Services {
     async fn sweep_script_output_older_than(&self, max_age: Duration) -> SweepReport {
         let store = self.script_output_store();
         let mgr = self.script_manager();
-        tokio::task::spawn_blocking(move || {
+        let mgr_archive = mgr.clone();
+        let mut report = tokio::task::spawn_blocking(move || {
             store.sweep(max_age, |key| {
                 mgr.run_is_live(&key.workspace, &key.script, &key.run)
             })
@@ -58,7 +59,20 @@ impl ScriptOutputCleanupExt for Services {
         .unwrap_or_else(|e| {
             tracing::warn!(error = %e, "script output sweep task failed");
             SweepReport::default()
-        })
+        });
+        let archive = self.feature_script_output_archive();
+        if archive.is_archive_enabled() {
+            let (deleted, skipped_live, failed) = archive
+                .sweep_expired(
+                    max_age,
+                    Box::new(move |ws, sc, run| mgr_archive.run_is_live(ws, sc, run)),
+                )
+                .await;
+            report.deleted += deleted;
+            report.skipped_live += skipped_live;
+            report.failed += failed;
+        }
+        report
     }
 
     /// Delete the output folders of workspaces that no longer exist.
