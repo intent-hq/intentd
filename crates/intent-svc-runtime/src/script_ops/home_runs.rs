@@ -109,7 +109,7 @@ impl ScriptManager {
         def: &Script,
         target: &RunTarget,
         secrets: Option<intent_services::secret_requests::ScriptSecretRun>,
-    ) -> Launch {
+    ) -> Result<Launch> {
         match target {
             RunTarget::Local(cwd) => {
                 let mut spec = self.build_spec(ws, def, cwd.as_ref());
@@ -121,25 +121,25 @@ impl ScriptManager {
                         intent_services::feature_api::shell::scrubbed_env_vars_except(&spec.env);
                     spec.output_filter = Some(secrets.output_filter);
                 }
-                Launch::Local(spec)
+                Ok(Launch::Local(spec))
             }
             // The machine applies the saved-script environment of its own
-            // host; only the saved variables travel.
+            // host; only the saved variables travel. Local agent secret values
+            // must never cross `/node/link` in `ScriptStartCommand.env`.
             RunTarget::Home { cwd } => {
-                let mut env: Vec<(String, String)> = def
+                if secrets.is_some() {
+                    return Err(Error::InvalidParams(
+                        "secretEnv is not supported for scripts running on a remote workspace home; secret values never cross the node link"
+                            .into(),
+                    ));
+                }
+                let env: Vec<(String, String)> = def
                     .env
                     .iter()
                     .flatten()
                     .map(|(key, value)| (key.clone(), value.clone()))
                     .collect();
-                let mut output_filter = None;
-                if let Some(secrets) = secrets {
-                    for (var, val) in secrets.env {
-                        env.push((var, val.as_str().to_owned()));
-                    }
-                    output_filter = Some(secrets.output_filter);
-                }
-                Launch::Home(HomeScriptOpen {
+                Ok(Launch::Home(HomeScriptOpen {
                     script_id: def.id.clone(),
                     command: def.command.clone(),
                     mode: def.mode,
@@ -147,8 +147,7 @@ impl ScriptManager {
                     env,
                     scrollback_bytes: SCRIPT_SCROLLBACK_BYTES,
                     output_sink: None,
-                    output_filter,
-                })
+                }))
             }
         }
     }

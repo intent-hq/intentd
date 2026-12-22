@@ -2425,6 +2425,16 @@ impl ScriptManager {
         Ok(())
     }
 
+    async fn reject_home_secrets(&self, ws: &WorkspaceId) -> Result<()> {
+        if self.runs_on_home(ws).await? {
+            return Err(Error::InvalidParams(
+                "secretEnv is not supported for scripts running on a remote workspace home; secret values never cross the node link"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn start_as(
         &self,
         workspace_id: &WorkspaceId,
@@ -2435,6 +2445,7 @@ impl ScriptManager {
         self.ensure_known(workspace_id, script_id).await?;
         if secrets.is_some() {
             self.ensure_command_mode(workspace_id, script_id)?;
+            self.reject_home_secrets(workspace_id).await?;
             if self.is_live(workspace_id, script_id)? {
                 return Err(Error::InvalidParams(
                     "script is already running; stop it before starting a run with secretEnv"
@@ -2482,6 +2493,7 @@ impl ScriptManager {
         }
         if secrets.is_some() {
             self.ensure_command_mode(workspace_id, script_id)?;
+            self.reject_home_secrets(workspace_id).await?;
             if self.is_live(workspace_id, script_id)? {
                 return Err(Error::InvalidParams(
                     "script is already running; stop it before starting a run with secretEnv"
@@ -3021,6 +3033,7 @@ impl ScriptManager {
         self.ensure_known(workspace_id, script_id).await?;
         if secrets.is_some() {
             self.ensure_command_mode(workspace_id, script_id)?;
+            self.reject_home_secrets(workspace_id).await?;
             if self.is_live(workspace_id, script_id)? {
                 return Err(Error::InvalidParams(
                     "script is already running; stop it before starting a run with secretEnv"
@@ -3180,13 +3193,15 @@ impl ScriptManager {
                 return Err(e);
             }
         };
+        let launch = match self.launch_for(&ws, &def, &target, secrets) {
+            Ok(launch) => launch,
+            Err(e) => {
+                let _ = self.fail_run(reservation, e.to_string()).await;
+                return Err(e);
+            }
+        };
         let pty_id = match self
-            .spawn_monitored(
-                &ws,
-                script_id,
-                generation,
-                self.launch_for(&ws, &def, &target, secrets),
-            )
+            .spawn_monitored(&ws, script_id, generation, launch)
             .await
         {
             Ok(id) => id,
@@ -3308,13 +3323,16 @@ impl ScriptManager {
                     return;
                 }
             };
+            let launch = match self.launch_for(&ws, &def, &target, secrets.take()) {
+                Ok(launch) => launch,
+                Err(e) => {
+                    self.fail(&ws, &script_id, generation, &e.to_string(), restoring)
+                        .await;
+                    return;
+                }
+            };
             let pty_id = match self
-                .spawn_monitored(
-                    &ws,
-                    &script_id,
-                    generation,
-                    self.launch_for(&ws, &def, &target, secrets.take()),
-                )
+                .spawn_monitored(&ws, &script_id, generation, launch)
                 .await
             {
                 Ok(id) => id,

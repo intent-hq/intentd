@@ -754,6 +754,60 @@ return await ws.script.run(created.id, { secretEnv: { RENAMED: 'E2E_KEY' } });"#
     );
     assert!(!text.contains(SECRET_VALUE), "value never returned: {text}");
 
+    // Multiline secret regression: Unix PTY ONLCR converts LF -> CRLF, and
+    // StreamingSecretRedactor must still redact the multiline value completely.
+    let multiline_body = "multiline-secret-body-987654321";
+    let multiline_value =
+        "-----BEGIN TEST KEY-----\nmultiline-secret-body-987654321\n-----END TEST KEY-----";
+    let (err, text) = bridge_a
+        .call_js("return await ws.secret.request({ name: 'ML_KEY', reason: 'PTY newline redaction test' });")
+        .await;
+    assert!(!err, "ws.secret.request ML_KEY: {text}");
+    let listed = wss_rpc(
+        &mut rpc,
+        29,
+        "secret.list",
+        json!({ "workspaceId": ws_id, "agentId": agent_a }),
+    )
+    .await;
+    let ml_request = listed["pendingRequests"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|r| r["name"] == "ML_KEY"))
+        .and_then(|r| r["requestId"].as_str())
+        .expect("pending ML_KEY request")
+        .to_string();
+    let provided = wss_rpc(
+        &mut rpc,
+        30,
+        "secret.provide",
+        json!({
+            "workspaceId": ws_id,
+            "requestId": ml_request,
+            "value": multiline_value,
+        }),
+    )
+    .await;
+    assert_eq!(
+        provided,
+        json!({ "ok": true, "requestId": ml_request, "name": "ML_KEY" })
+    );
+    await_stream_end(&mut sub, &agent_a).await;
+    let (err, text) = bridge_a
+        .call_js(
+            r#"const ml = await ws.script.create('secret-ml', 'printf "ml=%s\n" "$ML_KEY"', 'command');
+return await ws.script.run(ml.id, { secretEnv: ['ML_KEY'] });"#,
+        )
+        .await;
+    assert!(!err, "ws.script.run multiline secret: {text}");
+    assert!(
+        text.contains("ml=[secret:ML_KEY]"),
+        "multiline secret redacted through real PTY ONLCR: {text}"
+    );
+    assert!(
+        !text.contains(multiline_body),
+        "multiline secret body leaked into output: {text}"
+    );
+
     // Service scripts reject secretEnv on start and run; restart also rejects secretEnv.
     let (err, text) = bridge_a
         .call_js(
@@ -929,6 +983,13 @@ try {
                 .windows(SECRET_VALUE.len())
                 .any(|w| w == SECRET_VALUE.as_bytes()),
             "secret value leaked into {}",
+            path.display()
+        );
+        assert!(
+            !bytes
+                .windows(multiline_body.len())
+                .any(|w| w == multiline_body.as_bytes()),
+            "multiline secret value leaked into {}",
             path.display()
         );
     }

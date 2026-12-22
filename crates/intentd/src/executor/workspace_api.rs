@@ -467,14 +467,6 @@ impl HostFrameRouter for Router {
                             Err("script: secretEnv is unavailable — ws.secret is not available here (agentFeatures.secretRequests and agentFeatures.hostExec must be on, for a top-level agent's own turn outside the Assistant workspace; background hooks never get secrets)".to_owned())
                         }));
                     }
-                    if self.head.last_protocol() < SCRIPT_SECRETS_PROTOCOL {
-                        return Some(Box::pin(async {
-                            Err(format!(
-                                "{}: secretEnv on ws.script.start / ws.script.run requires a newer Intent on the backend and this machine; update Intent and reconnect",
-                                workspace_api::UNSUPPORTED_CODE
-                            ))
-                        }));
-                    }
                     let pairs = match parse_secret_env(secret_env) {
                         Ok(pairs) => pairs,
                         Err(err) => {
@@ -482,10 +474,21 @@ impl HostFrameRouter for Router {
                             return Some(Box::pin(async move { Err(msg) }));
                         }
                     };
-                    let names: Vec<&str> = pairs.iter().map(|(_, name)| name.as_str()).collect();
-                    if let Err(missing) = self.head.secrets().resolve(&self.agent_id, &names) {
-                        let msg = remote_unavailable(&missing).to_string();
-                        return Some(Box::pin(async move { Err(msg) }));
+                    if !pairs.is_empty() {
+                        if self.head.last_protocol() < SCRIPT_SECRETS_PROTOCOL {
+                            return Some(Box::pin(async {
+                                Err(format!(
+                                    "{}: secretEnv on ws.script.start / ws.script.run requires a newer Intent on the backend and this machine; update Intent and reconnect",
+                                    workspace_api::UNSUPPORTED_CODE
+                                ))
+                            }));
+                        }
+                        let names: Vec<&str> =
+                            pairs.iter().map(|(_, name)| name.as_str()).collect();
+                        if let Err(missing) = self.head.secrets().resolve(&self.agent_id, &names) {
+                            let msg = remote_unavailable(&missing).to_string();
+                            return Some(Box::pin(async move { Err(msg) }));
+                        }
                     }
                 }
                 Some(Box::pin(self.forward(method, args)))

@@ -23,7 +23,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use intent_core::{AgentId, Error, MessageOrigin, Result, WorkspaceApi, WorkspaceId};
 use serde_json::{json, Map, Value};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::feature_ports::{MachineSecretAnswer, MachineSecretOp};
 use crate::Services;
@@ -607,6 +607,53 @@ pub struct StreamingSecretRedactor {
     pending: Zeroizing<Vec<u8>>,
 }
 
+/// Byte representations of a secret value that can appear in PTY output:
+/// the verbatim bytes, the Unix `ONLCR` expansion (`\n` → `\r\n`), and (when
+/// the value contains `\r\n`) LF-normalized and lone-LF→CRLF forms.
+fn pty_secret_variants(raw: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
+    let mut out = vec![Zeroizing::new(raw.to_vec())];
+    if !raw.contains(&b'\n') {
+        return out;
+    }
+    let mut onlcr = Vec::with_capacity(raw.len() + 8);
+    for &b in raw {
+        if b == b'\n' {
+            onlcr.push(b'\r');
+        }
+        onlcr.push(b);
+    }
+    if !out.iter().any(|v| v.as_slice() == onlcr.as_slice()) {
+        out.push(Zeroizing::new(onlcr));
+    }
+    if raw.windows(2).any(|w| w == b"\r\n") {
+        let mut lf = Vec::with_capacity(raw.len());
+        let mut i = 0;
+        while i < raw.len() {
+            if raw[i] == b'\r' && raw.get(i + 1) == Some(&b'\n') {
+                lf.push(b'\n');
+                i += 2;
+            } else {
+                lf.push(raw[i]);
+                i += 1;
+            }
+        }
+        if !out.iter().any(|v| v.as_slice() == lf.as_slice()) {
+            out.push(Zeroizing::new(lf));
+        }
+        let mut crlf = Vec::with_capacity(raw.len() + 8);
+        for (idx, &b) in raw.iter().enumerate() {
+            if b == b'\n' && (idx == 0 || raw[idx - 1] != b'\r') {
+                crlf.push(b'\r');
+            }
+            crlf.push(b);
+        }
+        if !out.iter().any(|v| v.as_slice() == crlf.as_slice()) {
+            out.push(Zeroizing::new(crlf));
+        }
+    }
+    out
+}
+
 impl StreamingSecretRedactor {
     /// Build a streaming redactor from `(secret_name, secret_value)` pairs.
     #[must_use]
@@ -620,10 +667,13 @@ impl StreamingSecretRedactor {
             if bytes.is_empty() {
                 continue;
             }
-            first_bytes[bytes[0] as usize] = true;
-            max_len = max_len.max(bytes.len());
-            values.push(Zeroizing::new(bytes.to_vec()));
-            placeholders.push(format!("[secret:{name}]").into_bytes());
+            let placeholder = format!("[secret:{name}]").into_bytes();
+            for variant in pty_secret_variants(bytes) {
+                first_bytes[variant[0] as usize] = true;
+                max_len = max_len.max(variant.len());
+                values.push(variant);
+                placeholders.push(placeholder.clone());
+            }
         }
         if values.is_empty() {
             return Self {
@@ -731,18 +781,16 @@ impl intent_pty::OutputTransform for StreamingSecretRedactor {
             }
         }
         if cursor > 0 {
-            let remaining = self.pending[cursor..].to_vec();
-            for b in self.pending.iter_mut() {
-                *b = 0;
-            }
-            *self.pending = remaining;
+            let remaining = Zeroizing::new(self.pending[cursor..].to_vec());
+            self.pending.zeroize();
+            self.pending = remaining;
         }
         out
     }
 
     fn finish(&mut self) -> Vec<u8> {
         if self.fail_closed {
-            self.pending.clear();
+            self.pending.zeroize();
             return Vec::new();
         }
         let Some(matcher) = &self.matcher else {
@@ -759,10 +807,7 @@ impl intent_pty::OutputTransform for StreamingSecretRedactor {
             last = found.end();
         }
         out.extend_from_slice(&self.pending[last..]);
-        for b in self.pending.iter_mut() {
-            *b = 0;
-        }
-        self.pending.clear();
+        self.pending.zeroize();
         out
     }
 }
@@ -1487,6 +1532,12 @@ impl Services {
         secret_env: Value,
     ) -> Result<Value> {
         let secrets = self.resolve_script_secret_env(&workspace_id, &agent_id, &secret_env)?;
+        if secrets.env.is_empty() {
+            return self
+                .feature_runtime()
+                .script_start(self, workspace_id, script_id)
+                .await;
+        }
         self.feature_runtime()
             .script_start_with_secrets(self, workspace_id, script_id, secrets)
             .await
@@ -1503,6 +1554,12 @@ impl Services {
         secret_env: Value,
     ) -> Result<Value> {
         let secrets = self.resolve_script_secret_env(&workspace_id, &agent_id, &secret_env)?;
+        if secrets.env.is_empty() {
+            return self
+                .feature_runtime()
+                .script_run(self, workspace_id, script_id, max_lines, timeout_seconds)
+                .await;
+        }
         self.feature_runtime()
             .script_run_with_secrets(
                 self,
@@ -1969,5 +2026,55 @@ mod tests {
         expected.extend_from_slice(b"[secret:API_KEY]");
         expected.extend_from_slice(&[0x80, 0x81]);
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn streaming_redactor_redacts_pty_onlcr_multiline_secrets() {
+        use intent_pty::OutputTransform as _;
+
+        let pairs = vec![
+            (
+                "PEM_LF".to_string(),
+                secret("-----BEGIN KEY-----\nsecret-line-lf\n-----END KEY-----"),
+            ),
+            (
+                "PEM_CRLF".to_string(),
+                secret("line1\r\nsecret-line-crlf\r\nline3"),
+            ),
+        ];
+        let cases = [
+            // Raw LF output
+            (
+                "out=-----BEGIN KEY-----\nsecret-line-lf\n-----END KEY-----\n",
+                "out=[secret:PEM_LF]\n",
+            ),
+            // PTY ONLCR-converted output (\n -> \r\n)
+            (
+                "out=-----BEGIN KEY-----\r\nsecret-line-lf\r\n-----END KEY-----\r\n",
+                "out=[secret:PEM_LF]\r\n",
+            ),
+            // CRLF secret emitted verbatim through PTY ONLCR (\r\n -> \r\r\n)
+            (
+                "k=line1\r\r\nsecret-line-crlf\r\r\nline3\r\n",
+                "k=[secret:PEM_CRLF]\r\n",
+            ),
+            // CRLF secret normalized to LF
+            (
+                "k=line1\nsecret-line-crlf\nline3\n",
+                "k=[secret:PEM_CRLF]\n",
+            ),
+        ];
+        for (input, expected) in cases {
+            for chunk_size in [1usize, 3, 7, input.len()] {
+                let mut redactor = StreamingSecretRedactor::new(pairs.clone());
+                let mut out = Vec::new();
+                for chunk in input.as_bytes().chunks(chunk_size) {
+                    out.extend_from_slice(&redactor.push(chunk));
+                }
+                out.extend_from_slice(&redactor.finish());
+                let actual = String::from_utf8(out).expect("valid utf8");
+                assert_eq!(actual, expected, "chunk_size={chunk_size} input={input:?}");
+            }
+        }
     }
 }
