@@ -31,7 +31,7 @@ pub(crate) const PROMPT_FACTS_BUDGET: std::time::Duration = std::time::Duration:
 /// Test-only stand-in for [`PROMPT_FACTS_BUDGET`]: a preparation's budget runs
 /// out only when the test calls [`FactsDeadline::expire`], never by the clock.
 /// Without it, a test asserting facts races one second of wall time, which a
-/// loaded host loses (the callback_delivery live_context flake).
+/// loaded host loses.
 #[cfg(test)]
 #[derive(Clone)]
 pub(in crate::agent_manager) struct FactsDeadline(Arc<tokio::sync::Semaphore>);
