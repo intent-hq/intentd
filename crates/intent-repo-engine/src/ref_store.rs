@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use intent_object_store::TenantId;
-use time::OffsetDateTime;
+pub use time::OffsetDateTime;
 
 use crate::error::{EngineError, Result};
 
