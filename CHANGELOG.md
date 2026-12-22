@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.533] - 2026-12-22
+
+### 🚀 Features
+
+- *(server)* Keep a cloud tenant's terminal ids unique across failover ([#4672](https://github.com/intent-hq/intentd/pull/4672))
+
+### 🐛 Bug Fixes
+
+- *(test)* Stop the callback_delivery live_context tests racing the facts budget ([#4674](https://github.com/intent-hq/intentd/pull/4674))
+- Harden agent delegation, sub-agent cap, delete/retire cancel-safety, and getSubscriptions size ([#4668](https://github.com/intent-hq/intentd/pull/4668))
+
+
 ## [0.11.532] - 2026-12-22
 
 ### 🚀 Features
