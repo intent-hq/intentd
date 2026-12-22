@@ -96,6 +96,7 @@ const REPO_PATH_METHODS: &[&str] = &["git.pull", "git.getBranches", "git.branchS
 /// The methods that change the checkout's files or index: a `home/wip`
 /// push follows them.
 const WRITING_METHODS: &[&str] = &[
+    "accept-changes.execute",
     "file-tracking.stage",
     "file-tracking.unstage",
     "file.attachmentUpload.commit",
@@ -371,6 +372,23 @@ impl Runner {
                     }
                 }
                 Ok(committed)
+            }
+            ("accept-changes.execute", Ok(executed)) => {
+                if executed.get("success").and_then(Value::as_bool) == Some(true) {
+                    let margin = REPLY_MARGIN.max(Duration::from_millis(frame_timeout_ms / 10));
+                    let push_by =
+                        (deadline - margin).min(tokio::time::Instant::now() + COMMIT_PUSH_TIMEOUT);
+                    if push_by > tokio::time::Instant::now() {
+                        if let Err(error) = self.push_home_now(&home, push_by).await {
+                            tracing::info!(
+                                home = %home.of.home_id,
+                                %error,
+                                "node: home head push after accept-changes.execute failed"
+                            );
+                        }
+                    }
+                }
+                Ok(executed)
             }
             (_, result) => result,
         };

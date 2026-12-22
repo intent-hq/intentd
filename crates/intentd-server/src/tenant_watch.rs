@@ -145,7 +145,9 @@ impl WorkspaceApi for HeadCheckouts {
     fn get_workspace(&self, id: WorkspaceId) -> BoxFuture<'_, Result<Workspace>> {
         Box::pin(async move {
             let mut workspace = WorkspaceApi::get_workspace(&self.services, id.clone()).await?;
-            if self.homed_on_machine(&id).await? {
+            if !self.services.repository_host().holds_local_mirror()
+                || self.homed_on_machine(&id).await?
+            {
                 workspace.is_remote = true;
             }
             Ok(workspace)
@@ -172,6 +174,9 @@ impl WorkspaceApi for HeadCheckouts {
         filter: WorkspaceListFilter,
     ) -> BoxFuture<'_, Result<Vec<Workspace>>> {
         Box::pin(async move {
+            if !self.services.repository_host().holds_local_mirror() {
+                return Ok(Vec::new());
+            }
             // Workspaces before homes: a workspace homed after the homes
             // read publishes a home change, which stops its watch.
             let workspaces = WorkspaceApi::list_workspaces(&self.services, filter).await?;

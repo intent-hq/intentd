@@ -377,6 +377,11 @@ const ENTRY_POINTS: &[EntryPoint] = &[
         function: "maintain_git_roots",
         route: Route::Port(&["holds_local_mirror"]),
     },
+    EntryPoint {
+        file: "crates/intent-services/src/git_root_maintenance.rs",
+        function: "maintain_workspace_git_roots",
+        route: Route::Port(&["holds_local_mirror"]),
+    },
     // §12 #9 — git status cache
     EntryPoint {
         file: "crates/intent-services/src/git_status_cache.rs",
@@ -388,15 +393,18 @@ const ENTRY_POINTS: &[EntryPoint] = &[
     // §12 #6 / #8 — home routing & attachment short-circuit
     EntryPoint {
         file: "crates/intent-services/src/home_routing.rs",
+        function: "keep_home_placement",
+        route: Route::Port(&["holds_local_mirror"]),
+    },
+    EntryPoint {
+        file: "crates/intent-services/src/home_routing.rs",
         function: "orchestrator_holds_attachment_for_call",
         route: Route::Port(&["holds_local_mirror"]),
     },
     EntryPoint {
         file: "crates/intent-services/src/home_routing.rs",
         function: "route_to_home",
-        route: Route::Reason(
-            "hub ops (git.push, git.getConfig, git.getRemoteUrl, git.removeLockFile) return Ok(None) to run on RepositoryHost",
-        ),
+        route: Route::Port(&["holds_local_mirror"]),
     },
     // §12 #7 — accept-changes.*
     EntryPoint {
@@ -407,9 +415,7 @@ const ENTRY_POINTS: &[EntryPoint] = &[
     EntryPoint {
         file: LIB,
         function: "ac_commit",
-        route: Route::Reason(
-            "local checkout mutation; moves to home calls for cloud tenants in R7b",
-        ),
+        route: Route::Port(&["holds_local_mirror"]),
     },
     EntryPoint {
         file: LIB,
@@ -418,13 +424,23 @@ const ENTRY_POINTS: &[EntryPoint] = &[
     },
     EntryPoint {
         file: LIB,
+        function: "ac_emit_after_mutation",
+        route: Route::Port(&["holds_local_mirror"]),
+    },
+    EntryPoint {
+        file: LIB,
+        function: "ac_execute",
+        route: Route::Port(&["holds_local_mirror"]),
+    },
+    EntryPoint {
+        file: LIB,
         function: "ac_get_status",
-        route: Route::Reason("reads local mirror status; moves to GitHub API / home in R7b"),
+        route: Route::Port(&["holds_local_mirror", "remote_url"]),
     },
     EntryPoint {
         file: LIB,
         function: "ac_merge",
-        route: Route::Port(&["push_refspec_to_forge"]),
+        route: Route::Port(&["holds_local_mirror", "push_refspec_to_forge", "remote_url"]),
     },
     EntryPoint {
         file: LIB,
@@ -433,34 +449,38 @@ const ENTRY_POINTS: &[EntryPoint] = &[
     },
     EntryPoint {
         file: LIB,
+        function: "ac_prepare",
+        route: Route::Port(&["holds_local_mirror"]),
+    },
+    EntryPoint {
+        file: LIB,
         function: "ac_push",
-        route: Route::Port(&["remote_url", "push_to_forge"]),
+        route: Route::Port(&[
+            "holds_local_mirror",
+            "push_refspec_to_forge",
+            "push_to_forge",
+            "remote_url",
+        ]),
     },
     EntryPoint {
         file: LIB,
         function: "ac_rebase_onto_trunk",
-        route: Route::Reason(
-            "local checkout mutation; moves to home calls for cloud tenants in R7b",
-        ),
+        route: Route::Port(&["holds_local_mirror"]),
     },
     EntryPoint {
         file: LIB,
         function: "ac_reset_to_trunk",
-        route: Route::Reason(
-            "local checkout mutation; moves to home calls for cloud tenants in R7b",
-        ),
+        route: Route::Port(&["holds_local_mirror"]),
     },
     EntryPoint {
         file: LIB,
         function: "ac_undo_commit",
-        route: Route::Reason(
-            "local checkout mutation; moves to home calls for cloud tenants in R7b",
-        ),
+        route: Route::Port(&["holds_local_mirror"]),
     },
     EntryPoint {
         file: LIB,
         function: "ac_undo_push",
-        route: Route::Port(&["push_refspec_to_forge"]),
+        route: Route::Port(&["holds_local_mirror", "push_refspec_to_forge", "remote_url"]),
     },
     // §12 #1 — workspace create (cloud repo registration or local hub clone + worktree/CoW/direct)
     EntryPoint {
@@ -490,12 +510,17 @@ const ENTRY_POINTS: &[EntryPoint] = &[
     EntryPoint {
         file: LIB,
         function: "git_get_remote_url",
-        route: Route::Port(&["remote_url"]),
+        route: Route::Port(&["holds_local_mirror", "remote_url"]),
     },
     EntryPoint {
         file: LIB,
         function: "git_push",
-        route: Route::Port(&["push_to_forge", "remote_url"]),
+        route: Route::Port(&[
+            "holds_local_mirror",
+            "push_refspec_to_forge",
+            "push_to_forge",
+            "remote_url",
+        ]),
     },
     EntryPoint {
         file: LIB,
@@ -629,6 +654,16 @@ const ENTRY_POINTS: &[EntryPoint] = &[
         route: Route::Port(&["git_storage"]),
     },
     // §12 #9 — server watcher gate
+    EntryPoint {
+        file: "crates/intentd-server/src/tenant_watch.rs",
+        function: "get_workspace",
+        route: Route::Port(&["holds_local_mirror"]),
+    },
+    EntryPoint {
+        file: "crates/intentd-server/src/tenant_watch.rs",
+        function: "list_workspaces",
+        route: Route::Port(&["holds_local_mirror"]),
+    },
     EntryPoint {
         file: "crates/intentd-server/src/tenant_watch.rs",
         function: "watches_checkout_here",
@@ -950,5 +985,22 @@ fn detector_catches_unlisted_fn_inside_a_listed_file_and_comment_spoofing() {
     assert!(
         problems.iter().any(|p| p.contains("calls hub primitive")),
         "expected direct primitive inside Route::Port to fail, got: {problems:?}"
+    );
+}
+
+#[test]
+fn no_r7b_deferrals_remain_in_entry_points() {
+    let deferred: Vec<String> = ENTRY_POINTS
+        .iter()
+        .filter_map(|e| match e.route {
+            Route::Reason(why) if why.contains("R7b") => {
+                Some(format!("{}::{} ({why})", e.file, e.function))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        deferred.is_empty(),
+        "every §12 entry must be routed for cloud (no R7b deferrals remaining): {deferred:?}"
     );
 }
