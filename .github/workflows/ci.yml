@@ -3329,6 +3329,9 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 -I -B scripts/cargo-deps-cache.py restore --flavor store-postgres --profile debug
+      # The S3 pack-store tests in intent-repo-engine / intentd-repos fail here,
+      # not skip, without minio.
+      - uses: ./.github/actions/minio
       # embedded_migrations: its Postgres migrator case builds only with the
       # feature (stale embedded set after a migration rename, intentd#3861).
       - name: Postgres backend tests
@@ -3413,6 +3416,9 @@ jobs:
       # tests/nats_fabric.rs: two processes' buses on one NATS server. The
       # NATS tests fail here, not skip, without nats-server.
       - uses: ./.github/actions/nats-server
+      # tests/repos_service_e2e.rs: real S3 pack storage against MinIO. Fails
+      # here, not skips, without minio.
+      - uses: ./.github/actions/minio
       # Router tests run first so the `intentd-router` binary is built before
       # `intentd-server`'s `replica_two_process_e2e::router_takeover` suite
       # spawns it alongside two `intentd-server` binaries.
