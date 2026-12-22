@@ -493,6 +493,8 @@ async fn try_serve_tenant_with(
         Some(pool_for_repos),
         repos_client,
     );
+    // Only the owner mints terminals.
+    or_give_back!(lease_tenant_pty_ids(&services).await);
     let settings_follower = follow_settings(&services, &fence);
     // A cloud tenant's owner reconciles its members when a revocation
     // names one of them.
@@ -819,7 +821,6 @@ fn tenant_services(
         secrets.clone(),
     );
     let mut services = Services::new_with_secret_file(store, gitlab_pair);
-    let owner = replica.is_none();
     // Before the feature crates see the `Services`: every clone they keep is
     // a replica's too.
     if let Some(replica) = replica {
@@ -878,14 +879,42 @@ fn tenant_services(
     // No process starts on this host for a tenant: its hub refuses stdio
     // MCP servers (`crate::mcp`).
     services.mcp_hub().refuse_stdio();
-    // Only the lease owner mints terminals; a replica sharing the dir must
-    // never rewrite the floor.
-    if owner {
-        if let Err(err) = services.pty().persist_ids_in(dir) {
-            tracing::warn!(%err, "pty ids not persisted; a restart may reuse terminal ids");
-        }
-    }
     services
+}
+
+/// The Postgres setting holding the first terminal id no owner of the tenant
+/// has been promised.
+const PTY_ID_FLOOR_SETTING: &str = "pty.idFloor";
+/// Terminal ids one owner start reserves: far more than one run mints.
+const PTY_ID_BLOCK: u64 = 1 << 24;
+/// The first id the shared counter hands out. Before it, each instance
+/// counted from 0 in its own tenant dir, and a failover takes that floor out
+/// of reach; starting far above anything it reached keeps every id a client
+/// may still hold from coming back.
+const PTY_ID_BASE: u64 = 1 << 40;
+
+/// The ids `[start, end)` a reservation whose counter now reads `reserved`
+/// gives this owner.
+fn tenant_pty_range(reserved: u64) -> Result<(u64, u64)> {
+    let overflow = || Error::Internal("terminal ids exhausted".into());
+    let end = PTY_ID_BASE.checked_add(reserved).ok_or_else(overflow)?;
+    let start = end.checked_sub(PTY_ID_BLOCK).ok_or_else(overflow)?;
+    Ok((start, end))
+}
+
+/// Reserve this owner's terminal ids in Postgres. The tenant dir is local to
+/// one instance, so after a failover a file floor would start over and
+/// reissue ids clients still hold; the shared counter never does.
+async fn lease_tenant_pty_ids(services: &Services) -> Result<()> {
+    let reserved = services
+        .store()
+        .reserve_setting_counter(PTY_ID_FLOOR_SETTING, PTY_ID_BLOCK)
+        .await?;
+    let (start, end) = tenant_pty_range(reserved)?;
+    services
+        .pty()
+        .lease_ids(start, end)
+        .map_err(|e| Error::Internal(format!("lease terminal ids: {e}")))
 }
 
 /// How a replica ([`serve_replica`]) follows its tenant: it re-reads the
@@ -1809,6 +1838,19 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    // A tenant upgraded from the per-instance file floor already issued ids
+    // counting from 0, and after a failover that floor is on another
+    // instance: the first shared block must start past all of them, and
+    // later blocks must follow it without overlap.
+    #[test]
+    fn shared_terminal_ids_start_past_any_per_instance_id() {
+        let first = tenant_pty_range(PTY_ID_BLOCK).unwrap();
+        assert_eq!(first, (PTY_ID_BASE, PTY_ID_BASE + PTY_ID_BLOCK));
+        let second = tenant_pty_range(2 * PTY_ID_BLOCK).unwrap();
+        assert_eq!(second.0, first.1);
+        assert!(tenant_pty_range(u64::MAX).is_err());
+    }
 
     #[test]
     fn the_settings_poll_defaults_unless_set_to_a_positive_millisecond_count() {
