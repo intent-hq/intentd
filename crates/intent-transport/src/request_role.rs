@@ -567,6 +567,7 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("workspace.invite.list", ReadOnly),
     ("workspace.invite.revoke", RequestSafe),
     ("workspace.list", ReadOnly),
+    ("workspace.listPullRequests", ReadOnly),
     ("workspace.localChanges", ReadOnly),
     ("workspace.markSeen", RequestSafe),
     ("workspace.members.add", RequestSafe),

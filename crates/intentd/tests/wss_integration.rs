@@ -3753,7 +3753,8 @@ async fn wss_workspace_list_slims_token_usage_and_archived_agent_summary() {
         "optional empty field stays omitted"
     );
 
-    // workspace.get keeps both fields for detail reads — archived included.
+    // workspace.get keeps agentSummary (archived included) while omitting
+    // tokenUsage (served exclusively by workspace.getTokenUsage).
     for ws_id in [&ws_active, &ws_archived] {
         let got = wss_call(
             srv.port,
@@ -3766,8 +3767,8 @@ async fn wss_workspace_list_slims_token_usage_and_archived_agent_summary() {
         .await;
         let ws = &got["result"]["workspace"];
         assert!(
-            ws["tokenUsage"].is_object(),
-            "workspace.get keeps tokenUsage: {ws}"
+            ws.get("tokenUsage").is_none(),
+            "workspace.get omits tokenUsage: {ws}"
         );
         assert!(
             ws["agentSummary"].is_object(),

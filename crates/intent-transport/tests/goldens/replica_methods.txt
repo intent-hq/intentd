@@ -561,6 +561,7 @@ workspace.invite.create forward
 workspace.invite.list local
 workspace.invite.revoke local
 workspace.list forward
+workspace.listPullRequests forward
 workspace.localChanges forward
 workspace.markSeen local
 workspace.members.add local

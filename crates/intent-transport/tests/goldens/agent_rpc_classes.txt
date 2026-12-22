@@ -547,6 +547,7 @@ forbidden-to-agent workspace.invite.create
 forbidden-to-agent workspace.invite.list
 forbidden-to-agent workspace.invite.revoke
 read workspace.list
+read workspace.listPullRequests
 read workspace.localChanges
 mutating workspace.markSeen
 forbidden-to-agent workspace.members.add

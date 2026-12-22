@@ -539,6 +539,7 @@ workspace.invite.create
 workspace.invite.list
 workspace.invite.revoke
 workspace.list
+workspace.listPullRequests
 workspace.localChanges
 workspace.markSeen
 workspace.members.add

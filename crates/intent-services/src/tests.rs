@@ -643,9 +643,13 @@ async fn workspace_list_slims_token_usage_and_archived_agent_summary() {
         assert_detail_stripped(row, "lite");
     }
 
-    // workspace.get keeps every field for detail reads — archived included.
-    let got_active = svc.get_workspace(ws_active).await.expect("get active");
-    assert!(got_active.token_usage.is_some(), "get keeps tokenUsage");
+    // workspace.get keeps detail-only fields (archived included), while
+    // omitting tokenUsage (served exclusively by workspace.getTokenUsage).
+    let got_active = svc
+        .get_workspace(ws_active.clone())
+        .await
+        .expect("get active");
+    assert!(got_active.token_usage.is_none(), "get omits tokenUsage");
     assert!(got_active.agent_summary.is_some());
     assert!(got_active.setup_script.is_some(), "get keeps setupScript");
     assert!(got_active.context_links.is_some(), "get keeps contextLinks");
@@ -661,8 +665,13 @@ async fn workspace_list_slims_token_usage_and_archived_agent_summary() {
         got_active.pull_requests.as_ref().unwrap()[0].head_sha,
         detail_pr.head_sha
     );
+    let usage = svc.get_token_usage(ws_active).await.expect("getTokenUsage");
+    assert_eq!(usage.totals.input_tokens, 10);
     let got_archived = svc.get_workspace(ws_archived).await.expect("get archived");
-    assert!(got_archived.token_usage.is_some());
+    assert!(
+        got_archived.token_usage.is_none(),
+        "archived get omits tokenUsage"
+    );
     assert!(
         got_archived.agent_summary.is_some(),
         "get keeps agentSummary on archived workspaces"
@@ -1147,18 +1156,30 @@ async fn workspace_list_caps_pull_requests_get_keeps_full_pool() {
         let got = svc.get_workspace(ws.clone()).await.expect("get");
         assert_eq!(
             numbers(&got),
-            (500..508).collect::<Vec<_>>(),
-            "{label}: workspace.get serves the full merged pool"
+            vec![507, 506, 505, 504, 503],
+            "{label}: workspace.get caps the merged pool"
         );
-        assert_eq!(got.pull_requests_total, None, "{label}");
+        assert_eq!(got.pull_requests_total, Some(8), "{label}: get total");
         let detail = serde_json::to_value(&got).unwrap();
-        assert!(detail.get("pullRequestsTotal").is_none(), "{label}");
-        // Every capped list entry is recoverable from the detail read.
-        let served: Vec<u64> = numbers(&got);
+        assert_eq!(detail["pullRequestsTotal"], 8, "{label}");
+        // Every entry (including those dropped by the cap) is recoverable via
+        // `workspace.listPullRequests`.
+        let page = svc
+            .list_workspace_pull_requests(ws.clone(), None, None)
+            .await
+            .expect("listPullRequests");
+        assert_eq!(page.total, 8, "{label}: full total");
+        assert_eq!(page.next_token, None, "{label}: fits one page");
+        let full_numbers: Vec<u64> = page.pull_requests.iter().map(|p| p.number).collect();
+        assert_eq!(
+            full_numbers,
+            vec![507, 506, 505, 504, 503, 502, 501, 500],
+            "{label}: listPullRequests returns full merged pool in priority order"
+        );
         for n in numbers(listed) {
             assert!(
-                served.contains(&n),
-                "{label}: list entry {n} missing on get"
+                full_numbers.contains(&n),
+                "{label}: list entry {n} missing on listPullRequests"
             );
         }
     }
@@ -1244,11 +1265,268 @@ async fn workspace_list_keeps_unfinished_root_prs_ahead_of_merged_active() {
         assert_eq!(pool[1].url, open.url);
         assert_eq!(listed.active_pull_request.as_ref().unwrap().number, 7);
     }
-    let detail = svc.get_workspace(id).await.unwrap();
+    let detail = svc.get_workspace(id.clone()).await.unwrap();
     let pool = detail.pull_requests.as_ref().unwrap();
-    assert_eq!(pool.len(), 9);
-    assert_eq!(detail.pull_requests_total, None);
-    assert_eq!(pool.iter().filter(|pr| pr.number == 1).count(), 2);
+    assert_eq!(pool.len(), WORKSPACE_LIST_PR_CAP);
+    assert_eq!(detail.pull_requests_total, Some(9));
+    assert_eq!(pool[0].url, draft.url);
+    assert_eq!(pool[1].url, open.url);
+    let full = svc
+        .list_workspace_pull_requests(id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(full.total, 9);
+    assert_eq!(full.pull_requests.len(), 9);
+    assert_eq!(
+        full.pull_requests
+            .iter()
+            .filter(|pr| pr.number == 1)
+            .count(),
+        2
+    );
+}
+
+#[intent_test_macros::daemon_test]
+async fn build_agent_summary_caps_at_50_preserving_priority_and_ancestors() {
+    use crate::build_agent_summary;
+    use crate::test_support::fixtures::session;
+    use intent_core::{AgentId, AgentStatus, WORKSPACE_AGENT_SUMMARY_CAP};
+    use intent_store::AgentSessionSummary;
+
+    let ws_id = WorkspaceId::new();
+    let mk = |id: &str,
+              status: AgentStatus,
+              parent: Option<&str>,
+              is_bg: bool,
+              specialist: Option<&str>,
+              attn: Option<&str>,
+              updated_at: &str| {
+        let mut s = session(&AgentId::from(id), &ws_id);
+        s.status = status;
+        s.parent_agent_id = parent.map(AgentId::from);
+        s.is_background = is_bg;
+        s.specialist = specialist.map(str::to_string);
+        s.attention_request_kind = attn.map(str::to_string);
+        s.updated_at = updated_at.to_string();
+        AgentSessionSummary::from_session(s)
+    };
+
+    // Under cap (<= 50): preserved verbatim.
+    let small: Vec<_> = (0..10)
+        .map(|i| {
+            mk(
+                &format!("small-{i}"),
+                AgentStatus::RuntimeIdle,
+                None,
+                false,
+                None,
+                None,
+                &format!("2026-01-01T00:00:{i:02}Z"),
+            )
+        })
+        .collect();
+    let small_summary = build_agent_summary(&small);
+    assert_eq!(small_summary.count, 10);
+    assert_eq!(small_summary.agents.len(), 10);
+    assert_eq!(small_summary.agents[0].id.0, "small-0");
+
+    // Over cap (120 live sessions): count == 120, agents/agentIds capped at 50.
+    let mut big = vec![
+        // Very old idle grandparent -> parent -> active grandchild (must all survive).
+        mk(
+            "grandparent",
+            AgentStatus::RuntimeIdle,
+            None,
+            false,
+            None,
+            None,
+            "2026-01-01T00:00:01Z",
+        ),
+        mk(
+            "parent-mid",
+            AgentStatus::RuntimeIdle,
+            Some("grandparent"),
+            false,
+            None,
+            None,
+            "2026-01-01T00:00:02Z",
+        ),
+        mk(
+            "active-grandchild",
+            AgentStatus::Active,
+            Some("parent-mid"),
+            false,
+            None,
+            None,
+            "2026-01-01T00:00:03Z",
+        ),
+        // Old idle agent with pending attention request (Tier 0).
+        mk(
+            "attn-agent",
+            AgentStatus::RuntimeIdle,
+            None,
+            false,
+            None,
+            Some("blocker"),
+            "2026-01-01T00:00:04Z",
+        ),
+        // Old top-level coordinator (Tier 2, coordinator first).
+        mk(
+            "coordinator",
+            AgentStatus::RuntimeIdle,
+            None,
+            false,
+            Some("spec-writer"),
+            None,
+            "2026-01-01T00:00:05Z",
+        ),
+    ];
+    // 115 newer idle delegated children.
+    for i in 0..115 {
+        big.push(mk(
+            &format!("child-{i:03}"),
+            AgentStatus::RuntimeIdle,
+            Some("coordinator"),
+            false,
+            None,
+            None,
+            &format!("2026-01-02T{:02}:{:02}:00Z", i / 60, i % 60),
+        ));
+    }
+
+    let summary = build_agent_summary(&big);
+    assert_eq!(summary.count, 120);
+    assert_eq!(summary.agents.len(), WORKSPACE_AGENT_SUMMARY_CAP);
+    assert_eq!(summary.agent_ids.len(), WORKSPACE_AGENT_SUMMARY_CAP);
+    assert_eq!(
+        summary.agent_ids,
+        summary
+            .agents
+            .iter()
+            .map(|a| a.id.clone())
+            .collect::<Vec<_>>()
+    );
+    let kept: std::collections::HashSet<&str> =
+        summary.agent_ids.iter().map(|id| id.0.as_str()).collect();
+    for must_keep in [
+        "active-grandchild",
+        "attn-agent",
+        "parent-mid",
+        "grandparent",
+        "coordinator",
+        "child-114",
+    ] {
+        assert!(
+            kept.contains(must_keep),
+            "missing {must_keep} in capped summary"
+        );
+    }
+    assert!(
+        !kept.contains("child-000"),
+        "oldest idle delegated child should be trimmed"
+    );
+}
+
+#[intent_test_macros::daemon_test]
+async fn list_workspace_pull_requests_pages_and_validates_tokens() {
+    use intent_core::{PullRequestInfo, PullRequestStatus};
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let id = WorkspaceId::new();
+    let other_id = WorkspaceId::new();
+    let mut row = workspace(&id);
+    row.pull_requests = Some(
+        (1..=12u64)
+            .map(|n| PullRequestInfo {
+                id: n.to_string(),
+                number: n,
+                url: format!("https://github.com/intent-hq/intent/pull/{n}"),
+                title: format!("PR {n}"),
+                status: PullRequestStatus::Merged,
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: format!("2026-01-01T00:{n:02}:00Z"),
+                base_ref: None,
+                head_ref: None,
+                head_sha: Some(format!("{n:040x}")),
+                author: Some("bob".into()),
+                mergeable: None,
+                mergeable_state: None,
+                is_draft: None,
+                is_in_merge_queue: None,
+            })
+            .collect(),
+    );
+    store.insert_workspace(&row).await.expect("ws1");
+    store
+        .insert_workspace(&workspace(&other_id))
+        .await
+        .expect("ws2");
+
+    let root = tempfile::tempdir().expect("workspaces root");
+    let svc = Services::new_isolated(store).with_workspaces_root(root.path().to_path_buf());
+
+    let p1 = svc
+        .list_workspace_pull_requests(id.clone(), Some(5), None)
+        .await
+        .expect("page 1");
+    assert_eq!(p1.total, 12);
+    assert_eq!(
+        p1.pull_requests
+            .iter()
+            .map(|p| p.number)
+            .collect::<Vec<_>>(),
+        vec![12, 11, 10, 9, 8]
+    );
+    assert!(p1.pull_requests[0].head_sha.is_some());
+    let tok1 = p1.next_token.expect("token 1");
+
+    // Token minted for `id` must be rejected on `other_id`.
+    let err = svc
+        .list_workspace_pull_requests(other_id, Some(5), Some(tok1.clone()))
+        .await
+        .expect_err("wrong workspace token");
+    assert!(matches!(err, intent_core::Error::InvalidParams(_)));
+
+    // Malformed token rejected.
+    let err = svc
+        .list_workspace_pull_requests(id.clone(), Some(5), Some("not-json".into()))
+        .await
+        .expect_err("malformed token");
+    assert!(matches!(err, intent_core::Error::InvalidParams(_)));
+
+    let p2 = svc
+        .list_workspace_pull_requests(id.clone(), Some(5), Some(tok1))
+        .await
+        .expect("page 2");
+    assert_eq!(
+        p2.pull_requests
+            .iter()
+            .map(|p| p.number)
+            .collect::<Vec<_>>(),
+        vec![7, 6, 5, 4, 3]
+    );
+    let p3 = svc
+        .list_workspace_pull_requests(id.clone(), Some(5), p2.next_token)
+        .await
+        .expect("page 3");
+    assert_eq!(
+        p3.pull_requests
+            .iter()
+            .map(|p| p.number)
+            .collect::<Vec<_>>(),
+        vec![2, 1]
+    );
+    assert_eq!(p3.next_token, None);
+
+    // Chief returns empty.
+    let chief = svc
+        .list_workspace_pull_requests(WorkspaceId::chief(), None, None)
+        .await
+        .expect("chief");
+    assert_eq!(chief.total, 0);
+    assert!(chief.pull_requests.is_empty());
+    assert_eq!(chief.next_token, None);
 }
 
 /// Frame-size regression guard for monorepo#3041: ~130 realistic rows —
@@ -39397,8 +39675,7 @@ async fn scan_workspace_token_usage_tallies_and_detects_change() {
     let changed = svc.scan_workspace_token_usage(&ws).await.expect("scan ok");
     assert!(changed, "first scan writes new usage");
 
-    let workspace = svc.get_workspace(ws.clone()).await.expect("get ws");
-    let usage = workspace.token_usage.as_ref().expect("usage set");
+    let usage = svc.get_token_usage(ws.clone()).await.expect("get usage");
     assert_eq!(usage.totals.input_tokens, 25);
     assert_eq!(usage.totals.output_tokens, 45);
     assert_eq!(usage.totals.cache_read_tokens, 5);
@@ -39412,8 +39689,8 @@ async fn scan_workspace_token_usage_tallies_and_detects_change() {
     let changed2 = svc.scan_workspace_token_usage(&ws).await.expect("scan2 ok");
     assert!(!changed2, "second scan finds no change");
 
-    let ws2 = svc.get_workspace(ws.clone()).await.expect("get ws2");
-    assert_eq!(ws2.token_usage.as_ref().unwrap().totals.input_tokens, 25);
+    let usage2 = svc.get_token_usage(ws.clone()).await.expect("get usage2");
+    assert_eq!(usage2.totals.input_tokens, 25);
 }
 
 /// `scan_all_token_usage` sweeps all non-archived workspaces and tallies each
@@ -39457,16 +39734,23 @@ async fn scan_all_token_usage_sweeps_multiple_workspaces() {
 
     svc.scan_all_token_usage(None).await;
 
-    let w1 = svc.get_workspace(ws1).await.expect("get ws1");
+    let w1 = svc.store.get_workspace(&ws1).await.expect("get ws1");
     assert!(w1.token_usage.is_some());
-    assert_eq!(w1.token_usage.as_ref().unwrap().totals.input_tokens, 100);
+    assert_eq!(
+        svc.get_token_usage(ws1)
+            .await
+            .expect("get usage1")
+            .totals
+            .input_tokens,
+        100
+    );
 
-    let w2 = svc.get_workspace(ws2).await.expect("get ws2");
+    let w2 = svc.store.get_workspace(&ws2).await.expect("get ws2");
     assert!(
         w2.token_usage.is_some(),
         "sweep writes snapshot even for zero sessions"
     );
-    let usage = w2.token_usage.as_ref().unwrap();
+    let usage = svc.get_token_usage(ws2).await.expect("get usage2");
     assert_eq!(usage.totals.input_tokens, 0);
     assert_eq!(usage.totals.output_tokens, 0);
     assert_eq!(usage.totals.cache_read_tokens, 0);
@@ -39500,7 +39784,7 @@ async fn scan_all_token_usage_pauses_between_workspaces() {
 
     // Every workspace still got its snapshot despite the pauses.
     for id in ids {
-        let ws = svc.get_workspace(id).await.expect("get ws");
+        let ws = svc.store.get_workspace(&id).await.expect("get ws");
         assert!(ws.token_usage.is_some());
     }
 }

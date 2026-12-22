@@ -14019,12 +14019,128 @@ fn note_to_workspace_task(
 /// (`AgentStatus::Deleted`) and soft-retired sessions (`retired_at` set) are
 /// excluded from `count`/`agents`/`agentIds` so clients never render deleted
 /// or retired rows (mirrors the `workspace_attention_signals` filter).
+fn is_priority_summary_agent(s: &intent_store::AgentSessionSummary) -> bool {
+    matches!(
+        s.status,
+        intent_core::AgentStatus::Pending
+            | intent_core::AgentStatus::Active
+            | intent_core::AgentStatus::Processing
+            | intent_core::AgentStatus::Waiting
+            | intent_core::AgentStatus::Error
+    ) || s.attention_request_kind.is_some()
+        || s.pending_questions_message_id().is_some()
+}
+
+fn select_capped_agent_summary<'a>(
+    live: &[&'a intent_store::AgentSessionSummary],
+    cap: usize,
+) -> Vec<&'a intent_store::AgentSessionSummary> {
+    let by_id: HashMap<&str, usize> = live
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| (s.id.0.as_str(), idx))
+        .collect();
+
+    let mut claimed = vec![false; live.len()];
+
+    // Tier 0: active / in-flight / waiting / error / attention-bearing sessions.
+    let mut tier0: Vec<usize> = (0..live.len())
+        .filter(|&idx| is_priority_summary_agent(live[idx]))
+        .collect();
+    for &idx in &tier0 {
+        claimed[idx] = true;
+    }
+    tier0.sort_by(|&a, &b| {
+        let sa = live[a];
+        let sb = live[b];
+        let a_top = sa.parent_agent_id.is_none() && !sa.is_background;
+        let b_top = sb.parent_agent_id.is_none() && !sb.is_background;
+        b_top
+            .cmp(&a_top)
+            .then_with(|| sb.updated_at.cmp(&sa.updated_at))
+            .then_with(|| sa.id.0.cmp(&sb.id.0))
+    });
+
+    // Tier 1: parent ancestor chains of Tier-0 sessions so delegation trees
+    // stay connected for HUD `keepLiveWithAncestors`.
+    let mut tier1 = Vec::new();
+    for &idx in &tier0 {
+        let mut cursor = live[idx].parent_agent_id.as_ref().map(|p| p.0.as_str());
+        let mut visited = HashSet::new();
+        visited.insert(live[idx].id.0.as_str());
+        while let Some(parent_id) = cursor {
+            if !visited.insert(parent_id) {
+                break;
+            }
+            let Some(&p_idx) = by_id.get(parent_id) else {
+                break;
+            };
+            if !claimed[p_idx] {
+                claimed[p_idx] = true;
+                tier1.push(p_idx);
+            }
+            cursor = live[p_idx].parent_agent_id.as_ref().map(|p| p.0.as_str());
+        }
+    }
+    tier1.sort_by(|&a, &b| {
+        live[b]
+            .updated_at
+            .cmp(&live[a].updated_at)
+            .then_with(|| live[a].id.0.cmp(&live[b].id.0))
+    });
+
+    // Tier 2: remaining top-level non-background sessions (coordinator first,
+    // then most recently active).
+    let mut tier2: Vec<usize> = (0..live.len())
+        .filter(|&idx| {
+            !claimed[idx] && live[idx].parent_agent_id.is_none() && !live[idx].is_background
+        })
+        .collect();
+    for &idx in &tier2 {
+        claimed[idx] = true;
+    }
+    tier2.sort_by(|&a, &b| {
+        let sa = live[a];
+        let sb = live[b];
+        let a_coord = sa.specialist.as_deref() == Some("spec-writer");
+        let b_coord = sb.specialist.as_deref() == Some("spec-writer");
+        b_coord
+            .cmp(&a_coord)
+            .then_with(|| sb.updated_at.cmp(&sa.updated_at))
+            .then_with(|| sa.id.0.cmp(&sb.id.0))
+    });
+
+    // Tier 3: remaining live sessions by recency descending.
+    let mut tier3: Vec<usize> = (0..live.len()).filter(|&idx| !claimed[idx]).collect();
+    tier3.sort_by(|&a, &b| {
+        live[b]
+            .updated_at
+            .cmp(&live[a].updated_at)
+            .then_with(|| live[a].id.0.cmp(&live[b].id.0))
+    });
+
+    tier0
+        .into_iter()
+        .chain(tier1)
+        .chain(tier2)
+        .chain(tier3)
+        .take(cap)
+        .map(|idx| live[idx])
+        .collect()
+}
+
 fn build_agent_summary(sessions: &[intent_store::AgentSessionSummary]) -> WorkspaceAgentSummary {
     let live: Vec<&intent_store::AgentSessionSummary> = sessions
         .iter()
         .filter(|s| s.status != intent_core::AgentStatus::Deleted && s.retired_at.is_none())
         .collect();
-    let agents: Vec<WorkspaceAgentInfo> = live
+    let count = live.len();
+    let selected = if count <= intent_core::WORKSPACE_AGENT_SUMMARY_CAP {
+        live
+    } else {
+        select_capped_agent_summary(&live, intent_core::WORKSPACE_AGENT_SUMMARY_CAP)
+    };
+    let agents: Vec<WorkspaceAgentInfo> = selected
         .iter()
         .map(|s| WorkspaceAgentInfo {
             id: s.id.clone(),
@@ -14039,9 +14155,9 @@ fn build_agent_summary(sessions: &[intent_store::AgentSessionSummary]) -> Worksp
             notifications_muted: s.notifications_muted,
         })
         .collect();
-    let agent_ids: Vec<_> = live.iter().map(|s| s.id.clone()).collect();
+    let agent_ids: Vec<_> = selected.iter().map(|s| s.id.clone()).collect();
     WorkspaceAgentSummary {
-        count: agents.len(),
+        count,
         agents,
         agent_ids,
     }
@@ -24644,11 +24760,13 @@ impl WorkspaceApi for Services {
             )
             .await;
             // Same external PR merge as the list paths, after enrichment
-            // for the same reason, so the detail read serves the full
-            // merged pool a capped list row (`pullRequestsTotal`) points
-            // at — uncapped and unslimmed: `workspace.get` keeps every
-            // field for detail reads.
+            // for the same reason, then bound `workspace.get` (`slim_for_detail`):
+            // omit `tokenUsage` (read via `workspace.getTokenUsage`) and cap
+            // `pullRequests` to `WORKSPACE_LIST_PR_CAP` with `pullRequestsTotal`
+            // when truncated (full merged pool on `workspace.listPullRequests`),
+            // while keeping per-PR detail fields (`headSha`/`author`).
             Self::merge_workspace_external_pull_requests(&mut ws, external);
+            ws.slim_for_detail();
             // Membership summary (multiplayer w1), relative to the caller.
             this.attach_workspace_membership(&mut ws).await;
             // A detail read adds the home's checkout and setup output
@@ -24657,6 +24775,52 @@ impl WorkspaceApi for Services {
                 this.home_setups.attach(&id, home, true);
             }
             Ok(ws)
+        })
+    }
+
+    fn list_workspace_pull_requests(
+        &self,
+        id: WorkspaceId,
+        limit: Option<i64>,
+        next_token: Option<String>,
+    ) -> BoxFuture<'_, Result<intent_core::WorkspacePullRequestsPage>> {
+        let store = self.store.clone();
+        let this = self.clone();
+        Box::pin(async move {
+            this.require_member(&id).await?;
+            let limit = crate::pagination::clamp_page_limit(
+                limit,
+                intent_core::WORKSPACE_PULL_REQUESTS_DEFAULT_LIMIT,
+                intent_core::WORKSPACE_PULL_REQUESTS_MAX_LIMIT,
+            );
+            let scope = serde_json::json!(["workspace.listPullRequests", id.0]);
+            let start = match next_token.as_deref() {
+                None => 0,
+                Some(token) => crate::pagination::decode_offset_token(token, &scope)?,
+            };
+            if id.is_chief() {
+                return Ok(intent_core::WorkspacePullRequestsPage::default());
+            }
+            let mut ws = store.get_workspace(&id).await?;
+            let external = this.workspace_external_pr_reads(&id).await;
+            Self::merge_workspace_external_pull_requests(&mut ws, external);
+            let mut prs = ws.pull_requests.unwrap_or_default();
+            Workspace::sort_pull_requests_by_priority(&mut prs, ws.active_pull_request.as_ref());
+            let total = prs.len();
+            let window: Vec<PullRequestInfo> = prs.into_iter().skip(start).take(limit).collect();
+            let kept = crate::pagination::fit_rows_to_budget(
+                &window,
+                intent_core::WORKSPACE_PULL_REQUESTS_BUDGET_BYTES,
+            );
+            let end = start.saturating_add(kept);
+            let page: Vec<PullRequestInfo> = window.into_iter().take(kept).collect();
+            let next_token =
+                (end < total).then(|| crate::pagination::encode_offset_token(&scope, end));
+            Ok(intent_core::WorkspacePullRequestsPage {
+                pull_requests: page,
+                total,
+                next_token,
+            })
         })
     }
 

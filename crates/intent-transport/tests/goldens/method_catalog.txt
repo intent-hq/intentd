@@ -560,6 +560,7 @@ router workspace.initializeRepository
 router workspace.invite.list
 router workspace.invite.revoke
 router workspace.list
+router workspace.listPullRequests
 router workspace.localChanges
 router workspace.markSeen
 router workspace.members.add

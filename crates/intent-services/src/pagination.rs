@@ -53,6 +53,25 @@ fn decode_token(token: &str) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Encode an offset continuation token scoped to one list read (method plus
+/// resource/filters).
+pub(crate) fn encode_offset_token(scope: &Value, offset: usize) -> String {
+    json!({ "version": 1, "scope": scope, "offset": offset }).to_string()
+}
+
+/// Decode an [`encode_offset_token`] token minted for `scope`; a malformed or
+/// differently scoped token is `InvalidParams`.
+pub(crate) fn decode_offset_token(token: &str, scope: &Value) -> intent_core::Result<usize> {
+    serde_json::from_str::<Value>(token)
+        .ok()
+        .filter(|c| c.get("version") == Some(&json!(1)) && c.get("scope") == Some(scope))
+        .and_then(|c| c.get("offset").and_then(Value::as_u64))
+        .and_then(|q| usize::try_from(q).ok())
+        .ok_or_else(|| {
+            intent_core::Error::InvalidParams("invalid or mismatched nextToken".to_string())
+        })
+}
+
 /// Page an `agent.getQueue` reply (PROTOCOL §5.5 "Paged queue reads"): keep
 /// at most `limit` entries from the token's offset, trimmed to
 /// [`intent_core::AGENT_QUEUE_PAGE_BUDGET_BYTES`], and add `queueLength`
@@ -73,14 +92,7 @@ pub(crate) fn page_queue_reply(
     );
     let start = match next_token {
         None => 0,
-        Some(token) => serde_json::from_str::<Value>(token)
-            .ok()
-            .filter(|c| c.get("version") == Some(&json!(1)) && c.get("scope") == Some(&scope))
-            .and_then(|c| c.get("offset").and_then(Value::as_u64))
-            .and_then(|q| usize::try_from(q).ok())
-            .ok_or_else(|| {
-                intent_core::Error::InvalidParams("invalid or mismatched nextToken".to_string())
-            })?,
+        Some(token) => decode_offset_token(token, &scope)?,
     };
     let Some(obj) = reply.as_object_mut() else {
         return Ok(reply);
@@ -101,7 +113,7 @@ pub(crate) fn page_queue_reply(
     obj.insert(
         "nextToken".into(),
         if end < total {
-            json!(json!({ "version": 1, "scope": scope, "offset": end }).to_string())
+            json!(encode_offset_token(&scope, end))
         } else {
             Value::Null
         },

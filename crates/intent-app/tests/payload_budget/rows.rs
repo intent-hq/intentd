@@ -2262,9 +2262,11 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
         row(
             "workspace.list",
             vec![
-                // Pages of 100 (default) and 200 rows can both stop at the
-                // 480,000-byte page budget first, so they prove reach by bytes.
-                v("default", json!({}), Bytes(300 * 1024)),
+                // With `agentSummary` capped at `WORKSPACE_AGENT_SUMMARY_CAP`,
+                // the 100-row default page fits in ~185 KB (proving reach by
+                // item count); 200-row pages can still hit the 480,000-byte
+                // page budget first, so they prove reach by bytes.
+                v("default", json!({}), Items("/workspaces", 100)),
                 v("limit=200", json!({ "limit": 200 }), Bytes(300 * 1024)),
                 next(
                     "nextToken",
@@ -2277,6 +2279,24 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
                     "max",
                     json!({ "includeArchived": true, "includeRetired": true, "limit": 200 }),
                     Bytes(300 * 1024),
+                ),
+            ],
+        ),
+        row(
+            "workspace.listPullRequests",
+            vec![
+                v("default", w.clone(), Items("/pullRequests", 50)),
+                v(
+                    "limit=200",
+                    json!({ "workspaceId": ws, "limit": 200 }),
+                    Items("/pullRequests", 200),
+                ),
+                next(
+                    "nextToken",
+                    json!({ "workspaceId": ws, "limit": 200 }),
+                    "/nextToken",
+                    "nextToken",
+                    Items("/pullRequests", 100),
                 ),
             ],
         ),
