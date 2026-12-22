@@ -1284,12 +1284,14 @@ pub fn spawn_guarded(cmd: &mut std::process::Command) -> std::io::Result<DaemonC
 
 /// RAII guard for a spawned `intentd serve` process.
 ///
-/// Holds a [`DaemonChild`], so on Unix the daemon and everything left in its
-/// process group are killed when the guard drops, on panic, and — via the
-/// `GuardedChild` watchdog — when the test process is killed (nextest
-/// timeout) before any `Drop` runs. ACP providers start process groups of
-/// their own (intent-acp), so they are outside this sweep. Optionally removes
-/// the temp data directory on drop.
+/// Holds a [`DaemonChild`], so on Unix the daemon, its process group, and
+/// every transitive descendant (including ACP providers started with
+/// `process_group(0)`) are torn down when the guard drops, on panic, and — via
+/// the `GuardedChild` watchdog — when the test process is killed (nextest
+/// timeout) before any `Drop` runs. `Drop` prefers a graceful `SIGTERM` first
+/// so the daemon can tear down its own providers cleanly, then falls back to
+/// a full descendant-sweeping `SIGKILL`. Optionally removes the temp data
+/// directory on drop.
 pub struct DaemonGuard {
     child: DaemonChild,
     data_dir: Option<PathBuf>,
@@ -1316,6 +1318,11 @@ impl DaemonGuard {
             child,
             data_dir: None,
         }
+    }
+
+    /// Return the underlying daemon process ID.
+    pub fn child_id(&self) -> u32 {
+        self.child.id()
     }
 
     /// Get a mutable reference to the child process.
@@ -1356,8 +1363,12 @@ impl DaemonGuard {
 
 impl Drop for DaemonGuard {
     fn drop(&mut self) {
-        // Kill (and reap) the daemon before removing its data directory.
-        // Errors are ignored: the process may have already exited.
+        // Ask the daemon to shut down gracefully first so it tears down its
+        // own providers cleanly, then freeze-and-sweep any leftover group
+        // members or foreign-group descendants before removing its data dir.
+        #[cfg(unix)]
+        let _ = self.child.terminate(test_timeout(Duration::from_secs(3)));
+        #[cfg(not(unix))]
         let _ = self.kill_tree();
 
         // Clean up data directory if requested.

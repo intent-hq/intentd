@@ -479,3 +479,305 @@ fn barrier_default_deadline_scales_with_the_test_timeout() {
         "probe failed ({status:?}):\n{output}"
     );
 }
+
+/// Spawn a guarded shell that starts a `sleep 600` grandchild in its OWN
+/// process group (`setpgrp(0, 0)`, mirroring how `intent-acp` spawns provider
+/// children with `process_group(0)`), writes the grandchild's pid to a file,
+/// and runs `parent_script`. Returns the guard and the escaped grandchild pid.
+fn spawn_with_escaped_grandchild(parent_script: &str) -> (GuardedChild, u32) {
+    let dir = tempfile::Builder::new()
+        .prefix("intentd-escaped-child-")
+        .tempdir()
+        .unwrap();
+    let pid_file = dir.path().join("escaped.pid");
+    let script = format!(
+        "perl -e 'setpgrp(0, 0); exec @ARGV' sleep 600 </dev/null >/dev/null 2>&1 & \
+         printf '%s' \"$!\" > '{tmp}' && mv '{tmp}' '{dst}'; {parent_script}",
+        tmp = dir.path().join("escaped.pid.tmp").display(),
+        dst = pid_file.display(),
+    );
+    let guard = GuardedChild::spawn(&mut sh(&script)).unwrap();
+    let mut escaped = None;
+    wait_until("escaped grandchild to report its pid", || {
+        escaped = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok());
+        escaped.is_some()
+    });
+    let escaped = escaped.unwrap();
+    let child_pgid = Pid::from_raw(guard.id().cast_signed());
+    wait_until("escaped grandchild to leave child's process group", || {
+        getpgid(Some(Pid::from_raw(escaped.cast_signed()))).ok() != Some(child_pgid)
+    });
+    assert!(crate::is_running(escaped), "escaped grandchild is running");
+    (guard, escaped)
+}
+
+#[test]
+fn drop_kills_descendant_in_foreign_process_group() {
+    let (guard, escaped) = spawn_with_escaped_grandchild("wait");
+    let child = guard.id();
+
+    drop(guard);
+
+    wait_until("child and escaped grandchild to die on drop", || {
+        !crate::is_running(child) && !crate::is_running(escaped)
+    });
+}
+
+#[test]
+fn kill_tree_kills_descendant_in_foreign_process_group() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let (mut guard, escaped) = spawn_with_escaped_grandchild("wait");
+    let child = guard.id();
+
+    let status = guard.kill_tree().unwrap();
+    assert_eq!(
+        status.signal(),
+        Some(nix::sys::signal::Signal::SIGKILL as i32)
+    );
+    wait_until("escaped grandchild to die on kill_tree", || {
+        !crate::is_running(escaped)
+    });
+    assert!(!crate::is_running(child));
+}
+
+#[test]
+fn terminate_exits_cleanly_on_sigterm_and_sweeps_escaped_descendant() {
+    // 1. A child that handles SIGTERM exits cleanly without waiting out grace,
+    //    and any escaped grandchild it left behind is still swept.
+    let (mut polite, polite_escaped) =
+        spawn_with_escaped_grandchild("trap 'exit 0' TERM; while :; do sleep 0.05; done"); // timing-guard: shell loop waiting for SIGTERM
+    let polite_pid = polite.id();
+    let (done, finished) = std::sync::mpsc::channel();
+    // A grace far beyond the hang guard: returning within `bound()` proves
+    // terminate stopped waiting once the child exited on SIGTERM.
+    thread::spawn(move || {
+        let status = polite.terminate(Duration::from_secs(3600)).unwrap();
+        let _ = done.send(status);
+    });
+    let status = finished
+        .recv_timeout(bound())
+        .expect("terminate returns once the child exits on SIGTERM");
+    assert!(status.success(), "polite child exited cleanly: {status:?}");
+    wait_until("polite child and escaped grandchild to die", || {
+        !crate::is_running(polite_pid) && !crate::is_running(polite_escaped)
+    });
+
+    // 2. A child that ignores SIGTERM is killed with its escaped grandchild
+    //    once grace elapses.
+    let (mut stubborn, stubborn_escaped) =
+        spawn_with_escaped_grandchild("trap '' TERM; while :; do sleep 0.05; done"); // timing-guard: shell loop ignoring SIGTERM until grace expires
+    let stubborn_pid = stubborn.id();
+    let grace = Duration::from_millis(300);
+    let started = Instant::now();
+    let _ = stubborn.terminate(grace).unwrap();
+    assert!(started.elapsed() >= grace);
+    wait_until("stubborn child and escaped grandchild to die", || {
+        !crate::is_running(stubborn_pid) && !crate::is_running(stubborn_escaped)
+    });
+}
+
+/// Env var naming the file [`guarded_escaped_probe_parks`] reports its pids to.
+const ESCAPED_PROBE_OUT_ENV: &str = "INTENTD_GUARDED_ESCAPED_PROBE_OUT";
+
+/// Child probe for [`test_process_death_kills_escaped_descendant_in_foreign_group`].
+#[test]
+#[ignore = "run by test_process_death_kills_escaped_descendant_in_foreign_group, which then kills it"]
+fn guarded_escaped_probe_parks() {
+    let Ok(out) = std::env::var(ESCAPED_PROBE_OUT_ENV) else {
+        eprintln!(
+            "skipped: run through test_process_death_kills_escaped_descendant_in_foreign_group"
+        );
+        return;
+    };
+    let (guard, escaped) = spawn_with_escaped_grandchild("wait");
+    let partial = format!("{out}.partial");
+    std::fs::write(&partial, format!("{} {escaped}", guard.id())).unwrap();
+    std::fs::rename(&partial, &out).unwrap();
+    // timing-guard: parks until the parent test SIGKILLs this process
+    thread::sleep(Duration::from_secs(60));
+    drop(guard);
+}
+
+#[test]
+fn test_process_death_kills_escaped_descendant_in_foreign_group() {
+    let dir = tempfile::Builder::new()
+        .prefix("intentd-test-support-")
+        .tempdir()
+        .unwrap();
+    let out = dir.path().join("escaped-probe.pids");
+    let mut probe = GuardedChild::spawn(
+        detached(std::env::current_exe().unwrap().to_str().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "guarded_child::tests::guarded_escaped_probe_parks",
+            ])
+            .args(["--test-threads", "1"])
+            .env(ESCAPED_PROBE_OUT_ENV, &out),
+    )
+    .unwrap();
+    let deadline = Instant::now() + crate::test_timeout(Duration::from_secs(15));
+    let pids = loop {
+        if let Ok(pids) = std::fs::read_to_string(&out) {
+            break pids;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the escaped probe never reported its pids"
+        );
+        // timing-guard: poll interval
+        thread::sleep(Duration::from_millis(20));
+    };
+    let (child, escaped) = pids.split_once(' ').unwrap();
+    let (child, escaped): (u32, u32) = (child.parse().unwrap(), escaped.parse().unwrap());
+    assert!(
+        crate::is_running(child) && crate::is_running(escaped),
+        "probe's guarded child and escaped grandchild are running"
+    );
+
+    // Kill only the probe test process: Drop never runs, so the Watchdog must
+    // sweep both the child's group and its foreign-group descendant.
+    probe.signal(nix::sys::signal::Signal::SIGKILL).unwrap();
+    let _ = probe.wait();
+    wait_until(
+        "probe's child and foreign-group grandchild to die with the probe",
+        || !crate::is_running(child) && !crate::is_running(escaped),
+    );
+}
+
+#[test]
+fn recycled_pid_outside_runner_group_is_rejected_before_signalling() {
+    // Spawn an unrelated decoy process in its OWN process group (outside our
+    // test runner's `own_pgid`, matching a sibling parallel test process).
+    let decoy = GuardedChild::spawn(detached("sleep").arg("600")).unwrap();
+    let decoy_pid = decoy.id();
+    let decoy_i32 = decoy_pid.cast_signed();
+    assert_ne!(
+        getpgid(Some(Pid::from_raw(decoy_i32))).ok(),
+        getpgid(None).ok(),
+        "decoy must live in a foreign process group"
+    );
+
+    // Spawn and immediately reap an unrelated short-lived child to get an
+    // exited pid we pass as the sweep target.
+    let mut ended = GuardedChild::spawn(&mut sh("exit 0")).unwrap();
+    let ended_pid = ended.id();
+    let _ = ended.wait().unwrap();
+
+    // Case 1: SavedDescendant carries the decoy's PID with a stale start_id
+    // (simulating a descendant that exited during SIGTERM grace whose PID was
+    // reused by the decoy).
+    let stale_start = super::SavedDescendant {
+        pid: decoy_i32,
+        start_id: "stale-start-identity-0".to_owned(),
+        #[cfg(target_os = "linux")]
+        pidfd: None,
+    };
+    // Case 2 (Linux): even if `start_id` matched, a pidfd pinned to an
+    // already-exited process must reject signalling the replacement process.
+    #[cfg(target_os = "linux")]
+    let extras = {
+        let mut doomed = GuardedChild::spawn(detached("sleep").arg("60")).unwrap();
+        let doomed_i32 = doomed.id().cast_signed();
+        let doomed_start = crate::process_group::linux_start_id(doomed_i32).unwrap();
+        let doomed_fd = super::open_verified_pidfd(doomed_i32, &doomed_start);
+        assert!(doomed_fd.is_some(), "pidfd_open available on Linux");
+        let _ = doomed.kill_tree().unwrap();
+        let real_decoy_start = crate::process_group::linux_start_id(decoy_i32).unwrap();
+        vec![
+            stale_start,
+            super::SavedDescendant {
+                pid: decoy_i32,
+                start_id: real_decoy_start,
+                pidfd: doomed_fd,
+            },
+        ]
+    };
+    #[cfg(not(target_os = "linux"))]
+    let extras = vec![stale_start];
+
+    super::freeze_and_kill_tree(ended_pid, None, &extras);
+
+    // The decoy must still be running (neither SIGSTOPped nor SIGKILLed).
+    assert!(
+        crate::is_running(decoy_pid),
+        "recycled PID outside runner group must never be signalled"
+    );
+    // Verify it was not left SIGSTOPped either (state must not be T on Linux).
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{decoy_pid}/stat")).unwrap();
+        let state = stat.rsplit_once(')').unwrap().1.split_whitespace().next();
+        assert_ne!(state, Some("T"), "decoy must not be SIGSTOPped");
+    }
+    drop(decoy);
+}
+
+#[test]
+fn terminate_sweeps_children_spawned_by_escaped_descendant_during_grace() {
+    let dir = tempfile::Builder::new()
+        .prefix("intentd-escaped-nested-")
+        .tempdir()
+        .unwrap();
+    let escaped_pid_file = dir.path().join("escaped.pid");
+    let nested_pid_file = dir.path().join("nested.pid");
+    let trigger_file = dir.path().join("child-got-term");
+
+    // Escaped foreign-group child waits until `trigger_file` appears (written
+    // by the polite parent's SIGTERM handler), then spawns a great-grandchild
+    // in its own process group before the parent finishes exiting cleanly.
+    let escaped_script = format!(
+        "printf '%s' \"$$\" > '{ep}.tmp' && mv '{ep}.tmp' '{ep}'; \
+         while [ ! -f '{trig}' ]; do sleep 0.01; done; \
+         perl -e 'setpgrp(0, 0); exec @ARGV' sleep 600 </dev/null >/dev/null 2>&1 & \
+         printf '%s' \"$!\" > '{np}.tmp' && mv '{np}.tmp' '{np}'; \
+         wait",
+        ep = escaped_pid_file.display(),
+        trig = trigger_file.display(),
+        np = nested_pid_file.display(),
+    ); // timing-guard: shell loop waiting on explicit trigger file during SIGTERM grace
+    let parent_script = format!(
+        "perl -e 'setpgrp(0, 0); exec @ARGV' sh -c '{escaped}' </dev/null >/dev/null 2>&1 & \
+         trap 'touch \"{trig}\"; while [ ! -f \"{np}\" ]; do sleep 0.01; done; exit 0' TERM; \
+         while :; do sleep 0.05; done",
+        escaped = escaped_script.replace('\'', "'\\''"),
+        trig = trigger_file.display(),
+        np = nested_pid_file.display(),
+    ); // timing-guard: shell trap waiting for nested child pid before clean exit
+
+    let mut guard = GuardedChild::spawn(&mut sh(&parent_script)).unwrap();
+    let parent_pid = guard.id();
+    let mut escaped = None;
+    wait_until("escaped foreign-group child to report its pid", || {
+        escaped = std::fs::read_to_string(&escaped_pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        escaped.is_some()
+    });
+    let escaped = escaped.unwrap();
+    let parent_group = Pid::from_raw(parent_pid.cast_signed());
+    wait_until("escaped child to leave parent's process group", || {
+        getpgid(Some(Pid::from_raw(escaped.cast_signed()))).ok() != Some(parent_group)
+    });
+
+    // Parent exits cleanly on SIGTERM after the escaped child spawns its own
+    // foreign-group nested child during grace. `terminate()` must freeze and
+    // sweep BOTH the escaped child and the nested great-grandchild.
+    let status = guard
+        .terminate(crate::test_timeout(Duration::from_secs(10)))
+        .unwrap();
+    assert!(status.success(), "polite parent exited cleanly: {status:?}");
+
+    let nested: u32 = std::fs::read_to_string(&nested_pid_file)
+        .expect("nested great-grandchild pid file written during grace")
+        .trim()
+        .parse()
+        .unwrap();
+    wait_until(
+        "escaped child and its nested great-grandchild to be swept",
+        || !crate::is_running(escaped) && !crate::is_running(nested),
+    );
+}
