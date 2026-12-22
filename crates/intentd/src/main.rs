@@ -2618,6 +2618,11 @@ async fn cmd_serve_owned(
         .with_node_mode(node_mode)
         .with_orchestrator_mode(orchestrator_mode);
     intent_services::skills::follow_settings(&settings_registry);
+    // Terminal ids stay unique across restarts, so clients never graft an
+    // earlier boot's output onto a new terminal that reuses its id.
+    if let Err(err) = services.pty().persist_ids_in(&config.data_dir) {
+        tracing::warn!(%err, "pty ids not persisted; a restart may reuse terminal ids");
+    }
     // Remove secrets journaled by an interrupted profile create/delete.
     services.sweep_provider_profile_secrets().await;
     services.migrate_remote_choices().await;

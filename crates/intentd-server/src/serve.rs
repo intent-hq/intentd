@@ -819,6 +819,7 @@ fn tenant_services(
         secrets.clone(),
     );
     let mut services = Services::new_with_secret_file(store, gitlab_pair);
+    let owner = replica.is_none();
     // Before the feature crates see the `Services`: every clone they keep is
     // a replica's too.
     if let Some(replica) = replica {
@@ -877,6 +878,13 @@ fn tenant_services(
     // No process starts on this host for a tenant: its hub refuses stdio
     // MCP servers (`crate::mcp`).
     services.mcp_hub().refuse_stdio();
+    // Only the lease owner mints terminals; a replica sharing the dir must
+    // never rewrite the floor.
+    if owner {
+        if let Err(err) = services.pty().persist_ids_in(dir) {
+            tracing::warn!(%err, "pty ids not persisted; a restart may reuse terminal ids");
+        }
+    }
     services
 }
 

@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(all(test, unix))]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -23,6 +23,7 @@ use crate::scrollback::{LineSnapshot, OutputChunk, Scrollback, DEFAULT_SCROLLBAC
 
 #[cfg(any(windows, test))]
 mod conpty_startup;
+mod id_lease;
 mod remote;
 #[cfg(unix)]
 mod unix_io;
@@ -66,7 +67,8 @@ const OPENPTY_BACKOFF: Duration = Duration::from_millis(10);
 /// Ceiling for the per-attempt `openpty` backoff.
 const OPENPTY_BACKOFF_CAP: Duration = Duration::from_millis(250);
 
-/// Opaque identifier for a spawned PTY, unique within a [`PtyHost`].
+/// Opaque identifier for a spawned PTY, unique within a [`PtyHost`] and, once
+/// [`PtyHost::persist_ids_in`] is called, across hosts sharing a data dir.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct PtyId(u64);
 
@@ -531,7 +533,7 @@ fn retry_transient<T, E: std::fmt::Display>(
 pub struct PtyHost {
     daemon_boot_id: String,
     sessions: Mutex<HashMap<PtyId, Arc<PtySession>>>,
-    next_id: AtomicU64,
+    next_id: id_lease::IdAllocator,
     /// Latched by [`kill_all`](Self::kill_all) (clean daemon shutdown): once
     /// set, `spawn` refuses new sessions so a request already in flight when
     /// the shutdown sweep drains the map cannot register a PTY afterwards and
@@ -544,7 +546,7 @@ impl Default for PtyHost {
         Self {
             daemon_boot_id: uuid::Uuid::new_v4().to_string(),
             sessions: Mutex::default(),
-            next_id: AtomicU64::default(),
+            next_id: id_lease::IdAllocator::default(),
             closed: AtomicBool::default(),
         }
     }
@@ -555,6 +557,25 @@ impl PtyHost {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Never reuse a PTY id minted by an earlier host on `data_dir` (a daemon
+    /// restart). Call once at startup, before the first spawn.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error when the saved floor cannot be read or raised;
+    /// the host then keeps per-boot ids.
+    pub fn persist_ids_in(&self, data_dir: &Path) -> std::io::Result<()> {
+        self.next_id.persist_in(data_dir)
+    }
+
+    /// The next PTY id, refused when it cannot be saved past a restart.
+    fn allocate_id(&self) -> Result<PtyId> {
+        self.next_id
+            .next()
+            .map(PtyId)
+            .map_err(|err| internal(format!("reserve a pty id: {err}")))
     }
 
     /// Identity of this host lifetime, shared by terminal lists, snapshots and events.
@@ -579,6 +600,10 @@ impl PtyHost {
     ///
     /// Panics if a per-session mutex is poisoned (a prior panic while holding the lock).
     pub fn spawn(&self, spec: SpawnSpec) -> Result<PtyId> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(internal("pty host is shut down"));
+        }
+        let id = self.allocate_id()?;
         let pair = openpty_with_retry(spec.size.to_portable())?;
 
         let launch = match &spec.workload {
@@ -717,7 +742,6 @@ impl PtyHost {
         let watcher = std::thread::spawn(move || exit_watch_loop(&watcher_session));
         *session.watcher.lock().unwrap() = Some(watcher);
 
-        let id = PtyId(self.next_id.fetch_add(1, Ordering::Relaxed));
         // Registration checks the shutdown latch under the same sessions lock
         // that `kill_all` drains: either this insert lands before the drain
         // (the sweep reaps it) or it observes `closed` and self-reaps here —
@@ -3122,6 +3146,8 @@ mod tests {
 
 #[cfg(all(test, unix))]
 mod exit_wait_tests;
+#[cfg(all(test, unix))]
+mod id_lease_tests;
 #[cfg(test)]
 #[path = "replay_tests.rs"]
 mod replay_tests;
