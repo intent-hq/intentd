@@ -248,6 +248,10 @@ impl HeadCalls {
                 workspace_id: record.workspace_id.clone(),
                 agent_id: record.agent_id.clone(),
                 node_id: record.node_id.clone(),
+                secret_requests_effective: features.secret_requests
+                    && features.host_exec
+                    && !is_sub_agent
+                    && !record.workspace_id.is_chief(),
             };
             let args = request.params.get("args").cloned().unwrap_or(Value::Null);
             return match self

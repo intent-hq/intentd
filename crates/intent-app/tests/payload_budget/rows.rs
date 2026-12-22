@@ -382,10 +382,16 @@ const MACHINE_RUN_PARSE: (&str, &str, &str) = (
 );
 
 /// The seeded daemon has no remote machines, so no machine run to address.
-const MACHINE_RUN_UNEXERCISED: &[(&str, &str)] = &[(
-    "remoteAgentId",
-    "Addresses a remote agent's machine run (remoteScripts: 1); the seeded daemon has no remote machine. Its replies use the home run's bounded-output helpers, covered above 480,000 escaped bytes by machine_runs::tests::machine_run_output_replies_are_bounded.",
-)];
+const MACHINE_RUN_UNEXERCISED: &[(&str, &str)] = &[
+    (
+        "remoteAgentId",
+        "Addresses a remote agent's machine run (remoteScripts: 1); the seeded daemon has no remote machine. Its replies use the home run's bounded-output helpers, covered above 480,000 escaped bytes by machine_runs::tests::machine_run_output_replies_are_bounded.",
+    ),
+    (
+        "secretEnv",
+        "Agent-only option rejected with -32602 on wire script.* RPCs in the shared remoteAgentId match arm (PROTOCOL §5.56); never reaches execution or alters reply size.",
+    ),
+];
 
 impl Row {
     fn parsed_by(

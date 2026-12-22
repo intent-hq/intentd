@@ -247,6 +247,10 @@ pub struct SpawnSpec {
     /// Optional lossless copy of the output: called on the reader thread with
     /// every chunk, in order, before it reaches scrollback or subscribers.
     pub output_sink: Option<OutputSink>,
+    /// Optional stateful byte-stream transform applied to raw PTY output on the
+    /// reader thread BEFORE bytes reach `output_sink`, scrollback, or live
+    /// subscribers (e.g. streaming secret redaction).
+    pub output_filter: Option<OutputFilter>,
     /// The workload this PTY runs (intent-hq/intent#9809): the child joins its
     /// memory-limited leaf cgroup through the `cgroup-exec` shim and starts at
     /// the workload's CPU priority. `None` spawns the command directly.
@@ -286,6 +290,51 @@ impl std::fmt::Debug for OutputSink {
     }
 }
 
+/// Stateful byte-stream transform applied to PTY output in order before it
+/// reaches `OutputSink`, scrollback, or live subscribers.
+pub trait OutputTransform: Send + 'static {
+    /// Transform one chunk of raw PTY bytes; implementations may hold back
+    /// trailing bytes that could complete a cross-chunk match.
+    fn push(&mut self, bytes: &[u8]) -> Vec<u8>;
+
+    /// Flush any held trailing bytes at EOF.
+    fn finish(&mut self) -> Vec<u8>;
+}
+
+/// Shared handle to an [`OutputTransform`] applied on the PTY reader thread
+/// (or remote output path) ahead of every egress surface.
+#[derive(Clone)]
+pub struct OutputFilter(Arc<Mutex<Box<dyn OutputTransform>>>);
+
+impl OutputFilter {
+    /// Wrap a stateful byte-stream transform.
+    pub fn new(transform: impl OutputTransform) -> Self {
+        Self(Arc::new(Mutex::new(Box::new(transform))))
+    }
+
+    pub(crate) fn push(&self, bytes: &[u8]) -> Vec<u8> {
+        let mut transform = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        transform.push(bytes)
+    }
+
+    pub(crate) fn finish(&self) -> Vec<u8> {
+        let mut transform = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        transform.finish()
+    }
+}
+
+impl std::fmt::Debug for OutputFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OutputFilter")
+    }
+}
+
 impl SpawnSpec {
     /// A spec for `command` in `scope` with default size and scrollback.
     pub fn new(scope: impl Into<String>, command: impl Into<String>) -> Self {
@@ -301,6 +350,7 @@ impl SpawnSpec {
             name: None,
             listed: true,
             output_sink: None,
+            output_filter: None,
             workload: None,
         }
     }
@@ -679,7 +729,16 @@ impl PtyHost {
             // ConPTY can request its startup reply while the child is attaching.
             let reader_writer = Arc::clone(&writer);
             let sink = spec.output_sink.clone();
-            std::thread::spawn(move || read_loop(reader, &reader_fanout, sink, &reader_writer))
+            let filter = spec.output_filter.clone();
+            std::thread::spawn(move || {
+                read_loop(
+                    reader,
+                    &reader_fanout,
+                    sink,
+                    filter.as_ref(),
+                    &reader_writer,
+                );
+            })
         };
         let child = match pair.slave.spawn_command(cmd) {
             Ok(child) => child,
@@ -708,7 +767,8 @@ impl PtyHost {
         #[cfg(not(windows))]
         let handle = {
             let sink = spec.output_sink;
-            std::thread::spawn(move || read_loop(reader, &reader_fanout, sink))
+            let filter = spec.output_filter;
+            std::thread::spawn(move || read_loop(reader, &reader_fanout, sink, filter.as_ref()))
         };
 
         let cwd = spec
@@ -1650,17 +1710,29 @@ fn read_loop(
     mut reader: Box<dyn Read + Send>,
     fanout: &Arc<Mutex<Fanout>>,
     sink: Option<OutputSink>,
+    filter: Option<&OutputFilter>,
     #[cfg(windows)] writer: &Arc<Mutex<Box<dyn Write + Send>>>,
 ) {
     // Declared before `sink` so it drops after it: EOF is signalled once
     // the sink is released, on a panic too.
     let _eof = SignalEof(fanout);
     let sink = sink;
-    let publish = |bytes: &[u8]| {
+    let publish_raw = |bytes: &[u8]| {
+        if bytes.is_empty() {
+            return;
+        }
         if let Some(sink) = &sink {
             sink.write(bytes);
         }
         publish_output(fanout, bytes);
+    };
+    let publish = |bytes: &[u8]| {
+        if let Some(filter) = filter {
+            let filtered = filter.push(bytes);
+            publish_raw(&filtered);
+        } else {
+            publish_raw(bytes);
+        }
     };
     let mut buf = [0u8; READ_CHUNK];
     #[cfg(windows)]
@@ -1693,6 +1765,9 @@ fn read_loop(
     }
     #[cfg(windows)]
     publish(&handshake.finish());
+    if let Some(filter) = filter {
+        publish_raw(&filter.finish());
+    }
 }
 
 /// Marks the reader's output ended when dropped.
@@ -2104,6 +2179,51 @@ mod tests {
         });
         assert_eq!(text, expected);
         assert!(host.scrollback(id).unwrap().len() <= 1024);
+        host.kill(id).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_filter_transforms_before_sink_and_scrollback() {
+        struct MaskToken(Vec<u8>);
+        impl OutputTransform for MaskToken {
+            fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
+                self.0.extend_from_slice(bytes);
+                Vec::new()
+            }
+            fn finish(&mut self) -> Vec<u8> {
+                let text = String::from_utf8_lossy(&self.0).replace("SECRET123", "[REDACTED]");
+                self.0.clear();
+                text.into_bytes()
+            }
+        }
+
+        let host = PtyHost::new();
+        let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let copy = Arc::clone(&seen);
+        let mut spec = SpawnSpec::new("s", "sh");
+        spec.args = vec!["-c".into(), "printf 'val=SECRET123\\n'".into()];
+        spec.output_sink = Some(OutputSink::new(move |bytes| {
+            copy.lock().unwrap().extend_from_slice(bytes);
+        }));
+        spec.output_filter = Some(OutputFilter::new(MaskToken(Vec::new())));
+        let id = host.spawn(spec).unwrap();
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(20)),
+            host.wait_output_eof(id),
+        )
+        .await
+        .expect("reader reached EOF")
+        .unwrap();
+        let sink_text = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+        let sb_text = String::from_utf8_lossy(&host.scrollback(id).unwrap()).into_owned();
+        assert!(sink_text.contains("val=[REDACTED]"), "sink={sink_text:?}");
+        assert!(
+            !sink_text.contains("SECRET123"),
+            "sink leaked: {sink_text:?}"
+        );
+        assert!(sb_text.contains("val=[REDACTED]"), "sb={sb_text:?}");
+        assert!(!sb_text.contains("SECRET123"), "sb leaked: {sb_text:?}");
         host.kill(id).await;
     }
 

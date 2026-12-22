@@ -26,7 +26,8 @@ use intent_acp::{
     WorkspaceMcpServer,
 };
 use intent_core::node_link::{
-    GitIdentity, LinkOutcome, McpProxy, PREPARED_CHECKOUT_PROTOCOL, SECRETS_PROTOCOL,
+    GitIdentity, LinkOutcome, McpProxy, PREPARED_CHECKOUT_PROTOCOL, SCRIPT_SECRETS_PROTOCOL,
+    SECRETS_PROTOCOL,
 };
 use intent_core::remote_launch::workspace_api::{
     self, Route, ATTACHMENTS_METHOD, ATTACHMENT_DATA_METHOD, CALL_METHOD, COMMIT_POLICY_METHOD,
@@ -39,7 +40,9 @@ use intent_core::{
     Workspace, WorkspaceApi, WorkspaceGitRootId, WorkspaceId,
 };
 use intent_services::feature_api::file_ops;
-use intent_services::secret_requests::{exec_with_secrets, remote_unavailable, HeldSecrets};
+use intent_services::secret_requests::{
+    exec_with_secrets, parse_secret_env, remote_unavailable, HeldSecrets,
+};
 use intent_transport::node_link::NodeLink;
 
 /// The link to head the agents' forwarded calls use: the newest bound one,
@@ -160,6 +163,7 @@ pub(super) async fn serve(
         setup_status: None,
         checkout: None,
         push: None,
+        secret_requests_effective: false,
     };
     for proxy in &gates.mcp_proxies {
         // Head never names the reserved server; a proxy must not shadow it.
@@ -267,6 +271,10 @@ fn server_with_setup(
         features.secret_requests = false;
     }
     let secrets = head.secrets().clone();
+    let secret_requests_effective = features.secret_requests
+        && features.host_exec
+        && !gates.is_sub_agent
+        && !workspace_id.is_chief();
     let push = push.map(|push| (push, in_call_push_budget(default_workspace_api_timeout())));
     let router = Router {
         agent_id: agent_id.clone(),
@@ -275,6 +283,7 @@ fn server_with_setup(
         setup_status,
         checkout: Some(Arc::new(worktree.to_path_buf())),
         push: push.clone(),
+        secret_requests_effective,
     };
     let api = Arc::new(NodeApi {
         workspace_id: workspace_id.clone(),
@@ -320,6 +329,7 @@ async fn described_server(
         setup_status: None,
         checkout: None,
         push: None,
+        secret_requests_effective: false,
     }
     .placement_help()
     .await;
@@ -403,6 +413,9 @@ struct Router {
     /// Pushes the agent's checkout, within its budget, before a report
     /// reaches its parent.
     push: Option<(PushNow, Duration)>,
+    /// Whether agent secret requests (PROTOCOL §5.56) are effective for this
+    /// remote agent on this node.
+    secret_requests_effective: bool,
 }
 
 /// The forwarded call that pushes the agent's checkout first, so a commit
@@ -439,6 +452,46 @@ impl HostFrameRouter for Router {
                     .await
                     .unwrap_or_else(|e| Err(format!("the report task failed: {e}")))
                 }))
+            }
+            Route::Forward
+                if matches!(method, "script.start" | "script.run" | "script.restart") =>
+            {
+                if let Some(secret_env) = args.get("secretEnv").filter(|v| !v.is_null()) {
+                    if method == "script.restart" {
+                        return Some(Box::pin(async {
+                            Err("secretEnv is not supported by ws.script.restart; use ws.script.start(scriptId, { secretEnv }) on a command-mode script".to_owned())
+                        }));
+                    }
+                    if !self.secret_requests_effective {
+                        return Some(Box::pin(async {
+                            Err("script: secretEnv is unavailable — ws.secret is not available here (agentFeatures.secretRequests and agentFeatures.hostExec must be on, for a top-level agent's own turn outside the Assistant workspace; background hooks never get secrets)".to_owned())
+                        }));
+                    }
+                    let pairs = match parse_secret_env(secret_env) {
+                        Ok(pairs) => pairs,
+                        Err(err) => {
+                            let msg = err.to_string();
+                            return Some(Box::pin(async move { Err(msg) }));
+                        }
+                    };
+                    if !pairs.is_empty() {
+                        if self.head.last_protocol() < SCRIPT_SECRETS_PROTOCOL {
+                            return Some(Box::pin(async {
+                                Err(format!(
+                                    "{}: secretEnv on ws.script.start / ws.script.run requires a newer Intent on the backend and this machine; update Intent and reconnect",
+                                    workspace_api::UNSUPPORTED_CODE
+                                ))
+                            }));
+                        }
+                        let names: Vec<&str> =
+                            pairs.iter().map(|(_, name)| name.as_str()).collect();
+                        if let Err(missing) = self.head.secrets().resolve(&self.agent_id, &names) {
+                            let msg = remote_unavailable(&missing).to_string();
+                            return Some(Box::pin(async move { Err(msg) }));
+                        }
+                    }
+                }
+                Some(Box::pin(self.forward(method, args)))
             }
             Route::Forward => Some(Box::pin(self.forward(method, args))),
         }

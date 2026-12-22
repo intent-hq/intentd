@@ -1880,6 +1880,7 @@ async fn a_final_stop_ends_the_agents_scripts_before_it_is_acknowledged() {
             mode: intent_core::ScriptMode::Command,
             cwd: None,
             env: vec![],
+            secret_env: vec![],
         }))
         .await
         .unwrap();
@@ -1943,6 +1944,7 @@ async fn a_plain_stop_leaves_the_agents_scripts_running() {
             mode: intent_core::ScriptMode::Command,
             cwd: None,
             env: vec![],
+            secret_env: vec![],
         }))
         .await
         .unwrap();
@@ -2153,6 +2155,7 @@ async fn assert_remote_script_work(mode: intent_core::ScriptMode, counted: usize
             mode,
             cwd: None,
             env: vec![],
+            secret_env: vec![],
         }))
         .await
         .unwrap();
@@ -2218,6 +2221,7 @@ async fn a_final_stop_over_a_stuck_script_answers_without_an_ack() {
             mode: intent_core::ScriptMode::Command,
             cwd: None,
             env: vec![],
+            secret_env: vec![],
         }))
         .await
         .unwrap();
@@ -2278,6 +2282,7 @@ async fn a_final_stop_over_a_panicked_script_teardown_gives_no_ack() {
                 mode: intent_core::ScriptMode::Command,
                 cwd: None,
                 env: vec![],
+                secret_env: vec![],
             }))
             .await
             .unwrap();
@@ -2370,6 +2375,7 @@ async fn shutdown_over_a_stuck_script_stays_within_one_reap_wait() {
             mode: intent_core::ScriptMode::Command,
             cwd: None,
             env: vec![],
+            secret_env: vec![],
         }))
         .await
         .unwrap();

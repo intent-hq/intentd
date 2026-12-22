@@ -392,6 +392,7 @@ async fn machine_runs_record_the_remote_agent_and_a_user_restart() {
         workspace_id: ws.clone(),
         agent_id: remote.clone(),
         node_id: "mac".into(),
+        secret_requests_effective: true,
     };
     let started = crate::remote_scripts::remote_call(
         &svc,

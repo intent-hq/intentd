@@ -84,18 +84,20 @@ fn is_false(value: &bool) -> bool {
 /// adds the backend's GitLab token and a GitLab `forge`
 /// ([`GITLAB_FORGE_PROTOCOL`]); 25 adds delegated node invites
 /// ([`NODE_INVITE_PROTOCOL`]); 26 adds provider background worker forwarding
-/// ([`AGENT_WORKERS_PROTOCOL`]); 27 adds steering a remote agent's running
-/// turn ([`STEERING_PROTOCOL`]); 28 adds resending a steer whose answer was
-/// lost ([`STEER_RESEND_PROTOCOL`]);
+/// adds provider background worker forwarding ([`AGENT_WORKERS_PROTOCOL`]);
+/// 27 adds steering a remote agent's running turn ([`STEERING_PROTOCOL`]);
+/// 28 adds resending a steer whose answer was lost ([`STEER_RESEND_PROTOCOL`]);
+/// 29 adds terminals on other targets ([`PTY_TARGETS_PROTOCOL`]); 30 adds
+/// per-run `secretEnv` names on `scriptStart` ([`SCRIPT_SECRETS_PROTOCOL`]);
 /// each keeps everything the one before has. Neither 6 nor the single-node
 /// 5 ever shipped, and a protocol-6 peer cannot confirm a stop, so this
-/// build speaks 7 to 29: a backend never takes a stop as confirmed by a machine
+/// build speaks 7 to 30: a backend never takes a stop as confirmed by a machine
 /// that cannot acknowledge it. The
 /// prepared enrollment-based versions 2-4 in monorepo
 /// `docs/protocol/node-link.md` are a different protocol. Within a version,
 /// later additions are optional with defaults, so peers on different builds
 /// interoperate inside their common range.
-pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 29 };
+pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 30 };
 
 /// The first protocol with reads of an agent's checkout files for
 /// `ws.file.pull`: the [`LinkFrame::CheckoutRead`] /
@@ -195,6 +197,13 @@ pub const STEER_RESEND_PROTOCOL: u32 = 28;
 /// (`agentId`) or the machine user's home directory (`machine: true`)
 /// instead of a home. Below it the backend opens terminals only on a home.
 pub const PTY_TARGETS_PROTOCOL: u32 = 29;
+
+/// The first protocol where `scriptStart` may carry `secretEnv` (variable name
+/// to agent secret name mappings) for a remote agent's command-mode run: only
+/// the names travel on the link; the machine resolves values from its own
+/// memory-only `HeldSecrets` and redacts output before emitting `scriptOutput`.
+/// Below it the backend never sends `secretEnv` on `scriptStart`.
+pub const SCRIPT_SECRETS_PROTOCOL: u32 = 30;
 
 /// `ptyExited.error` for a `ptyOpen` whose `agentId` has no live checkout.
 pub const NODE_AGENT_UNKNOWN: &str = "node-agent-unknown";
@@ -2910,6 +2919,11 @@ owned_script_frame! {
         /// `Debug` renders only the keys.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         env: Vec<ScriptEnvVar>,
+        /// Per-run `secretEnv` bindings (nodeProtocol 30): environment variable
+        /// name to agent secret name (never secret values). Only valid on
+        /// command-mode runs owned by a remote agent (`CheckoutOwner::Agent`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        secret_env: Vec<ScriptSecretEnvVar>,
     }
 }
 
@@ -2922,8 +2936,19 @@ impl std::fmt::Debug for ScriptStartCommand {
             .field("mode", &self.mode)
             .field("cwd", &self.cwd)
             .field("env", &self.env)
+            .field("secret_env", &self.secret_env)
             .finish_non_exhaustive()
     }
+}
+
+/// One per-run secret environment binding on [`ScriptStartCommand`]
+/// (nodeProtocol 30): carries only the environment variable name and the
+/// agent's secret name, never a secret value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScriptSecretEnvVar {
+    pub variable: String,
+    pub secret_name: String,
 }
 
 /// One saved environment variable of a [`ScriptStartCommand`].
@@ -3526,6 +3551,7 @@ impl LinkFrame {
     #[must_use]
     pub fn min_protocol(&self) -> u32 {
         match self {
+            Self::ScriptStart(command) if !command.secret_env.is_empty() => SCRIPT_SECRETS_PROTOCOL,
             Self::ForgeToken(token) if token.host != FORGE_HOST_GITHUB => GITLAB_FORGE_PROTOCOL,
             Self::Launch(command)
                 if command

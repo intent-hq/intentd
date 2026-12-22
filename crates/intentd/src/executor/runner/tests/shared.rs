@@ -170,6 +170,7 @@ async fn the_owners_final_stop_ends_a_stopped_sharers_script_runs() {
                 mode: intent_core::ScriptMode::Command,
                 cwd: None,
                 env: vec![],
+                secret_env: vec![],
             },
         )
         .await;
@@ -407,6 +408,7 @@ async fn a_home_sharing_agent_runs_scripts_in_the_home_checkout() {
                     key: "HOME_SCRIPT_VAR".into(),
                     value: "ok".into(),
                 }],
+                secret_env: vec![],
             },
         )
         .await;
@@ -455,6 +457,7 @@ async fn a_home_sharing_agent_runs_scripts_in_the_home_checkout() {
                 mode: intent_core::ScriptMode::Command,
                 cwd: Some("../outside".into()),
                 env: vec![],
+                secret_env: vec![],
             },
         )
         .await;
@@ -498,6 +501,7 @@ async fn a_home_sharing_agent_runs_scripts_in_the_home_checkout() {
                 mode: intent_core::ScriptMode::Command,
                 cwd: None,
                 env: vec![],
+                secret_env: vec![],
             },
         )
         .await;
@@ -582,6 +586,7 @@ async fn a_stopped_home_sharers_script_blocks_idle_purge_and_ends_on_home_stop()
                 mode: intent_core::ScriptMode::Command,
                 cwd: None,
                 env: vec![],
+                secret_env: vec![],
             },
         )
         .await;
@@ -716,6 +721,7 @@ async fn final_stop_while_home_agent_script_waits_for_reopen_cancels_start() {
                 mode: intent_core::ScriptMode::Command,
                 cwd: None,
                 env: vec![],
+                secret_env: vec![],
             },
         )
         .await;

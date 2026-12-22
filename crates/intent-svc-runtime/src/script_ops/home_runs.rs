@@ -103,25 +103,52 @@ impl ScriptManager {
     }
 
     /// The process to spawn for `def` at `target`.
-    pub(super) fn launch_for(&self, ws: &WorkspaceId, def: &Script, target: &RunTarget) -> Launch {
+    pub(super) fn launch_for(
+        &self,
+        ws: &WorkspaceId,
+        def: &Script,
+        target: &RunTarget,
+        secrets: Option<intent_services::secret_requests::ScriptSecretRun>,
+    ) -> Result<Launch> {
         match target {
-            RunTarget::Local(cwd) => Launch::Local(self.build_spec(ws, def, cwd.as_ref())),
+            RunTarget::Local(cwd) => {
+                let mut spec = self.build_spec(ws, def, cwd.as_ref());
+                if let Some(secrets) = secrets {
+                    for (var, val) in secrets.env {
+                        spec.env.push((var, val.as_str().to_owned()));
+                    }
+                    spec.env_remove =
+                        intent_services::feature_api::shell::scrubbed_env_vars_except(&spec.env);
+                    spec.output_filter = Some(secrets.output_filter);
+                }
+                Ok(Launch::Local(spec))
+            }
             // The machine applies the saved-script environment of its own
-            // host; only the saved variables travel.
-            RunTarget::Home { cwd } => Launch::Home(HomeScriptOpen {
-                script_id: def.id.clone(),
-                command: def.command.clone(),
-                mode: def.mode,
-                cwd: cwd.clone(),
-                env: def
+            // host; only the saved variables travel. Local agent secret values
+            // must never cross `/node/link` in `ScriptStartCommand.env`.
+            RunTarget::Home { cwd } => {
+                if secrets.is_some() {
+                    return Err(Error::InvalidParams(
+                        "secretEnv is not supported for scripts running on a remote workspace home; secret values never cross the node link"
+                            .into(),
+                    ));
+                }
+                let env: Vec<(String, String)> = def
                     .env
                     .iter()
                     .flatten()
                     .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect(),
-                scrollback_bytes: SCRIPT_SCROLLBACK_BYTES,
-                output_sink: None,
-            }),
+                    .collect();
+                Ok(Launch::Home(HomeScriptOpen {
+                    script_id: def.id.clone(),
+                    command: def.command.clone(),
+                    mode: def.mode,
+                    cwd: cwd.clone(),
+                    env,
+                    scrollback_bytes: SCRIPT_SCROLLBACK_BYTES,
+                    output_sink: None,
+                }))
+            }
         }
     }
 

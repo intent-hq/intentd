@@ -20,6 +20,7 @@ fn output(fanout: &Arc<Mutex<Fanout>>, bytes: &[u8]) {
         Box::new(Cursor::new(bytes.to_vec())),
         fanout,
         None,
+        None,
         #[cfg(windows)]
         &writer,
     );
