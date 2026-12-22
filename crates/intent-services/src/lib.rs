@@ -838,10 +838,6 @@ pub struct Services {
     browser_tab_gate: ProcessLocal<Arc<tokio::sync::Mutex<()>>>,
     /// Per-target ordering of retirement cleanup and restore.
     agent_retirement_gates: ProcessLocal<agent_ops::AgentRetirementGates>,
-    /// Per-`(workspace, parent)` serialization for sub-agent cap checks and
-    /// child-session inserts; on a shared store (Postgres), also acquires the
-    /// `SUB_AGENT_CREATE_SCOPE` lifecycle lease and fences `persist_agent_create`.
-    sub_agent_create_gates: agent_ops::SubAgentCreateGates,
     /// Per-entry debounce-hold release timers, keyed by queue-entry id: each
     /// held [`agent_ops::QueuedMessage`] gets a spawned sleeper that flushes
     /// the hold marker at `holdUntil` and kicks delivery. Release/retract
@@ -2114,7 +2110,6 @@ impl Services {
         );
         let archive_fence = Arc::new(ArchiveFence::with_store(store.clone()));
         let agent_retirement_gates = agent_ops::AgentRetirementGates::with_store(store.clone());
-        let sub_agent_create_gates = agent_ops::SubAgentCreateGates::default();
         let services = Self {
             store,
             assets_root: None,
@@ -2169,7 +2164,6 @@ impl Services {
                 "agent_retirement_gates",
                 agent_retirement_gates,
             ),
-            sub_agent_create_gates,
             hold_release_timers: ProcessLocal::new(
                 "hold_release_timers",
                 Arc::new(Mutex::new(HashMap::new())),

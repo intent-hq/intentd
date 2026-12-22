@@ -334,6 +334,9 @@ impl TurnStartGates {
 /// lease after the local lock (scope `agent-retirement` per agent,
 /// `workspace-retirement` per workspace), so the same transition in another
 /// process waits too (`intent_store::lifecycle_leases`).
+type SubAgentCreateGateMap =
+    Mutex<HashMap<(WorkspaceId, AgentId), std::sync::Weak<tokio::sync::Mutex<()>>>>;
+
 #[derive(Default)]
 struct AgentRetirementGatesInner {
     gates: Mutex<HashMap<AgentId, std::sync::Weak<tokio::sync::Mutex<()>>>>,
@@ -342,6 +345,11 @@ struct AgentRetirementGatesInner {
     /// [`Services::agent_retire_op`] cannot be raced by two top-level agents
     /// retiring at once (each would otherwise see the other still active).
     workspaces: Mutex<HashMap<WorkspaceId, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    /// Per-`(workspace, parent)` serialization for sub-agent cap enforcement
+    /// and child-session insertion, so concurrent `agent.create`,
+    /// `agent.delegate`, and `agent.wakeOrCreate` calls for the same parent
+    /// cannot race past `agents.maxSubAgents` (intent-hq/intent#11932).
+    sub_agent_creates: SubAgentCreateGateMap,
     store: Option<intent_store::Store>,
 }
 
@@ -353,6 +361,17 @@ pub(crate) struct AgentRetirementGates {
 /// How long deleting a remote agent waits for its machine to acknowledge
 /// the stops of its script runs before deleting it anyway.
 const REMOTE_SCRIPT_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub(crate) struct SubAgentCreateGuard {
+    lease: intent_store::LifecycleLease,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl SubAgentCreateGuard {
+    pub(crate) async fn guard_writes<F: std::future::Future>(&self, fut: F) -> F::Output {
+        self.lease.guard_writes(fut).await
+    }
+}
 
 impl AgentRetirementGates {
     /// Gates that also hold `store`'s lifecycle leases.
@@ -396,51 +415,29 @@ impl AgentRetirementGates {
             }),
         )
     }
-}
 
-/// Per-`(workspace, parent)` serialization for sub-agent cap enforcement and
-/// child-session insertion, so concurrent `agent.create`, `agent.delegate`,
-/// and `agent.wakeOrCreate` calls for the same parent cannot race past
-/// `agents.maxSubAgents` (intent-hq/intent#11932).
-///
-/// On a store shared by multiple processes (Postgres), also acquires the
-/// [`intent_store::SUB_AGENT_CREATE_SCOPE`] lifecycle lease and fences the
-/// insert write.
-type SubAgentCreateGateMap =
-    Arc<Mutex<HashMap<(WorkspaceId, AgentId), std::sync::Weak<tokio::sync::Mutex<()>>>>>;
-
-#[derive(Clone, Default)]
-pub(crate) struct SubAgentCreateGates {
-    gates: SubAgentCreateGateMap,
-}
-
-pub(crate) struct SubAgentCreateGuard {
-    lease: intent_store::LifecycleLease,
-    _guard: tokio::sync::OwnedMutexGuard<()>,
-}
-
-impl SubAgentCreateGuard {
-    pub(crate) async fn guard_writes<F: std::future::Future>(&self, fut: F) -> F::Output {
-        self.lease.guard_writes(fut).await
-    }
-}
-
-impl SubAgentCreateGates {
-    pub(crate) async fn lock(
+    /// Acquire the per-`(workspace, parent)` cap-enforcement gate and (on a
+    /// shared Postgres store) its [`intent_store::SUB_AGENT_CREATE_SCOPE`]
+    /// lifecycle lease.
+    pub(crate) async fn lock_sub_agent_create(
         &self,
-        store: &intent_store::Store,
         workspace_id: &WorkspaceId,
         parent_agent_id: &AgentId,
     ) -> Result<SubAgentCreateGuard> {
         let local = weak_gate(
-            &self.gates,
+            &self.inner.sub_agent_creates,
             &(workspace_id.clone(), parent_agent_id.clone()),
         );
         let guard = local.lock_owned().await;
-        let key = format!("{}:{}", workspace_id.as_str(), parent_agent_id.as_str());
-        let lease = store
-            .hold_lifecycle_lease(intent_store::SUB_AGENT_CREATE_SCOPE, &key)
-            .await?;
+        let lease = match &self.inner.store {
+            Some(store) => {
+                let key = format!("{}:{}", workspace_id.as_str(), parent_agent_id.as_str());
+                store
+                    .hold_lifecycle_lease(intent_store::SUB_AGENT_CREATE_SCOPE, &key)
+                    .await?
+            }
+            None => intent_store::LifecycleLease::local(),
+        };
         Ok(SubAgentCreateGuard {
             lease,
             _guard: guard,
@@ -7231,8 +7228,8 @@ impl Services {
             .map(|work| work.notice(workspace_id.as_str()));
         let mut created = if let Some(parent) = plan.parent_agent_id.clone() {
             let cap_guard = self
-                .sub_agent_create_gates
-                .lock(&self.store, &workspace_id, &parent)
+                .agent_retirement_gates
+                .lock_sub_agent_create(&workspace_id, &parent)
                 .await?;
             self.ensure_sub_agent_cap(&workspace_id, &parent).await?;
             cap_guard
