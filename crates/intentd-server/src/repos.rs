@@ -254,6 +254,31 @@ struct DeleteRefsWireResponse {
     deleted: u64,
 }
 
+/// Expected remote head precondition for `POST /v1/tenants/{t}/repos/{r}:pushToForge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+pub enum ExpectedRemoteHeadWire {
+    Absent,
+    Exact(String),
+    Any,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PushToForgeWireRequest<'a> {
+    branch: &'a str,
+    from_ref_or_commit: &'a str,
+    expected_remote_head: ExpectedRemoteHeadWire,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushToForgeWireResponse {
+    commit_oid: String,
+}
+
 impl ReposServiceClient {
     /// Construct a new HTTP/2 mTLS client for `base_url` (must be `https://...`).
     ///
@@ -545,6 +570,38 @@ impl ReposServiceClient {
         Ok(resp.deleted)
     }
 
+    /// Call `POST /v1/tenants/{t}/repos/{r}:pushToForge`.
+    ///
+    /// # Errors
+    /// When the forge push fails, the lease precondition does not match, or the
+    /// service is unreachable.
+    pub async fn push_to_forge(
+        &self,
+        tenant: &str,
+        repo_id: &str,
+        branch: &str,
+        from_ref_or_commit: &str,
+        expected_remote_head: ExpectedRemoteHeadWire,
+        token: Option<&str>,
+    ) -> Result<String> {
+        let wire = PushToForgeWireRequest {
+            branch,
+            from_ref_or_commit,
+            expected_remote_head,
+            token,
+        };
+        let body = serde_json::to_vec(&wire)
+            .map_err(|e| Error::Internal(format!("serialize pushToForge request: {e}")))?;
+        let path = format!("/v1/tenants/{tenant}/repos/{repo_id}:pushToForge");
+        let bytes = self
+            .send_json_raw(Method::POST, &path, Some(Bytes::from(body)), &[])
+            .await
+            .map_err(ReposApiError::into_core_error)?;
+        let resp: PushToForgeWireResponse = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Internal(format!("decode pushToForge response: {e}")))?;
+        Ok(resp.commit_oid)
+    }
+
     /// Open a full-duplex HTTP/2 streaming git session (`:uploadPack` or `:receivePack`).
     async fn open_git_stream(
         &self,
@@ -761,6 +818,46 @@ impl ReposServiceHost {
                 path.display()
             ))
         })
+    }
+
+    #[cfg_attr(
+        not(feature = "postgres"),
+        expect(
+            clippy::unused_async,
+            reason = "awaits Postgres RepositoryStore when postgres feature is enabled"
+        )
+    )]
+    async fn remote_url_async(
+        &self,
+        repo_path: &Path,
+        remote_name: &str,
+    ) -> Result<Option<String>> {
+        if remote_name != "origin" {
+            return Ok(None);
+        }
+        let repo_id = Self::require_repo_id(repo_path)?;
+        let cached = self
+            .remote_urls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(repo_id)
+            .cloned();
+        if let Some(url) = cached {
+            return Ok(Some(url));
+        }
+        #[cfg(feature = "postgres")]
+        if let Some(pool) = self.pg_pool.clone() {
+            let tenant = intent_store::postgres::TenantId::new(&self.tenant)?;
+            let store = intent_store::postgres::RepositoryStore::new(pool);
+            if let Some(rec) = store.get_repository(&tenant, repo_id).await? {
+                self.remote_urls
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(repo_id.to_owned(), rec.remote_url.clone());
+                return Ok(Some(rec.remote_url));
+            }
+        }
+        Ok(None)
     }
 
     fn local_disk_refused(op: &str) -> Error {
@@ -1194,21 +1291,86 @@ impl RepositoryHost for ReposServiceHost {
 
     fn push_refspec_to_forge(
         &self,
-        _worktree: &Path,
-        _remote: &str,
-        _local_ref: &str,
-        _remote_branch: &str,
-        _force: bool,
-        _token: Option<&str>,
+        worktree: &Path,
+        remote: &str,
+        local_ref: &str,
+        remote_branch: &str,
+        force: bool,
+        token: Option<&str>,
     ) -> Result<String> {
-        Err(Self::local_disk_refused("push_refspec_to_forge"))
+        if remote != "origin" {
+            return Err(Error::InvalidParams(format!(
+                "cloud repository service only supports remote 'origin', got {remote:?}"
+            )));
+        }
+        let repo_id = Self::require_repo_id(worktree)?.to_owned();
+        let client = Arc::clone(&self.client);
+        let tenant = self.tenant.clone();
+        let epoch = self.lease_epoch;
+        let local_ref = local_ref.to_owned();
+        let remote_branch = remote_branch.to_owned();
+        let token = token.map(|t| zeroize::Zeroizing::new(t.to_owned()));
+        self.runtime.block_on(async move {
+            let expected = if force {
+                // Force push uses `--force-with-lease` against the current remote
+                // head: refresh origin refs first so the lease matches the live
+                // remote branch tip (or Absent if the branch does not exist).
+                client
+                    .fetch(
+                        &tenant,
+                        &repo_id,
+                        epoch,
+                        Vec::new(),
+                        true,
+                        token.as_deref().map(String::as_str),
+                    )
+                    .await?;
+                let remote_ref = format!("refs/remotes/origin/{remote_branch}");
+                let refs = client
+                    .list_refs_raw(&tenant, &repo_id, Some(&remote_ref))
+                    .await
+                    .map_err(ReposApiError::into_core_error)?;
+                match refs.into_iter().find(|r| r.name == remote_ref) {
+                    Some(entry) => ExpectedRemoteHeadWire::Exact(entry.target),
+                    None => ExpectedRemoteHeadWire::Absent,
+                }
+            } else {
+                ExpectedRemoteHeadWire::Any
+            };
+            client
+                .push_to_forge(
+                    &tenant,
+                    &repo_id,
+                    &remote_branch,
+                    &local_ref,
+                    expected,
+                    token.as_deref().map(String::as_str),
+                )
+                .await
+        })
     }
 
-    fn read_git_config<'a>(&'a self, _worktree: &'a Path) -> BoxFuture<'a, Result<String>> {
-        Box::pin(async { Err(Self::local_disk_refused("read_git_config")) })
+    fn read_git_config<'a>(&'a self, worktree: &'a Path) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let url = self.remote_url_async(worktree, "origin").await?;
+            let mut out = String::from(
+                "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+            );
+            if let Some(url) = url {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    out,
+                    "[remote \"origin\"]\n\turl = {url}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
+                );
+            }
+            Ok(out)
+        })
     }
 
-    fn remote_url(&self, repo_path: &Path, _remote_name: &str) -> Result<Option<String>> {
+    fn remote_url(&self, repo_path: &Path, remote_name: &str) -> Result<Option<String>> {
+        if remote_name != "origin" {
+            return Ok(None);
+        }
         let repo_id = Self::require_repo_id(repo_path)?;
         let cached = self
             .remote_urls

@@ -480,6 +480,19 @@ pub fn worktree_path(ws: &Workspace) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Resolve the path handed to [`crate::repository_host::RepositoryHost`]: the
+/// local [`worktree_path`] when present, otherwise the virtual
+/// `intent-repo://<repo_id>` path for a cloud workspace backed by
+/// `intentd-repos`.
+pub fn repo_host_path(ws: &Workspace) -> Option<PathBuf> {
+    worktree_path(ws).or_else(|| {
+        ws.repo_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(intent_git::node_git::cloud_repo_path)
+    })
+}
+
 /// Worktree-relative submodule `path` entries parsed from `.gitmodules`
 /// content (multi git root tracking, monorepo#2053). A tolerant INI-ish
 /// parse: only `path = <value>` lines inside `[submodule "..."]` sections

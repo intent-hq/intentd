@@ -718,6 +718,9 @@ pub const PTY_UNACKED_BYTES: usize = 4 * 1024 * 1024;
 /// against the home checkout. The `file.attachmentUpload.*` methods carry
 /// an attachment too large for one `file.placeAttachment` in pieces. Sorted.
 pub const HOME_METHODS: &[&str] = &[
+    "accept-changes.execute",
+    "accept-changes.getStatus",
+    "accept-changes.prepare",
     "file-tracking.getAgentLocks",
     "file-tracking.getChanges",
     "file-tracking.loadCommits",

@@ -204,6 +204,9 @@ impl Services {
     /// commit-SHA backfill (see the [module docs](self)). Fail-soft per
     /// root. A remote, archived or plain-folder workspace is left alone.
     pub(crate) async fn maintain_workspace_git_roots(&self, ws: &Workspace) {
+        if !self.repository_host().holds_local_mirror() {
+            return;
+        }
         if ws.is_remote || ws.archived || ws.plain_folder {
             return;
         }

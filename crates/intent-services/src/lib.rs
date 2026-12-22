@@ -32749,7 +32749,7 @@ impl WorkspaceApi for Services {
             if ws.is_remote {
                 return Ok(String::new());
             }
-            let Some(path) = git_ops::worktree_path(&ws) else {
+            let Some(path) = git_ops::repo_host_path(&ws) else {
                 return Ok(String::new());
             };
             self.repository_host().read_git_config(&path).await
@@ -32977,6 +32977,72 @@ impl WorkspaceApi for Services {
                 .get_workspace(&workspace_id)
                 .await
                 .map_err(|e| Error::Internal(format!("Failed to push: {e}")))?;
+            if !self.repository_host().holds_local_mirror() {
+                let repo_path = git_ops::repo_host_path(&ws).ok_or_else(|| {
+                    Error::Internal("Failed to push: workspace has no repository".to_string())
+                })?;
+                let branch = ws.branch.trim().to_string();
+                if branch.is_empty() {
+                    return Err(Error::Internal(
+                        "Failed to push: no branch checked out (detached HEAD?)".to_string(),
+                    ));
+                }
+                if let Some(home) = self.machine_home(&workspace_id).await? {
+                    self.feature_remote_launch_port()
+                        .push_home(self, &home, &workspace_id)
+                        .await?;
+                }
+                let origin = {
+                    let rp = repo_path.clone();
+                    let repo_host = self.repository_host();
+                    run_git_blocking("git.push.remoteUrl", move || {
+                        repo_host.remote_url(&rp, "origin")
+                    })
+                    .await?
+                };
+                let token = match origin.as_deref() {
+                    Some(url) => {
+                        github_git_token_for_url(registry.as_deref(), url, secrets.clone()).await
+                    }
+                    None => None,
+                };
+                let from_ref = format!("refs/intent/ws/{}/home/head", ws.id.as_str());
+                let lock_key = std::path::PathBuf::from(format!("intent-ws://{}", ws.id.as_str()));
+                let pushed_sha = locks
+                    .with_lock(&lock_key, || async {
+                        let rp = repo_path.clone();
+                        let branch_owned = branch.clone();
+                        let from_owned = from_ref.clone();
+                        let push_token = token.clone();
+                        let origin_for_err = origin.clone();
+                        let repo_host = self.repository_host();
+                        tokio::task::spawn_blocking(move || {
+                            repo_host
+                                .push_refspec_to_forge(
+                                    &rp,
+                                    "origin",
+                                    &from_owned,
+                                    &branch_owned,
+                                    force,
+                                    push_token.as_deref(),
+                                )
+                                .map_err(|e| (e, origin_for_err))
+                        })
+                        .await
+                        .map_err(|e| Error::Internal(format!("git.push task failed: {e}")))?
+                        .map_err(|(e, origin)| execution_call::git_error(e, origin.as_deref()))
+                    })
+                    .await?;
+                publish_event(
+                    bus.as_ref(),
+                    git_push_event(&ws.id, &branch, &pushed_sha, force),
+                )
+                .await;
+                return Ok(serde_json::json!({
+                    "branch": branch,
+                    "pushedSha": pushed_sha,
+                }));
+            }
             let worktree = git_ops::worktree_path(&ws).ok_or_else(|| {
                 Error::Internal("Failed to push: workspace has no worktree".to_string())
             })?;
@@ -33309,7 +33375,7 @@ impl WorkspaceApi for Services {
             if ws.is_remote {
                 return Ok(serde_json::json!({ "removed": false }));
             }
-            let worktree = git_ops::worktree_path(&ws).ok_or_else(|| {
+            let worktree = git_ops::repo_host_path(&ws).ok_or_else(|| {
                 Error::Internal("Failed to remove lock file: workspace has no worktree".to_string())
             })?;
             // Hold the per-worktree lock so a stale-lock cleanup cannot race
@@ -34701,8 +34767,17 @@ impl WorkspaceApi for Services {
                 .unwrap_or_else(|| "origin".to_string());
             let repo_host = self.repository_host();
             let url = run_git_blocking("git.getRemoteUrl", move || {
+                let path = std::path::Path::new(&repo_path);
+                if !repo_host.holds_local_mirror() {
+                    if intent_git::node_git::parse_cloud_repo_id(path).is_none() {
+                        return Err(Error::InvalidParams(
+                            "Path is not a cloud repository".to_string(),
+                        ));
+                    }
+                    return repo_host.remote_url(path, &name);
+                }
                 git_ops::validate_repo_path(&repo_path)?;
-                repo_host.remote_url(std::path::Path::new(&repo_path), &name)
+                repo_host.remote_url(path, &name)
             })
             .await?;
             Ok(serde_json::json!({ "url": url }))
@@ -41390,6 +41465,30 @@ impl Services {
 /// `self.source_control` / `self.event_bus` / `self.worktree_locks` and reuse the
 /// `pr_ops` / `accept_changes` glue.
 impl Services {
+    /// Invoke a home call for a cloud workspace's `accept-changes.*` operation.
+    async fn ac_cloud_home_call(
+        &self,
+        workspace_id: &WorkspaceId,
+        method: &str,
+        params: serde_json::Map<String, serde_json::Value>,
+        timeout: std::time::Duration,
+    ) -> Result<serde_json::Value> {
+        let home = self.machine_home(workspace_id).await?.ok_or_else(|| {
+            Error::Internal(format!(
+                "Workspace has no home checkout: {}",
+                workspace_id.as_str()
+            ))
+        })?;
+        let port = self.feature_remote_launch_port();
+        match port
+            .home_call(self, &home, workspace_id, method, params, timeout)
+            .await?
+        {
+            Ok(val) => Ok(val),
+            Err(err) => Err(Error::Internal(err.message)),
+        }
+    }
+
     /// `accept-changes.getStatus`: the `WorkspaceGitStatus` for the panel.
     async fn ac_get_status(&self, workspace_id: WorkspaceId) -> Result<serde_json::Value> {
         let ws = self.store.get_workspace(&workspace_id).await.map_err(|_| {
@@ -41398,6 +41497,47 @@ impl Services {
         let trunk = accept_changes::trunk_branch(&ws);
         if ws.is_remote {
             return Ok(accept_changes::minimal_status_value(&ws, &trunk));
+        }
+        if !self.repository_host().holds_local_mirror() {
+            let Some(repo_path) = git_ops::repo_host_path(&ws) else {
+                return Ok(accept_changes::minimal_status_value(&ws, &trunk));
+            };
+            if self.machine_home(&workspace_id).await?.is_none() {
+                return Ok(accept_changes::minimal_status_value(&ws, &trunk));
+            }
+            let mut params = serde_json::Map::new();
+            params.insert("baseRef".to_string(), serde_json::json!(trunk));
+            let mut status = self
+                .ac_cloud_home_call(
+                    &workspace_id,
+                    "accept-changes.getStatus",
+                    params,
+                    std::time::Duration::from_secs(60),
+                )
+                .await?;
+            if let Some(obj) = status.as_object_mut() {
+                obj.insert(
+                    "existingPR".to_string(),
+                    accept_changes::existing_pr_value(&ws).unwrap_or(serde_json::Value::Null),
+                );
+                let repo_host = self.repository_host();
+                let origin = run_git_blocking("accept-changes.getStatus.origin", move || {
+                    repo_host.remote_url(&repo_path, "origin")
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(url) = origin {
+                    obj.insert("hasRemote".to_string(), serde_json::json!(true));
+                    if let Some(gh) = intent_core::GitRemoteUrl::parse(&url)
+                        .and_then(|parsed| parsed.github_repo())
+                    {
+                        obj.insert("githubOwner".to_string(), serde_json::json!(gh.owner));
+                        obj.insert("githubRepo".to_string(), serde_json::json!(gh.name));
+                    }
+                }
+            }
+            return Ok(status);
         }
         let Some(worktree) = git_ops::worktree_path(&ws) else {
             return Ok(accept_changes::minimal_status_value(&ws, &trunk));
@@ -41484,6 +41624,28 @@ impl Services {
         let Ok(ws) = self.store.get_workspace(&workspace_id).await else {
             return Ok(accept_changes::prepare_invalid("Workspace not found"));
         };
+        if !self.repository_host().holds_local_mirror() {
+            if self.machine_home(&workspace_id).await?.is_none() {
+                return Ok(accept_changes::prepare_invalid("Workspace has no home"));
+            }
+            let mut params = serde_json::Map::new();
+            params.insert("action".to_string(), serde_json::json!(action));
+            params.insert(
+                "baseRef".to_string(),
+                serde_json::json!(accept_changes::trunk_branch(&ws)),
+            );
+            if let Some(files) = files {
+                params.insert("files".to_string(), serde_json::json!(files));
+            }
+            return self
+                .ac_cloud_home_call(
+                    &workspace_id,
+                    "accept-changes.prepare",
+                    params,
+                    std::time::Duration::from_secs(60),
+                )
+                .await;
+        }
         let Some(worktree) = git_ops::worktree_path(&ws) else {
             return Ok(accept_changes::prepare_invalid("Workspace has no path"));
         };
@@ -41520,8 +41682,14 @@ impl Services {
         let ws = self.store.get_workspace(&workspace_id).await.map_err(|_| {
             Error::Internal(format!("Workspace not found: {}", workspace_id.as_str()))
         })?;
+        let trunk = json_opt_str(params.get("baseRef"))
+            .filter(|r| !r.trim().is_empty())
+            .map_or_else(
+                || accept_changes::trunk_branch(&ws),
+                |r| r.strip_prefix("origin/").unwrap_or(&r).to_string(),
+            );
         let extras = AcExtras {
-            trunk: accept_changes::trunk_branch(&ws),
+            trunk,
             up_to_commit_hash: json_opt_str(params.get("upToCommitHash")),
             merge_strategy: json_opt_str(params.get("mergeStrategy")),
             rebase_first: json_opt_bool(options, "rebaseFirst"),
@@ -41538,14 +41706,19 @@ impl Services {
                 Some(msg.to_string()),
             ));
         }
-        let worktree = git_ops::worktree_path(&ws).ok_or_else(|| {
+        let worktree = git_ops::repo_host_path(&ws).ok_or_else(|| {
             Error::Internal(format!("Workspace has no path: {}", workspace_id.as_str()))
         })?;
         let branch = ws.branch.clone();
+        let lock_key = if self.repository_host().holds_local_mirror() {
+            worktree.clone()
+        } else {
+            std::path::PathBuf::from(format!("intent-ws://{}", workspace_id.as_str()))
+        };
 
         let locks = (*self.worktree_locks).clone();
         locks
-            .with_lock(&worktree, || async {
+            .with_lock(&lock_key, || async {
                 let outcome = self
                     .ac_run_pipeline(
                         &workspace_id,
@@ -41573,7 +41746,7 @@ impl Services {
                     &outcome,
                     Ok(v) if v.get("success").and_then(serde_json::Value::as_bool) == Some(true)
                 );
-                if !succeeded {
+                if !succeeded && self.repository_host().holds_local_mirror() {
                     self.git_status_cache.invalidate(&worktree);
                 }
                 outcome
@@ -41743,7 +41916,13 @@ impl Services {
             }
             "reset-to-trunk" => {
                 if let Err(failed) = self
-                    .ac_reset_to_trunk(worktree, &extras.trunk, &mut steps, &mut result)
+                    .ac_reset_to_trunk(
+                        workspace_id,
+                        worktree,
+                        &extras.trunk,
+                        &mut steps,
+                        &mut result,
+                    )
                     .await
                 {
                     return Ok(failed);
@@ -41751,7 +41930,14 @@ impl Services {
             }
             "rebase-onto-trunk" => {
                 if let Err(failed) = self
-                    .ac_rebase_onto_trunk(worktree, branch, &extras.trunk, &mut steps, &mut result)
+                    .ac_rebase_onto_trunk(
+                        workspace_id,
+                        worktree,
+                        branch,
+                        &extras.trunk,
+                        &mut steps,
+                        &mut result,
+                    )
                     .await
                 {
                     return Ok(failed);
@@ -41813,6 +41999,66 @@ impl Services {
             .filter(|m| !m.trim().is_empty())
             .ok_or_else(|| Error::Internal("Commit message is required".to_string()))?;
 
+        if !self.repository_host().holds_local_mirror() {
+            let mut params = serde_json::Map::new();
+            params.insert("action".to_string(), serde_json::json!("commit"));
+            params.insert("commitMessage".to_string(), serde_json::json!(message));
+            if let Some(files) = files.as_ref().filter(|f| !f.is_empty()) {
+                params.insert("files".to_string(), serde_json::json!(files));
+            }
+            params.insert(
+                "options".to_string(),
+                serde_json::json!({ "stageUnstaged": stage_unstaged }),
+            );
+            let outcome = self
+                .ac_cloud_home_call(
+                    workspace_id,
+                    "accept-changes.execute",
+                    params,
+                    std::time::Duration::from_secs(120),
+                )
+                .await?;
+            if outcome.get("success").and_then(serde_json::Value::as_bool) != Some(true) {
+                let msg = outcome
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Failed to commit changes on home");
+                return Err(Error::Internal(msg.to_string()));
+            }
+            let hash = outcome
+                .get("result")
+                .and_then(|r| r.get("commitHash"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|h| !h.is_empty())
+                .ok_or_else(|| {
+                    Error::Internal("Home commit did not return commitHash".to_string())
+                })?
+                .to_string();
+            if let Some(files) = files.as_ref().filter(|f| !f.is_empty()) {
+                let keys: Vec<String> = files
+                    .iter()
+                    .map(|path| crate::file_tracking::normalize_path(path))
+                    .collect();
+                let _ = self
+                    .store
+                    .set_tracked_change_stage_batch(
+                        workspace_id,
+                        &keys,
+                        &["staged", "unstaged"],
+                        "committed",
+                    )
+                    .await;
+            } else {
+                self.ac_move_stage(workspace_id, "staged", "committed")
+                    .await;
+                if stage_unstaged {
+                    self.ac_move_stage(workspace_id, "unstaged", "committed")
+                        .await;
+                }
+            }
+            return Ok(hash);
+        }
+
         let wt = worktree.to_path_buf();
         let outcome = run_git_blocking("accept-changes.commit", move || {
             let to_stage = match files {
@@ -41864,15 +42110,41 @@ impl Services {
     ) -> Result<String> {
         let wt = worktree.to_path_buf();
         let repo_host = self.repository_host();
-        if run_git_blocking("accept-changes.push.origin", move || {
+        let origin = run_git_blocking("accept-changes.push.origin", move || {
             repo_host.remote_url(&wt, "origin")
         })
         .await?
-        .is_none()
-        {
-            return Err(Error::Internal(
-                "No remote configured for this repository".to_string(),
-            ));
+        .ok_or_else(|| Error::Internal("No remote configured for this repository".to_string()))?;
+        if !self.repository_host().holds_local_mirror() {
+            if let Some(home) = self.machine_home(workspace_id).await? {
+                self.feature_remote_launch_port()
+                    .push_home(self, &home, workspace_id)
+                    .await?;
+            }
+            let token = github_git_token_for_url(
+                self.settings_registry.as_deref(),
+                &origin,
+                self.secret_source(),
+            )
+            .await;
+            let wt = worktree.to_path_buf();
+            let branch_owned = branch.to_string();
+            let from_ref = format!("refs/intent/ws/{}/home/head", workspace_id.as_str());
+            let repo_host = self.repository_host();
+            let pushed_sha = run_git_blocking("accept-changes.push", move || {
+                repo_host.push_refspec_to_forge(
+                    &wt,
+                    "origin",
+                    &from_ref,
+                    &branch_owned,
+                    false,
+                    token.as_deref(),
+                )
+            })
+            .await?;
+            self.ac_move_stage(workspace_id, "committed", "pushed")
+                .await;
+            return Ok(pushed_sha);
         }
         let token = self.ac_git_token(worktree).await;
         let wt = worktree.to_path_buf();
@@ -42127,6 +42399,56 @@ impl Services {
             ));
         };
 
+        if !self.repository_host().holds_local_mirror() {
+            let mut params = serde_json::Map::new();
+            params.insert("action".to_string(), serde_json::json!("undo-commit"));
+            params.insert("upToCommitHash".to_string(), serde_json::json!(hash));
+            match self
+                .ac_cloud_home_call(
+                    workspace_id,
+                    "accept-changes.execute",
+                    params,
+                    std::time::Duration::from_secs(120),
+                )
+                .await
+            {
+                Ok(outcome)
+                    if outcome.get("success").and_then(serde_json::Value::as_bool)
+                        == Some(true) => {}
+                Ok(outcome) => {
+                    let msg = outcome
+                        .get("error")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("Failed to undo commit")
+                        .to_string();
+                    return Err(ac_step_failure(
+                        steps.clone(),
+                        "undo-commit",
+                        "Undo local commit",
+                        Some(&msg),
+                        "Failed to undo commit".to_string(),
+                    ));
+                }
+                Err(e) => {
+                    return Err(ac_step_failure(
+                        steps.clone(),
+                        "undo-commit",
+                        "Undo local commit",
+                        Some(&e.to_string()),
+                        "Failed to undo commit".to_string(),
+                    ));
+                }
+            }
+            steps.push(accept_changes::step(
+                "undo-commit",
+                "Undo local commit",
+                "completed",
+                None,
+                None,
+            ));
+            return Ok(());
+        }
+
         let wt = worktree.to_path_buf();
         let hash_owned = hash.to_string();
         if let Err(e) = run_git_blocking("accept-changes.undoCommit", move || {
@@ -42242,7 +42564,29 @@ impl Services {
             ));
         };
 
-        let token = self.ac_git_token(worktree).await;
+        let token = if self.repository_host().holds_local_mirror() {
+            self.ac_git_token(worktree).await
+        } else {
+            let wt = worktree.to_path_buf();
+            let repo_host = self.repository_host();
+            match run_git_blocking("accept-changes.undoPush.origin", move || {
+                repo_host.remote_url(&wt, "origin")
+            })
+            .await
+            .ok()
+            .flatten()
+            {
+                Some(url) => {
+                    github_git_token_for_url(
+                        self.settings_registry.as_deref(),
+                        &url,
+                        self.secret_source(),
+                    )
+                    .await
+                }
+                None => None,
+            }
+        };
         let wt = worktree.to_path_buf();
         let hash_owned = hash.to_string();
         let branch_owned = branch.to_string();
@@ -42272,7 +42616,9 @@ impl Services {
         // fetch (TS parity) is best-effort and never fails the undo. Driven
         // through `git_fetch_bounded` so a hung remote can't pin a runtime
         // worker for the shell-fetch inner deadline (100s).
-        let _ = git_fetch_bounded(worktree, "origin", branch, token.as_deref()).await;
+        if self.repository_host().holds_local_mirror() {
+            let _ = git_fetch_bounded(worktree, "origin", branch, token.as_deref()).await;
+        }
 
         steps.push(accept_changes::step(
             "undo-push",
@@ -42290,11 +42636,75 @@ impl Services {
     /// records `{ newHeadSha }`.
     async fn ac_reset_to_trunk(
         &self,
+        workspace_id: &WorkspaceId,
         worktree: &Path,
         trunk: &str,
         steps: &mut Vec<serde_json::Value>,
         result: &mut serde_json::Map<String, serde_json::Value>,
     ) -> std::result::Result<(), serde_json::Value> {
+        if !self.repository_host().holds_local_mirror() {
+            if !accept_changes::is_safe_ref(trunk) {
+                return Err(ac_step_failure(
+                    steps.clone(),
+                    "reset-to-trunk",
+                    "Reset to trunk",
+                    Some("Invalid trunk branch name"),
+                    format!("Invalid trunk branch name: {trunk}"),
+                ));
+            }
+            let mut params = serde_json::Map::new();
+            params.insert("action".to_string(), serde_json::json!("reset-to-trunk"));
+            params.insert("baseRef".to_string(), serde_json::json!(trunk));
+            let outcome = match self
+                .ac_cloud_home_call(
+                    workspace_id,
+                    "accept-changes.execute",
+                    params,
+                    std::time::Duration::from_secs(120),
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    return Err(ac_step_failure(
+                        steps.clone(),
+                        "reset-to-trunk",
+                        "Reset to trunk",
+                        Some(&e.to_string()),
+                        "Failed to reset to trunk".to_string(),
+                    ));
+                }
+            };
+            if outcome.get("success").and_then(serde_json::Value::as_bool) != Some(true) {
+                let msg = outcome
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Failed to reset to trunk")
+                    .to_string();
+                return Err(ac_step_failure(
+                    steps.clone(),
+                    "reset-to-trunk",
+                    "Reset to trunk",
+                    Some(&msg),
+                    msg.clone(),
+                ));
+            }
+            steps.push(accept_changes::step(
+                "reset-to-trunk",
+                "Reset to trunk",
+                "completed",
+                None,
+                None,
+            ));
+            if let Some(sha) = outcome
+                .get("result")
+                .and_then(|r| r.get("newHeadSha"))
+                .and_then(serde_json::Value::as_str)
+            {
+                result.insert("newHeadSha".to_string(), serde_json::json!(sha));
+            }
+            return Ok(());
+        }
         let wt = worktree.to_path_buf();
         let Ok(status) = run_git_blocking("accept-changes.resetToTrunk.status", move || {
             intent_git::status::status(&wt)
@@ -42377,6 +42787,7 @@ impl Services {
     /// records `{ autoRebased: true, newBaseSha? }`.
     async fn ac_rebase_onto_trunk(
         &self,
+        workspace_id: &WorkspaceId,
         worktree: &Path,
         branch: &str,
         trunk: &str,
@@ -42400,6 +42811,61 @@ impl Services {
                 Some("Invalid branch name"),
                 format!("Invalid branch name: {branch}"),
             ));
+        }
+        if !self.repository_host().holds_local_mirror() {
+            let mut params = serde_json::Map::new();
+            params.insert("action".to_string(), serde_json::json!("rebase-onto-trunk"));
+            params.insert("baseRef".to_string(), serde_json::json!(trunk));
+            let outcome = match self
+                .ac_cloud_home_call(
+                    workspace_id,
+                    "accept-changes.execute",
+                    params,
+                    std::time::Duration::from_secs(120),
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    return Err(ac_step_failure(
+                        steps.clone(),
+                        "rebase-onto-trunk",
+                        "Rebase onto trunk",
+                        Some(&e.to_string()),
+                        e.to_string(),
+                    ));
+                }
+            };
+            if outcome.get("success").and_then(serde_json::Value::as_bool) != Some(true) {
+                let msg = outcome
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Rebase onto trunk failed. Please try rebasing manually.")
+                    .to_string();
+                return Err(ac_step_failure(
+                    steps.clone(),
+                    "rebase-onto-trunk",
+                    "Rebase onto trunk",
+                    Some(&msg),
+                    msg.clone(),
+                ));
+            }
+            steps.push(accept_changes::step(
+                "rebase-onto-trunk",
+                "Rebase onto trunk",
+                "completed",
+                None,
+                None,
+            ));
+            result.insert("autoRebased".to_string(), serde_json::json!(true));
+            if let Some(sha) = outcome
+                .get("result")
+                .and_then(|r| r.get("newBaseSha"))
+                .and_then(serde_json::Value::as_str)
+            {
+                result.insert("newBaseSha".to_string(), serde_json::json!(sha));
+            }
+            return Ok(());
         }
 
         let has_remote = read_origin_url(worktree).await.is_some();
@@ -42493,6 +42959,164 @@ impl Services {
         result: &mut serde_json::Map<String, serde_json::Value>,
     ) -> std::result::Result<(), serde_json::Value> {
         let trunk = extras.trunk.as_str();
+
+        if !self.repository_host().holds_local_mirror() {
+            if !extras.local_only && extras.merge_strategy.as_deref() == Some("squash") {
+                let msg = "Squash merge to remote trunk on cloud workspaces is not supported; use PR merge or fast-forward merge".to_string();
+                return Err(ac_step_failure(
+                    steps.clone(),
+                    "merge",
+                    "Merge to trunk",
+                    Some(&msg),
+                    msg.clone(),
+                ));
+            }
+            let mut params = serde_json::Map::new();
+            params.insert("action".to_string(), serde_json::json!("merge"));
+            params.insert("baseRef".to_string(), serde_json::json!(trunk));
+            if let Some(msg) = commit_message.as_ref().filter(|m| !m.trim().is_empty()) {
+                params.insert("commitMessage".to_string(), serde_json::json!(msg));
+            }
+            if let Some(strategy) = extras.merge_strategy.as_ref() {
+                params.insert("mergeStrategy".to_string(), serde_json::json!(strategy));
+            }
+            params.insert(
+                "options".to_string(),
+                serde_json::json!({
+                    "rebaseFirst": extras.rebase_first,
+                    "localOnly": true,
+                }),
+            );
+            let outcome = match self
+                .ac_cloud_home_call(
+                    workspace_id,
+                    "accept-changes.execute",
+                    params,
+                    std::time::Duration::from_secs(120),
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    return Err(ac_step_failure(
+                        steps.clone(),
+                        "merge",
+                        "Merge to trunk",
+                        Some(&e.to_string()),
+                        e.to_string(),
+                    ));
+                }
+            };
+            if outcome.get("success").and_then(serde_json::Value::as_bool) != Some(true) {
+                let msg = outcome
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Failed to merge to trunk")
+                    .to_string();
+                return Err(ac_step_failure(
+                    steps.clone(),
+                    "merge",
+                    "Merge to trunk",
+                    Some(&msg),
+                    msg.clone(),
+                ));
+            }
+            let merge_commit_hash = outcome
+                .get("result")
+                .and_then(|r| r.get("mergeCommitHash"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|h| !h.is_empty())
+                .ok_or_else(|| {
+                    ac_step_failure(
+                        steps.clone(),
+                        "merge",
+                        "Merge to trunk",
+                        Some("Home merge did not return mergeCommitHash"),
+                        "Home merge did not return mergeCommitHash".to_string(),
+                    )
+                })?
+                .to_string();
+            if !extras.local_only {
+                // Ensure the home's merged HEAD reached `intentd-repos` before
+                // advancing the remote trunk ref.
+                if let Some(home) = self.machine_home(workspace_id).await.ok().flatten() {
+                    if let Err(e) = self
+                        .feature_remote_launch_port()
+                        .push_home(self, &home, workspace_id)
+                        .await
+                    {
+                        return Err(ac_step_failure(
+                            steps.clone(),
+                            "merge",
+                            "Merge to trunk",
+                            Some(&e.to_string()),
+                            e.to_string(),
+                        ));
+                    }
+                }
+                let wt = worktree.to_path_buf();
+                let repo_host = self.repository_host();
+                let origin = run_git_blocking("accept-changes.merge.origin", move || {
+                    repo_host.remote_url(&wt, "origin")
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(url) = origin {
+                    let token = github_git_token_for_url(
+                        self.settings_registry.as_deref(),
+                        &url,
+                        self.secret_source(),
+                    )
+                    .await;
+                    if let Err(e) = self
+                        .ac_advance_trunk(
+                            worktree,
+                            trunk,
+                            &merge_commit_hash,
+                            true,
+                            token.as_deref(),
+                        )
+                        .await
+                    {
+                        return Err(ac_step_failure(
+                            steps.clone(),
+                            "merge",
+                            "Merge to trunk",
+                            Some(&e.to_string()),
+                            e.to_string(),
+                        ));
+                    }
+                }
+            }
+            steps.push(accept_changes::step(
+                "merge",
+                "Merge to trunk",
+                "completed",
+                None,
+                None,
+            ));
+            result.insert(
+                "mergeCommitHash".to_string(),
+                serde_json::json!(merge_commit_hash),
+            );
+            if outcome
+                .get("result")
+                .and_then(|r| r.get("autoRebased"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                result.insert("autoRebased".to_string(), serde_json::json!(true));
+            }
+            if let Some(sha) = outcome
+                .get("result")
+                .and_then(|r| r.get("newBaseSha"))
+                .and_then(serde_json::Value::as_str)
+            {
+                result.insert("newBaseSha".to_string(), serde_json::json!(sha));
+            }
+            return Ok(());
+        }
 
         // Commit any staged changes first (separate `commit` step, like the TS).
         let wt = worktree.to_path_buf();
@@ -42968,6 +43592,9 @@ impl Services {
     /// `changes:git-status` after a mutating accept-changes step.
     async fn ac_emit_after_mutation(&self, workspace_id: &WorkspaceId, worktree: &Path) {
         self.recompute_and_publish_metrics(workspace_id).await;
+        if !self.repository_host().holds_local_mirror() {
+            return;
+        }
 
         if let Ok(ws) = self.store.get_workspace(workspace_id).await {
             // The step just mutated the worktree, so the cached scan is the

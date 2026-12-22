@@ -801,6 +801,15 @@ impl RemoteLaunchPort for OneCloudHome {
         Box::pin(async { Ok(()) })
     }
 
+    fn push_home<'a>(
+        &'a self,
+        _svc: &'a Services,
+        _home: &'a WorkspaceHome,
+        _workspace_id: &'a WorkspaceId,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn runtime<'a>(
         &'a self,
         _svc: &'a Services,
@@ -1374,6 +1383,100 @@ async fn cloud_home_creates_pushes_agent_fetches_and_server_disk_has_no_repo_dat
     assert_eq!(
         std::fs::read_to_string(agent_checkout.join("HOME.txt")).unwrap(),
         "pushed from cloud home\n"
+    );
+
+    // 4b. R7b hub operations end-to-end through `intentd-repos` (with `repository_path: None`,
+    //     `worktree_path: None`, `repo_id: Some(..)` persisted in Postgres).
+    let cfg = with_caller(Caller::Daemon, svc.git_get_config(ws.id.clone()))
+        .await
+        .expect("cloud git.getConfig");
+    assert!(
+        cfg.contains(&origin_url),
+        "expected fixed config view with origin URL {origin_url}, got: {cfg:?}"
+    );
+    // Regression: a fresh `ReposServiceHost` (empty in-memory URL cache, e.g. after
+    // failover) must resolve `read_git_config` asynchronously from Postgres without
+    // panicking on `block_on` inside the Tokio runtime.
+    let cold_host = ReposServiceHost::new(
+        Arc::clone(&repos_client),
+        &tenant,
+        1,
+        tokio::runtime::Handle::current(),
+    )
+    .with_pg_pool(pool.clone());
+    let cold_cfg = cold_host
+        .read_git_config(&repo_path)
+        .await
+        .expect("cold-cache read_git_config must not panic inside Tokio");
+    assert!(
+        cold_cfg.contains(&origin_url),
+        "cold-cache config view must include origin URL {origin_url}, got: {cold_cfg:?}"
+    );
+    let remote_res = with_caller(
+        Caller::Daemon,
+        svc.git_get_remote_url(repo_path.to_string_lossy().into_owned(), None),
+    )
+    .await
+    .expect("cloud git.getRemoteUrl");
+    assert_eq!(remote_res["url"], origin_url);
+    let non_origin = with_caller(
+        Caller::Daemon,
+        svc.git_get_remote_url(
+            repo_path.to_string_lossy().into_owned(),
+            Some("upstream".to_owned()),
+        ),
+    )
+    .await
+    .expect("cloud git.getRemoteUrl non-origin");
+    assert!(non_origin["url"].is_null());
+
+    let lock_res = with_caller(Caller::Daemon, svc.git_remove_lock_file(ws.id.clone()))
+        .await
+        .expect("cloud git.removeLockFile");
+    assert_eq!(lock_res["removed"], false);
+
+    assert!(
+        !svc.watches_checkout_here(ws.id.clone()).await,
+        "cloud workspace must not be watched on the server"
+    );
+
+    // `git.push` pushes `home/head` to the forge via `intentd-repos :pushToForge`,
+    // preserving the exact commit SHA.
+    let push_res = with_caller(Caller::Daemon, svc.git_push(ws.id.clone(), false))
+        .await
+        .expect("cloud git.push through intentd-repos");
+    assert_eq!(push_res["branch"], ws.branch);
+    assert_eq!(push_res["pushedSha"], home_commit_sha);
+    assert_eq!(
+        git(
+            &bare_origin,
+            &["rev-parse", &format!("refs/heads/{}", ws.branch)]
+        ),
+        home_commit_sha,
+        "forge branch must point at the exact pushed home commit SHA"
+    );
+
+    // `accept-changes.execute` (`undo-push`) rewinds the forge branch with `--force-with-lease`.
+    let undo_push = with_caller(
+        Caller::Daemon,
+        svc.accept_changes_execute(
+            ws.id.clone(),
+            serde_json::json!({
+                "action": "undo-push",
+                "upToCommitHash": initial_sha,
+            }),
+        ),
+    )
+    .await
+    .expect("cloud accept-changes undo-push");
+    assert_eq!(undo_push["success"], true, "undo-push failed: {undo_push}");
+    assert_eq!(
+        git(
+            &bare_origin,
+            &["rev-parse", &format!("refs/heads/{}", ws.branch)]
+        ),
+        initial_sha,
+        "forge branch must be rewound to initial_sha after undo-push"
     );
 
     // 5. Entry #11: home-push discard sink works in memory with no local repository.
