@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.532] - 2026-12-22
+
+### 🚀 Features
+
+- *(server)* Route cloud hub operations and accept-changes through intentd-repos ([#4670](https://github.com/intent-hq/intentd/pull/4670))
+
+
 ## [0.11.531] - 2026-12-22
 
 ### 🚀 Features
