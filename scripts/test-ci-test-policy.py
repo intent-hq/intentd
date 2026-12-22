@@ -12,6 +12,11 @@ proofs, the tunnel step's Python groups) must exist in the source of the
 target it selects. Queue- and push-only steps otherwise fail late: intentd#3205
 deleted tests a macOS queue step named, and merge-group run 42657324709
 selected 0 tests.
+
+Every crate whose Cargo.toml declares a `postgres` feature must run with it
+in a store-postgres test job and in store-postgres-clippy: its Postgres code
+builds only with the feature, and intent-repo-engine and intentd-repos merged
+with no job running it (intentd#4662).
 """
 
 import ast
@@ -518,10 +523,105 @@ def installer_guard_violations(workflow, root=ROOT):
     return errors
 
 
+POSTGRES_TEST_JOBS = ("store-postgres-backend", "store-postgres-server")
+POSTGRES_CLIPPY_JOB = "store-postgres-clippy"
+# Crates whose `postgres` feature CI may leave unrun, each with its reason.
+# Empty: intent-repo-engine and intentd-repos merged with a `postgres` feature
+# no job built, and a deterministically broken Postgres test went unseen
+# until intentd#4662 added them to the jobs.
+POSTGRES_FEATURE_EXEMPTIONS = {}
+CARGO_POSTGRES_COMMAND = re.compile(r"\bcargo\s+(?P<tool>clippy|test|nextest\s+run)\b")
+
+
+def postgres_feature_crates(root=ROOT):
+    """Workspace packages whose Cargo.toml declares a `postgres` feature."""
+    crates = []
+    for manifest in sorted(Path(root).glob("crates/*/Cargo.toml")):
+        data = tomllib.loads(manifest.read_text())
+        if "postgres" in data.get("features", {}):
+            crates.append(data["package"]["name"])
+    return crates
+
+
+def postgres_feature_runs(job):
+    """(tool, packages) for each required cargo command of a job that enables
+    its packages' own `postgres` feature. Packages enable it through
+    `--features postgres`, `--features <package>/postgres` or `--all-features`."""
+    runs = []
+    if job.get("continue-on-error"):
+        return runs
+    for step in job.get("steps", []):
+        if step.get("if") or step.get("continue-on-error"):
+            continue
+        for line in shell_lines(str(step.get("run", ""))):
+            if line.startswith("#") or not (command := CARGO_POSTGRES_COMMAND.search(line)):
+                continue
+            words = command_words(line[command.end():], line)
+            tool = "clippy" if command.group("tool") == "clippy" else "test"
+            packages, features, all_features, index = [], set(), False, 0
+            while index < len(words) and words[index] != "--":
+                flag, equals, value = words[index].partition("=")
+                index += 1
+                if flag in ("-p", "--package", "--features", "-F"):
+                    if not equals:
+                        value = words[index] if index < len(words) else ""
+                        index += 1
+                    if flag in ("-p", "--package"):
+                        packages.append(value)
+                    else:
+                        features.update(f for f in re.split(r"[,\s]+", value) if f)
+                elif flag == "--all-features":
+                    all_features = True
+            lints = " ".join(words[index:])
+            if tool == "clippy" and ("--all-targets" not in words[:index]
+                                     or not re.search(r"(?:^|\s)(?:-D\s*|--deny[=\s])warnings\b", lints)):
+                continue
+            covered = [p for p in packages if all_features or "postgres" in features or f"{p}/postgres" in features]
+            if covered:
+                runs.append((tool, covered))
+    return runs
+
+
+def postgres_feature_violations(workflow, root=ROOT):
+    """Every crate with a `postgres` feature runs it in the CI Postgres jobs.
+
+    Its tests and clippy build only with the feature, so no other job sees
+    them: intent-repo-engine and intentd-repos merged unrun, and a broken
+    Postgres test slipped through until intentd#4662.
+    """
+    errors = []
+    crates = postgres_feature_crates(root)
+    jobs = workflow["jobs"]
+    for crate in sorted(set(POSTGRES_FEATURE_EXEMPTIONS) - set(crates)):
+        errors.append(f"POSTGRES_FEATURE_EXEMPTIONS names {crate}, which declares no `postgres` feature; remove it")
+    tested = {p for job_id in POSTGRES_TEST_JOBS if job_id in jobs
+              for tool, packages in postgres_feature_runs(jobs[job_id]) if tool == "test" for p in packages}
+    linted = {p for tool, packages in postgres_feature_runs(jobs.get(POSTGRES_CLIPPY_JOB, {}))
+              if tool == "clippy" for p in packages}
+    for crate in crates:
+        if crate in POSTGRES_FEATURE_EXEMPTIONS:
+            continue
+        if crate not in tested:
+            errors.append(
+                f"{crate} declares a `postgres` feature that no CI job tests: add a step running "
+                f"`cargo nextest run -p {crate} --features postgres` to the ci.yml job "
+                f"{' or '.join(POSTGRES_TEST_JOBS)}")
+        if crate not in linted:
+            errors.append(
+                f"{crate} declares a `postgres` feature that no CI job lints: add a step running "
+                f"`./scripts/ci-lld-retry.sh cargo clippy -p {crate} --features postgres --all-targets "
+                f"--no-deps -- -D warnings` to the ci.yml job {POSTGRES_CLIPPY_JOB}")
+    gate = jobs.get("gate", {}).get("needs", [])
+    for job_id in (*POSTGRES_TEST_JOBS, POSTGRES_CLIPPY_JOB):
+        if job_id not in gate:
+            errors.append(f"CI Gate must require {job_id}")
+    return errors
+
+
 def violations(workflow, policy):
     errors = (coverage_budget_violations(workflow) + profile_pool_violations(workflow)
               + thread_sizing_violations(workflow) + named_test_violations(workflow)
-              + installer_guard_violations(workflow))
+              + installer_guard_violations(workflow) + postgres_feature_violations(workflow))
     found = set()
     for name, job, step in test_steps(workflow):
         found.add(name)
@@ -1276,6 +1376,159 @@ class NamedTestTests(unittest.TestCase):
                 with self.subTest(run=run):
                     workflow = {"jobs": {"queue": {"steps": [{"name": "Shapes", "run": run}]}}}
                     self.assertEqual(named_test_violations(workflow, tmp), ["queue: Shapes: " + e for e in expected])
+
+
+# Independently audited from crates/*/Cargo.toml: every crate with a
+# `postgres` feature, so the manifest scan cannot silently find none.
+POSTGRES_FEATURE_CRATES = ["intent-accounts", "intent-repo-engine", "intent-store",
+                           "intentd-repos", "intentd-router", "intentd-server"]
+
+
+def postgres_errors(crate):
+    return [
+        f"{crate} declares a `postgres` feature that no CI job tests: add a step running "
+        f"`cargo nextest run -p {crate} --features postgres` to the ci.yml job "
+        "store-postgres-backend or store-postgres-server",
+        f"{crate} declares a `postgres` feature that no CI job lints: add a step running "
+        f"`./scripts/ci-lld-retry.sh cargo clippy -p {crate} --features postgres --all-targets "
+        "--no-deps -- -D warnings` to the ci.yml job store-postgres-clippy",
+    ]
+
+
+class PostgresFeatureTests(unittest.TestCase):
+    """Every crate with a `postgres` feature runs its tests and clippy in CI."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+
+    def without_package(self, crate, jobs):
+        workflow = copy.deepcopy(self.workflow)
+        for job_id in jobs:
+            steps = workflow["jobs"][job_id]["steps"]
+            steps[:] = [s for s in steps if not re.search(rf"-p {re.escape(crate)}\b", str(s.get("run", "")))]
+        return workflow
+
+    def fixture(self, tmp, crates):
+        for name, features in crates.items():
+            manifest = Path(tmp) / "crates" / name / "Cargo.toml"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(f'[package]\nname = "{name}"\n\n[features]\n'
+                                + "".join(f"{feature} = []\n" for feature in features))
+
+    def fixture_workflow(self, test_run, clippy_run, test_step=None):
+        return {"jobs": {
+            "store-postgres-backend": {"steps": [{"name": "Tests", "run": test_run, **(test_step or {})}]},
+            "store-postgres-server": {"steps": []},
+            "store-postgres-clippy": {"steps": [{"name": "Clippy", "run": clippy_run}]},
+            "gate": {"needs": ["store-postgres-backend", "store-postgres-server", "store-postgres-clippy"]},
+        }}
+
+    def test_every_postgres_feature_crate_runs_in_ci(self):
+        self.assertEqual(postgres_feature_crates(), POSTGRES_FEATURE_CRATES)
+        self.assertEqual(postgres_feature_violations(self.workflow), [])
+        self.assertEqual(POSTGRES_FEATURE_EXEMPTIONS, {})
+
+    def test_crate_missing_from_a_postgres_job_is_named_with_the_job(self):
+        for crate in POSTGRES_FEATURE_CRATES:
+            tests, clippy = postgres_errors(crate)
+            for jobs, expected in ((POSTGRES_TEST_JOBS, [tests]), ((POSTGRES_CLIPPY_JOB,), [clippy]),
+                                   ((*POSTGRES_TEST_JOBS, POSTGRES_CLIPPY_JOB), [tests, clippy])):
+                with self.subTest(crate=crate, jobs=jobs):
+                    workflow = self.without_package(crate, jobs)
+                    self.assertEqual(postgres_feature_violations(workflow), expected)
+                    self.assertTrue(set(expected).issubset(violations(workflow, "1")))
+
+    def test_ci_without_the_intentd_4662_steps_fails(self):
+        # intent-repo-engine and intentd-repos merged with no Postgres job
+        # running them; intentd#4662 added these four steps.
+        workflow = copy.deepcopy(self.workflow)
+        for job_id in (*POSTGRES_TEST_JOBS, POSTGRES_CLIPPY_JOB):
+            steps = workflow["jobs"][job_id]["steps"]
+            steps[:] = [s for s in steps if not re.search(r"-p (?:intent-repo-engine|intentd-repos)\b",
+                                                          str(s.get("run", "")))]
+        self.assertEqual(postgres_feature_violations(workflow),
+                         postgres_errors("intent-repo-engine") + postgres_errors("intentd-repos"))
+
+    def test_new_crate_with_a_postgres_feature_must_join_the_jobs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.fixture(tmp, {"cloud-new": ["postgres"], "plain": ["nats"]})
+            self.assertEqual(postgres_feature_crates(tmp), ["cloud-new"])
+            self.assertEqual(postgres_feature_violations(self.workflow, tmp), postgres_errors("cloud-new"))
+
+    def test_command_shapes_that_enable_the_feature(self):
+        clippy = "./scripts/ci-lld-retry.sh cargo clippy -p demo --features postgres --all-targets --no-deps -- -D warnings"
+        for spelling in ("-Dwarnings", "--deny warnings", "--deny=warnings"):
+            with tempfile.TemporaryDirectory() as tmp, self.subTest(clippy=spelling):
+                self.fixture(tmp, {"demo": ["postgres"]})
+                workflow = self.fixture_workflow("cargo test -p demo --features postgres",
+                                                 clippy.replace("-D warnings", spelling))
+                self.assertEqual(postgres_feature_violations(workflow, tmp), [])
+        accepted = (
+            "cargo nextest run -p demo --features postgres",
+            "cargo nextest run --package=demo --features=nats,postgres --test suite",
+            "cargo test -p demo -F 'nats postgres' --lib",
+            "cargo nextest run -p demo --features demo/postgres -E 'test(/^pg::/)'",
+            "cargo nextest run -p demo --all-features",
+            "./scripts/ci-killed-rustc-retry.sh cargo test -p other -p demo --features postgres -- --nocapture",
+            "cargo nextest run \\\n  -p demo --features postgres",
+        )
+        rejected = (
+            "cargo nextest run -p demo",
+            "cargo nextest run -p demo --features intent-store/postgres",
+            "cargo nextest run -p demo --features postgres-extra",
+            "cargo build -p demo --features postgres",
+            "# cargo nextest run -p demo --features postgres",
+            "cargo nextest run -p other --features postgres",
+            "cargo nextest run -p demo -- --features postgres",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            self.fixture(tmp, {"demo": ["postgres"]})
+            for run in accepted:
+                with self.subTest(run=run):
+                    self.assertEqual(postgres_feature_violations(self.fixture_workflow(run, clippy), tmp), [])
+            for run in rejected:
+                with self.subTest(run=run):
+                    self.assertEqual(postgres_feature_violations(self.fixture_workflow(run, clippy), tmp),
+                                     postgres_errors("demo")[:1])
+
+    def test_skipped_optional_or_misplaced_runs_do_not_count(self):
+        test = "cargo nextest run -p demo --features postgres"
+        clippy = "cargo clippy -p demo --features postgres --all-targets -- -D warnings"
+        tests_missing, clippy_missing = postgres_errors("demo")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.fixture(tmp, {"demo": ["postgres"]})
+            self.assertEqual(postgres_feature_violations(self.fixture_workflow(test, clippy), tmp), [])
+            for label, workflow, expected in (
+                ("skipped step", self.fixture_workflow(test, clippy, {"if": "false"}), [tests_missing]),
+                ("optional step", self.fixture_workflow(test, clippy, {"continue-on-error": True}), [tests_missing]),
+                ("tests only in clippy job", self.fixture_workflow("true", test + "\n" + clippy), [tests_missing]),
+                ("clippy only in test job", self.fixture_workflow(test + "\n" + clippy, "true"), [clippy_missing]),
+                ("clippy without tests", self.fixture_workflow(test, clippy.replace(" --all-targets", "")), [clippy_missing]),
+                ("clippy without deny", self.fixture_workflow(test, clippy.replace(" -- -D warnings", "")), [clippy_missing]),
+            ):
+                with self.subTest(case=label):
+                    self.assertEqual(postgres_feature_violations(workflow, tmp), expected)
+            workflow = self.fixture_workflow(test, clippy)
+            workflow["jobs"]["store-postgres-backend"]["continue-on-error"] = True
+            self.assertEqual(postgres_feature_violations(workflow, tmp), [tests_missing])
+
+    def test_exemptions_need_a_postgres_feature(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.fixture(tmp, {"demo": ["postgres"]})
+            workflow = self.fixture_workflow("true", "true")
+            with mock.patch.dict(POSTGRES_FEATURE_EXEMPTIONS, {"demo": "fixture"}):
+                self.assertEqual(postgres_feature_violations(workflow, tmp), [])
+            with mock.patch.dict(POSTGRES_FEATURE_EXEMPTIONS, {"demo": "fixture", "gone": "fixture"}):
+                self.assertEqual(postgres_feature_violations(workflow, tmp), [
+                    "POSTGRES_FEATURE_EXEMPTIONS names gone, which declares no `postgres` feature; remove it"])
+
+    def test_gate_requires_every_postgres_job(self):
+        for job_id in (*POSTGRES_TEST_JOBS, POSTGRES_CLIPPY_JOB):
+            with self.subTest(job=job_id):
+                workflow = copy.deepcopy(self.workflow)
+                workflow["jobs"]["gate"]["needs"].remove(job_id)
+                self.assertEqual(postgres_feature_violations(workflow), [f"CI Gate must require {job_id}"])
 
 
 class TunnelArtifactTests(unittest.TestCase):
