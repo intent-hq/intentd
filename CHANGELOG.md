@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.537] - 2026-12-22
+
+### 🚀 Features
+
+- *(server)* Store user specialists in Postgres for server tenants (A7-O3b) ([#4686](https://github.com/intent-hq/intentd/pull/4686))
+
+
 ## [0.11.536] - 2026-12-22
 
 ### 🚀 Features
