@@ -23,6 +23,8 @@ fn row_to_attachment(row: &PgRow) -> AttachmentRecord {
         size: row.get("size"),
         uploaded_at: row.get("uploaded_at"),
         stored_path: row.get("stored_path"),
+        object_key: row.get("object_key"),
+        sha256: row.get("sha256"),
     }
 }
 
@@ -63,8 +65,9 @@ fn row_to_tracked_change(r: &PgRow) -> TrackedChangeRow {
 async fn insert_attachment_row(tx: &mut WriteTx, tenant: &str, a: &AttachmentRecord) -> Result<()> {
     sqlx::query(
         "INSERT INTO attachments \
-         (tenant_id, id, workspace_id, file_name, mime_type, size, uploaded_at, stored_path) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+         (tenant_id, id, workspace_id, file_name, mime_type, size, uploaded_at, stored_path, \
+          object_key, sha256) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(tenant)
     .bind(&a.id)
@@ -74,6 +77,8 @@ async fn insert_attachment_row(tx: &mut WriteTx, tenant: &str, a: &AttachmentRec
     .bind(a.size)
     .bind(&a.uploaded_at)
     .bind(&a.stored_path)
+    .bind(&a.object_key)
+    .bind(&a.sha256)
     .execute(&mut **tx)
     .await
     .map_err(|e| Error::Internal(format!("insert attachment failed: {e}")))?;
@@ -140,7 +145,7 @@ impl PgStore {
             "SELECT k.workspace_id AS k_workspace_id, k.\"key\" AS k_key, \
              k.attachment_id AS k_attachment_id, k.fingerprint AS k_fingerprint, \
              k.created_at AS k_created_at, a.id, a.workspace_id, a.file_name, a.mime_type, \
-             a.size, a.uploaded_at, a.stored_path \
+             a.size, a.uploaded_at, a.stored_path, a.object_key, a.sha256 \
              FROM attachment_idempotency_keys k \
              JOIN attachments a ON a.tenant_id = $1 AND a.id = k.attachment_id \
              WHERE k.tenant_id = $1 AND k.workspace_id = $2 AND k.\"key\" = $3 \
@@ -196,7 +201,8 @@ impl PgStore {
     pub async fn get_attachment(&self, id: &str) -> Result<AttachmentRecord> {
         let mut tx = self.begin().await?;
         let row = sqlx::query(
-            "SELECT id, workspace_id, file_name, mime_type, size, uploaded_at, stored_path \
+            "SELECT id, workspace_id, file_name, mime_type, size, uploaded_at, stored_path, \
+             object_key, sha256 \
              FROM attachments WHERE tenant_id = $1 AND id = $2",
         )
         .bind(self.tenant())
@@ -215,7 +221,8 @@ impl PgStore {
     ) -> Result<Vec<AttachmentRecord>> {
         let mut tx = self.begin().await?;
         let rows = sqlx::query(
-            "SELECT id, workspace_id, file_name, mime_type, size, uploaded_at, stored_path \
+            "SELECT id, workspace_id, file_name, mime_type, size, uploaded_at, stored_path, \
+             object_key, sha256 \
              FROM attachments WHERE tenant_id = $1 AND workspace_id = $2 ORDER BY id COLLATE \"C\"",
         )
         .bind(self.tenant())
@@ -225,6 +232,29 @@ impl PgStore {
         .map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok(rows.iter().map(row_to_attachment).collect())
+    }
+
+    pub async fn get_attachment_by_stored_path(
+        &self,
+        workspace_id: &WorkspaceId,
+        stored_path: &str,
+    ) -> Result<Option<AttachmentRecord>> {
+        let mut tx = self.begin().await?;
+        let row = sqlx::query(
+            "SELECT id, workspace_id, file_name, mime_type, size, uploaded_at, stored_path, \
+             object_key, sha256 \
+             FROM attachments \
+             WHERE tenant_id = $1 AND workspace_id = $2 AND stored_path = $3 \
+             ORDER BY id COLLATE \"C\" LIMIT 1",
+        )
+        .bind(self.tenant())
+        .bind(&workspace_id.0)
+        .bind(stored_path)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(row.as_ref().map(row_to_attachment))
     }
 
     pub async fn upsert_diff(&self, d: &NewDiff) -> Result<()> {

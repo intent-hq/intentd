@@ -959,6 +959,8 @@ pub async fn store(state: &LargeState) -> Seeded {
                     .join("attachments/large.png")
                     .display()
                     .to_string(),
+                object_key: None,
+                sha256: None,
             },
             ATTACHMENT_KEY,
             "large-state-fingerprint",

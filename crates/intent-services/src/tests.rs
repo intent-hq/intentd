@@ -36522,6 +36522,8 @@ mod file_ops_service {
             size: 6,
             uploaded_at: "2026-08-12T00:00:00Z".to_string(),
             stored_path: format!("../{}", outside.file_name().unwrap().to_string_lossy()),
+            object_key: None,
+            sha256: None,
         };
         store.insert_attachment(&escaping).await.expect("insert");
         // Escaping file_name on an in-root stored path (three levels up from

@@ -561,6 +561,8 @@ CREATE TABLE IF NOT EXISTS attachments (
     size bigint NOT NULL,
     uploaded_at text NOT NULL,
     stored_path text NOT NULL,
+    object_key text,
+    sha256 text,
     row_seq bigint NOT NULL,
     PRIMARY KEY (tenant_id, id)
 );
@@ -1912,6 +1914,45 @@ CREATE TABLE IF NOT EXISTS specialist_definition (
     PRIMARY KEY (tenant_id, id)
 );
 
+-- Postgres only (A7 §4): object-storage pointers for note assets (including
+-- workspace status images and published remote-agent artifacts), script output
+-- snapshots, and the per-tenant object storage usage quota counter.
+--
+-- Every table is tenant-sharded by `tenant_id` (no identity column, so every
+-- row routes to the tenant's shard on Neki). Every write goes through
+-- `PgStore::begin_write()` (tenant writer lock + lease fence), and quota
+-- updates lock the `tenant_object_usage` row `FOR UPDATE`.
+CREATE TABLE IF NOT EXISTS note_assets (
+    tenant_id text NOT NULL,
+    workspace_id text NOT NULL,
+    asset_id text NOT NULL,
+    mime_type text NOT NULL,
+    original_name text,
+    size bigint NOT NULL CHECK (size >= 0),
+    sha256 text NOT NULL,
+    object_key text NOT NULL,
+    created_at text NOT NULL,
+    PRIMARY KEY (tenant_id, workspace_id, asset_id)
+);
+
+CREATE TABLE IF NOT EXISTS script_output_snapshot (
+    tenant_id text NOT NULL,
+    workspace_id text NOT NULL,
+    script_id text NOT NULL,
+    run_id text NOT NULL,
+    seq bigint NOT NULL CHECK (seq >= 0),
+    bytes bigint NOT NULL CHECK (bytes >= 0),
+    object_key text NOT NULL,
+    updated_at text NOT NULL,
+    PRIMARY KEY (tenant_id, workspace_id, script_id, run_id)
+);
+
+CREATE TABLE IF NOT EXISTS tenant_object_usage (
+    tenant_id text NOT NULL,
+    bytes bigint NOT NULL DEFAULT 0 CHECK (bytes >= 0),
+    PRIMARY KEY (tenant_id)
+);
+
 -- Postgres only (cluster-scoped): registry of live `intentd-server`
 -- processes so `intentd-router` can resolve a tenant's lease holder to its
 -- internal address. Has no `tenant_id` column, so on PlanetScale Neki it lives
@@ -2440,6 +2481,9 @@ CREATE INDEX IF NOT EXISTS idx_agent_workspace ON agent_session (tenant_id, work
 CREATE INDEX IF NOT EXISTS idx_attachment_idempotency_keys_attachment ON attachment_idempotency_keys (tenant_id, attachment_id, workspace_id);
 CREATE INDEX IF NOT EXISTS idx_attachment_idempotency_keys_created ON attachment_idempotency_keys (tenant_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_attachments_workspace ON attachments (tenant_id, workspace_id);
+CREATE INDEX IF NOT EXISTS idx_attachments_object_key ON attachments (tenant_id, object_key) WHERE object_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_note_assets_object_key ON note_assets (tenant_id, object_key);
+CREATE INDEX IF NOT EXISTS idx_script_output_snapshot_object_key ON script_output_snapshot (tenant_id, object_key);
 CREATE INDEX IF NOT EXISTS idx_browser_tab_workspace ON browser_tab (tenant_id, workspace_id);
 CREATE INDEX IF NOT EXISTS idx_browser_tab_host ON browser_tab (tenant_id, host_client_id, created_at, tab_id);
 CREATE INDEX IF NOT EXISTS idx_browser_tab_workspace_open ON browser_tab (tenant_id, workspace_id, created_at, tab_id) WHERE closed_at IS NULL;

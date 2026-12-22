@@ -67,6 +67,10 @@ pub use lease::{
 };
 pub use neki_topology::{neki_topology_gap, NekiTopologyGap};
 pub(crate) use notes::PgNoteWriteTx;
+pub use object_pointers::{
+    NoteAssetRecord, ObjectQuotaOutcome, ScriptOutputSnapshotRecord, SnapshotPointerMove,
+    TenantObjectStore,
+};
 pub use provider_profiles::TenantProviderProfilesStore;
 pub use secrets::{SecretKeyring, TenantSecretStore, SECRET_KEY_LEN};
 pub use server_process::{
@@ -123,6 +127,7 @@ mod neki_topology;
 mod nodes;
 mod note_search;
 mod notes;
+mod object_pointers;
 pub(crate) mod pr_monitors;
 mod presence_focus;
 mod principals;

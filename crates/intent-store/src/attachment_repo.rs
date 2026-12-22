@@ -22,6 +22,13 @@ pub struct AttachmentRecord {
     pub size: i64,
     pub uploaded_at: String,
     pub stored_path: String,
+    /// S3 object key on cloud/Postgres tenants (`None` on `SQLite` / local disk).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_key: Option<String>,
+    /// Hex SHA-256 of the uploaded attachment bytes on cloud/Postgres tenants
+    /// (`None` on `SQLite` / local disk).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 /// One `attachment_idempotency_keys` row (PROTOCOL §5.9 "Idempotent
@@ -131,6 +138,20 @@ impl Store {
         workspace_id: &WorkspaceId,
     ) -> Result<Vec<AttachmentRecord>> {
         dispatch!(self, backend => backend.list_attachments(workspace_id).await)
+    }
+
+    /// Look up one attachment by `(workspace_id, stored_path)`. Returns `None`
+    /// when no attachment row matches that workspace-relative path.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_attachment_by_stored_path(
+        &self,
+        workspace_id: &WorkspaceId,
+        stored_path: &str,
+    ) -> Result<Option<AttachmentRecord>> {
+        dispatch!(self, backend => backend.get_attachment_by_stored_path(workspace_id, stored_path).await)
     }
 }
 
@@ -301,6 +322,24 @@ impl crate::SqliteStore {
             .map_err(|e| Error::Internal(format!("list attachments failed: {e}")))?;
         Ok(rows.iter().map(row_to_record).collect())
     }
+
+    pub async fn get_attachment_by_stored_path(
+        &self,
+        workspace_id: &WorkspaceId,
+        stored_path: &str,
+    ) -> Result<Option<AttachmentRecord>> {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM attachments \
+             WHERE workspace_id = ? AND stored_path = ? ORDER BY id LIMIT 1"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(&workspace_id.0)
+            .bind(stored_path)
+            .fetch_optional(self.read_pool())
+            .await
+            .map_err(|e| Error::Internal(format!("get attachment by stored path failed: {e}")))?;
+        Ok(row.as_ref().map(row_to_record))
+    }
 }
 
 fn row_to_record(row: &sqlx::sqlite::SqliteRow) -> AttachmentRecord {
@@ -312,5 +351,7 @@ fn row_to_record(row: &sqlx::sqlite::SqliteRow) -> AttachmentRecord {
         size: row.get("size"),
         uploaded_at: row.get("uploaded_at"),
         stored_path: row.get("stored_path"),
+        object_key: None,
+        sha256: None,
     }
 }

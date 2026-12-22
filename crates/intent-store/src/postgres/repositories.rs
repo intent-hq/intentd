@@ -1345,7 +1345,7 @@ impl PgStore {
              WHERE n.nspname = current_schema() AND c.relname = ANY($1) \
              AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' \
              AND a.attname NOT IN ('tenant_id', 'row_seq', 'claim_epoch', 'claim_token', \
-             'claim_expires_at') \
+             'claim_expires_at', 'object_key', 'sha256') \
              ORDER BY c.relname, a.attnum",
         )
         .bind(&tables)

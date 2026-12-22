@@ -117,6 +117,8 @@ mod tests {
             size: 1,
             uploaded_at: intent_core::now_iso(),
             stored_path: format!(".intent/attachments/{key}.txt"),
+            object_key: None,
+            sha256: None,
         };
         store
             .insert_attachment_with_idempotency_key(

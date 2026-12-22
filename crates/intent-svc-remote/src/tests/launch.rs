@@ -2110,6 +2110,8 @@ async fn head_serves_attachment_bytes_to_lease_agents_of_the_workspace() {
             size: i64::try_from(size).unwrap(),
             uploaded_at: "2026-11-05T00:00:00Z".into(),
             stored_path: format!(".intent/attachments/{name}"),
+            object_key: None,
+            sha256: None,
         }
     };
     let now = intent_core::now_iso();

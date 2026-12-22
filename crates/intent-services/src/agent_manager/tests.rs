@@ -21326,6 +21326,8 @@ async fn validate_image_block_refs_checks_registry() {
             size: 5,
             uploaded_at: now_iso(),
             stored_path: ".intent/attachments/att-ok_pic.png".into(),
+            object_key: None,
+            sha256: None,
         })
         .await
         .unwrap();
@@ -21344,6 +21346,8 @@ async fn validate_image_block_refs_checks_registry() {
             size: i64::try_from(crate::agent_ops::IMAGE_REF_MAX_BYTES + 1).expect("fits in i64"),
             uploaded_at: now_iso(),
             stored_path: ".intent/attachments/att-big_huge.png".into(),
+            object_key: None,
+            sha256: None,
         })
         .await
         .unwrap();
@@ -21380,6 +21384,8 @@ async fn validate_image_block_refs_enforces_aggregate_cap() {
                 size: over_half,
                 uploaded_at: now_iso(),
                 stored_path: format!(".intent/attachments/{id}.png"),
+                object_key: None,
+                sha256: None,
             })
             .await
             .unwrap();
@@ -21444,6 +21450,8 @@ async fn resolve_image_block_refs_inlines_attachment_bytes() {
             size: 9,
             uploaded_at: now_iso(),
             stored_path: stored.into(),
+            object_key: None,
+            sha256: None,
         })
         .await
         .unwrap();
@@ -21457,6 +21465,8 @@ async fn resolve_image_block_refs_inlines_attachment_bytes() {
             size: 1,
             uploaded_at: now_iso(),
             stored_path: ".intent/attachments/att-gone_gone.png".into(),
+            object_key: None,
+            sha256: None,
         })
         .await
         .unwrap();
@@ -21522,6 +21532,8 @@ async fn resolve_image_block_refs_inlines_attachment_bytes() {
                 size: 1,
                 uploaded_at: now_iso(),
                 stored_path: path.into(),
+                object_key: None,
+                sha256: None,
             })
             .await
             .unwrap();

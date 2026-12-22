@@ -46,6 +46,8 @@ fn attachment(id: &str, ws: &str, tenant: &str, uploaded_at: &str) -> Attachment
         size: i64::try_from(tenant.len()).unwrap(),
         uploaded_at: uploaded_at.into(),
         stored_path: format!(".intent/attachments/{tenant}-{id}.png"),
+        object_key: None,
+        sha256: None,
     }
 }
 
@@ -73,6 +75,20 @@ parity_test!(attachments_insert_get_and_list, |store, tenant| {
     }
     assert_eq!(store.get_attachment("att-a").await.unwrap(), a);
     assert_eq!(
+        store
+            .get_attachment_by_stored_path(&wid("ws-1"), &a.stored_path)
+            .await
+            .unwrap(),
+        Some(a.clone())
+    );
+    assert_eq!(
+        store
+            .get_attachment_by_stored_path(&wid("ws-1"), ".intent/attachments/missing.png")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
         store.list_attachments(&wid("ws-1")).await.unwrap(),
         vec![b.clone(), a.clone()],
         "ordered by id bytewise"
@@ -87,6 +103,20 @@ parity_test!(attachments_insert_get_and_list, |store, tenant| {
         "{duplicate:?}"
     );
     assert_eq!(store.get_attachment("att-a").await.unwrap(), a);
+    assert_eq!(
+        store
+            .get_attachment_by_stored_path(&wid("ws-1"), &a.stored_path)
+            .await
+            .unwrap(),
+        Some(a.clone())
+    );
+    assert_eq!(
+        store
+            .get_attachment_by_stored_path(&wid("ws-1"), ".intent/attachments/missing.png")
+            .await
+            .unwrap(),
+        None
+    );
 
     if tenant == "decoy" {
         for (id, ws) in [("missing", "ws-1"), ("decoy-only", "ws-empty")] {

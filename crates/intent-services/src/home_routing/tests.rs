@@ -650,6 +650,8 @@ async fn attached_machine_home_short_circuits_local_attachment_reads_without_hom
             size: 9,
             uploaded_at: intent_core::now_iso(),
             stored_path: ".intent/attachments/shot.png".into(),
+            object_key: None,
+            sha256: None,
         })
         .await
         .unwrap();
@@ -772,6 +774,8 @@ async fn attachment_short_circuit_respects_git_root_id_and_missing_local_file() 
             size: 12,
             uploaded_at: intent_core::now_iso(),
             stored_path: ".intent/attachments/ghost.png".into(),
+            object_key: None,
+            sha256: None,
         })
         .await
         .unwrap();

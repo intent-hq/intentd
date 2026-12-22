@@ -50,6 +50,7 @@ const ONE_ROW_PER_TENANT: &[&str] = &[
     "queue_order_tag",
     "tenant_agent_counts",
     "tenant_config",
+    "tenant_object_usage",
     "tenant_provider_profiles",
     "tenant_provider_remote_choices",
     "tenant_tls_cert",
@@ -64,8 +65,9 @@ const ONE_ROW_PER_TENANT: &[&str] = &[
 const CLUSTER_TABLES: &[&str] = &["server_process", "tenant_placement"];
 
 /// Postgres-only columns that export never reads: the tenant key, the
-/// rowid order (`row_seq`), the multi-process claim leases, and the cloud
-/// repository service id (`workspace.repo_id`).
+/// rowid order (`row_seq`), the multi-process claim leases, the cloud
+/// repository service id (`workspace.repo_id`), and cloud object-storage
+/// pointers (`attachments.object_key`, `attachments.sha256`).
 const POSTGRES_ONLY_COLUMNS: &[&str] = &[
     "tenant_id",
     "row_seq",
@@ -73,6 +75,8 @@ const POSTGRES_ONLY_COLUMNS: &[&str] = &[
     "claim_token",
     "claim_expires_at",
     "repo_id",
+    "object_key",
+    "sha256",
 ];
 
 fn store_dir() -> PathBuf {
