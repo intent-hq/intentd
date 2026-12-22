@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.531] - 2026-12-22
+
+### 🚀 Features
+
+- *(repos)* Compaction, retention, orphan sweep, unused deletion, and quota upkeep (A3d-R8) ([#4663](https://github.com/intent-hq/intentd/pull/4663))
+- *(pty)* Never reuse a terminal id after a daemon restart ([#4653](https://github.com/intent-hq/intentd/pull/4653))
+
+
 ## [0.11.530] - 2026-12-22
 
 ### 🚀 Features
