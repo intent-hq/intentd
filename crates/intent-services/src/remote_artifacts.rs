@@ -1094,10 +1094,12 @@ impl Services {
         mime_type: Option<&str>,
         max_bytes: u64,
     ) -> Result<PublishedCheckoutAsset> {
-        let root = self
-            .assets_root
-            .clone()
-            .ok_or_else(|| Error::Internal("asset storage is not configured".to_string()))?;
+        let asset_blobs = self.asset_blobs();
+        if !asset_blobs.is_configured() {
+            return Err(Error::Internal(
+                "asset storage is not configured".to_string(),
+            ));
+        }
         let explicit_mime = mime_type.map(validate_explicit_mime).transpose()?;
         let bytes = self
             .read_agent_checkout_file(workspace_id, agent_id, path, max_bytes)
@@ -1106,25 +1108,19 @@ impl Services {
         let resolved_mime = infer_mime_type(path, &bytes, explicit_mime.as_deref())?;
         let ext = safe_extension_for_asset(&display_name, &resolved_mime);
         let size = bytes.len() as u64;
-        let ws_id = workspace_id.0.clone();
-        let name_for_write = display_name.clone();
-        let mime_for_write = resolved_mime.clone();
-        let asset_id = tokio::task::spawn_blocking(move || -> Result<String> {
-            let dir = note_ops::resolve_asset_dir(&root, &ws_id)?;
-            let base_id = note_ops::new_asset_id_with_extension(&bytes, &ext);
-            let created_at = now_iso();
-            let (id, _path) = note_ops::write_asset_and_metadata(
-                &dir,
+        let base_id = note_ops::new_asset_id_with_extension(&bytes, &ext);
+        let created_at = now_iso();
+        let saved = asset_blobs
+            .save(
+                workspace_id,
                 &base_id,
-                &bytes,
-                Some(&name_for_write),
-                &mime_for_write,
-                &created_at,
-            )?;
-            Ok(id)
-        })
-        .await
-        .map_err(|e| Error::Internal(format!("file publish write task failed: {e}")))??;
+                bytes,
+                Some(display_name.clone()),
+                resolved_mime.clone(),
+                created_at,
+            )
+            .await?;
+        let asset_id = saved.asset_id;
         let url = format!("workspace-asset://{}/{}", workspace_id.0, asset_id);
         let markdown_link = format_markdown_link(&display_name, &url, &resolved_mime);
         Ok(PublishedCheckoutAsset {
@@ -1181,7 +1177,9 @@ impl Services {
         caller_agent_id: Option<&AgentId>,
     ) -> Option<AgentId> {
         let agent_id = caller_agent_id?;
-        self.assets_root.as_ref()?;
+        if !self.asset_blobs().is_configured() {
+            return None;
+        }
         self.is_isolated_remote_agent(workspace_id, agent_id)
             .await
             .then(|| agent_id.clone())
@@ -1217,7 +1215,7 @@ impl Services {
         agent_id: &AgentId,
         blocks: &mut [Value],
     ) {
-        if self.assets_root.is_none() || blocks.is_empty() {
+        if !self.asset_blobs().is_configured() || blocks.is_empty() {
             return;
         }
         if !self.is_isolated_remote_agent(workspace_id, agent_id).await {

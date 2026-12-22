@@ -460,17 +460,27 @@ async fn try_serve_tenant_with(
     let lease = TenantLeaseKeeper::spawn_with_margin(store.clone(), lease, timing.margin);
     let fence = lease.fence();
     let dir = crate::tenant_dir(data_dir, tenant);
-    // Until the tenant's work starts, a failure gives the lease back.
+    // Until the tenant's work starts, a failure gives the lease back and
+    // cleans up any scratch directory created during open.
     macro_rules! or_give_back {
         ($result:expr) => {
             match $result {
                 Ok(value) => value,
-                Err(error) => return Err(give_back(tenant, &fence, &lease, error).await),
+                Err(error) => {
+                    crate::remove_tenant_scratch(&dir);
+                    return Err(give_back(tenant, &fence, &lease, error).await);
+                }
             }
         };
     }
     or_give_back!(std::fs::create_dir_all(&dir)
         .map_err(|e| Error::Internal(format!("tenant {tenant}: create {}: {e}", dir.display()))));
+    let scratch = or_give_back!(crate::reset_tenant_scratch(&dir).map_err(|e| {
+        Error::Internal(format!(
+            "tenant {tenant}: reset scratch {}: {e}",
+            crate::tenant_scratch_dir(&dir).display()
+        ))
+    }));
     crate::process::probe_cow(dir.join("workspaces"));
     let bus = or_give_back!(crate::tenant_bus(&store, tenant).await);
     let reverse = Arc::new(PrimaryReverseRegistry::new());
@@ -518,7 +528,7 @@ async fn try_serve_tenant_with(
     .ok_or_else(|| Error::Internal(format!("tenant {tenant}: the store has no fence"))))
     .with_step_budget(timing.step_budget);
     let admission = Unfenced(fence.clone());
-    let recovered = match recover_tenant(&services, &bus, &dir, &fence).await {
+    let recovered = match recover_tenant(&services, &bus, &dir, &scratch, &fence).await {
         Ok(recovered) => recovered,
         Err(failed) => {
             // Nothing of the tenant's work started: stop what recovery set
@@ -530,6 +540,7 @@ async fn try_serve_tenant_with(
             }
             let _ = runner.stop().await;
             services.release_machine_runs();
+            crate::remove_tenant_scratch(&dir);
             if let Err(error) = lease.release().await {
                 tracing::warn!(tenant, %error, "could not release the tenant lease");
             }
@@ -544,7 +555,7 @@ async fn try_serve_tenant_with(
     }
     let runtime = TenantRuntime::start_with_sweeps(
         &services,
-        &dir,
+        &scratch,
         &admission,
         &admission,
         &mut runner,
@@ -612,6 +623,7 @@ async fn recover_tenant(
     services: &Services,
     bus: &EventBus,
     dir: &Path,
+    scratch: &Path,
     fence: &TenantFence,
 ) -> std::result::Result<Recovered, RecoveryFailed> {
     if services.refuse_owner_start("recover_tenant") {
@@ -635,7 +647,7 @@ async fn recover_tenant(
         services,
         bus,
         intent_app::agents::AgentManagerSetup {
-            data_dir: dir,
+            data_dir: scratch,
             chief_cwd_root: chief_cwd_root(dir),
             process_cap: intent_app::agents::process_cap(&services.effective_settings()),
             policy_override: None,
@@ -792,6 +804,30 @@ fn follow_settings(services: &Services, fence: &TenantFence) -> SettingsFollower
     slot
 }
 
+/// Choose the tenant's four storage ports for `kind` (A7 design §2.3).
+///
+/// Both `TenantKind::SelfHosted` and `TenantKind::Cloud` use the local
+/// implementations today (step O4, no behaviour change); steps O6 and O7 swap
+/// `TenantKind::Cloud` to S3-backed object implementations here (and route
+/// cloud live script logs to `scratch` once O7 snapshots them to S3).
+fn apply_tenant_storage_ports(services: Services, kind: TenantKind, dir: &Path) -> Services {
+    match kind {
+        TenantKind::SelfHosted | TenantKind::Cloud => services
+            .with_attachment_blobs(Arc::new(
+                intent_services::storage_ports::LocalAttachmentBlobs,
+            ))
+            .with_asset_blobs(Arc::new(
+                intent_services::storage_ports::LocalAssetBlobs::new(Some(dir.join("assets"))),
+            ))
+            .with_app_bundles(Arc::new(
+                intent_services::storage_ports::LocalAppBundles::new(dir.join("apps")),
+            ))
+            .with_script_output_archive(Arc::new(
+                intent_services::storage_ports::LocalScriptOutputArchive::new(dir.to_path_buf()),
+            )),
+    }
+}
+
 /// The tenant's `Services` over `bus`: every path under `dir`, in
 /// orchestrator mode, dispatching to clients through `reverse`, with
 /// `settings` as its settings registry (the tenant's Postgres row in
@@ -865,29 +901,30 @@ fn tenant_services(
         };
         services = services.with_repository_host(host);
     }
-    let services = intent_app::compose(
-        services
-            .with_event_bus(bus)
-            .with_reverse_dispatch(reverse)
-            .with_settings_registry(settings)
-            .with_hooks_max_per_agent(hooks_max_per_agent)
-            // Every tenant keeps its own user specialists in Postgres
-            // (`specialist_definition`), never under the process default
-            // (`~/.intent/specialists`) or the pod's ephemeral dir, and never
-            // reading the pod's Claude user agents (`CLAUDE_CONFIG_DIR` or
-            // `~/.claude/agents`).
-            .with_user_specialists_store(user_specialists)
-            .with_secret_store(secrets)
-            .with_workspaces_root(dir.join("workspaces"))
-            .with_assets_root(dir.join("assets"))
-            .with_chief_cwd_root(chief_cwd_root(dir))
-            .with_models_cache_dir(dir)
-            .with_provider_profiles_store(provider_profiles)
-            .with_apps_dir(dir)
-            .with_script_output_dir(dir)
-            .with_orchestrator_mode(true)
-            .with_tenant_kind(kind),
-    );
+    let scratch = crate::tenant_scratch_dir(dir);
+    let services = services
+        .with_event_bus(bus)
+        .with_reverse_dispatch(reverse)
+        .with_settings_registry(settings)
+        .with_hooks_max_per_agent(hooks_max_per_agent)
+        // Every tenant keeps its own user specialists in Postgres
+        // (`specialist_definition`), never under the process default
+        // (`~/.intent/specialists`) or the pod's ephemeral dir, and never
+        // reading the pod's Claude user agents (`CLAUDE_CONFIG_DIR` or
+        // `~/.claude/agents`).
+        .with_user_specialists_store(user_specialists)
+        .with_secret_store(secrets)
+        .with_workspaces_root(dir.join("workspaces"))
+        .with_scratch_root(scratch.clone())
+        .with_assets_root(dir.join("assets"))
+        .with_chief_cwd_root(chief_cwd_root(dir))
+        .with_models_cache_dir(&scratch)
+        .with_provider_profiles_store(provider_profiles)
+        .with_apps_dir(dir)
+        .with_script_output_dir(dir)
+        .with_orchestrator_mode(true)
+        .with_tenant_kind(kind);
+    let services = intent_app::compose(apply_tenant_storage_ports(services, kind, dir));
 
     // No process starts on this host for a tenant: its hub refuses stdio
     // MCP servers (`crate::mcp`).
@@ -1071,6 +1108,13 @@ pub async fn serve_replica_with_kind(
     let dir = crate::tenant_dir(data_dir, tenant);
     std::fs::create_dir_all(&dir)
         .map_err(|e| Error::Internal(format!("tenant {tenant}: create {}: {e}", dir.display())))?;
+    let scratch = crate::tenant_scratch_dir(&dir);
+    std::fs::create_dir_all(&scratch).map_err(|e| {
+        Error::Internal(format!(
+            "tenant {tenant}: create scratch {}: {e}",
+            scratch.display()
+        ))
+    })?;
     let bus = crate::tenant_bus(&store, tenant).await?;
     let reverse = Arc::new(PrimaryReverseRegistry::new());
     let secrets = Arc::new(crate::secrets::TenantSecrets::new(&store, keyring)?);
@@ -1815,10 +1859,13 @@ impl ServedTenant {
     /// `Error::NotOwner` once another process claimed the tenant; as
     /// [`Store::move_tenant_state`].
     pub async fn mark_closed(&self) -> Result<TenantStateMove> {
-        self.services
+        let moved = self
+            .services
             .store()
             .move_tenant_state(TenantState::Closed)
-            .await
+            .await;
+        crate::remove_tenant_scratch(&self.dir);
+        moved
     }
 
     /// Wait until the tenant's fence fired and its work stopped. Once
@@ -1837,6 +1884,7 @@ impl ServedTenant {
         };
         // The fence stops the follower; return only once it has ended.
         self.settings_follower.stop().await;
+        crate::remove_tenant_scratch(&self.dir);
         report
     }
 
@@ -1850,7 +1898,11 @@ impl ServedTenant {
     /// on a task of its own ([`crate::watch_report`]).
     pub fn watch_report(&mut self, on_stop: impl FnOnce(SelfFenceReport) + Send + 'static) {
         if let Some(report) = self.report.take() {
-            crate::watch_report(report, on_stop);
+            let dir = self.dir.clone();
+            crate::watch_report(report, move |report| {
+                crate::remove_tenant_scratch(&dir);
+                on_stop(report);
+            });
         }
     }
 }
@@ -2416,7 +2468,8 @@ mod tests {
         let admission = Unfenced(fence.clone());
         let mut runner = intent_core::tenant_fence::SelfFence::new(fence.clone());
 
-        let recovered = recover_tenant(&services, &bus, &dir, &fence).await;
+        let scratch = crate::tenant_scratch_dir(&dir);
+        let recovered = recover_tenant(&services, &bus, &dir, &scratch, &fence).await;
         assert!(recovered.is_err_and(|failed| failed.agents.is_none()));
         assert_eq!(services.seed_startup_agent_resume_jobs().await.unwrap(), 0);
         crate::tenant_watch::restore_repository_binding(&services).await;

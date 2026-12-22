@@ -192,6 +192,7 @@ pub mod repository_host;
 pub mod self_fence;
 pub mod settings_store_follower;
 mod storage_guard;
+pub mod storage_ports;
 pub mod tx_events;
 mod workspace_mutations;
 
@@ -2409,7 +2410,7 @@ impl Services {
             ),
             apps: ProcessLocal::new(
                 "apps",
-                Arc::new(app_ops::AppsState::new(app_ops::default_apps_root(), None)),
+                Arc::new(app_ops::AppsState::new(&app_ops::default_apps_root(), None)),
             ),
             profile_activation: ProcessLocal::new("profile_activation", profile_activation.clone()),
             specialists_user_tier: SpecialistsUserConfig::Default,
@@ -2753,8 +2754,17 @@ impl Services {
             features: feature_ports::FeatureSet::default(),
         };
         let services = agent_wake::register(services);
-        let services =
-            services.with_repository_host(Arc::new(repository_host::LocalRepositoryHost));
+        let script_output_dir = services.script_output_config.data_dir.clone();
+        let services = services
+            .with_repository_host(Arc::new(repository_host::LocalRepositoryHost))
+            .with_attachment_blobs(Arc::new(storage_ports::LocalAttachmentBlobs))
+            .with_asset_blobs(Arc::new(storage_ports::LocalAssetBlobs::unconfigured()))
+            .with_app_bundles(Arc::new(storage_ports::LocalAppBundles::new(
+                app_ops::default_apps_root(),
+            )))
+            .with_script_output_archive(Arc::new(storage_ports::LocalScriptOutputArchive::new(
+                script_output_dir,
+            )));
         services
             .gitlab_credential_gate
             .attach_repository(services.repository_connection_directory(), descriptor)
@@ -2786,6 +2796,30 @@ impl Services {
     #[must_use]
     pub fn repository_host(&self) -> Arc<dyn repository_host::RepositoryHost> {
         self.ports.repository_host_port()
+    }
+
+    /// The registered attachment blob storage port.
+    #[must_use]
+    pub fn attachment_blobs(&self) -> Arc<dyn storage_ports::AttachmentBlobs> {
+        self.ports.attachment_blobs_port()
+    }
+
+    /// The registered note/published asset blob storage port.
+    #[must_use]
+    pub fn asset_blobs(&self) -> Arc<dyn storage_ports::AssetBlobs> {
+        self.ports.asset_blobs_port()
+    }
+
+    /// The registered app bundle storage port.
+    #[must_use]
+    pub fn app_bundles(&self) -> Arc<dyn storage_ports::AppBundles> {
+        self.ports.app_bundles_port()
+    }
+
+    /// The registered script output archive port.
+    #[must_use]
+    pub fn script_output_archive(&self) -> Arc<dyn storage_ports::ScriptOutputArchive> {
+        self.ports.script_output_archive_port()
     }
 
     /// Pin how old a cached PR read may be and still be served on demand,
@@ -6679,8 +6713,23 @@ impl Services {
     /// Configure the note-asset root directory (for `note.readAsset`).
     #[must_use]
     pub fn with_assets_root(mut self, root: PathBuf) -> Self {
-        self.assets_root = Some(root);
+        self.assets_root = Some(root.clone());
+        self.with_asset_blobs(Arc::new(storage_ports::LocalAssetBlobs::new(Some(root))))
+    }
+
+    /// Configure the ephemeral scratch root for staging directories (upload,
+    /// import, export, pulls). `intentd-server` points this at
+    /// `<tenant_dir>/scratch`.
+    #[must_use]
+    pub fn with_scratch_root(mut self, root: PathBuf) -> Self {
+        self.ports.set_scratch_root(root);
         self
+    }
+
+    /// The ephemeral scratch root set with [`Self::with_scratch_root`], if any.
+    #[must_use]
+    pub fn configured_scratch_root(&self) -> Option<&Path> {
+        self.ports.scratch_root()
     }
 
     /// Configure the Assistant (`__chief__`) workspace's file root — the
@@ -6700,21 +6749,21 @@ impl Services {
             data_dir: data_dir.to_path_buf(),
             max_bytes_per_run: intent_core::config::DEFAULT_SCRIPT_OUTPUT_MAX_BYTES_PER_RUN,
         };
-        self
+        self.with_script_output_archive(Arc::new(storage_ports::LocalScriptOutputArchive::new(
+            data_dir.to_path_buf(),
+        )))
     }
 
     /// Keep the Intent apps library under `<data_dir>/apps` (PROTOCOL
     /// §5.60). Composition-root only — call before the surface is shared.
     #[must_use]
     pub fn with_apps_dir(mut self, data_dir: &Path) -> Self {
+        let root = app_ops::apps_root(data_dir);
         self.apps = ProcessLocal::renew(
             &self.apps,
-            Arc::new(app_ops::AppsState::new(
-                app_ops::apps_root(data_dir),
-                Some(data_dir),
-            )),
+            Arc::new(app_ops::AppsState::new(&root, Some(data_dir))),
         );
-        self
+        self.with_app_bundles(Arc::new(storage_ports::LocalAppBundles::new(root)))
     }
 
     /// Load named provider profile metadata from
@@ -30312,36 +30361,23 @@ impl WorkspaceApi for Services {
         workspace_id: WorkspaceId,
         asset: String,
     ) -> BoxFuture<'_, Result<ReadAssetResult>> {
-        let assets_root = self.assets_root.clone();
+        let asset_blobs = self.asset_blobs();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
             let asset_id = note_ops::parse_asset_id(&asset)?;
-            let root = assets_root
-                .ok_or_else(|| Error::Internal("asset storage is not configured".to_string()))?;
-            let ws_id = workspace_id.0;
-            tokio::task::spawn_blocking(move || -> Result<ReadAssetResult> {
-                let path = note_ops::resolve_asset_path(&root, &ws_id, &asset_id)?;
-                let bytes = std::fs::read(&path)
-                    .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
-                let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                // Asset sizes are far below 2^53 (loss-free in f64); the rounded
-                // KiB count fits i64, and the float→int cast saturates anyway.
-                #[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-                let size_kb = ((data.len() as f64) / 1024.0).round() as i64;
-                let meta = note_ops::read_asset_metadata(&path, &asset_id);
-                let mime_type = meta
-                    .mime_type
-                    .unwrap_or_else(|| note_ops::mime_from_extension(&asset_id));
-                Ok(ReadAssetResult {
-                    asset_id,
-                    mime_type,
-                    data,
-                    size_kb,
-                    original_name: meta.original_name,
-                })
+            let loaded = asset_blobs.read(&workspace_id, &asset_id).await?;
+            let data = base64::engine::general_purpose::STANDARD.encode(&loaded.bytes);
+            // Asset sizes are far below 2^53 (loss-free in f64); the rounded
+            // KiB count fits i64, and the float→int cast saturates anyway.
+            #[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+            let size_kb = ((data.len() as f64) / 1024.0).round() as i64;
+            Ok(ReadAssetResult {
+                asset_id: loaded.asset_id,
+                mime_type: loaded.mime_type,
+                data,
+                size_kb,
+                original_name: loaded.original_name,
             })
-            .await
-            .map_err(|e| Error::Internal(format!("note.readAsset task failed: {e}")))?
         })
     }
 
@@ -30352,59 +30388,26 @@ impl WorkspaceApi for Services {
         offset: u64,
         length: u64,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let assets_root = self.assets_root.clone();
+        let asset_blobs = self.asset_blobs();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
             file_ops::validate_chunk_length(length)?;
             let asset_id = note_ops::parse_asset_id(&asset)?;
-            let root = assets_root
-                .ok_or_else(|| Error::Internal("asset storage is not configured".to_string()))?;
-            let ws_id = workspace_id.0;
-            tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
-                use std::io::{Read as _, Seek as _};
-
-                let path = note_ops::resolve_asset_path(&root, &ws_id, &asset_id)?;
-                let meta = note_ops::read_asset_metadata(&path, &asset_id);
-                let mime_type = meta
-                    .mime_type
-                    .unwrap_or_else(|| note_ops::mime_from_extension(&asset_id));
-                let md = std::fs::metadata(&path)
-                    .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
-                if md.is_dir() {
-                    return Err(Error::InvalidParams(format!(
-                        "asset is a directory: {asset_id}"
-                    )));
-                }
-                let size = md.len();
-                let len = if offset >= size {
-                    0
-                } else {
-                    usize::try_from((size - offset).min(length)).expect("value fits in usize")
-                };
-                let mut buf = vec![0u8; len];
-                if len > 0 {
-                    let mut file = std::fs::File::open(&path)
-                        .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
-                    file.seek(std::io::SeekFrom::Start(offset))
-                        .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
-                    file.read_exact(&mut buf)
-                        .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
-                }
-                let content = base64::engine::general_purpose::STANDARD.encode(&buf);
-                let mut window = serde_json::json!({
-                    "content": content,
-                    "bytesRead": len,
-                    "size": size,
-                    "assetId": asset_id,
-                    "mimeType": mime_type,
-                });
-                if let Some(name) = meta.original_name {
-                    window["originalName"] = serde_json::Value::String(name);
-                }
-                Ok(window)
-            })
-            .await
-            .map_err(|e| Error::Internal(format!("note.readAssetChunk task failed: {e}")))?
+            let chunk = asset_blobs
+                .read_chunk(&workspace_id, &asset_id, offset, length)
+                .await?;
+            let content = base64::engine::general_purpose::STANDARD.encode(&chunk.bytes);
+            let mut window = serde_json::json!({
+                "content": content,
+                "bytesRead": chunk.bytes.len(),
+                "size": chunk.total_size,
+                "assetId": chunk.asset_id,
+                "mimeType": chunk.mime_type,
+            });
+            if let Some(name) = chunk.original_name {
+                window["originalName"] = serde_json::Value::String(name);
+            }
+            Ok(window)
         })
     }
 
@@ -30415,7 +30418,7 @@ impl WorkspaceApi for Services {
         mime_type: String,
         original_name: Option<String>,
     ) -> BoxFuture<'_, Result<SaveAssetResult>> {
-        let assets_root = self.assets_root.clone();
+        let asset_blobs = self.asset_blobs();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
             if intent_core::asset_extension_from_mime(&mime_type).is_none() {
@@ -30423,28 +30426,32 @@ impl WorkspaceApi for Services {
                     "unsupported asset MIME type: {mime_type}"
                 )));
             }
-            let root = assets_root
-                .ok_or_else(|| Error::Internal("asset storage is not configured".to_string()))?;
+            if !asset_blobs.is_configured() {
+                return Err(Error::Internal(
+                    "asset storage is not configured".to_string(),
+                ));
+            }
             let base64_data = note_ops::strip_data_url_prefix(&data);
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(base64_data.as_bytes())
                 .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
             let base_asset_id = note_ops::new_asset_id(base64_data, &mime_type);
-            let dir = note_ops::resolve_asset_dir(&root, &workspace_id.0)?;
             let created_at = now_iso();
-            let (asset_id, path) = note_ops::write_asset_and_metadata(
-                &dir,
-                &base_asset_id,
-                &bytes,
-                original_name.as_deref(),
-                &mime_type,
-                &created_at,
-            )?;
+            let saved = asset_blobs
+                .save(
+                    &workspace_id,
+                    &base_asset_id,
+                    bytes,
+                    original_name,
+                    mime_type,
+                    created_at,
+                )
+                .await?;
 
             Ok(SaveAssetResult {
-                url: format!("workspace-asset://{}/{}", workspace_id.0, asset_id),
-                path: path.to_string_lossy().into_owned(),
-                asset_id,
+                url: format!("workspace-asset://{}/{}", workspace_id.0, saved.asset_id),
+                path: saved.path,
+                asset_id: saved.asset_id,
             })
         })
     }

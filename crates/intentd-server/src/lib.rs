@@ -484,6 +484,50 @@ pub fn tenant_dir(data_dir: &Path, tenant: &str) -> PathBuf {
     data_dir.join("tenants").join(name)
 }
 
+/// Subdirectory under a tenant's directory holding ephemeral data (upload,
+/// import and export staging, live script logs, pulls, agent-* roots, models
+/// cache). Wiped and recreated when the tenant opens, and removed on close
+/// (A7 design §2.4).
+pub const TENANT_SCRATCH_DIR: &str = "scratch";
+
+/// Where tenant `tenant_dir` keeps its ephemeral scratch data:
+/// `<tenant_dir>/scratch`.
+#[must_use]
+pub fn tenant_scratch_dir(tenant_dir: &Path) -> PathBuf {
+    tenant_dir.join(TENANT_SCRATCH_DIR)
+}
+
+/// Delete any leftover `<tenant_dir>/scratch` directory and recreate it empty.
+///
+/// # Errors
+/// When the existing scratch directory cannot be removed or recreated.
+pub fn reset_tenant_scratch(tenant_dir: &Path) -> std::io::Result<PathBuf> {
+    let scratch = tenant_scratch_dir(tenant_dir);
+    match std::fs::remove_dir_all(&scratch) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    std::fs::create_dir_all(&scratch)?;
+    Ok(scratch)
+}
+
+/// Best-effort removal of `<tenant_dir>/scratch` when a tenant stops or closes.
+pub fn remove_tenant_scratch(tenant_dir: &Path) {
+    let scratch = tenant_scratch_dir(tenant_dir);
+    match std::fs::remove_dir_all(&scratch) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            tracing::warn!(
+                path = %scratch.display(),
+                %err,
+                "could not remove tenant scratch directory"
+            );
+        }
+    }
+}
+
 /// This process's instance id: `configured` ([`INSTANCE_ENV`]) when set and
 /// not blank, else `server-<uuid>`.
 #[must_use]
@@ -539,6 +583,35 @@ mod tests {
         }
         let error = request_writes_from_env(Some("yes")).unwrap_err();
         assert!(error.contains(REQUEST_WRITES_ENV), "{error}");
+    }
+
+    #[test]
+    fn tenant_scratch_resets_stale_files_and_removes_on_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant = tenant_dir(dir.path(), "acme");
+        let scratch = tenant_scratch_dir(&tenant);
+        std::fs::create_dir_all(scratch.join("nested")).unwrap();
+        std::fs::write(scratch.join("nested/stale.txt"), "stale").unwrap();
+        std::fs::write(tenant.join("sibling.txt"), "keep").unwrap();
+
+        let reset = reset_tenant_scratch(&tenant).unwrap();
+        assert_eq!(reset, scratch);
+        assert!(scratch.is_dir());
+        assert!(!scratch.join("nested/stale.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(tenant.join("sibling.txt")).unwrap(),
+            "keep"
+        );
+
+        std::fs::write(scratch.join("live.txt"), "live").unwrap();
+        remove_tenant_scratch(&tenant);
+        assert!(!scratch.exists());
+        // Idempotent when already gone.
+        remove_tenant_scratch(&tenant);
+        assert_eq!(
+            std::fs::read_to_string(tenant.join("sibling.txt")).unwrap(),
+            "keep"
+        );
     }
 
     #[cfg(feature = "postgres")]

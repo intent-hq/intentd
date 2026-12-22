@@ -523,7 +523,7 @@ def installer_guard_violations(workflow, root=ROOT):
     return errors
 
 
-POSTGRES_TEST_JOBS = ("store-postgres-backend", "store-postgres-server")
+POSTGRES_TEST_JOBS = ("store-postgres-backend", "store-postgres-repos", "store-postgres-server")
 POSTGRES_CLIPPY_JOB = "store-postgres-clippy"
 # Crates whose `postgres` feature CI may leave unrun, each with its reason.
 # Empty: intent-repo-engine and intentd-repos merged with a `postgres` feature
@@ -1466,7 +1466,7 @@ def postgres_errors(crate):
     return [
         f"{crate} declares a `postgres` feature that no CI job tests: add a step running "
         f"`cargo nextest run -p {crate} --features postgres` to the ci.yml job "
-        "store-postgres-backend or store-postgres-server",
+        "store-postgres-backend or store-postgres-repos or store-postgres-server",
         f"{crate} declares a `postgres` feature that no CI job lints: add a step running "
         f"`./scripts/ci-lld-retry.sh cargo clippy -p {crate} --features postgres --all-targets "
         "--no-deps -- -D warnings` to the ci.yml job store-postgres-clippy",
@@ -1497,9 +1497,10 @@ class PostgresFeatureTests(unittest.TestCase):
     def fixture_workflow(self, test_run, clippy_run, test_step=None):
         return {"jobs": {
             "store-postgres-backend": {"steps": [{"name": "Tests", "run": test_run, **(test_step or {})}]},
+            "store-postgres-repos": {"steps": []},
             "store-postgres-server": {"steps": []},
             "store-postgres-clippy": {"steps": [{"name": "Clippy", "run": clippy_run}]},
-            "gate": {"needs": ["store-postgres-backend", "store-postgres-server", "store-postgres-clippy"]},
+            "gate": {"needs": ["store-postgres-backend", "store-postgres-repos", "store-postgres-server", "store-postgres-clippy"]},
         }}
 
     def test_every_postgres_feature_crate_runs_in_ci(self):

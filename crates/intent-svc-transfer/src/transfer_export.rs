@@ -256,10 +256,12 @@ impl TransferExportExt for Services {
         Ok(())
     }
 
-    /// Root directory staged exports live under (sibling of the import
-    /// staging root, same filesystem reasoning).
+    /// Root directory staged exports live under. Uses the ephemeral tenant
+    /// scratch root when configured, otherwise sits beside the workspace
+    /// checkouts.
     fn export_staging_root(&self) -> PathBuf {
-        self.feature_workspaces_root()
+        self.feature_scratch_root()
+            .or_else(|| self.feature_workspaces_root())
             .map_or_else(
                 intent_services::feature_api::default_workspaces_root,
                 std::path::Path::to_path_buf,

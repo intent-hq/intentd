@@ -139,10 +139,12 @@ impl TransferImportExt for Services {
         Ok(())
     }
 
-    /// Root directory staged imports live under. Sibling of the workspace
+    /// Root directory staged imports live under. Uses the ephemeral tenant
+    /// scratch root when configured, otherwise sits beside the workspace
     /// checkouts so the final asset/worktree moves stay on one filesystem.
     fn import_staging_root(&self) -> PathBuf {
-        self.feature_workspaces_root()
+        self.feature_scratch_root()
+            .or_else(|| self.feature_workspaces_root())
             .map_or_else(
                 intent_services::feature_api::default_workspaces_root,
                 std::path::Path::to_path_buf,
