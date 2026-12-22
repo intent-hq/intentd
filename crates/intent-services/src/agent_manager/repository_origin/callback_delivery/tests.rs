@@ -5856,6 +5856,52 @@ mod normal_launch {
         native_history_until_mutation("subscription", "replace").await;
     }
 
+    /// A monitor wake whose prompt admission outlasts one second of wall
+    /// time is still delivered. On a starved host the real admission (store
+    /// reads and fresh authority checks) can take that long, and the 1 s
+    /// production budget then refused the required prompt, so the monitor
+    /// tests here saw no prompt at random. The harness's admissions run out
+    /// only when a test expires them.
+    #[intent_test_macros::daemon_test]
+    async fn normal_callback_monitor_wake_slow_admission_is_still_delivered() {
+        let h = NormalHarness::new(None, json!({})).await;
+        h.http.set_monitor_review("head-a", "opened", 0);
+        h.start().await.unwrap();
+        h.call(0, &h.confirmed(0).await, "return await ws.mr.monitor(4);")
+            .await;
+        h.http.set_monitor_review("head-b", "merged", 1);
+        let held = h.f.manager.hold_monitor_admission();
+        h.daemon({
+            let original = h.original.clone();
+            async move {
+                original
+                    .sweep_qualified_pr_monitors_at(false, time::OffsetDateTime::now_utc())
+                    .await;
+            }
+        })
+        .await;
+        held.wait_reached().await;
+        // Hold the admission past the production budget: the slow path a
+        // starved host takes.
+        tokio::time::sleep(intent_acp::transport::PROMPT_ADMISSION_TIMEOUT * 2).await;
+        held.release();
+        tokio::time::timeout(fixture_wait(), async {
+            while h.f.manager.is_busy(&h.f.row.id)
+                || h.f.manager.services.has_ready_to_send(&h.f.row.id)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            h.prompts().await.len(),
+            1,
+            "a slow monitor admission must not lose the wake"
+        );
+        h.finish().await;
+    }
+
     async fn native_history_until_mutation(method: &str, mutation: &str) {
         use crate::repository_read_source::tests::native_monitor::NativeRecipient;
         let h = NormalHarness::new(None, json!({})).await;

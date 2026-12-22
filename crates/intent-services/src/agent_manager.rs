@@ -3644,6 +3644,10 @@ pub struct AgentManager {
     /// Named pause points and store faults for interleaving tests.
     #[cfg(test)]
     turn_schedule: turn_schedule::TurnSchedule,
+    /// Test seam: holds a monitor wake's prompt admission inside its budget
+    /// ([`AgentManager::hold_monitor_admission`]).
+    #[cfg(test)]
+    monitor_admission_pause: Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
 }
 
 fn spawn_unsloth_status_publisher(
@@ -4087,6 +4091,8 @@ impl AgentManager {
             concurrent_steer_outcomes: Mutex::new(None),
             #[cfg(test)]
             turn_schedule: turn_schedule::TurnSchedule::default(),
+            #[cfg(test)]
+            monitor_admission_pause: Mutex::new(None),
         }
     }
 
@@ -4113,6 +4119,26 @@ impl AgentManager {
         let gate = intentd_test_support::PausePoint::new("send-now hand-back");
         *self.send_now_handback_gate.lock().unwrap() = Some(gate.clone());
         gate
+    }
+
+    /// Hold the next monitor wake's prompt admission (in
+    /// `MonitorPromptAdmission::admit`, inside the admission budget) until
+    /// the returned pause point is released.
+    #[cfg(test)]
+    pub(crate) fn hold_monitor_admission(&self) -> Arc<intentd_test_support::PausePoint> {
+        let pause = intentd_test_support::PausePoint::new("monitor prompt admission");
+        *self.monitor_admission_pause.lock().unwrap() = Some(pause.clone());
+        pause
+    }
+
+    /// Pause while [`Self::hold_monitor_admission`] is armed; a no-op
+    /// otherwise.
+    #[cfg(test)]
+    pub(crate) async fn pause_monitor_admission(&self) {
+        let pause = self.monitor_admission_pause.lock().unwrap().clone();
+        if let Some(pause) = pause {
+            pause.pause().await;
+        }
     }
 
     /// Pause at the hand-back seam while its gate is armed; a no-op
