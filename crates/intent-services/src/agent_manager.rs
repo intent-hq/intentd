@@ -5699,8 +5699,11 @@ impl AgentManager {
             )
         };
         #[cfg(test)]
-        if let Some(deadline) = self.admission_deadline.lock().unwrap().clone() {
-            conn.set_admission_deadline(deadline);
+        {
+            let deadline = self.admission_deadline.lock().unwrap().clone();
+            if let Some(deadline) = deadline {
+                conn.set_admission_deadline(deadline);
+            }
         }
         // Pause the idle wake listener for the whole session-open (monorepo#855):
         // a `session/load` replay burst must be drained by the resume path
