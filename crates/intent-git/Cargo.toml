@@ -1,6 +1,6 @@
 [package]
 name = "intent-git"
-version = "0.11.537"
+version = "0.11.538"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
