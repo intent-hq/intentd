@@ -820,6 +820,39 @@ impl ReposServiceHost {
         })
     }
 
+    async fn remote_url_async(
+        &self,
+        repo_path: &Path,
+        remote_name: &str,
+    ) -> Result<Option<String>> {
+        if remote_name != "origin" {
+            return Ok(None);
+        }
+        let repo_id = Self::require_repo_id(repo_path)?;
+        let cached = self
+            .remote_urls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(repo_id)
+            .cloned();
+        if let Some(url) = cached {
+            return Ok(Some(url));
+        }
+        #[cfg(feature = "postgres")]
+        if let Some(pool) = self.pg_pool.clone() {
+            let tenant = intent_store::postgres::TenantId::new(&self.tenant)?;
+            let store = intent_store::postgres::RepositoryStore::new(pool);
+            if let Some(rec) = store.get_repository(&tenant, repo_id).await? {
+                self.remote_urls
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(repo_id.to_owned(), rec.remote_url.clone());
+                return Ok(Some(rec.remote_url));
+            }
+        }
+        Ok(None)
+    }
+
     fn local_disk_refused(op: &str) -> Error {
         Error::CloudManaged(format!(
             "{op} is not available on a cloud tenant using the central repository service"
@@ -1312,7 +1345,7 @@ impl RepositoryHost for ReposServiceHost {
 
     fn read_git_config<'a>(&'a self, worktree: &'a Path) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
-            let url = self.remote_url(worktree, "origin")?;
+            let url = self.remote_url_async(worktree, "origin").await?;
             let mut out = String::from(
                 "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
             );

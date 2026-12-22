@@ -877,8 +877,12 @@ impl Services {
         let port = self.feature_remote_launch_port();
         if method == "git.push" {
             // The hub pushes what the home has committed: have the home
-            // push first, then push from here.
-            port.push_home(self, home, workspace_id).await?;
+            // push first, then push from here. Cloud `git_push` synchronizes
+            // the home itself so direct callers get the same guarantee without
+            // pushing twice.
+            if self.repository_host().holds_local_mirror() {
+                port.push_home(self, home, workspace_id).await?;
+            }
             return Ok(None);
         }
         let workspace = self.store.get_workspace(workspace_id).await?;
@@ -900,9 +904,35 @@ impl Services {
             }
         };
         let path_base = worktree.as_deref().unwrap_or_else(|| Path::new(""));
-        if REPO_PATH_METHODS.contains(&method) && !names_checkout(path_base, params) {
-            return Ok(None);
-        }
+        let strip_cloud_repo_path = if REPO_PATH_METHODS.contains(&method) {
+            if let Some(wt) = worktree.as_deref() {
+                if !names_checkout(wt, params) {
+                    return Ok(None);
+                }
+                false
+            } else {
+                // Cloud workspace with no local mirror: accept absent/relative
+                // `repoPath` or the workspace's own virtual `intent-repo://<id>`,
+                // and strip it so the home defaults to its own checkout.
+                match params
+                    .get("repoPath")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                {
+                    None | Some("" | ".") => true,
+                    Some(rp)
+                        if workspace.repo_id.as_deref().is_some_and(|id| {
+                            intent_git::node_git::parse_cloud_repo_id(Path::new(rp)) == Some(id)
+                        }) =>
+                    {
+                        true
+                    }
+                    Some(_) => return Ok(None),
+                }
+            }
+        } else {
+            false
+        };
         // Attachments placed through the orchestrator (creation-time or via
         // `place_on_home`) are mirrored locally on the orchestrator. Serve
         // read-only attachment lookups directly from the orchestrator without
@@ -952,6 +982,9 @@ impl Services {
         // one maps against it, as a local call's does.
         let mut params = params.clone();
         params.remove(GIT_ROOT_PATH_PARAM);
+        if strip_cloud_repo_path {
+            params.remove("repoPath");
+        }
         let base = root_path
             .as_ref()
             .map_or(path_base, |(root, _)| root.as_path());

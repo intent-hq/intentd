@@ -463,6 +463,21 @@ async fn cloud_git_get_remote_url_resolves_cloud_repo_path_without_local_disk() 
         .await
         .expect("git.getRemoteUrl must accept cloud repo virtual path");
     assert_eq!(res["url"], "https://github.com/acme/widget.git");
+
+    // Non-virtual filesystem paths must be rejected without probing the server host disk.
+    for probe in ["/etc/passwd", "/nonexistent/intent-r7b-probe-path"] {
+        let err = with_caller(
+            Caller::Daemon,
+            svc.git_get_remote_url(probe.to_owned(), None),
+        )
+        .await
+        .expect_err("cloud git.getRemoteUrl must reject non-virtual host paths");
+        assert_eq!(
+            err.to_string(),
+            "invalid params: Path is not a cloud repository",
+            "error must not disclose host path existence for {probe}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -480,13 +495,18 @@ async fn cloud_git_remove_lock_file_is_noop_without_worktree() {
 #[tokio::test]
 async fn cloud_git_push_routes_home_head_through_repository_host() {
     let dir = tempfile::tempdir().unwrap();
-    let (svc, ws_id, repo_id, repo_host, _home) = setup_cloud_workspace(dir.path()).await;
+    let (svc, ws_id, repo_id, repo_host, home_port) = setup_cloud_workspace(dir.path()).await;
 
     let res = with_caller(Caller::Daemon, svc.git_push(ws_id.clone(), false))
         .await
         .expect("git.push must route through RepositoryHost for cloud workspace");
     assert_eq!(res["branch"], "feat/cloud");
     assert_eq!(res["pushedSha"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    assert_eq!(
+        *home_port.push_homes.lock().unwrap(),
+        1,
+        "cloud git.push must synchronize home/head before pushing to forge"
+    );
 
     let pushed = repo_host.pushed();
     assert_eq!(pushed.len(), 1);
@@ -645,7 +665,7 @@ async fn cloud_accept_changes_execute_routes_commit_push_undo_reset_rebase_merge
     assert_eq!(rebase["success"], true, "got: {rebase}");
     assert_eq!(rebase["result"]["autoRebased"], true);
 
-    // 6. merge (home local merge + forge push of mergeCommitHash to trunk)
+    // 6. merge (home local merge + push_home + forge push of mergeCommitHash to trunk)
     let merge = with_caller(
         Caller::Daemon,
         svc.accept_changes_execute(ws_id.clone(), json!({ "action": "merge" })),
@@ -657,6 +677,23 @@ async fn cloud_accept_changes_execute_routes_commit_push_undo_reset_rebase_merge
         merge["result"]["mergeCommitHash"],
         "4444444444444444444444444444444444444444"
     );
+    assert_eq!(
+        *home_port.push_homes.lock().unwrap(),
+        2,
+        "expected push_home for commit+push and for remote merge"
+    );
+
+    // 7. remote squash merge fails cleanly instead of pushing an unuploaded OID
+    let squash_remote = with_caller(
+        Caller::Daemon,
+        svc.accept_changes_execute(
+            ws_id.clone(),
+            json!({ "action": "merge", "mergeStrategy": "squash" }),
+        ),
+    )
+    .await
+    .expect("squash merge");
+    assert_eq!(squash_remote["success"], false);
 
     let pushed = repo_host.pushed();
     assert_eq!(

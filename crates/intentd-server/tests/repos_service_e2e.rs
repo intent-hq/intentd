@@ -548,6 +548,15 @@ impl RemoteLaunchPort for OneCloudHome {
         Box::pin(async { Ok(()) })
     }
 
+    fn push_home<'a>(
+        &'a self,
+        _svc: &'a Services,
+        _home: &'a WorkspaceHome,
+        _workspace_id: &'a WorkspaceId,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn runtime<'a>(
         &'a self,
         _svc: &'a Services,
@@ -1131,6 +1140,24 @@ async fn cloud_home_creates_pushes_agent_fetches_and_server_disk_has_no_repo_dat
     assert!(
         cfg.contains(&origin_url),
         "expected fixed config view with origin URL {origin_url}, got: {cfg:?}"
+    );
+    // Regression: a fresh `ReposServiceHost` (empty in-memory URL cache, e.g. after
+    // failover) must resolve `read_git_config` asynchronously from Postgres without
+    // panicking on `block_on` inside the Tokio runtime.
+    let cold_host = ReposServiceHost::new(
+        Arc::clone(&repos_client),
+        &tenant,
+        1,
+        tokio::runtime::Handle::current(),
+    )
+    .with_pg_pool(pool.clone());
+    let cold_cfg = cold_host
+        .read_git_config(&repo_path)
+        .await
+        .expect("cold-cache read_git_config must not panic inside Tokio");
+    assert!(
+        cold_cfg.contains(&origin_url),
+        "cold-cache config view must include origin URL {origin_url}, got: {cold_cfg:?}"
     );
     let remote_res = with_caller(
         Caller::Daemon,
