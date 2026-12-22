@@ -887,18 +887,33 @@ fn tenant_services(
 const PTY_ID_FLOOR_SETTING: &str = "pty.idFloor";
 /// Terminal ids one owner start reserves: far more than one run mints.
 const PTY_ID_BLOCK: u64 = 1 << 24;
+/// The first id the shared counter hands out. Before it, each instance
+/// counted from 0 in its own tenant dir, and a failover takes that floor out
+/// of reach; starting far above anything it reached keeps every id a client
+/// may still hold from coming back.
+const PTY_ID_BASE: u64 = 1 << 40;
+
+/// The ids `[start, end)` a reservation whose counter now reads `reserved`
+/// gives this owner.
+fn tenant_pty_range(reserved: u64) -> Result<(u64, u64)> {
+    let overflow = || Error::Internal("terminal ids exhausted".into());
+    let end = PTY_ID_BASE.checked_add(reserved).ok_or_else(overflow)?;
+    let start = end.checked_sub(PTY_ID_BLOCK).ok_or_else(overflow)?;
+    Ok((start, end))
+}
 
 /// Reserve this owner's terminal ids in Postgres. The tenant dir is local to
 /// one instance, so after a failover a file floor would start over and
 /// reissue ids clients still hold; the shared counter never does.
 async fn lease_tenant_pty_ids(services: &Services) -> Result<()> {
-    let end = services
+    let reserved = services
         .store()
         .reserve_setting_counter(PTY_ID_FLOOR_SETTING, PTY_ID_BLOCK)
         .await?;
+    let (start, end) = tenant_pty_range(reserved)?;
     services
         .pty()
-        .lease_ids(end.saturating_sub(PTY_ID_BLOCK), end)
+        .lease_ids(start, end)
         .map_err(|e| Error::Internal(format!("lease terminal ids: {e}")))
 }
 
@@ -1823,6 +1838,19 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    // A tenant upgraded from the per-instance file floor already issued ids
+    // counting from 0, and after a failover that floor is on another
+    // instance: the first shared block must start past all of them, and
+    // later blocks must follow it without overlap.
+    #[test]
+    fn shared_terminal_ids_start_past_any_per_instance_id() {
+        let first = tenant_pty_range(PTY_ID_BLOCK).unwrap();
+        assert_eq!(first, (PTY_ID_BASE, PTY_ID_BASE + PTY_ID_BLOCK));
+        let second = tenant_pty_range(2 * PTY_ID_BLOCK).unwrap();
+        assert_eq!(second.0, first.1);
+        assert!(tenant_pty_range(u64::MAX).is_err());
+    }
 
     #[test]
     fn the_settings_poll_defaults_unless_set_to_a_positive_millisecond_count() {

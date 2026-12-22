@@ -83,7 +83,9 @@ impl Store {
     /// `key` holds something other than a counter (left untouched).
     pub async fn reserve_setting_counter(&self, key: &str, count: u64) -> Result<u64> {
         let count = i64::try_from(count)
-            .map_err(|_| Error::Internal(format!("reserve {key}: count too large")))?;
+            .ok()
+            .filter(|count| *count > 0)
+            .ok_or_else(|| Error::Internal(format!("reserve {key}: count out of range")))?;
         let end = dispatch!(self, backend => backend.reserve_setting_counter(key, count).await)?;
         u64::try_from(end).map_err(|_| Error::Internal(format!("reserve {key}: negative counter")))
     }
@@ -134,12 +136,16 @@ impl crate::SqliteStore {
     }
 
     pub async fn reserve_setting_counter(&self, key: &str, count: i64) -> Result<i64> {
-        // The guard leaves a value that is not a plain integer untouched
-        // (SQLite's CAST would read it as 0 and lower the counter).
+        // The guard leaves untouched a value that is not a plain
+        // non-negative integer (SQLite's CAST would read text as 0 and lower
+        // the counter) and one the count would overflow (SQLite turns the
+        // sum into a REAL instead of failing).
         let row = sqlx::query(
             "INSERT INTO settings (key, value) VALUES (?1, CAST(?2 AS TEXT)) \
              ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + ?2 AS TEXT) \
              WHERE CAST(CAST(value AS INTEGER) AS TEXT) = value \
+             AND CAST(value AS INTEGER) >= 0 \
+             AND typeof(CAST(value AS INTEGER) + ?2) = 'integer' \
              RETURNING value",
         )
         .bind(key)
@@ -152,7 +158,7 @@ impl crate::SqliteStore {
             .ok_or_else(|| Error::Internal(format!("reserve {key}: not a counter")))?;
         value
             .parse()
-            .map_err(|_| Error::Internal(format!("reserve {key}: counter overflowed")))
+            .map_err(|_| Error::Internal(format!("reserve {key}: not a counter")))
     }
 
     pub async fn restore_setting_if_unchanged(

@@ -576,7 +576,8 @@ impl PtyHost {
     ///
     /// # Errors
     ///
-    /// Returns an error when the host has already handed out `end - 1`.
+    /// Returns an error, and changes nothing, when the range is empty or the
+    /// host has already handed out `end - 1`.
     pub fn lease_ids(&self, start: u64, end: u64) -> std::io::Result<()> {
         self.next_id.lease_range(start, end)
     }

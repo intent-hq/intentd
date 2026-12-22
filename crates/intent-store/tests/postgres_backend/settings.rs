@@ -94,15 +94,27 @@ parity_test!(
     }
 );
 
-// A value that is not a counter is an error and is left untouched.
+// A value that is not a counter, or one the count would overflow, is an
+// error and is left untouched. A negative value is not a counter: adding to
+// it would hand out a range starting below ids already given out.
 parity_test!(reserve_setting_counter_refuses_a_corrupt_value, |store| {
-    store.set_setting("pty.idFloor", "\"text\"").await.unwrap();
+    let max = i64::MAX.to_string();
+    for corrupt in ["\"text\"", "-5", "-200", "1.5", max.as_str()] {
+        store.set_setting("pty.idFloor", corrupt).await.unwrap();
+        assert!(
+            store
+                .reserve_setting_counter("pty.idFloor", 100)
+                .await
+                .is_err(),
+            "{corrupt}"
+        );
+        assert_eq!(
+            store.get_setting("pty.idFloor").await.unwrap().as_deref(),
+            Some(corrupt)
+        );
+    }
     assert!(store
-        .reserve_setting_counter("pty.idFloor", 100)
+        .reserve_setting_counter("pty.idFloor", 0)
         .await
         .is_err());
-    assert_eq!(
-        store.get_setting("pty.idFloor").await.unwrap().as_deref(),
-        Some("\"text\"")
-    );
 });
