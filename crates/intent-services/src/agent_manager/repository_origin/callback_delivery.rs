@@ -24,6 +24,41 @@ use crate::Services;
 
 use super::{RepositoryOrigin, SessionAttempt};
 
+/// How long a prompt waits for its optional repository facts. Past it the
+/// prompt goes without them: the turn never waits on optional context.
+pub(crate) const PROMPT_FACTS_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Test-only stand-in for [`PROMPT_FACTS_BUDGET`]: a preparation's budget runs
+/// out only when the test calls [`FactsDeadline::expire`], never by the clock.
+/// Without it, a test asserting facts races one second of wall time, which a
+/// loaded host loses (the callback_delivery live_context flake).
+#[cfg(test)]
+#[derive(Clone)]
+pub(in crate::agent_manager) struct FactsDeadline(Arc<tokio::sync::Semaphore>);
+
+#[cfg(test)]
+impl Default for FactsDeadline {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(0)))
+    }
+}
+
+#[cfg(test)]
+impl FactsDeadline {
+    /// The next preparation still waiting on its facts (or the next to start)
+    /// gets no facts, exactly as if its budget had run out.
+    pub(in crate::agent_manager) fn expire(&self) {
+        self.0.add_permits(1);
+    }
+
+    async fn expired(&self) {
+        // The semaphore is never closed, so acquire only waits.
+        if let Ok(permit) = self.0.acquire().await {
+            permit.forget();
+        }
+    }
+}
+
 #[cfg(test)]
 type ContextDecorator = Arc<
     dyn Fn(
@@ -45,6 +80,9 @@ pub(in crate::agent_manager) struct ServerBlueprint {
     /// 63/64 acquisition controls: `test_support::quota_script`).
     #[cfg(test)]
     workspace_api_timeout: Option<std::time::Duration>,
+    /// Test-only facts budget for every live context this binds.
+    #[cfg(test)]
+    facts_deadline: Option<FactsDeadline>,
 }
 
 impl ServerBlueprint {
@@ -60,6 +98,8 @@ impl ServerBlueprint {
             context_decorator: None,
             #[cfg(test)]
             workspace_api_timeout: None,
+            #[cfg(test)]
+            facts_deadline: None,
         }
     }
 
@@ -114,6 +154,8 @@ impl ServerBlueprint {
             acknowledged: AtomicBool::new(false),
             retired: AtomicBool::new(false),
             guidance: Arc::default(),
+            #[cfg(test)]
+            facts_deadline: self.facts_deadline.clone(),
         }))
     }
 
@@ -210,6 +252,8 @@ impl EndpointBlueprint {
             acknowledged: AtomicBool::new(false),
             retired: AtomicBool::new(false),
             guidance: Arc::default(),
+            #[cfg(test)]
+            facts_deadline: self.server.facts_deadline.clone(),
         }))
     }
 
@@ -242,6 +286,8 @@ pub(super) struct LiveContext {
     acknowledged: AtomicBool,
     retired: AtomicBool,
     guidance: Arc<GuidanceMemory>,
+    #[cfg(test)]
+    facts_deadline: Option<FactsDeadline>,
 }
 
 impl LiveContext {
@@ -344,12 +390,19 @@ impl RepositoryPromptInput {
     pub(crate) async fn prepare(&mut self) -> Option<intent_acp::session::PromptGuidance> {
         self.binding.guidance.begin_attempt();
         let original = self.captured.take()?.ok()?;
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            original.prepare_for(Some(self.binding.guidance.clone())),
-        )
-        .await
-        .ok()?
+        let facts = original.prepare_for(Some(self.binding.guidance.clone()));
+        #[cfg(test)]
+        if let Some(deadline) = &self.binding.facts_deadline {
+            // Polled in the same order as `timeout`: the facts first.
+            return tokio::select! {
+                biased;
+                facts = facts => facts,
+                () = deadline.expired() => None,
+            };
+        }
+        tokio::time::timeout(PROMPT_FACTS_BUDGET, facts)
+            .await
+            .ok()?
     }
 
     /// The provider accepted this turn's prompt, with any guidance it carried.
