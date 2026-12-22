@@ -535,7 +535,16 @@ POSTGRES_FEATURE_EXEMPTIONS = {}
 # are `cargo clippy`, `cargo test` or `cargo nextest run`.
 CARGO_PREFIX = re.compile(r"[A-Za-z_]\w*=.*|\./scripts/ci-[\w-]+-retry\.sh")
 SHELL_SEPARATORS = {"&&", "||", ";", "|", "&", "|&", "(", ")", ";;"}
-SKIPPED_IF = (False, "false", "${{ false }}")
+# Pipeline and subshell separators: a later `||` still swallows the command.
+PIPELINE_SEPARATORS = {"|", "|&", ")"}
+
+
+def skipped(condition):
+    """True for an `if:` that is literally false (YAML, string or expression)."""
+    text = str(condition).strip()
+    if text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2].strip()
+    return condition is False or text.lower() == "false"
 
 
 def postgres_feature_crates(root=ROOT):
@@ -599,15 +608,28 @@ def postgres_feature_runs(job):
     A skipped or optional job or step, a command whose failure `||` swallows,
     and a test command that only builds or lists (`--no-run`, `-- --list`)
     run nothing, so they do not count."""
-    runs = []
-    if job.get("continue-on-error") or job.get("if") in SKIPPED_IF:
-        return runs
+    runs, errors = [], []
+    if job.get("continue-on-error") or ("if" in job and skipped(job["if"])):
+        return runs, errors
     for step in job.get("steps", []):
         if "if" in step or step.get("continue-on-error"):
             continue
         for line in shell_lines(str(step.get("run", ""))):
-            for words, separator in shell_commands(line):
-                if separator == "||" or not (command := cargo_command(words)):
+            # Only cargo lines are parsed: other lines may hold half of a
+            # multi-line string or heredoc that shlex cannot read alone.
+            if not re.search(r"\bcargo\b", line):
+                continue
+            try:
+                commands = shell_commands(line)
+            except ValueError as error:
+                errors.append(f"{step.get('name')}: {error}")
+                continue
+            for position, (words, separator) in enumerate(commands):
+                if not (command := cargo_command(words)):
+                    continue
+                pipeline = [separator] + [later for _, later in commands[position + 1:]]
+                ends = next((i for i, sep in enumerate(pipeline) if sep not in PIPELINE_SEPARATORS), len(pipeline))
+                if ends < len(pipeline) and pipeline[ends] == "||":
                     continue
                 tool, words = command
                 packages, features, all_features, index = [], set(), False, 0
@@ -633,7 +655,7 @@ def postgres_feature_runs(job):
                 covered = [p for p in packages if all_features or "postgres" in features or f"{p}/postgres" in features]
                 if covered:
                     runs.append((tool, covered))
-    return runs
+    return runs, errors
 
 
 def postgres_feature_violations(workflow, root=ROOT):
@@ -651,11 +673,8 @@ def postgres_feature_violations(workflow, root=ROOT):
     tested, linted = set(), set()
     for job_id, tool, found in [*((job, "test", tested) for job in POSTGRES_TEST_JOBS),
                                 (POSTGRES_CLIPPY_JOB, "clippy", linted)]:
-        try:
-            runs = postgres_feature_runs(jobs.get(job_id, {}))
-        except ValueError as error:
-            errors.append(f"{job_id}: {error}")
-            continue
+        runs, unparsed = postgres_feature_runs(jobs.get(job_id, {}))
+        errors += [f"{job_id}: {error}" for error in unparsed]
         found.update(p for kind, packages in runs if kind == tool for p in packages)
     for crate in crates:
         if crate in POSTGRES_FEATURE_EXEMPTIONS:
@@ -1547,6 +1566,8 @@ class PostgresFeatureTests(unittest.TestCase):
             "cargo nextest run -p demo --features postgres --no-run",
             "cargo test -p demo --features postgres -- --list",
             "cargo nextest run -p demo --features postgres || true",
+            "cargo nextest run -p demo --features postgres 2>&1 | tee log || true",
+            "(cargo nextest run -p demo --features postgres) || true",
             "echo cargo nextest run -p demo --features postgres",
             'echo "Running cargo nextest run -p demo --features postgres"',
             "if false; then cargo nextest run -p demo --features postgres; fi",
@@ -1580,14 +1601,21 @@ class PostgresFeatureTests(unittest.TestCase):
             ):
                 with self.subTest(case=label):
                     self.assertEqual(postgres_feature_violations(workflow, tmp), expected)
-            for job_setting in ({"continue-on-error": True}, {"if": False}, {"if": "false"}):
+            for job_setting in ({"continue-on-error": True}, {"if": False}, {"if": "false"}, {"if": "False"},
+                                {"if": "${{ false }}"}, {"if": "${{false}}"}):
                 with self.subTest(job=job_setting):
                     workflow = self.fixture_workflow(test, clippy)
                     workflow["jobs"]["store-postgres-backend"].update(job_setting)
                     self.assertEqual(postgres_feature_violations(workflow, tmp), [tests_missing])
-            workflow = self.fixture_workflow(test + '\necho "unclosed', clippy)
+            workflow = self.fixture_workflow(test, clippy)
+            workflow["jobs"]["store-postgres-backend"]["if"] = "${{ github.event_name == 'merge_group' }}"
+            self.assertEqual(postgres_feature_violations(workflow, tmp), [])
+            # Multi-line strings and heredocs without cargo are not parsed;
+            # an unreadable cargo line is reported and the rest still count.
+            unrelated = "psql -c \"\n  SELECT 1;\n\"\ncat <<'EOF'\nPostgres tests didn't fail.\nEOF\n"
+            workflow = self.fixture_workflow(unrelated + test + '\ncargo test -p demo "unclosed', clippy)
             self.assertEqual(postgres_feature_violations(workflow, tmp), [
-                "store-postgres-backend: cannot parse 'echo \"unclosed': No closing quotation", tests_missing])
+                "store-postgres-backend: Tests: cannot parse 'cargo test -p demo \"unclosed': No closing quotation"])
 
     def test_exemptions_need_a_postgres_feature(self):
         with tempfile.TemporaryDirectory() as tmp:
