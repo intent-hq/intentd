@@ -479,6 +479,11 @@ async fn try_serve_tenant_with(
     )));
     let settings = Arc::new(or_give_back!(crate::settings::TenantSettings::new(&store)
         .and_then(|settings| SettingsRegistry::load_from_store(Arc::new(settings)))));
+    let provider_profiles = Arc::new(or_give_back!(
+        crate::provider_profiles::TenantProviderProfiles::new(&store).and_then(|profiles| {
+            intent_services::ProviderProfileStore::load_from_store(Arc::new(profiles))
+        })
+    ));
     let services = tenant_services(
         store,
         bus.clone(),
@@ -486,6 +491,7 @@ async fn try_serve_tenant_with(
         reverse.clone(),
         secrets.clone(),
         settings,
+        provider_profiles,
         None,
         kind,
         tenant,
@@ -798,6 +804,7 @@ fn tenant_services(
     reverse: Arc<PrimaryReverseRegistry>,
     secrets: Arc<dyn intent_services::SecretStore>,
     settings: Arc<SettingsRegistry>,
+    provider_profiles: Arc<intent_services::ProviderProfileStore>,
     replica: Option<ReplicaState>,
     kind: TenantKind,
     tenant: &str,
@@ -869,7 +876,7 @@ fn tenant_services(
             .with_assets_root(dir.join("assets"))
             .with_chief_cwd_root(chief_cwd_root(dir))
             .with_models_cache_dir(dir)
-            .with_provider_profiles_dir(dir)
+            .with_provider_profiles_store(provider_profiles)
             .with_apps_dir(dir)
             .with_script_output_dir(dir)
             .with_orchestrator_mode(true)
@@ -1064,6 +1071,11 @@ pub async fn serve_replica_with_kind(
     let settings = Arc::new(SettingsRegistry::load_from_store(Arc::new(
         crate::settings::TenantSettings::new(&store)?,
     ))?);
+    let provider_profiles = Arc::new(intent_services::ProviderProfileStore::load_from_store(
+        Arc::new(crate::provider_profiles::TenantProviderProfiles::new(
+            &store,
+        )?),
+    )?);
     let (holder_tx, holder_rx) = tokio::sync::watch::channel(holder.clone());
     let (state_tx, state_rx) = tokio::sync::watch::channel(state);
     let replica = ReplicaState::new(holder_rx.clone());
@@ -1074,6 +1086,7 @@ pub async fn serve_replica_with_kind(
         reverse.clone(),
         secrets.clone(),
         settings,
+        provider_profiles,
         Some(replica.clone()),
         kind,
         tenant,
@@ -1924,6 +1937,7 @@ mod tests {
                 reverse,
                 secrets,
                 settings,
+                Arc::new(intent_services::ProviderProfileStore::default()),
                 None,
                 TenantKind::SelfHosted,
                 "tenant",
@@ -2082,6 +2096,7 @@ mod tests {
             reverse.clone(),
             secrets,
             settings,
+            Arc::new(intent_services::ProviderProfileStore::default()),
             None,
             TenantKind::SelfHosted,
             "tenant",
@@ -2262,6 +2277,7 @@ mod tests {
             reverse.clone(),
             secrets,
             settings,
+            Arc::new(intent_services::ProviderProfileStore::default()),
             None,
             TenantKind::SelfHosted,
             "tenant",
@@ -2373,6 +2389,7 @@ mod tests {
             Arc::new(PrimaryReverseRegistry::new()),
             secrets,
             settings,
+            Arc::new(intent_services::ProviderProfileStore::default()),
             Some(ReplicaState::new(watching)),
             TenantKind::SelfHosted,
             "tenant",
