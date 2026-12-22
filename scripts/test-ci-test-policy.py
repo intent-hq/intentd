@@ -530,7 +530,12 @@ POSTGRES_CLIPPY_JOB = "store-postgres-clippy"
 # no job built, and a deterministically broken Postgres test went unseen
 # until intentd#4662 added them to the jobs.
 POSTGRES_FEATURE_EXEMPTIONS = {}
-CARGO_POSTGRES_COMMAND = re.compile(r"\bcargo\s+(?P<tool>clippy|test|nextest\s+run)\b")
+# A command runs cargo when its first words, after leading `KEY=value`
+# assignments, a ./scripts/ci-*-retry.sh wrapper and `rustup run <toolchain>`,
+# are `cargo clippy`, `cargo test` or `cargo nextest run`.
+CARGO_PREFIX = re.compile(r"[A-Za-z_]\w*=.*|\./scripts/ci-[\w-]+-retry\.sh")
+SHELL_SEPARATORS = {"&&", "||", ";", "|", "&", "|&", "(", ")", ";;"}
+SKIPPED_IF = (False, "false", "${{ false }}")
 
 
 def postgres_feature_crates(root=ROOT):
@@ -543,42 +548,91 @@ def postgres_feature_crates(root=ROOT):
     return crates
 
 
+def shell_commands(line):
+    """Simple commands of one logical shell line with the separator after each.
+
+    Redirections end a command's words; a command that is not simple (`if`,
+    `echo cargo ...`) keeps its first word, so it never reads as cargo."""
+    lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = "#"
+    try:
+        tokens = list(lexer)
+    except ValueError as error:
+        raise ValueError(f"cannot parse {line!r}: {error}") from None
+    commands, words, redirected = [], [], False
+    for token in tokens:
+        if token in SHELL_SEPARATORS:
+            commands.append((words, token))
+            words, redirected = [], False
+        elif set(token) <= set("();<>|&"):
+            if words and words[-1].isdigit() and not redirected:
+                words.pop()
+            redirected = True
+        elif not redirected:
+            words.append(token)
+    commands.append((words, None))
+    return commands
+
+
+def cargo_command(words):
+    """("clippy" | "test", the words after the subcommand) or None."""
+    index = 0
+    while index < len(words) and CARGO_PREFIX.fullmatch(words[index]):
+        index += 1
+    if words[index:index + 2] == ["rustup", "run"]:
+        index += 3
+    rest = words[index:]
+    if rest[:2] == ["cargo", "clippy"]:
+        return "clippy", rest[2:]
+    if rest[:2] == ["cargo", "test"]:
+        return "test", rest[2:]
+    if rest[:3] == ["cargo", "nextest", "run"]:
+        return "test", rest[3:]
+    return None
+
+
 def postgres_feature_runs(job):
     """(tool, packages) for each required cargo command of a job that enables
     its packages' own `postgres` feature. Packages enable it through
-    `--features postgres`, `--features <package>/postgres` or `--all-features`."""
+    `--features postgres`, `--features <package>/postgres` or `--all-features`.
+    A skipped or optional job or step, a command whose failure `||` swallows,
+    and a test command that only builds or lists (`--no-run`, `-- --list`)
+    run nothing, so they do not count."""
     runs = []
-    if job.get("continue-on-error"):
+    if job.get("continue-on-error") or job.get("if") in SKIPPED_IF:
         return runs
     for step in job.get("steps", []):
-        if step.get("if") or step.get("continue-on-error"):
+        if "if" in step or step.get("continue-on-error"):
             continue
         for line in shell_lines(str(step.get("run", ""))):
-            if line.startswith("#") or not (command := CARGO_POSTGRES_COMMAND.search(line)):
-                continue
-            words = command_words(line[command.end():], line)
-            tool = "clippy" if command.group("tool") == "clippy" else "test"
-            packages, features, all_features, index = [], set(), False, 0
-            while index < len(words) and words[index] != "--":
-                flag, equals, value = words[index].partition("=")
-                index += 1
-                if flag in ("-p", "--package", "--features", "-F"):
-                    if not equals:
-                        value = words[index] if index < len(words) else ""
-                        index += 1
-                    if flag in ("-p", "--package"):
-                        packages.append(value)
-                    else:
-                        features.update(f for f in re.split(r"[,\s]+", value) if f)
-                elif flag == "--all-features":
-                    all_features = True
-            lints = " ".join(words[index:])
-            if tool == "clippy" and ("--all-targets" not in words[:index]
-                                     or not re.search(r"(?:^|\s)(?:-D\s*|--deny[=\s])warnings\b", lints)):
-                continue
-            covered = [p for p in packages if all_features or "postgres" in features or f"{p}/postgres" in features]
-            if covered:
-                runs.append((tool, covered))
+            for words, separator in shell_commands(line):
+                if separator == "||" or not (command := cargo_command(words)):
+                    continue
+                tool, words = command
+                packages, features, all_features, index = [], set(), False, 0
+                while index < len(words) and words[index] != "--":
+                    flag, equals, value = words[index].partition("=")
+                    index += 1
+                    if flag in ("-p", "--package", "--features", "-F"):
+                        if not equals:
+                            value = words[index] if index < len(words) else ""
+                            index += 1
+                        if flag in ("-p", "--package"):
+                            packages.append(value)
+                        else:
+                            features.update(f for f in re.split(r"[,\s]+", value) if f)
+                    elif flag == "--all-features":
+                        all_features = True
+                options, trailing = words[:index], words[index:]
+                if tool == "test" and ("--no-run" in options or "--list" in trailing):
+                    continue
+                if tool == "clippy" and ("--all-targets" not in options or not re.search(
+                        r"(?:^|\s)(?:-D\s*|--deny[=\s])warnings\b", " ".join(trailing))):
+                    continue
+                covered = [p for p in packages if all_features or "postgres" in features or f"{p}/postgres" in features]
+                if covered:
+                    runs.append((tool, covered))
     return runs
 
 
@@ -594,10 +648,15 @@ def postgres_feature_violations(workflow, root=ROOT):
     jobs = workflow["jobs"]
     for crate in sorted(set(POSTGRES_FEATURE_EXEMPTIONS) - set(crates)):
         errors.append(f"POSTGRES_FEATURE_EXEMPTIONS names {crate}, which declares no `postgres` feature; remove it")
-    tested = {p for job_id in POSTGRES_TEST_JOBS if job_id in jobs
-              for tool, packages in postgres_feature_runs(jobs[job_id]) if tool == "test" for p in packages}
-    linted = {p for tool, packages in postgres_feature_runs(jobs.get(POSTGRES_CLIPPY_JOB, {}))
-              if tool == "clippy" for p in packages}
+    tested, linted = set(), set()
+    for job_id, tool, found in [*((job, "test", tested) for job in POSTGRES_TEST_JOBS),
+                                (POSTGRES_CLIPPY_JOB, "clippy", linted)]:
+        try:
+            runs = postgres_feature_runs(jobs.get(job_id, {}))
+        except ValueError as error:
+            errors.append(f"{job_id}: {error}")
+            continue
+        found.update(p for kind, packages in runs if kind == tool for p in packages)
     for crate in crates:
         if crate in POSTGRES_FEATURE_EXEMPTIONS:
             continue
@@ -1472,6 +1531,10 @@ class PostgresFeatureTests(unittest.TestCase):
             "cargo nextest run -p demo --all-features",
             "./scripts/ci-killed-rustc-retry.sh cargo test -p other -p demo --features postgres -- --nocapture",
             "cargo nextest run \\\n  -p demo --features postgres",
+            "cargo nextest run -p other --features postgres && cargo nextest run -p demo --features postgres",
+            "INTENTD_SERVER_REQUEST_WRITES=1 cargo nextest run -p demo --features postgres",
+            "rustup run stable cargo test -p demo --features postgres",
+            "set -o pipefail; cargo nextest run -p demo --features postgres 2>&1 | tee \"$RUNNER_TEMP/log\"",
         )
         rejected = (
             "cargo nextest run -p demo",
@@ -1481,6 +1544,13 @@ class PostgresFeatureTests(unittest.TestCase):
             "# cargo nextest run -p demo --features postgres",
             "cargo nextest run -p other --features postgres",
             "cargo nextest run -p demo -- --features postgres",
+            "cargo nextest run -p demo --features postgres --no-run",
+            "cargo test -p demo --features postgres -- --list",
+            "cargo nextest run -p demo --features postgres || true",
+            "echo cargo nextest run -p demo --features postgres",
+            'echo "Running cargo nextest run -p demo --features postgres"',
+            "if false; then cargo nextest run -p demo --features postgres; fi",
+            "cargo build -p x && echo cargo test -p demo --features postgres",
         )
         with tempfile.TemporaryDirectory() as tmp:
             self.fixture(tmp, {"demo": ["postgres"]})
@@ -1501,6 +1571,7 @@ class PostgresFeatureTests(unittest.TestCase):
             self.assertEqual(postgres_feature_violations(self.fixture_workflow(test, clippy), tmp), [])
             for label, workflow, expected in (
                 ("skipped step", self.fixture_workflow(test, clippy, {"if": "false"}), [tests_missing]),
+                ("skipped step (YAML boolean)", self.fixture_workflow(test, clippy, {"if": False}), [tests_missing]),
                 ("optional step", self.fixture_workflow(test, clippy, {"continue-on-error": True}), [tests_missing]),
                 ("tests only in clippy job", self.fixture_workflow("true", test + "\n" + clippy), [tests_missing]),
                 ("clippy only in test job", self.fixture_workflow(test + "\n" + clippy, "true"), [clippy_missing]),
@@ -1509,9 +1580,14 @@ class PostgresFeatureTests(unittest.TestCase):
             ):
                 with self.subTest(case=label):
                     self.assertEqual(postgres_feature_violations(workflow, tmp), expected)
-            workflow = self.fixture_workflow(test, clippy)
-            workflow["jobs"]["store-postgres-backend"]["continue-on-error"] = True
-            self.assertEqual(postgres_feature_violations(workflow, tmp), [tests_missing])
+            for job_setting in ({"continue-on-error": True}, {"if": False}, {"if": "false"}):
+                with self.subTest(job=job_setting):
+                    workflow = self.fixture_workflow(test, clippy)
+                    workflow["jobs"]["store-postgres-backend"].update(job_setting)
+                    self.assertEqual(postgres_feature_violations(workflow, tmp), [tests_missing])
+            workflow = self.fixture_workflow(test + '\necho "unclosed', clippy)
+            self.assertEqual(postgres_feature_violations(workflow, tmp), [
+                "store-postgres-backend: cannot parse 'echo \"unclosed': No closing quotation", tests_missing])
 
     def test_exemptions_need_a_postgres_feature(self):
         with tempfile.TemporaryDirectory() as tmp:
