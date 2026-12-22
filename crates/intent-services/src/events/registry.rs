@@ -274,8 +274,13 @@ impl WatcherRegistry {
         let skills =
             SkillsWatcher::start(&hub, bus.clone(), initial.clone(), services.tenant_kind());
         tracing::info!("skills watcher started");
-        let specialists =
-            SpecialistsWatcher::start(&hub, bus.clone(), initial, services.specialists_user_dir());
+        let specialists = SpecialistsWatcher::start(
+            &hub,
+            bus.clone(),
+            initial,
+            services.specialists_user_dir(),
+            services.specialists_user_store(),
+        );
         tracing::info!("specialists watcher started");
 
         let (stopping, stopped) = tokio::sync::watch::channel(false);

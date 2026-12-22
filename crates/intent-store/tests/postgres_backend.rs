@@ -146,6 +146,8 @@ mod tenant_placement;
 mod tenant_provider_profiles;
 #[path = "postgres_backend/tenant_secrets.rs"]
 mod tenant_secrets;
+#[path = "postgres_backend/tenant_specialists.rs"]
+mod tenant_specialists;
 #[path = "postgres_backend/tenant_state.rs"]
 mod tenant_state;
 #[path = "postgres_backend/tenant_tls_cert.rs"]

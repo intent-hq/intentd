@@ -1899,6 +1899,21 @@ CREATE TABLE IF NOT EXISTS tenant_provider_remote_choices (
     PRIMARY KEY (tenant_id)
 );
 
+-- Postgres only: a tenant's user-tier specialist definitions
+-- (`specialist.create` / `edit` / `delete` with scope = "user", A7-O3b).
+-- The desktop keeps these as `<id>.md` files under `~/.intent/specialists/`.
+-- An orchestrator serves many tenants on ephemeral pod storage and hands a
+-- tenant to another process on takeover, so user specialists live in this
+-- tenant-sharded table instead. Every write goes through
+-- PgStore::begin_write() (tenant writer lock + lease fence).
+CREATE TABLE IF NOT EXISTS specialist_definition (
+    tenant_id text NOT NULL,
+    id text NOT NULL,
+    content text NOT NULL,
+    updated_at text NOT NULL,
+    PRIMARY KEY (tenant_id, id)
+);
+
 -- Postgres only (A7 §4): object-storage pointers for note assets (including
 -- workspace status images and published remote-agent artifacts), script output
 -- snapshots, and the per-tenant object storage usage quota counter.

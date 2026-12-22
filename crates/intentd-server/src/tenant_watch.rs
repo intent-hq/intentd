@@ -142,6 +142,10 @@ impl WorkspaceApi for HeadCheckouts {
         WorkspaceApi::specialists_user_dir(&self.services)
     }
 
+    fn specialists_user_store(&self) -> Option<Arc<dyn intent_core::UserSpecialistsSnapshot>> {
+        WorkspaceApi::specialists_user_store(&self.services)
+    }
+
     fn get_workspace(&self, id: WorkspaceId) -> BoxFuture<'_, Result<Workspace>> {
         Box::pin(async move {
             let mut workspace = WorkspaceApi::get_workspace(&self.services, id.clone()).await?;
@@ -278,5 +282,19 @@ mod tests {
         let services = Services::new(store).with_specialist_dirs(Some(tier.clone()), None);
         let checkouts = HeadCheckouts::new(services);
         assert_eq!(WorkspaceApi::specialists_user_dir(&checkouts), Some(tier));
+    }
+
+    /// Head's watchers also follow a tenant's row-backed user specialists store.
+    #[tokio::test]
+    async fn head_watches_the_tenants_user_specialists_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = intent_store::Store::open(&dir.path().join("state.db"))
+            .await
+            .unwrap();
+        let user_store = Arc::new(intent_services::UserSpecialistsStore::in_memory());
+        let services = Services::new(store).with_user_specialists_store(user_store);
+        let checkouts = HeadCheckouts::new(services);
+        assert!(WorkspaceApi::specialists_user_store(&checkouts).is_some());
+        assert_eq!(WorkspaceApi::specialists_user_dir(&checkouts), None);
     }
 }
