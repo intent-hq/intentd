@@ -138,6 +138,10 @@ fn on_machine(home: &intent_core::WorkspaceHome) -> bool {
 }
 
 impl WorkspaceApi for HeadCheckouts {
+    fn tenant_kind(&self) -> intent_core::TenantKind {
+        self.services.tenant_kind()
+    }
+
     fn specialists_user_dir(&self) -> Option<std::path::PathBuf> {
         WorkspaceApi::specialists_user_dir(&self.services)
     }
@@ -296,5 +300,59 @@ mod tests {
         let checkouts = HeadCheckouts::new(services);
         assert!(WorkspaceApi::specialists_user_store(&checkouts).is_some());
         assert_eq!(WorkspaceApi::specialists_user_dir(&checkouts), None);
+    }
+
+    /// Head's watchers must forward `TenantKind` so cloud tenants never watch
+    /// the server host's `$HOME` skill or plugin directories (otherwise N
+    /// cloud tenants exhaust `fs.inotify.max_user_instances` with EMFILE).
+    #[tokio::test]
+    async fn head_forwards_cloud_tenant_kind_and_registers_zero_host_watches() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = intent_store::Store::open(&dir.path().join("state.db"))
+            .await
+            .unwrap();
+        let user_store = Arc::new(intent_services::UserSpecialistsStore::in_memory());
+        let services = Services::new(store)
+            .with_tenant_kind(intent_core::TenantKind::Cloud)
+            .with_user_specialists_store(user_store);
+        let checkouts = HeadCheckouts::new(services.clone());
+        assert_eq!(
+            WorkspaceApi::tenant_kind(&checkouts),
+            intent_core::TenantKind::Cloud
+        );
+
+        let api: Arc<dyn WorkspaceApi> = Arc::new(checkouts);
+        let bus = EventBus::new(services.store().clone());
+        let refresher = Arc::new(GitStatusRefresher::start_with_presence(
+            bus.clone(),
+            api.clone(),
+            services.git_status_cache(),
+            services.worktree_presence(),
+        ));
+        let hub = intent_services::SharedWatchHub::new();
+        let health = WatchHealth::default();
+        let registry = intent_core::spawn_daemon({
+            let hub = Arc::clone(&hub);
+            let refresher = Arc::clone(&refresher);
+            let health = health.clone();
+            let presence = services.worktree_presence();
+            async move {
+                WatcherRegistry::start_with_health(&hub, bus, api, refresher, &health, presence)
+                    .await
+            }
+        })
+        .await
+        .expect("spawn watcher registry");
+        let snap = health.snapshot().expect("watch health attached");
+        assert_eq!(
+            snap.total_roots, 0,
+            "cloud tenant registered host filesystem watches: {snap:?}"
+        );
+        assert_eq!(
+            snap.active_streams, 0,
+            "cloud tenant created OS inotify streams: {snap:?}"
+        );
+        registry.shutdown().await;
+        refresher.shutdown().await;
     }
 }
