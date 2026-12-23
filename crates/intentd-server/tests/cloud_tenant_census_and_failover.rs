@@ -249,6 +249,7 @@ async fn minio_s3(
 /// Walking `data_dir` (rather than only `tenant_dir`) ensures a new server
 /// write class that writes into a sibling directory or at the `data_dir` root
 /// cannot bypass the census.
+#[track_caller]
 fn collect_stray_files_outside_tenant_scratch(data_dir: &Path, tenant: &str) -> Vec<String> {
     let allowed_scratch = intentd_server::tenant_dir(data_dir, tenant).join("scratch");
     let allowed_process_hooks = data_dir.join("node-git-hooks");
