@@ -377,3 +377,131 @@ impl PgStore {
         tx.commit().await.map_err(db)
     }
 }
+
+/// A held server-level maintenance lease (`storage.*` scope) on the unified
+/// `lease` table, used by `intentd-server` to coordinate cluster-wide object
+/// cleanup for deleted tenants that have no open `TenantRuntime`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerMaintenanceLease {
+    pub tenant_id: String,
+    pub scope: String,
+    pub key: String,
+    pub holder: String,
+    pub lease_id: String,
+    pub token: i64,
+}
+
+fn validate_storage_lease_scope(scope: &str) -> Result<()> {
+    if !scope.starts_with("storage.") || scope.len() <= "storage.".len() {
+        return Err(Error::InvalidParams(format!(
+            "server maintenance lease scope must start with 'storage.', got {scope:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Acquires a `storage.*`-scoped lease on the unified `lease` table without
+/// requiring `tenant_state` to be open (for deleted-tenant cleanup across
+/// `intentd-server` processes).
+///
+/// # Errors
+/// `Error::InvalidParams` when `scope` does not start with `"storage."` or
+/// `ttl` is invalid; `Error::Internal` on database error.
+pub async fn acquire_server_maintenance_lease(
+    pool: &super::PgPool,
+    tenant: &super::TenantId,
+    scope: &str,
+    key: &str,
+    holder: &str,
+    ttl: Duration,
+) -> Result<Option<ServerMaintenanceLease>> {
+    validate_storage_lease_scope(scope)?;
+    let ttl_ms = ttl_millis(ttl)?;
+    let lease_id = uuid::Uuid::new_v4().to_string();
+    let mut tx = pool.begin().await.map_err(db)?;
+    sqlx::query("SELECT set_config('intent.tenant_id', $1, true)")
+        .bind(tenant.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    let token = sqlx::query_scalar::<_, i64>(ACQUIRE_SQL)
+        .bind(tenant.as_str())
+        .bind(scope)
+        .bind(key)
+        .bind(&lease_id)
+        .bind(holder)
+        .bind(ttl_ms)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| Error::Internal(format!("acquire server maintenance lease failed: {e}")))?;
+    tx.commit().await.map_err(db)?;
+    Ok(token.map(|token| ServerMaintenanceLease {
+        tenant_id: tenant.as_str().to_owned(),
+        scope: scope.to_owned(),
+        key: key.to_owned(),
+        holder: holder.to_owned(),
+        lease_id,
+        token,
+    }))
+}
+
+/// Renews a held `storage.*` maintenance lease while it is still unexpired on
+/// the database clock.
+///
+/// # Errors
+/// `Error::InvalidParams` on invalid scope/ttl; `Error::Internal` on DB error.
+pub async fn renew_server_maintenance_lease(
+    pool: &super::PgPool,
+    lease: &ServerMaintenanceLease,
+    ttl: Duration,
+) -> Result<bool> {
+    validate_storage_lease_scope(&lease.scope)?;
+    let ttl_ms = ttl_millis(ttl)?;
+    let mut tx = pool.begin().await.map_err(db)?;
+    sqlx::query("SELECT set_config('intent.tenant_id', $1, true)")
+        .bind(&lease.tenant_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    let rows = sqlx::query(RENEW_LIVE_SQL)
+        .bind(&lease.tenant_id)
+        .bind(&lease.scope)
+        .bind(&lease.key)
+        .bind(&lease.lease_id)
+        .bind(lease.token)
+        .bind(ttl_ms)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Error::Internal(format!("renew server maintenance lease failed: {e}")))?
+        .rows_affected();
+    tx.commit().await.map_err(db)?;
+    Ok(rows > 0)
+}
+
+/// Releases a held `storage.*` maintenance lease if it still names `lease`.
+///
+/// # Errors
+/// `Error::InvalidParams` on invalid scope; `Error::Internal` on DB error.
+pub async fn release_server_maintenance_lease(
+    pool: &super::PgPool,
+    lease: &ServerMaintenanceLease,
+) -> Result<()> {
+    validate_storage_lease_scope(&lease.scope)?;
+    let mut tx = pool.begin().await.map_err(db)?;
+    sqlx::query("SELECT set_config('intent.tenant_id', $1, true)")
+        .bind(&lease.tenant_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    sqlx::query(RELEASE_SQL)
+        .bind(&lease.tenant_id)
+        .bind(&lease.scope)
+        .bind(&lease.key)
+        .bind(&lease.lease_id)
+        .bind(lease.token)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Error::Internal(format!("release server maintenance lease failed: {e}")))?;
+    tx.commit().await.map_err(db)?;
+    Ok(())
+}

@@ -405,6 +405,24 @@ const UNLOCKED_TABLE_WRITES: &[(&str, &str, &str, &str)] = &[
         "intent_repos_lease_release",
         "intentd-repos releases repos.* leases through the scope-restricted SECURITY DEFINER helper",
     ),
+    (
+        "leases.rs",
+        "acquire_server_maintenance_lease",
+        "lease",
+        "intentd-server acquires storage.* maintenance leases on deleted tenants without an open tenant_state",
+    ),
+    (
+        "leases.rs",
+        "renew_server_maintenance_lease",
+        "lease",
+        "intentd-server renews storage.* maintenance leases on deleted tenants by lease_id and token",
+    ),
+    (
+        "leases.rs",
+        "release_server_maintenance_lease",
+        "lease",
+        "intentd-server releases storage.* maintenance leases on deleted tenants by lease_id and token",
+    ),
 ];
 
 /// Reads allowed to run more than one statement without one snapshot (on
@@ -416,6 +434,21 @@ const MULTI_READ_ALLOWED: &[(&str, &str, &str)] = &[
         "begin_write_as",
         "not a read: sets the writer limits and takes the tenant writer lock \
          (lock_tenant_writer) on the transaction it then returns as WriteTx",
+    ),
+    (
+        "leases.rs",
+        "acquire_server_maintenance_lease",
+        "not a read: pins intent.tenant_id then inserts/updates a storage.* lease row",
+    ),
+    (
+        "leases.rs",
+        "renew_server_maintenance_lease",
+        "not a read: pins intent.tenant_id then updates a storage.* lease row",
+    ),
+    (
+        "leases.rs",
+        "release_server_maintenance_lease",
+        "not a read: pins intent.tenant_id then clears a storage.* lease row",
     ),
     (
         "mod.rs",

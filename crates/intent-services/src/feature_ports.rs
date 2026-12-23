@@ -3359,6 +3359,7 @@ macro_rules! feature_port_registry {
         struct FeaturePortsInner {
             $($name: PortSlot<dyn $port>,)*
             scratch_root: Option<PathBuf>,
+            object_storage_maintenance: Option<Arc<dyn crate::storage_ports::ObjectStorageMaintenance>>,
         }
 
         impl Default for FeaturePortsInner {
@@ -3369,6 +3370,7 @@ macro_rules! feature_port_registry {
                         registered: false,
                     },)*
                     scratch_root: None,
+                    object_storage_maintenance: None,
                 }
             }
         }
@@ -3504,6 +3506,21 @@ impl FeaturePorts {
     /// Set the ephemeral scratch root on this port bundle.
     pub(crate) fn set_scratch_root(&mut self, root: PathBuf) {
         Arc::make_mut(&mut self.0).scratch_root = Some(root);
+    }
+
+    /// The cloud tenant object storage maintenance port, when configured.
+    pub(crate) fn object_storage_maintenance(
+        &self,
+    ) -> Option<Arc<dyn crate::storage_ports::ObjectStorageMaintenance>> {
+        self.0.object_storage_maintenance.clone()
+    }
+
+    /// Set the cloud tenant object storage maintenance port on this port bundle.
+    pub(crate) fn set_object_storage_maintenance(
+        &mut self,
+        maintenance: Arc<dyn crate::storage_ports::ObjectStorageMaintenance>,
+    ) {
+        Arc::make_mut(&mut self.0).object_storage_maintenance = Some(maintenance);
     }
 }
 

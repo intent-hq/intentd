@@ -126,11 +126,18 @@ impl ScriptOutputCleanupExt for Services {
                 false
             }
         };
-        let archive_ok = match archive.delete_workspace(ws.as_str()).await {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!(workspace = %ws, error = %e, "script output archive delete failed");
-                false
+        let archive_ok = if self.object_storage_maintenance().is_some() {
+            // Cloud tenants with object storage delegate S3 `script-output/<ws>/`
+            // deletion and quota release to the retry-safe `storage.workspace-delete`
+            // keyed job so startup scratch cleanup cannot race it or bypass quota.
+            true
+        } else {
+            match archive.delete_workspace(ws.as_str()).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(workspace = %ws, error = %e, "script output archive delete failed");
+                    false
+                }
             }
         };
         local_ok && archive_ok

@@ -94,6 +94,8 @@ const COVERED_JOB_KINDS: &[&str] = &[
     "completion.group",
     "agent.resume",
     "cloud.membership.reconcile",
+    "storage.workspace-delete",
+    "storage.orphan-sweep",
 ];
 
 #[test]
@@ -1768,6 +1770,145 @@ async fn cancel_safety_cloud_membership_reconcile() {
                 mirrored_users(services.store()).await,
                 vec!["u-kept".to_owned()],
                 "the unlisted member is removed after recovery at #{point}"
+            );
+        },
+    )
+    .await;
+}
+
+struct CancelTestObjectMaintenance {
+    deleted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    swept: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl intent_services::storage_ports::ObjectStorageMaintenance for CancelTestObjectMaintenance {
+    fn delete_workspace_objects<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+    ) -> intent_core::BoxFuture<
+        'a,
+        intent_core::Result<intent_services::storage_ports::WorkspaceObjectDeleteReport>,
+    > {
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            self.deleted
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(
+                intent_services::storage_ports::WorkspaceObjectDeleteReport {
+                    deleted_objects: 1,
+                    deleted_bytes: 64,
+                },
+            )
+        })
+    }
+
+    fn sweep_orphan_objects(
+        &self,
+        _min_age: Duration,
+        _now: std::time::SystemTime,
+    ) -> intent_core::BoxFuture<
+        '_,
+        intent_core::Result<intent_services::storage_ports::OrphanSweepReport>,
+    > {
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            self.swept.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(intent_services::storage_ports::OrphanSweepReport {
+                scanned: 1,
+                deleted: 1,
+                deleted_bytes: 64,
+                skipped_fresh: 0,
+                skipped_referenced: 0,
+            })
+        })
+    }
+}
+
+/// `storage.workspace-delete` (`WorkspaceObjectDeleteJob`).
+#[tokio::test]
+async fn cancel_safety_workspace_object_delete() {
+    use intent_services::object_storage_jobs::WorkspaceObjectDeleteJob;
+
+    sweep_job_handler_cancellations(
+        JobCancelConfig::default(),
+        |_| async {
+            let (tmp, _store, base) = open_composed().await;
+            let deleted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let swept = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let maint: Arc<dyn intent_services::storage_ports::ObjectStorageMaintenance> =
+                Arc::new(CancelTestObjectMaintenance {
+                    deleted: Arc::clone(&deleted),
+                    swept: Arc::clone(&swept),
+                });
+            let maint_succ = Arc::clone(&maint);
+            let ws_key = "ws-cancel-obj-del".to_owned();
+            let services = base
+                .with_tenant_kind(intent_core::TenantKind::Cloud)
+                .with_object_storage_maintenance(maint);
+            services
+                .enqueue_workspace_object_delete(&WorkspaceId::from_string(ws_key.clone()))
+                .await;
+            JobCancelCase {
+                services,
+                make_successor: sync_successor(move |s| {
+                    let bus = EventBus::new(s.clone());
+                    compose(Services::new_isolated(s).with_event_bus(bus))
+                        .with_tenant_kind(intent_core::TenantKind::Cloud)
+                        .with_object_storage_maintenance(Arc::clone(&maint_succ))
+                }),
+                handler: Arc::new(WorkspaceObjectDeleteJob),
+                key: ws_key,
+                context: (tmp, deleted),
+            }
+        },
+        |_services, _ctx, _point, _status| async move {},
+        |_services, ctx, point| async move {
+            assert!(
+                ctx.1.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+                "workspace object delete should run after recovery at #{point}"
+            );
+        },
+    )
+    .await;
+}
+
+/// `storage.orphan-sweep` (`ObjectOrphanSweepJob`).
+#[tokio::test]
+async fn cancel_safety_object_orphan_sweep() {
+    use intent_services::object_storage_jobs::ObjectOrphanSweepJob;
+
+    sweep_job_handler_cancellations(
+        JobCancelConfig::default(),
+        |_| async {
+            let (tmp, _store, base) = open_composed().await;
+            let deleted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let swept = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let maint: Arc<dyn intent_services::storage_ports::ObjectStorageMaintenance> =
+                Arc::new(CancelTestObjectMaintenance {
+                    deleted: Arc::clone(&deleted),
+                    swept: Arc::clone(&swept),
+                });
+            let maint_succ = Arc::clone(&maint);
+            JobCancelCase {
+                services: base
+                    .with_tenant_kind(intent_core::TenantKind::Cloud)
+                    .with_object_storage_maintenance(maint),
+                make_successor: sync_successor(move |s| {
+                    let bus = EventBus::new(s.clone());
+                    compose(Services::new_isolated(s).with_event_bus(bus))
+                        .with_tenant_kind(intent_core::TenantKind::Cloud)
+                        .with_object_storage_maintenance(Arc::clone(&maint_succ))
+                }),
+                handler: Arc::new(ObjectOrphanSweepJob::default()),
+                key: String::new(),
+                context: (tmp, swept),
+            }
+        },
+        |_services, _ctx, _point, _status| async move {},
+        |_services, ctx, point| async move {
+            assert!(
+                ctx.1.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+                "orphan sweep should run after recovery at #{point}"
             );
         },
     )

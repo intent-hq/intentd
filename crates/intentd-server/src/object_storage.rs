@@ -17,6 +17,8 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "postgres")]
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(feature = "postgres")]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -31,13 +33,15 @@ use intent_object_store::{
 use intent_object_store::{
     ObjectStore, S3ObjectStore, S3ObjectStoreConfig, StaticCredentials, TenantRoleConfig,
 };
-#[cfg(feature = "postgres")]
-use intent_services::feature_api::LiveRunCheck;
 use intent_services::feature_api::{
     AppBundleFile, AppBundles, AssetBlobChunk, AssetBlobData, AssetBlobSummary, AssetBlobs,
     AttachmentBlobBytes, AttachmentBlobs, ImportedAttachmentBlob, KeptAttachmentBlob,
     PlacedAttachmentBlob, SavedAssetBlob, ScriptOutputArchive, UploadStagingBudget,
     DEFAULT_UPLOAD_STAGING_BUDGET_BYTES,
+};
+#[cfg(feature = "postgres")]
+use intent_services::feature_api::{
+    LiveRunCheck, ObjectStorageMaintenance, OrphanSweepReport, WorkspaceObjectDeleteReport,
 };
 
 #[cfg(feature = "postgres")]
@@ -278,6 +282,101 @@ impl AppBundleLru {
     }
 }
 
+/// Per-tenant in-process quota accounting tracker shared across all four
+/// object-backed storage ports and [`ObjectTenantMaintenance`] on the tenant's
+/// owner process.
+///
+/// Tracks:
+/// - `in_flight_bytes`: bytes currently reserved in Postgres whose S3 `put` or
+///   `delete` + quota release has not yet completed.
+/// - `released_bytes`: monotonic cumulative bytes released via Postgres by
+///   this process.
+/// - `in_flight_unknown_deletes`: count of prefix deletes whose freed byte
+///   count is only known after Postgres deletes the pointer rows (script output
+///   run/script/workspace deletes).
+///
+/// This lets [`ObjectTenantMaintenance::sweep_orphan_objects`] compute a
+/// reservation-safe delta for quota stranded by earlier crashes or DB errors
+/// without ever erasing an in-flight upload's reservation or double-releasing
+/// a concurrent delete.
+#[cfg(feature = "postgres")]
+#[derive(Debug, Default)]
+struct TenantUsageTracker {
+    in_flight_bytes: AtomicU64,
+    released_bytes: AtomicU64,
+    in_flight_unknown_deletes: AtomicUsize,
+}
+
+#[cfg(feature = "postgres")]
+impl TenantUsageTracker {
+    fn begin_in_flight(self: &Arc<Self>, bytes: u64) -> InFlightQuotaGuard {
+        if bytes > 0 {
+            self.in_flight_bytes.fetch_add(bytes, Ordering::SeqCst);
+        }
+        InFlightQuotaGuard {
+            tracker: Arc::clone(self),
+            bytes,
+        }
+    }
+
+    fn begin_unknown_delete(self: &Arc<Self>) -> InFlightUnknownDeleteGuard {
+        self.in_flight_unknown_deletes
+            .fetch_add(1, Ordering::SeqCst);
+        InFlightUnknownDeleteGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    fn record_release(&self, bytes: u64) {
+        if bytes > 0 {
+            self.released_bytes.fetch_add(bytes, Ordering::SeqCst);
+        }
+    }
+
+    fn in_flight_bytes(&self) -> u64 {
+        self.in_flight_bytes.load(Ordering::SeqCst)
+    }
+
+    fn released_bytes(&self) -> u64 {
+        self.released_bytes.load(Ordering::SeqCst)
+    }
+
+    fn has_in_flight_unknown_deletes(&self) -> bool {
+        self.in_flight_unknown_deletes.load(Ordering::SeqCst) > 0
+    }
+}
+
+#[cfg(feature = "postgres")]
+struct InFlightQuotaGuard {
+    tracker: Arc<TenantUsageTracker>,
+    bytes: u64,
+}
+
+#[cfg(feature = "postgres")]
+impl Drop for InFlightQuotaGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.tracker
+                .in_flight_bytes
+                .fetch_sub(self.bytes, Ordering::SeqCst);
+        }
+    }
+}
+
+#[cfg(feature = "postgres")]
+struct InFlightUnknownDeleteGuard {
+    tracker: Arc<TenantUsageTracker>,
+}
+
+#[cfg(feature = "postgres")]
+impl Drop for InFlightUnknownDeleteGuard {
+    fn drop(&mut self) {
+        self.tracker
+            .in_flight_unknown_deletes
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Process-wide object storage backend shared by all cloud tenants on one
 /// `intentd-server` instance.
 pub struct ObjectStorageBackend {
@@ -293,6 +392,8 @@ pub struct ObjectStorageBackend {
         expect(dead_code, reason = "used by ObjectAppBundles under postgres feature")
     )]
     app_bundle_lru: AppBundleLru,
+    #[cfg(feature = "postgres")]
+    tenant_trackers: Mutex<HashMap<String, Arc<TenantUsageTracker>>>,
     healthy: AtomicBool,
 }
 
@@ -319,8 +420,22 @@ impl ObjectStorageBackend {
                 APP_BUNDLE_LRU_MAX_ENTRIES,
                 APP_BUNDLE_LRU_MAX_ENTRY_BYTES,
             ),
+            #[cfg(feature = "postgres")]
+            tenant_trackers: Mutex::new(HashMap::new()),
             healthy: AtomicBool::new(true),
         }
+    }
+
+    #[cfg(feature = "postgres")]
+    fn tenant_tracker(&self, tenant: &str) -> Arc<TenantUsageTracker> {
+        let mut map = self
+            .tenant_trackers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            map.entry(tenant.to_owned())
+                .or_insert_with(|| Arc::new(TenantUsageTracker::default())),
+        )
     }
 
     /// Initialize an S3-backed [`ObjectStorageBackend`] from [`ObjectStorageConfig`].
@@ -386,6 +501,7 @@ impl ObjectStorageBackend {
             tenant_store,
             store,
             object_store,
+            tracker: self.tenant_tracker(tenant),
         }))
     }
 
@@ -406,6 +522,7 @@ impl ObjectStorageBackend {
             backend: Arc::clone(self),
             tenant_store,
             object_store,
+            tracker: self.tenant_tracker(tenant),
         }))
     }
 
@@ -426,6 +543,7 @@ impl ObjectStorageBackend {
             backend: Arc::clone(self),
             tenant_store,
             object_store,
+            tracker: self.tenant_tracker(tenant),
         }))
     }
 
@@ -448,8 +566,34 @@ impl ObjectStorageBackend {
             backend: Arc::clone(self),
             tenant_store,
             object_store,
+            tracker: self.tenant_tracker(tenant),
             live_dir: scratch_dir.join("script-output"),
             run_seqs: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    /// Build the [`ObjectStorageMaintenance`] port for `tenant` (A7 §6, step O8):
+    /// workspace hard-delete prefix cleanup and daily orphan sweep.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidParams`] if `tenant` is not a valid object-store
+    /// tenant identifier.
+    #[cfg(feature = "postgres")]
+    pub fn tenant_maintenance(
+        self: &Arc<Self>,
+        tenant: &str,
+        object_store: TenantObjectStore,
+    ) -> Result<Arc<dyn ObjectStorageMaintenance>> {
+        let tenant_id = ObjTenantId::new(tenant).map_err(|e| {
+            Error::InvalidParams(format!("invalid tenant id for object store: {e}"))
+        })?;
+        let tenant_store = TenantStore::new(Arc::clone(&self.store), tenant_id);
+        Ok(Arc::new(ObjectTenantMaintenance {
+            backend: Arc::clone(self),
+            tenant_store,
+            object_store,
+            tracker: self.tenant_tracker(tenant),
+            maintenance_lock: tokio::sync::Mutex::new(()),
         }))
     }
 }
@@ -720,17 +864,19 @@ pub struct ObjectAttachmentBlobs {
     tenant_store: TenantStore,
     store: intent_store::Store,
     object_store: TenantObjectStore,
+    tracker: Arc<TenantUsageTracker>,
 }
 
 #[cfg(feature = "postgres")]
 impl ObjectAttachmentBlobs {
-    async fn reserve_quota(&self, bytes: u64) -> Result<()> {
+    async fn reserve_quota(&self, bytes: u64) -> Result<InFlightQuotaGuard> {
+        let guard = self.tracker.begin_in_flight(bytes);
         match self
             .object_store
             .try_reserve_object_usage(bytes, self.backend.quota_bytes)
             .await?
         {
-            ObjectQuotaOutcome::Admitted { .. } => Ok(()),
+            ObjectQuotaOutcome::Admitted { .. } => Ok(guard),
             ObjectQuotaOutcome::Exceeded {
                 used_bytes,
                 quota_bytes,
@@ -739,6 +885,15 @@ impl ObjectAttachmentBlobs {
                 current: used_bytes,
                 max: quota_bytes,
             }),
+        }
+    }
+
+    async fn release_quota_best_effort(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        if self.object_store.release_object_usage(bytes).await.is_ok() {
+            self.tracker.record_release(bytes);
         }
     }
 
@@ -794,7 +949,7 @@ impl ObjectAttachmentBlobs {
             .tenant_store
             .key(ObjectKind::Attachments, &[&workspace_id.0, attachment_id])
             .map_err(|e| map_store_error(&self.backend, e, "build attachment key"))?;
-        self.reserve_quota(size).await?;
+        let _in_flight = self.reserve_quota(size).await?;
         let opts = if idempotent_if_none_match {
             PutOptions::default().if_none_match_any()
         } else {
@@ -824,7 +979,7 @@ impl ObjectAttachmentBlobs {
                 // Retried home placement: the object already landed on an
                 // earlier attempt. Release the duplicate quota reservation and
                 // verify the stored length matches before treating as success.
-                let _ = self.object_store.release_object_usage(size).await;
+                self.release_quota_best_effort(size).await;
                 let meta =
                     self.tenant_store.head(&key).await.map_err(|e| {
                         map_store_error(&self.backend, e, "head existing attachment")
@@ -840,7 +995,7 @@ impl ObjectAttachmentBlobs {
                 Ok((key.as_str().to_owned(), sha256, meta.size, false))
             }
             Err(err) => {
-                let _ = self.object_store.release_object_usage(size).await;
+                self.release_quota_best_effort(size).await;
                 Err(map_store_error(&self.backend, err, "put attachment"))
             }
         }
@@ -937,6 +1092,7 @@ impl AttachmentBlobs for ObjectAttachmentBlobs {
         let key_str = object_key.map(str::to_owned);
         Box::pin(async move {
             if let Some(raw) = key_str {
+                let _in_flight = self.tracker.begin_in_flight(size);
                 let prefix = format!(
                     "tenants/{}/attachments/",
                     self.tenant_store.tenant().as_str()
@@ -947,7 +1103,7 @@ impl AttachmentBlobs for ObjectAttachmentBlobs {
                         let _ = self.tenant_store.delete(&key).await;
                     }
                 }
-                let _ = self.object_store.release_object_usage(size).await;
+                self.release_quota_best_effort(size).await;
             }
         })
     }
@@ -1079,6 +1235,7 @@ impl AttachmentBlobs for ObjectAttachmentBlobs {
     fn rollback_imported<'a>(&'a self, object_key: &'a str, size: u64) -> BoxFuture<'a, ()> {
         let key_str = object_key.to_owned();
         Box::pin(async move {
+            let _in_flight = self.tracker.begin_in_flight(size);
             let prefix = format!(
                 "tenants/{}/attachments/",
                 self.tenant_store.tenant().as_str()
@@ -1089,7 +1246,7 @@ impl AttachmentBlobs for ObjectAttachmentBlobs {
                     let _ = self.tenant_store.delete(&key).await;
                 }
             }
-            let _ = self.object_store.release_object_usage(size).await;
+            self.release_quota_best_effort(size).await;
         })
     }
 }
@@ -1100,17 +1257,19 @@ pub struct ObjectAssetBlobs {
     backend: Arc<ObjectStorageBackend>,
     tenant_store: TenantStore,
     object_store: TenantObjectStore,
+    tracker: Arc<TenantUsageTracker>,
 }
 
 #[cfg(feature = "postgres")]
 impl ObjectAssetBlobs {
-    async fn reserve_quota(&self, bytes: u64) -> Result<()> {
+    async fn reserve_quota(&self, bytes: u64) -> Result<InFlightQuotaGuard> {
+        let guard = self.tracker.begin_in_flight(bytes);
         match self
             .object_store
             .try_reserve_object_usage(bytes, self.backend.quota_bytes)
             .await?
         {
-            ObjectQuotaOutcome::Admitted { .. } => Ok(()),
+            ObjectQuotaOutcome::Admitted { .. } => Ok(guard),
             ObjectQuotaOutcome::Exceeded {
                 used_bytes,
                 quota_bytes,
@@ -1119,6 +1278,15 @@ impl ObjectAssetBlobs {
                 current: used_bytes,
                 max: quota_bytes,
             }),
+        }
+    }
+
+    async fn release_quota_best_effort(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        if self.object_store.release_object_usage(bytes).await.is_ok() {
+            self.tracker.record_release(bytes);
         }
     }
 
@@ -1136,7 +1304,7 @@ impl ObjectAssetBlobs {
         let size = bytes.len() as u64;
         let size_i64 = i64::try_from(size)
             .map_err(|_| Error::InvalidParams("asset size exceeds i64::MAX".to_owned()))?;
-        self.reserve_quota(size).await?;
+        let _in_flight = self.reserve_quota(size).await?;
 
         let (stem, ext) = split_stem_ext(asset_id);
         let max_attempts: u32 = if allow_collision_suffix { 64 } else { 1 };
@@ -1152,7 +1320,7 @@ impl ObjectAssetBlobs {
             {
                 Ok(k) => k,
                 Err(e) => {
-                    let _ = self.object_store.release_object_usage(size).await;
+                    self.release_quota_best_effort(size).await;
                     return Err(map_store_error(&self.backend, e, "build asset key"));
                 }
             };
@@ -1175,7 +1343,7 @@ impl ObjectAssetBlobs {
                     // treat an already-present imported asset as idempotent.
                     self.backend.set_healthy(true);
                     if !allow_collision_suffix {
-                        let _ = self.object_store.release_object_usage(size).await;
+                        self.release_quota_best_effort(size).await;
                         return Ok(SavedAssetBlob {
                             path: format!("workspace-asset://{}/{}", workspace_id.0, candidate),
                             asset_id: candidate,
@@ -1184,7 +1352,7 @@ impl ObjectAssetBlobs {
                     continue;
                 }
                 Err(err) => {
-                    let _ = self.object_store.release_object_usage(size).await;
+                    self.release_quota_best_effort(size).await;
                     return Err(map_store_error(&self.backend, err, "put note asset"));
                 }
             };
@@ -1208,7 +1376,7 @@ impl ObjectAssetBlobs {
                 Ok(false) => {
                     let _ = self.tenant_store.delete(&key).await;
                     if !allow_collision_suffix {
-                        let _ = self.object_store.release_object_usage(size).await;
+                        self.release_quota_best_effort(size).await;
                         return Ok(SavedAssetBlob {
                             path: format!("workspace-asset://{}/{}", workspace_id.0, candidate),
                             asset_id: candidate,
@@ -1217,12 +1385,12 @@ impl ObjectAssetBlobs {
                 }
                 Err(err) => {
                     let _ = self.tenant_store.delete(&key).await;
-                    let _ = self.object_store.release_object_usage(size).await;
+                    self.release_quota_best_effort(size).await;
                     return Err(err);
                 }
             }
         }
-        let _ = self.object_store.release_object_usage(size).await;
+        self.release_quota_best_effort(size).await;
         Err(Error::Internal(format!(
             "failed to allocate unique note asset id for {asset_id}"
         )))
@@ -1391,16 +1559,15 @@ impl AssetBlobs for ObjectAssetBlobs {
         let id = asset_id.to_owned();
         Box::pin(async move {
             if let Ok(Some(removed)) = self.object_store.delete_note_asset(&ws, &id).await {
+                let bytes = u64::try_from(removed.size).unwrap_or(0);
+                let _in_flight = self.tracker.begin_in_flight(bytes);
                 if let Ok(key) = self
                     .tenant_store
                     .key(ObjectKind::NoteAssets, &[&ws.0, &removed.asset_id])
                 {
                     let _ = self.tenant_store.delete(&key).await;
                 }
-                let _ = self
-                    .object_store
-                    .release_object_usage(u64::try_from(removed.size).unwrap_or(0))
-                    .await;
+                self.release_quota_best_effort(bytes).await;
             }
         })
     }
@@ -1554,17 +1721,19 @@ pub struct ObjectAppBundles {
     backend: Arc<ObjectStorageBackend>,
     tenant_store: TenantStore,
     object_store: TenantObjectStore,
+    tracker: Arc<TenantUsageTracker>,
 }
 
 #[cfg(feature = "postgres")]
 impl ObjectAppBundles {
-    async fn reserve_quota(&self, bytes: u64) -> Result<()> {
+    async fn reserve_quota(&self, bytes: u64) -> Result<InFlightQuotaGuard> {
+        let guard = self.tracker.begin_in_flight(bytes);
         match self
             .object_store
             .try_reserve_object_usage(bytes, self.backend.quota_bytes)
             .await?
         {
-            ObjectQuotaOutcome::Admitted { .. } => Ok(()),
+            ObjectQuotaOutcome::Admitted { .. } => Ok(guard),
             ObjectQuotaOutcome::Exceeded {
                 used_bytes,
                 quota_bytes,
@@ -1581,8 +1750,11 @@ impl ObjectAppBundles {
             return;
         }
         let delta = -i64::try_from(bytes).unwrap_or(i64::MAX);
-        if let Err(err) = self.object_store.adjust_object_usage(delta, None).await {
-            tracing::warn!(bytes, error = %err, "failed to release app bundle quota");
+        match self.object_store.adjust_object_usage(delta, None).await {
+            Ok(_) => self.tracker.record_release(bytes),
+            Err(err) => {
+                tracing::warn!(bytes, error = %err, "failed to release app bundle quota");
+            }
         }
     }
 
@@ -1595,6 +1767,7 @@ impl ObjectAppBundles {
                 0
             }
         };
+        let _in_flight = self.tracker.begin_in_flight(bytes);
         match self.tenant_store.delete_prefix(prefix).await {
             Ok(_) => {
                 self.backend.set_healthy(true);
@@ -1639,8 +1812,8 @@ impl AppBundles for ObjectAppBundles {
                     .tenant_store
                     .key(ObjectKind::Apps, &[&app_id, &hash_hex, &sha])
                     .map_err(|e| map_store_error(&self.backend, e, "build app bundle key"))?;
-                match self.reserve_quota(size).await {
-                    Ok(()) => {}
+                let _in_flight = match self.reserve_quota(size).await {
+                    Ok(guard) => guard,
                     Err(Error::StorageQuota { .. })
                         if self.tenant_store.head(&key).await.is_ok() =>
                     {
@@ -1651,12 +1824,13 @@ impl AppBundles for ObjectAppBundles {
                     }
                     Err(err) => {
                         for (prev_key, prev_size) in uploaded {
+                            let _del = self.tracker.begin_in_flight(prev_size);
                             let _ = self.tenant_store.delete(&prev_key).await;
                             self.release_quota(prev_size).await;
                         }
                         return Err(err);
                     }
-                }
+                };
                 let put_res = self
                     .tenant_store
                     .put(
@@ -1682,6 +1856,7 @@ impl AppBundles for ObjectAppBundles {
                     Err(err) => {
                         self.release_quota(size).await;
                         for (prev_key, prev_size) in uploaded {
+                            let _del = self.tracker.begin_in_flight(prev_size);
                             let _ = self.tenant_store.delete(&prev_key).await;
                             self.release_quota(prev_size).await;
                         }
@@ -1831,19 +2006,21 @@ pub struct ObjectScriptOutputArchive {
     backend: Arc<ObjectStorageBackend>,
     tenant_store: TenantStore,
     object_store: TenantObjectStore,
+    tracker: Arc<TenantUsageTracker>,
     live_dir: PathBuf,
     run_seqs: Mutex<HashMap<(String, String, String), i64>>,
 }
 
 #[cfg(feature = "postgres")]
 impl ObjectScriptOutputArchive {
-    async fn reserve_quota(&self, bytes: u64) -> Result<()> {
+    async fn reserve_quota(&self, bytes: u64) -> Result<InFlightQuotaGuard> {
+        let guard = self.tracker.begin_in_flight(bytes);
         match self
             .object_store
             .try_reserve_object_usage(bytes, self.backend.quota_bytes)
             .await?
         {
-            ObjectQuotaOutcome::Admitted { .. } => Ok(()),
+            ObjectQuotaOutcome::Admitted { .. } => Ok(guard),
             ObjectQuotaOutcome::Exceeded {
                 used_bytes,
                 quota_bytes,
@@ -1860,8 +2037,11 @@ impl ObjectScriptOutputArchive {
             return;
         }
         let delta = -i64::try_from(bytes).unwrap_or(i64::MAX);
-        if let Err(err) = self.object_store.adjust_object_usage(delta, None).await {
-            tracing::warn!(bytes, error = %err, "failed to release script output snapshot quota");
+        match self.object_store.adjust_object_usage(delta, None).await {
+            Ok(_) => self.tracker.record_release(bytes),
+            Err(err) => {
+                tracing::warn!(bytes, error = %err, "failed to release script output snapshot quota");
+            }
         }
     }
 
@@ -1941,7 +2121,7 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
                 )
                 .map_err(|e| map_store_error(&self.backend, e, "build script output key"))?;
 
-            self.reserve_quota(byte_count).await?;
+            let _in_flight = self.reserve_quota(byte_count).await?;
             if let Err(err) = self
                 .tenant_store
                 .put(&key, PutBody::from_bytes(bytes), PutOptions::default())
@@ -1968,10 +2148,11 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
             match self.object_store.move_script_output_snapshot(&record).await {
                 Ok(SnapshotPointerMove::Inserted) => Ok(()),
                 Ok(SnapshotPointerMove::Moved { previous }) => {
+                    let prev_bytes = u64::try_from(previous.bytes).unwrap_or(0);
+                    let _del = self.tracker.begin_in_flight(prev_bytes);
                     self.delete_snapshot_object(&ws_str, &script_id, &run_id, previous.seq)
                         .await;
-                    self.release_quota(u64::try_from(previous.bytes).unwrap_or(0))
-                        .await;
+                    self.release_quota(prev_bytes).await;
                     Ok(())
                 }
                 Ok(SnapshotPointerMove::Stale { .. }) => {
@@ -2057,6 +2238,7 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
                 .tenant_store
                 .prefix(ObjectKind::ScriptOutput, &[&ws_seg, &script_seg, &run_seg])
                 .map_err(|e| map_store_error(&self.backend, e, "build script output prefix"))?;
+            let _unknown_del = self.tracker.begin_unknown_delete();
             // Delete S3 objects first: if object storage fails transiently,
             // the Postgres pointer row stays intact so retries and retention
             // sweeps can recover both the objects and their quota charge.
@@ -2069,10 +2251,14 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&(ws_str, script_id.clone(), run_id.clone()));
-            let _ = self
+            if let Some(removed) = self
                 .object_store
                 .delete_script_output_snapshot_and_release_usage(&ws, &script_id, &run_id)
-                .await?;
+                .await?
+            {
+                self.tracker
+                    .record_release(u64::try_from(removed.bytes).unwrap_or(0));
+            }
             Ok(())
         })
     }
@@ -2092,6 +2278,7 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
                 .tenant_store
                 .prefix(ObjectKind::ScriptOutput, &[&ws_seg, &script_seg])
                 .map_err(|e| map_store_error(&self.backend, e, "build script output prefix"))?;
+            let _unknown_del = self.tracker.begin_unknown_delete();
             self.tenant_store
                 .delete_prefix(&prefix)
                 .await
@@ -2101,10 +2288,15 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|(w, s, _), _| w != &ws_str || s != &script_id);
-            let _ = self
+            let removed = self
                 .object_store
                 .delete_script_output_snapshots_for_script_and_release_usage(&ws, &script_id)
                 .await?;
+            let freed: u64 = removed
+                .iter()
+                .map(|r| u64::try_from(r.bytes).unwrap_or(0))
+                .sum();
+            self.tracker.record_release(freed);
             Ok(())
         })
     }
@@ -2118,6 +2310,7 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
                 .tenant_store
                 .prefix(ObjectKind::ScriptOutput, &[&ws_seg])
                 .map_err(|e| map_store_error(&self.backend, e, "build script output prefix"))?;
+            let _unknown_del = self.tracker.begin_unknown_delete();
             self.tenant_store
                 .delete_prefix(&prefix)
                 .await
@@ -2127,10 +2320,15 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|(w, _, _), _| w != &ws_str);
-            let _ = self
+            let removed = self
                 .object_store
                 .delete_workspace_script_output_snapshots_and_release_usage(&ws)
                 .await?;
+            let freed: u64 = removed
+                .iter()
+                .map(|r| u64::try_from(r.bytes).unwrap_or(0))
+                .sum();
+            self.tracker.record_release(freed);
             Ok(())
         })
     }
@@ -2186,5 +2384,553 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
             }
             (deleted, skipped_live, failed)
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ObjectStorageMaintenance & TenantObjectDeletionRunner (A7 §6, step O8)
+// ---------------------------------------------------------------------------
+
+/// The three workspace-scoped object kinds deleted on workspace hard delete.
+#[cfg(feature = "postgres")]
+pub const WORKSPACE_OBJECT_KINDS: [ObjectKind; 3] = [
+    ObjectKind::Attachments,
+    ObjectKind::NoteAssets,
+    ObjectKind::ScriptOutput,
+];
+
+/// The four server-owned object kinds (A7 §5, §6). `ObjectKind::Repos` is owned
+/// by `intentd-repos` (A3d-R8) and is never touched by `intentd-server`.
+#[cfg(feature = "postgres")]
+pub const SERVER_OBJECT_KINDS: [ObjectKind; 4] = [
+    ObjectKind::Attachments,
+    ObjectKind::NoteAssets,
+    ObjectKind::Apps,
+    ObjectKind::ScriptOutput,
+];
+
+/// Lease scope for deleted-tenant server-object cleanup across `intentd-server`
+/// processes (`key = ""`).
+#[cfg(feature = "postgres")]
+pub const SCOPE_TENANT_OBJECT_DELETE: &str = "storage.tenant-delete";
+
+/// Default lease TTL for deleted-tenant object cleanup (60 s, renewed at half-TTL).
+#[cfg(feature = "postgres")]
+pub const DEFAULT_TENANT_DELETE_LEASE_TTL: Duration = Duration::from_secs(60);
+
+/// Default cadence for scanning `tenant_placement` for deleted cloud tenants.
+#[cfg(feature = "postgres")]
+pub const DEFAULT_TENANT_DELETE_POLL_INTERVAL: Duration = Duration::from_secs(3_600);
+
+/// S3 + Postgres [`ObjectStorageMaintenance`] implementation for one cloud
+/// tenant, using its `server-tenant`-scoped [`TenantStore`].
+#[cfg(feature = "postgres")]
+pub struct ObjectTenantMaintenance {
+    backend: Arc<ObjectStorageBackend>,
+    tenant_store: TenantStore,
+    object_store: TenantObjectStore,
+    tracker: Arc<TenantUsageTracker>,
+    /// Serializes `delete_workspace_objects` and `sweep_orphan_objects` on this
+    /// tenant's owner process so they never double-release quota for the same
+    /// deleted object.
+    maintenance_lock: tokio::sync::Mutex<()>,
+}
+
+#[cfg(feature = "postgres")]
+impl ObjectTenantMaintenance {
+    async fn release_quota(&self, bytes: u64) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.object_store.release_object_usage(bytes).await?;
+        self.tracker.record_release(bytes);
+        Ok(())
+    }
+
+    async fn release_quota_best_effort(&self, bytes: u64) {
+        if let Err(err) = self.release_quota(bytes).await {
+            tracing::warn!(
+                tenant = %self.object_store.tenant(),
+                bytes,
+                error = %err,
+                "failed to release tenant object usage quota (daily sweep reconciliation will repair)"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl ObjectStorageMaintenance for ObjectTenantMaintenance {
+    fn delete_workspace_objects<'a>(
+        &'a self,
+        workspace_id: &'a WorkspaceId,
+    ) -> BoxFuture<'a, Result<WorkspaceObjectDeleteReport>> {
+        let ws = workspace_id.as_str().to_owned();
+        Box::pin(async move {
+            let _guard = self.maintenance_lock.lock().await;
+            let mut report = WorkspaceObjectDeleteReport::default();
+            for kind in WORKSPACE_OBJECT_KINDS {
+                // `ObjectScriptOutputArchive` encodes workspace segments via
+                // `encode_s3_segment` (escaping `_` and `.`), whereas
+                // attachments and note assets use the raw workspace ID.
+                let seg = if kind == ObjectKind::ScriptOutput {
+                    encode_s3_segment(&ws)
+                } else {
+                    ws.clone()
+                };
+                let prefix = self.tenant_store.prefix(kind, &[&seg]).map_err(|e| {
+                    map_store_error(&self.backend, e, "build workspace delete prefix")
+                })?;
+                // List and delete page-by-page, releasing quota for each
+                // actually-deleted object before returning on any error so
+                // partial S3 failures never leak or double-release quota.
+                let mut token: Option<String> = None;
+                loop {
+                    let page = self
+                        .tenant_store
+                        .list(
+                            &prefix,
+                            ListOptions {
+                                continuation_token: token,
+                                ..ListOptions::default()
+                            },
+                        )
+                        .await
+                        .map_err(|e| {
+                            map_store_error(&self.backend, e, "list workspace prefix for delete")
+                        })?;
+                    self.backend.set_healthy(true);
+                    let mut page_bytes = 0u64;
+                    for meta in page.objects {
+                        match self.tenant_store.delete(&meta.key).await {
+                            Ok(()) => {
+                                self.backend.set_healthy(true);
+                                report.deleted_objects = report.deleted_objects.saturating_add(1);
+                                report.deleted_bytes =
+                                    report.deleted_bytes.saturating_add(meta.size);
+                                page_bytes = page_bytes.saturating_add(meta.size);
+                            }
+                            Err(ObjectStoreError::NotFound { .. }) => {
+                                self.backend.set_healthy(true);
+                            }
+                            Err(err) => {
+                                if page_bytes > 0 {
+                                    self.release_quota_best_effort(page_bytes).await;
+                                }
+                                return Err(map_store_error(
+                                    &self.backend,
+                                    err,
+                                    "delete workspace object",
+                                ));
+                            }
+                        }
+                    }
+                    if page_bytes > 0 {
+                        self.release_quota(page_bytes).await?;
+                    }
+                    match page.next_continuation_token {
+                        Some(next) => token = Some(next),
+                        None => break,
+                    }
+                }
+                // Final prefix sweep (idempotent; catches any stragglers).
+                let extra = self
+                    .tenant_store
+                    .delete_prefix(&prefix)
+                    .await
+                    .map_err(|e| map_store_error(&self.backend, e, "delete workspace prefix"))?;
+                self.backend.set_healthy(true);
+                report.deleted_objects = report.deleted_objects.saturating_add(extra);
+            }
+            Ok(report)
+        })
+    }
+
+    fn sweep_orphan_objects(
+        &self,
+        min_age: Duration,
+        now: SystemTime,
+    ) -> BoxFuture<'_, Result<OrphanSweepReport>> {
+        Box::pin(async move {
+            let _guard = self.maintenance_lock.lock().await;
+            // Snapshot release counter -> Postgres usage -> in-flight bytes in
+            // this exact order BEFORE scanning S3. Any reservation included in
+            // `usage_before` is either:
+            //   (a) already on S3 when scanned (`surviving_bytes` or `deleted_bytes`),
+            //   (b) still in flight at `in_flight_before` or `in_flight_after`, or
+            //   (c) released concurrently (`released_after - released_before`).
+            // Reservations made AFTER `usage_before` are never subtracted.
+            let released_before = self.tracker.released_bytes();
+            let usage_before = self.object_store.get_object_usage().await?;
+            let in_flight_before = self.tracker.in_flight_bytes();
+
+            let mut report = OrphanSweepReport::default();
+            let mut surviving_bytes = 0u64;
+            let mut sweep_own_releases = 0u64;
+            for kind in SERVER_OBJECT_KINDS {
+                let prefix = self
+                    .tenant_store
+                    .prefix(kind, &[])
+                    .map_err(|e| map_store_error(&self.backend, e, "build orphan sweep prefix"))?;
+                let mut token: Option<String> = None;
+                loop {
+                    let page = self
+                        .tenant_store
+                        .list(
+                            &prefix,
+                            ListOptions {
+                                continuation_token: token,
+                                ..ListOptions::default()
+                            },
+                        )
+                        .await
+                        .map_err(|e| map_store_error(&self.backend, e, "list objects for sweep"))?;
+                    self.backend.set_healthy(true);
+                    let mut page_bytes = 0u64;
+                    for meta in page.objects {
+                        report.scanned = report.scanned.saturating_add(1);
+                        // Fresh objects (< min_age, or clock skew into the future)
+                        // are never candidates for deletion, making concurrent
+                        // uploads safe.
+                        let is_old = now
+                            .duration_since(meta.last_modified)
+                            .is_ok_and(|age| age >= min_age);
+                        if !is_old {
+                            report.skipped_fresh = report.skipped_fresh.saturating_add(1);
+                            surviving_bytes = surviving_bytes.saturating_add(meta.size);
+                            continue;
+                        }
+                        // Re-check Postgres AFTER listing so any row committed
+                        // before or concurrently with the list is observed.
+                        let live = match self
+                            .object_store
+                            .has_live_object_key(meta.key.as_str())
+                            .await
+                        {
+                            Ok(live) => live,
+                            Err(err) => {
+                                if page_bytes > 0 {
+                                    self.release_quota_best_effort(page_bytes).await;
+                                }
+                                return Err(err);
+                            }
+                        };
+                        if live {
+                            report.skipped_referenced = report.skipped_referenced.saturating_add(1);
+                            surviving_bytes = surviving_bytes.saturating_add(meta.size);
+                            continue;
+                        }
+                        match self.tenant_store.delete(&meta.key).await {
+                            Ok(()) => {
+                                self.backend.set_healthy(true);
+                                report.deleted = report.deleted.saturating_add(1);
+                                report.deleted_bytes =
+                                    report.deleted_bytes.saturating_add(meta.size);
+                                page_bytes = page_bytes.saturating_add(meta.size);
+                            }
+                            Err(ObjectStoreError::NotFound { .. }) => {
+                                self.backend.set_healthy(true);
+                            }
+                            Err(err) => {
+                                if page_bytes > 0 {
+                                    self.release_quota_best_effort(page_bytes).await;
+                                }
+                                return Err(map_store_error(
+                                    &self.backend,
+                                    err,
+                                    "delete orphan object",
+                                ));
+                            }
+                        }
+                    }
+                    if page_bytes > 0 {
+                        self.release_quota(page_bytes).await?;
+                        sweep_own_releases = sweep_own_releases.saturating_add(page_bytes);
+                    }
+                    match page.next_continuation_token {
+                        Some(next) => token = Some(next),
+                        None => break,
+                    }
+                }
+            }
+
+            // Reservation-safe stranded-quota reconciliation: release only the
+            // positive delta of `usage_before` that cannot be accounted for by
+            // surviving S3 objects (all 4 kinds, fresh or referenced), orphans
+            // deleted in this sweep, in-flight reservations/deletes, or
+            // concurrent releases.
+            let unknown_deletes_active = self.tracker.has_in_flight_unknown_deletes();
+            let in_flight_after = self.tracker.in_flight_bytes();
+            let released_after = self.tracker.released_bytes();
+            if !unknown_deletes_active {
+                let concurrent_releases = released_after
+                    .saturating_sub(released_before)
+                    .saturating_sub(sweep_own_releases);
+                let accounted = surviving_bytes
+                    .saturating_add(report.deleted_bytes)
+                    .saturating_add(in_flight_before)
+                    .saturating_add(in_flight_after)
+                    .saturating_add(concurrent_releases);
+                let stranded = usage_before.saturating_sub(accounted);
+                if stranded > 0 {
+                    self.release_quota(stranded).await?;
+                }
+            }
+            Ok(report)
+        })
+    }
+}
+
+/// Summary of a deleted-tenant object cleanup pass.
+#[cfg(feature = "postgres")]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TenantDeletionPassSummary {
+    pub leases_acquired: u64,
+    pub skipped_leased: u64,
+    pub deleted_objects: u64,
+    pub errors: u64,
+}
+
+/// Configuration for [`TenantObjectDeletionRunner`].
+#[cfg(feature = "postgres")]
+#[derive(Debug, Clone)]
+pub struct TenantObjectDeletionConfig {
+    pub holder_id: String,
+    pub lease_ttl: Duration,
+    pub poll_interval: Duration,
+}
+
+#[cfg(feature = "postgres")]
+impl TenantObjectDeletionConfig {
+    #[must_use]
+    pub fn new(holder_id: impl Into<String>) -> Self {
+        Self {
+            holder_id: holder_id.into(),
+            lease_ttl: DEFAULT_TENANT_DELETE_LEASE_TTL,
+            poll_interval: DEFAULT_TENANT_DELETE_POLL_INTERVAL,
+        }
+    }
+}
+
+/// Coordinates per-tenant deletion of the server's four object kinds
+/// (`attachments/`, `note-assets/`, `apps/`, `script-output/`) for deleted
+/// cloud tenants (`tenant_placement.status = 'deleted'`) across multiple
+/// `intentd-server` processes using the unified `lease` table.
+///
+/// Never touches `repos/` (owned by `intentd-repos`, A3d-R8).
+#[cfg(feature = "postgres")]
+pub struct TenantObjectDeletionRunner {
+    pool: intent_store::postgres::PgPool,
+    backend: Arc<ObjectStorageBackend>,
+    config: TenantObjectDeletionConfig,
+}
+
+#[cfg(feature = "postgres")]
+impl TenantObjectDeletionRunner {
+    #[must_use]
+    pub fn new(
+        pool: intent_store::postgres::PgPool,
+        backend: Arc<ObjectStorageBackend>,
+        config: TenantObjectDeletionConfig,
+    ) -> Self {
+        Self {
+            pool,
+            backend,
+            config,
+        }
+    }
+
+    /// Discover deleted cloud tenants from cluster-scoped `tenant_placement`.
+    ///
+    /// # Errors
+    /// Propagates database errors.
+    pub async fn discover_deleted_cloud_tenants(&self) -> Result<Vec<ObjTenantId>> {
+        let rows = intent_store::postgres::tenant_placements(&self.pool).await?;
+        let mut out = Vec::new();
+        for row in rows {
+            if row.kind == intent_store::postgres::PlacementKind::Cloud
+                && row.status == intent_store::postgres::PlacementStatus::Deleted
+            {
+                if let Ok(tid) = ObjTenantId::new(row.tenant.as_str()) {
+                    out.push(tid);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Delete the server's four object kinds (`attachments/`, `note-assets/`,
+    /// `apps/`, `script-output/`) for one deleted tenant under the
+    /// `storage.tenant-delete` lease, renewing at half-TTL. Returns `Ok(None)`
+    /// when another `intentd-server` process currently holds the lease.
+    ///
+    /// # Errors
+    /// Propagates lease or object-store errors.
+    pub async fn delete_tenant_objects_for(&self, tenant: &ObjTenantId) -> Result<Option<u64>> {
+        let pg_tenant = intent_store::postgres::TenantId::new(tenant.as_str())?;
+        let ttl = self.config.lease_ttl;
+        let Some(lease) = intent_store::postgres::acquire_server_maintenance_lease(
+            &self.pool,
+            &pg_tenant,
+            SCOPE_TENANT_OBJECT_DELETE,
+            "",
+            &self.config.holder_id,
+            ttl,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let lease_lost = Arc::new(AtomicBool::new(false));
+        let renew_pool = self.pool.clone();
+        let renew_lease = lease.clone();
+        let renew_lost = Arc::clone(&lease_lost);
+        let renew_every = (ttl / 2).max(Duration::from_millis(50));
+        let renew_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep(renew_every) => {
+                        match intent_store::postgres::renew_server_maintenance_lease(
+                            &renew_pool,
+                            &renew_lease,
+                            ttl,
+                        )
+                        .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                renew_lost.store(true, Ordering::Release);
+                                tracing::warn!(
+                                    tenant = %renew_lease.tenant_id,
+                                    "storage.tenant-delete lease lost during renewal"
+                                );
+                                break;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    tenant = %renew_lease.tenant_id,
+                                    error = %err,
+                                    "storage.tenant-delete lease renewal failed"
+                                );
+                            }
+                        }
+                    }
+                    _ = stop_rx.changed() => break,
+                }
+            }
+        });
+
+        let tenant_store = TenantStore::new(Arc::clone(&self.backend.store), tenant.clone());
+        let mut deleted_total = 0u64;
+        let mut result: Result<()> = Ok(());
+        for kind in SERVER_OBJECT_KINDS {
+            if lease_lost.load(Ordering::Acquire) {
+                result = Err(Error::Internal("storage.tenant-delete lease lost".into()));
+                break;
+            }
+            let prefix = match tenant_store.prefix(kind, &[]) {
+                Ok(p) => p,
+                Err(err) => {
+                    result = Err(map_store_error(
+                        &self.backend,
+                        err,
+                        "build tenant delete prefix",
+                    ));
+                    break;
+                }
+            };
+            match tenant_store.delete_prefix(&prefix).await {
+                Ok(n) => {
+                    self.backend.set_healthy(true);
+                    deleted_total = deleted_total.saturating_add(n);
+                }
+                Err(err) => {
+                    result = Err(map_store_error(
+                        &self.backend,
+                        err,
+                        "delete tenant kind prefix",
+                    ));
+                    break;
+                }
+            }
+        }
+
+        let _ = stop_tx.send(true);
+        let _ = renew_task.await;
+        if let Err(err) =
+            intent_store::postgres::release_server_maintenance_lease(&self.pool, &lease).await
+        {
+            tracing::warn!(
+                tenant = %lease.tenant_id,
+                error = %err,
+                "failed to release storage.tenant-delete lease"
+            );
+        }
+
+        result.map(|()| Some(deleted_total))
+    }
+
+    /// Run one pass across `deleted_tenants`, acquiring each tenant's
+    /// `storage.tenant-delete` lease in turn.
+    pub async fn run_tenant_deletion_pass(
+        &self,
+        deleted_tenants: &[ObjTenantId],
+    ) -> TenantDeletionPassSummary {
+        let mut summary = TenantDeletionPassSummary::default();
+        for tenant in deleted_tenants {
+            match self.delete_tenant_objects_for(tenant).await {
+                Ok(Some(deleted)) => {
+                    summary.leases_acquired = summary.leases_acquired.saturating_add(1);
+                    summary.deleted_objects = summary.deleted_objects.saturating_add(deleted);
+                    if deleted > 0 {
+                        tracing::info!(
+                            tenant = %tenant,
+                            deleted_objects = deleted,
+                            "deleted server object kinds for deleted cloud tenant"
+                        );
+                    }
+                }
+                Ok(None) => {
+                    summary.skipped_leased = summary.skipped_leased.saturating_add(1);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        tenant = %tenant,
+                        error = %err,
+                        "deleted-tenant server object cleanup failed"
+                    );
+                    summary.errors = summary.errors.saturating_add(1);
+                }
+            }
+        }
+        summary
+    }
+
+    /// Run the periodic deleted-tenant cleanup loop until `shutdown` resolves.
+    pub async fn serve(self: Arc<Self>, shutdown: impl std::future::Future<Output = ()>) {
+        let mut tick = tokio::time::interval(self.config.poll_interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                () = &mut shutdown => break,
+                _ = tick.tick() => {
+                    match self.discover_deleted_cloud_tenants().await {
+                        Ok(deleted) if !deleted.is_empty() => {
+                            let _ = self.run_tenant_deletion_pass(&deleted).await;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "discover_deleted_cloud_tenants failed"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

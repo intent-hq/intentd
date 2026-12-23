@@ -631,3 +631,151 @@ async fn a_sqlite_store_has_no_tenant_object_store() {
     let err = TenantObjectStore::new(&store).unwrap_err().to_string();
     assert!(err.contains("Postgres"), "{err}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn has_live_object_key_recognizes_installed_app_bundle_files() {
+    let Some(db) = trapped_db().await else { return };
+    let tenant = "obj-live-apps";
+    let store = open_trapped(&db, tenant).await;
+    let obj = TenantObjectStore::new(&store).unwrap();
+
+    let hash_hex = "a".repeat(64);
+    let file_sha = "b".repeat(64);
+    let other_sha = "c".repeat(64);
+    let record_json = serde_json::json!({
+        "id": "demo-app",
+        "bundleHash": format!("sha256:{hash_hex}"),
+        "bundleFiles": {
+            "index.html": file_sha,
+            "nested/my file.js": file_sha,
+        }
+    })
+    .to_string();
+    store
+        .put_app_record("demo-app", &record_json, T1)
+        .await
+        .unwrap();
+
+    let live_key = format!("tenants/{tenant}/apps/demo-app/{hash_hex}/{file_sha}");
+    let wrong_sha_key = format!("tenants/{tenant}/apps/demo-app/{hash_hex}/{other_sha}");
+    let wrong_hash_key = format!("tenants/{tenant}/apps/demo-app/{other_sha}/{file_sha}");
+    let wrong_app_key = format!("tenants/{tenant}/apps/other-app/{hash_hex}/{file_sha}");
+
+    assert!(
+        obj.has_live_object_key(&live_key).await.unwrap(),
+        "live installed app bundle file must be reported as live"
+    );
+    assert!(!obj.has_live_object_key(&wrong_sha_key).await.unwrap());
+    assert!(!obj.has_live_object_key(&wrong_hash_key).await.unwrap());
+    assert!(!obj.has_live_object_key(&wrong_app_key).await.unwrap());
+
+    // After uninstalling the app, its bundle objects are no longer live.
+    assert!(store.delete_app("demo-app").await.unwrap());
+    assert!(!obj.has_live_object_key(&live_key).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_maintenance_lease_coordinates_deleted_tenants_and_rejects_bad_scopes() {
+    let Some(db) = trapped_db().await else { return };
+    let tenant = TenantId::new("obj-maint-lease").unwrap();
+
+    // Non-storage scopes must be refused.
+    for bad in ["", "tenant", "job.foo", "repos.tenant-delete", "storage."] {
+        let err = intent_store::postgres::acquire_server_maintenance_lease(
+            &db.app,
+            &tenant,
+            bad,
+            "",
+            "holder-a",
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("bad scope must fail");
+        assert!(
+            matches!(err, Error::InvalidParams(_)),
+            "scope={bad:?} err={err:?}"
+        );
+    }
+
+    // Works even when no tenant_state row is open (e.g. deleted tenant).
+    let lease_a = intent_store::postgres::acquire_server_maintenance_lease(
+        &db.app,
+        &tenant,
+        "storage.tenant-delete",
+        "",
+        "holder-a",
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap()
+    .expect("first holder acquires lease");
+
+    // Second holder is blocked while lease_a is live.
+    let blocked = intent_store::postgres::acquire_server_maintenance_lease(
+        &db.app,
+        &tenant,
+        "storage.tenant-delete",
+        "",
+        "holder-b",
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert!(
+        blocked.is_none(),
+        "second holder must see None while leased"
+    );
+
+    // Renewal succeeds for lease_a.
+    assert!(intent_store::postgres::renew_server_maintenance_lease(
+        &db.app,
+        &lease_a,
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap());
+
+    // Release frees the lease for holder-b with a higher token.
+    intent_store::postgres::release_server_maintenance_lease(&db.app, &lease_a)
+        .await
+        .unwrap();
+    assert!(!intent_store::postgres::renew_server_maintenance_lease(
+        &db.app,
+        &lease_a,
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap());
+
+    let lease_b = intent_store::postgres::acquire_server_maintenance_lease(
+        &db.app,
+        &tenant,
+        "storage.tenant-delete",
+        "",
+        "holder-b",
+        Duration::from_millis(120),
+    )
+    .await
+    .unwrap()
+    .expect("holder-b acquires after release");
+    assert!(lease_b.token > lease_a.token);
+
+    // Crash simulation: let lease_b expire without release, then holder-c takes over.
+    // timing-guard: wait past 120ms lease TTL on DB clock to exercise crash takeover
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let lease_c = intent_store::postgres::acquire_server_maintenance_lease(
+        &db.app,
+        &tenant,
+        "storage.tenant-delete",
+        "",
+        "holder-c",
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap()
+    .expect("holder-c takes over after expiry");
+    assert!(lease_c.token > lease_b.token);
+    intent_store::postgres::release_server_maintenance_lease(&db.app, &lease_c)
+        .await
+        .unwrap();
+}

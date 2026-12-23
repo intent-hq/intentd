@@ -61,6 +61,10 @@ pub(crate) struct ImportSession {
     /// being hashed or race the commit's cleanup. Cleared on a failed
     /// commit (the session survives for retry or abort).
     pub committing: bool,
+    /// RAII reservation against the server's per-process upload staging budget
+    /// (cloud tenants only; dropped on commit, abort, or tenant close).
+    #[expect(dead_code, reason = "held for RAII Drop budget release")]
+    pub staging_lease: Option<intent_services::feature_api::UploadStagingLease>,
 }
 
 impl ImportSession {
@@ -203,6 +207,11 @@ impl TransferImportExt for Services {
         self.reject_workspace_collision(&manifest.workspace_id)
             .await?;
 
+        let staging_lease = self
+            .feature_upload_staging_budget()
+            .map(|budget| budget.try_reserve(archive_size_bytes))
+            .transpose()?;
+
         let import_id = format!("import-{}", uuid::Uuid::new_v4());
         let staging_dir = self.import_staging_root().join(&import_id);
 
@@ -234,6 +243,7 @@ impl TransferImportExt for Services {
                 declared_sha256: sha,
                 chunk_sizes: HashMap::new(),
                 committing: false,
+                staging_lease,
             };
             imports.insert(import_id.clone(), session);
         }
@@ -707,13 +717,16 @@ impl TransferImportExt for Services {
 
         let rehydrated = self.rehydrate_after_import().await;
 
-        // Session retired; staging deleted.
-        self.transfer_state()
+        // Session retired; remove staging dir before releasing the staging
+        // budget lease held by `session`.
+        let session = self
+            .transfer_state()
             .imports
             .lock()
             .expect("transfer import registry poisoned")
             .remove(import_id);
         let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+        drop(session);
 
         let ws = self.store().get_workspace(&workspace_id).await?;
         publish_event(self.feature_event_bus(), workspace_created_event(&ws)).await;
@@ -5143,11 +5156,53 @@ mod tests {
                 declared_sha256: "a".repeat(64),
                 chunk_sizes: std::collections::HashMap::new(),
                 committing: false,
+                staging_lease: None,
             },
         );
 
         svc.sweep_orphaned_staging_dirs().await;
         assert!(live_dir.exists(), "live session dir must survive the sweep");
         assert!(!orphan_dir.exists(), "orphan dir must be swept");
+    }
+
+    #[tokio::test]
+    async fn import_begin_enforces_upload_staging_budget_and_releases_on_abort() {
+        let ws_root = TempDir::new("import-budget-ws");
+        let assets_root = TempDir::new("import-budget-assets");
+        let (_db_dir, svc) = fresh_services(&ws_root.0, &assets_root.0).await;
+        let budget = intent_services::feature_api::UploadStagingBudget::new(100);
+        let svc = svc.with_upload_staging_budget(budget.clone());
+        let ws1 = WorkspaceId::new();
+        let ws2 = WorkspaceId::new();
+        let m1 = serde_json::to_value(manifest(&ws1)).unwrap();
+        let m2 = serde_json::to_value(manifest(&ws2)).unwrap();
+        let sha = "a".repeat(64);
+
+        let res = svc
+            .workspace_import_begin_op(m1, 80, sha.clone())
+            .await
+            .expect("80 B fits in 100 B staging budget");
+        let import_id = res["importId"].as_str().unwrap().to_owned();
+        assert_eq!(budget.used_bytes(), 80);
+
+        let err = svc
+            .workspace_import_begin_op(m2.clone(), 40, sha.clone())
+            .await
+            .expect_err("80 + 40 > 100 must fail with storage-busy");
+        assert!(matches!(err, Error::StorageBusy(_)), "{err:?}");
+        assert_eq!(budget.used_bytes(), 80);
+
+        svc.workspace_import_abort_op(import_id).await.unwrap();
+        assert_eq!(budget.used_bytes(), 0);
+
+        let res2 = svc
+            .workspace_import_begin_op(m2, 40, sha)
+            .await
+            .expect("retry after abort succeeds");
+        assert_eq!(budget.used_bytes(), 40);
+        svc.workspace_import_abort_op(res2["importId"].as_str().unwrap().to_owned())
+            .await
+            .unwrap();
+        assert_eq!(budget.used_bytes(), 0);
     }
 }

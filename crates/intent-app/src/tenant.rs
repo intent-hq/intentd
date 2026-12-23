@@ -484,6 +484,14 @@ pub fn shared_jobs(
                 intent_services::cloud_membership_job::CLOUD_MEMBERSHIP_RECONCILE_PERIOD,
             ),
         ));
+        // Cloud tenant object storage maintenance jobs (A7 §6, step O8):
+        // no-op / unwanted on self-hosted tenants and the desktop daemon.
+        jobs.push(Arc::new(
+            intent_services::object_storage_jobs::WorkspaceObjectDeleteJob,
+        ));
+        jobs.push(Arc::new(
+            intent_services::object_storage_jobs::ObjectOrphanSweepJob::default(),
+        ));
     }
     jobs
 }

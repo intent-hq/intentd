@@ -40,8 +40,9 @@ pub use crate::storage_ports::{
     AppBundleFile, AppBundles, AssetBlobChunk, AssetBlobData, AssetBlobSummary, AssetBlobs,
     AttachmentBlobBytes, AttachmentBlobs, ImportedAttachmentBlob, KeptAttachmentBlob, LiveRunCheck,
     LocalAppBundles, LocalAssetBlobs, LocalAttachmentBlobs, LocalScriptOutputArchive,
-    PlacedAttachmentBlob, SavedAssetBlob, ScriptOutputArchive, UploadStagingBudget,
-    UploadStagingLease, DEFAULT_UPLOAD_STAGING_BUDGET_BYTES,
+    ObjectStorageMaintenance, OrphanSweepReport, PlacedAttachmentBlob, SavedAssetBlob,
+    ScriptOutputArchive, UploadStagingBudget, UploadStagingLease, WorkspaceObjectDeleteReport,
+    DEFAULT_UPLOAD_STAGING_BUDGET_BYTES,
 };
 pub use crate::{
     daemon_exe_path, default_workspaces_root, is_stale_in_flight_status, known_repo_name,
@@ -291,6 +292,13 @@ impl Services {
     #[must_use]
     pub fn feature_scratch_root(&self) -> Option<&Path> {
         self.configured_scratch_root()
+    }
+
+    /// The per-process upload staging byte budget, when configured (cloud server).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn feature_upload_staging_budget(&self) -> Option<Arc<UploadStagingBudget>> {
+        self.upload_staging_budget.clone()
     }
 
     /// The registered script output archive port.
