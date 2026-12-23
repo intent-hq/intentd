@@ -65,6 +65,10 @@ pub use lease::{
     LeaseHeld, OpenClaim, OwnedOpen, TenantClaim, TenantLease, TenantLeaseKeeper,
     LEASE_FENCE_MARGIN, LEASE_TTL,
 };
+pub use leases::{
+    acquire_server_maintenance_lease, release_server_maintenance_lease,
+    renew_server_maintenance_lease, ServerMaintenanceLease,
+};
 pub use neki_topology::{neki_topology_gap, NekiTopologyGap};
 pub(crate) use notes::PgNoteWriteTx;
 pub use object_pointers::{

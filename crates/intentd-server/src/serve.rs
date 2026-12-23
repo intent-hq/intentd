@@ -889,9 +889,11 @@ fn apply_tenant_storage_ports(
                 )?;
                 let assets = backend.asset_blobs(tenant, obj_store.clone())?;
                 let apps = backend.app_bundles(tenant, obj_store.clone())?;
-                let scripts = backend.script_output_archive(tenant, scratch, obj_store)?;
+                let scripts = backend.script_output_archive(tenant, scratch, obj_store.clone())?;
+                let maintenance = backend.tenant_maintenance(tenant, obj_store)?;
                 Ok(services
                     .with_upload_staging_budget(backend.staging_budget())
+                    .with_object_storage_maintenance(maintenance)
                     .with_attachment_blobs(att)
                     .with_asset_blobs(assets)
                     .with_app_bundles(apps)

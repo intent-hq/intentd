@@ -42,6 +42,9 @@ const EXPECTED_PLACEMENTS: &[(&str, JobPlacement)] = &[
     // Reads the account API and the store only; runs on the tenant's
     // owner process, never a runtime host.
     ("cloud.membership.reconcile", JobPlacement::Any),
+    // Cloud tenant object storage maintenance (A7 §6, step O8).
+    ("storage.workspace-delete", JobPlacement::Any),
+    ("storage.orphan-sweep", JobPlacement::Any),
 ];
 
 /// Every production `JobHandler` struct name across all crates' `src/`.
@@ -60,12 +63,14 @@ const EXPECTED_HANDLER_TYPES: &[&str] = &[
     "HookRunJob",
     "HookWakeOutboxJob",
     "IdempotencyReapJob",
+    "ObjectOrphanSweepJob",
     "PrMonitorPollJob",
     "PrRefreshJob",
     "PrimaryIdentityRefreshJob",
     "ReconcileKeyedJobsJob",
     "TokenUsageScanJob",
     "TrackedChangesSweepJob",
+    "WorkspaceObjectDeleteJob",
 ];
 
 #[test]

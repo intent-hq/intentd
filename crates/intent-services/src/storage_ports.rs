@@ -111,6 +111,70 @@ impl Drop for UploadStagingLease {
     }
 }
 
+// ---------------------------------------------------------------------------
+// ObjectStorageMaintenance (A7 §6, step O8)
+// ---------------------------------------------------------------------------
+
+/// Summary returned by [`ObjectStorageMaintenance::delete_workspace_objects`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WorkspaceObjectDeleteReport {
+    /// Total S3 objects deleted across `attachments/<ws>/`, `note-assets/<ws>/`,
+    /// and `script-output/<ws>/`.
+    pub deleted_objects: u64,
+    /// Total bytes deleted and released from `tenant_object_usage`.
+    pub deleted_bytes: u64,
+}
+
+/// Summary returned by [`ObjectStorageMaintenance::sweep_orphan_objects`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OrphanSweepReport {
+    /// Total objects inspected across the four A7 kinds.
+    pub scanned: u64,
+    /// Unreferenced objects older than `min_age` that were deleted.
+    pub deleted: u64,
+    /// Total bytes of deleted orphan objects released from `tenant_object_usage`.
+    pub deleted_bytes: u64,
+    /// Objects skipped because they were younger than `min_age`.
+    pub skipped_fresh: u64,
+    /// Objects skipped because a live Postgres pointer row still referenced them.
+    pub skipped_referenced: u64,
+}
+
+/// Maintenance port for cloud tenant object storage (A7 §6, step O8):
+/// workspace hard-delete prefix cleanup and daily orphan sweeps.
+///
+/// Implemented in `intentd-server::object_storage` using the server-tenant STS
+/// role; absent on self-hosted tenants and the desktop daemon so those keep
+/// local disk behaviour unchanged and never link `intent-object-store`.
+pub trait ObjectStorageMaintenance: Send + Sync + 'static {
+    /// Delete every object under `attachments/<ws>/`, `note-assets/<ws>/`, and
+    /// `script-output/<ws>/` for `workspace_id`, releasing their bytes from
+    /// `tenant_object_usage`. Idempotent and safe to retry after partial failure.
+    ///
+    /// # Errors
+    /// Returns [`Error::StorageUnavailable`] or store errors on transient
+    /// failure so the keyed job retries with backoff.
+    fn delete_workspace_objects<'a>(
+        &'a self,
+        workspace_id: &'a WorkspaceId,
+    ) -> BoxFuture<'a, Result<WorkspaceObjectDeleteReport>>;
+
+    /// Scan all four server-owned object kinds (`attachments`, `note-assets`,
+    /// `apps`, `script-output`) and delete any object whose `last_modified` is
+    /// at least `min_age` older than `now` and has no live Postgres pointer.
+    /// Never touches `repos/`, never deletes fresh objects (`age < min_age`),
+    /// and re-checks Postgres after listing so concurrent uploads stay safe.
+    ///
+    /// # Errors
+    /// Returns [`Error::StorageUnavailable`] or store errors on transient
+    /// failure so the job retries.
+    fn sweep_orphan_objects(
+        &self,
+        min_age: std::time::Duration,
+        now: std::time::SystemTime,
+    ) -> BoxFuture<'_, Result<OrphanSweepReport>>;
+}
+
 /// Subdirectory under a daemon or tenant data dir for live script output logs.
 const SCRIPT_OUTPUT_DIR: &str = "script-output";
 

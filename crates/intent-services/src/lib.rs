@@ -72,6 +72,7 @@ mod agent_rpc_backends;
 pub(crate) mod app_ops;
 mod cloud_admission;
 pub mod cloud_membership_job;
+pub mod object_storage_jobs;
 mod remote_artifacts;
 #[cfg(windows)]
 mod win_thread;
@@ -763,6 +764,7 @@ pub struct Services {
     /// Optional process-wide upload staging byte budget (A7 §2.4, §6: 8 GiB
     /// default across cloud tenants on one server process).
     upload_staging_budget: Option<Arc<storage_ports::UploadStagingBudget>>,
+    object_storage_maintenance: Option<Arc<dyn storage_ports::ObjectStorageMaintenance>>,
     /// Live subscriptions minted by the deprecated `event.subscribe` /
     /// `agent.subscribe` aliases: each entry carries the subscriber, filter,
     /// batch window, and its running bus delivery task (monorepo#937). This
@@ -2151,6 +2153,7 @@ impl Services {
             assets_root: None,
             chief_cwd_root: None,
             upload_staging_budget: None,
+            object_storage_maintenance: None,
             event_subscriptions: ProcessLocal::new(
                 "event_subscriptions",
                 Arc::new(Mutex::new(HashMap::new())),
@@ -6786,6 +6789,25 @@ impl Services {
     ) -> Self {
         self.upload_staging_budget = Some(budget);
         self
+    }
+
+    /// Attach the cloud tenant object storage maintenance port (workspace hard
+    /// delete prefix cleanup and daily orphan sweep, A7 §6).
+    #[must_use]
+    pub fn with_object_storage_maintenance(
+        mut self,
+        maintenance: Arc<dyn storage_ports::ObjectStorageMaintenance>,
+    ) -> Self {
+        self.object_storage_maintenance = Some(maintenance);
+        self
+    }
+
+    /// The cloud tenant object storage maintenance port, when configured.
+    #[must_use]
+    pub fn object_storage_maintenance(
+        &self,
+    ) -> Option<Arc<dyn storage_ports::ObjectStorageMaintenance>> {
+        self.object_storage_maintenance.clone()
     }
 
     /// Store script output logs under `<data_dir>/script-output` (one file
@@ -21059,13 +21081,20 @@ impl Services {
                 }
                 Err(e) => return Err(e),
             }
-            // The row is gone and its scripts are stopped: delete its on-disk
-            // script output (best-effort; the startup orphan sweep retries).
-            services
-                .ports
-                .runtime()
-                .delete_workspace_script_output(&services, &id)
-                .await;
+            // For cloud tenants with object storage configured, enqueue the
+            // retry-safe keyed job to delete `attachments/<ws>/`,
+            // `note-assets/<ws>/`, and `script-output/<ws>/` under the
+            // server-tenant STS role (A7 §6). Self-hosted tenants and the
+            // desktop delete local script output directly as before.
+            if services.object_storage_maintenance().is_some() {
+                services.enqueue_workspace_object_delete(&id).await;
+            } else {
+                services
+                    .ports
+                    .runtime()
+                    .delete_workspace_script_output(&services, &id)
+                    .await;
+            }
             // Cancel any pending debounced lastActivity derivation
             // (monorepo#3623): the timer must not outlive the workspace —
             // it would fire against the deleted row and log a spurious

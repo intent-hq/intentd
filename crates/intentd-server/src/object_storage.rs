@@ -31,13 +31,15 @@ use intent_object_store::{
 use intent_object_store::{
     ObjectStore, S3ObjectStore, S3ObjectStoreConfig, StaticCredentials, TenantRoleConfig,
 };
-#[cfg(feature = "postgres")]
-use intent_services::feature_api::LiveRunCheck;
 use intent_services::feature_api::{
     AppBundleFile, AppBundles, AssetBlobChunk, AssetBlobData, AssetBlobSummary, AssetBlobs,
     AttachmentBlobBytes, AttachmentBlobs, ImportedAttachmentBlob, KeptAttachmentBlob,
     PlacedAttachmentBlob, SavedAssetBlob, ScriptOutputArchive, UploadStagingBudget,
     DEFAULT_UPLOAD_STAGING_BUDGET_BYTES,
+};
+#[cfg(feature = "postgres")]
+use intent_services::feature_api::{
+    LiveRunCheck, ObjectStorageMaintenance, OrphanSweepReport, WorkspaceObjectDeleteReport,
 };
 
 #[cfg(feature = "postgres")]
@@ -450,6 +452,29 @@ impl ObjectStorageBackend {
             object_store,
             live_dir: scratch_dir.join("script-output"),
             run_seqs: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    /// Build the [`ObjectStorageMaintenance`] port for `tenant` (A7 §6, step O8):
+    /// workspace hard-delete prefix cleanup and daily orphan sweep.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidParams`] if `tenant` is not a valid object-store
+    /// tenant identifier.
+    #[cfg(feature = "postgres")]
+    pub fn tenant_maintenance(
+        self: &Arc<Self>,
+        tenant: &str,
+        object_store: TenantObjectStore,
+    ) -> Result<Arc<dyn ObjectStorageMaintenance>> {
+        let tenant_id = ObjTenantId::new(tenant).map_err(|e| {
+            Error::InvalidParams(format!("invalid tenant id for object store: {e}"))
+        })?;
+        let tenant_store = TenantStore::new(Arc::clone(&self.store), tenant_id);
+        Ok(Arc::new(ObjectTenantMaintenance {
+            backend: Arc::clone(self),
+            tenant_store,
+            object_store,
         }))
     }
 }
@@ -2186,5 +2211,426 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
             }
             (deleted, skipped_live, failed)
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ObjectStorageMaintenance & TenantObjectDeletionRunner (A7 §6, step O8)
+// ---------------------------------------------------------------------------
+
+/// The three workspace-scoped object kinds deleted on workspace hard delete.
+#[cfg(feature = "postgres")]
+pub const WORKSPACE_OBJECT_KINDS: [ObjectKind; 3] = [
+    ObjectKind::Attachments,
+    ObjectKind::NoteAssets,
+    ObjectKind::ScriptOutput,
+];
+
+/// The four server-owned object kinds (A7 §5, §6). `ObjectKind::Repos` is owned
+/// by `intentd-repos` (A3d-R8) and is never touched by `intentd-server`.
+#[cfg(feature = "postgres")]
+pub const SERVER_OBJECT_KINDS: [ObjectKind; 4] = [
+    ObjectKind::Attachments,
+    ObjectKind::NoteAssets,
+    ObjectKind::Apps,
+    ObjectKind::ScriptOutput,
+];
+
+/// Lease scope for deleted-tenant server-object cleanup across `intentd-server`
+/// processes (`key = ""`).
+#[cfg(feature = "postgres")]
+pub const SCOPE_TENANT_OBJECT_DELETE: &str = "storage.tenant-delete";
+
+/// Default lease TTL for deleted-tenant object cleanup (60 s, renewed at half-TTL).
+#[cfg(feature = "postgres")]
+pub const DEFAULT_TENANT_DELETE_LEASE_TTL: Duration = Duration::from_secs(60);
+
+/// Default cadence for scanning `tenant_placement` for deleted cloud tenants.
+#[cfg(feature = "postgres")]
+pub const DEFAULT_TENANT_DELETE_POLL_INTERVAL: Duration = Duration::from_secs(3_600);
+
+/// S3 + Postgres [`ObjectStorageMaintenance`] implementation for one cloud
+/// tenant, using its `server-tenant`-scoped [`TenantStore`].
+#[cfg(feature = "postgres")]
+pub struct ObjectTenantMaintenance {
+    backend: Arc<ObjectStorageBackend>,
+    tenant_store: TenantStore,
+    object_store: TenantObjectStore,
+}
+
+#[cfg(feature = "postgres")]
+impl ObjectTenantMaintenance {
+    async fn release_quota(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        if let Err(err) = self.object_store.release_object_usage(bytes).await {
+            tracing::warn!(
+                tenant = %self.object_store.tenant(),
+                bytes,
+                error = %err,
+                "failed to release tenant object usage quota"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl ObjectStorageMaintenance for ObjectTenantMaintenance {
+    fn delete_workspace_objects<'a>(
+        &'a self,
+        workspace_id: &'a WorkspaceId,
+    ) -> BoxFuture<'a, Result<WorkspaceObjectDeleteReport>> {
+        let ws = workspace_id.as_str().to_owned();
+        Box::pin(async move {
+            let mut report = WorkspaceObjectDeleteReport::default();
+            for kind in WORKSPACE_OBJECT_KINDS {
+                let prefix = self.tenant_store.prefix(kind, &[&ws]).map_err(|e| {
+                    map_store_error(&self.backend, e, "build workspace delete prefix")
+                })?;
+                let bytes = sum_prefix_bytes(&self.tenant_store, &prefix)
+                    .await
+                    .map_err(|e| map_store_error(&self.backend, e, "measure workspace prefix"))?;
+                let deleted = self
+                    .tenant_store
+                    .delete_prefix(&prefix)
+                    .await
+                    .map_err(|e| map_store_error(&self.backend, e, "delete workspace prefix"))?;
+                self.backend.set_healthy(true);
+                if bytes > 0 {
+                    self.release_quota(bytes).await;
+                }
+                report.deleted_objects = report.deleted_objects.saturating_add(deleted);
+                report.deleted_bytes = report.deleted_bytes.saturating_add(bytes);
+            }
+            Ok(report)
+        })
+    }
+
+    fn sweep_orphan_objects(
+        &self,
+        min_age: Duration,
+        now: SystemTime,
+    ) -> BoxFuture<'_, Result<OrphanSweepReport>> {
+        Box::pin(async move {
+            let mut report = OrphanSweepReport::default();
+            for kind in SERVER_OBJECT_KINDS {
+                let prefix = self
+                    .tenant_store
+                    .prefix(kind, &[])
+                    .map_err(|e| map_store_error(&self.backend, e, "build orphan sweep prefix"))?;
+                let mut token: Option<String> = None;
+                loop {
+                    let page = self
+                        .tenant_store
+                        .list(
+                            &prefix,
+                            ListOptions {
+                                continuation_token: token,
+                                ..ListOptions::default()
+                            },
+                        )
+                        .await
+                        .map_err(|e| map_store_error(&self.backend, e, "list objects for sweep"))?;
+                    self.backend.set_healthy(true);
+                    for meta in page.objects {
+                        report.scanned = report.scanned.saturating_add(1);
+                        // Fresh objects (< min_age, or clock skew into the future)
+                        // are never candidates for deletion, making concurrent
+                        // uploads safe.
+                        let is_old = now
+                            .duration_since(meta.last_modified)
+                            .is_ok_and(|age| age >= min_age);
+                        if !is_old {
+                            report.skipped_fresh = report.skipped_fresh.saturating_add(1);
+                            continue;
+                        }
+                        // Re-check Postgres AFTER listing so any row committed
+                        // before or concurrently with the list is observed.
+                        if self
+                            .object_store
+                            .has_live_object_key(meta.key.as_str())
+                            .await?
+                        {
+                            report.skipped_referenced = report.skipped_referenced.saturating_add(1);
+                            continue;
+                        }
+                        match self.tenant_store.delete(&meta.key).await {
+                            Ok(()) => {
+                                self.backend.set_healthy(true);
+                                report.deleted = report.deleted.saturating_add(1);
+                                report.deleted_bytes =
+                                    report.deleted_bytes.saturating_add(meta.size);
+                            }
+                            Err(ObjectStoreError::NotFound { .. }) => {
+                                self.backend.set_healthy(true);
+                            }
+                            Err(err) => {
+                                return Err(map_store_error(
+                                    &self.backend,
+                                    err,
+                                    "delete orphan object",
+                                ));
+                            }
+                        }
+                    }
+                    match page.next_continuation_token {
+                        Some(next) => token = Some(next),
+                        None => break,
+                    }
+                }
+            }
+            if report.deleted_bytes > 0 {
+                self.release_quota(report.deleted_bytes).await;
+            }
+            Ok(report)
+        })
+    }
+}
+
+/// Summary of a deleted-tenant object cleanup pass.
+#[cfg(feature = "postgres")]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TenantDeletionPassSummary {
+    pub leases_acquired: u64,
+    pub skipped_leased: u64,
+    pub deleted_objects: u64,
+    pub errors: u64,
+}
+
+/// Configuration for [`TenantObjectDeletionRunner`].
+#[cfg(feature = "postgres")]
+#[derive(Debug, Clone)]
+pub struct TenantObjectDeletionConfig {
+    pub holder_id: String,
+    pub lease_ttl: Duration,
+    pub poll_interval: Duration,
+}
+
+#[cfg(feature = "postgres")]
+impl TenantObjectDeletionConfig {
+    #[must_use]
+    pub fn new(holder_id: impl Into<String>) -> Self {
+        Self {
+            holder_id: holder_id.into(),
+            lease_ttl: DEFAULT_TENANT_DELETE_LEASE_TTL,
+            poll_interval: DEFAULT_TENANT_DELETE_POLL_INTERVAL,
+        }
+    }
+}
+
+/// Coordinates per-tenant deletion of the server's four object kinds
+/// (`attachments/`, `note-assets/`, `apps/`, `script-output/`) for deleted
+/// cloud tenants (`tenant_placement.status = 'deleted'`) across multiple
+/// `intentd-server` processes using the unified `lease` table.
+///
+/// Never touches `repos/` (owned by `intentd-repos`, A3d-R8).
+#[cfg(feature = "postgres")]
+pub struct TenantObjectDeletionRunner {
+    pool: intent_store::postgres::PgPool,
+    backend: Arc<ObjectStorageBackend>,
+    config: TenantObjectDeletionConfig,
+}
+
+#[cfg(feature = "postgres")]
+impl TenantObjectDeletionRunner {
+    #[must_use]
+    pub fn new(
+        pool: intent_store::postgres::PgPool,
+        backend: Arc<ObjectStorageBackend>,
+        config: TenantObjectDeletionConfig,
+    ) -> Self {
+        Self {
+            pool,
+            backend,
+            config,
+        }
+    }
+
+    /// Discover deleted cloud tenants from cluster-scoped `tenant_placement`.
+    ///
+    /// # Errors
+    /// Propagates database errors.
+    pub async fn discover_deleted_cloud_tenants(&self) -> Result<Vec<ObjTenantId>> {
+        let rows = intent_store::postgres::tenant_placements(&self.pool).await?;
+        let mut out = Vec::new();
+        for row in rows {
+            if row.kind == intent_store::postgres::PlacementKind::Cloud
+                && row.status == intent_store::postgres::PlacementStatus::Deleted
+            {
+                if let Ok(tid) = ObjTenantId::new(row.tenant.as_str()) {
+                    out.push(tid);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Delete the server's four object kinds (`attachments/`, `note-assets/`,
+    /// `apps/`, `script-output/`) for one deleted tenant under the
+    /// `storage.tenant-delete` lease, renewing at half-TTL. Returns `Ok(None)`
+    /// when another `intentd-server` process currently holds the lease.
+    ///
+    /// # Errors
+    /// Propagates lease or object-store errors.
+    pub async fn delete_tenant_objects_for(&self, tenant: &ObjTenantId) -> Result<Option<u64>> {
+        let pg_tenant = intent_store::postgres::TenantId::new(tenant.as_str())?;
+        let ttl = self.config.lease_ttl;
+        let Some(lease) = intent_store::postgres::acquire_server_maintenance_lease(
+            &self.pool,
+            &pg_tenant,
+            SCOPE_TENANT_OBJECT_DELETE,
+            "",
+            &self.config.holder_id,
+            ttl,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let renew_pool = self.pool.clone();
+        let renew_lease = lease.clone();
+        let renew_every = (ttl / 2).max(Duration::from_millis(50));
+        let renew_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep(renew_every) => {
+                        match intent_store::postgres::renew_server_maintenance_lease(
+                            &renew_pool,
+                            &renew_lease,
+                            ttl,
+                        )
+                        .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                tracing::warn!(
+                                    tenant = %renew_lease.tenant_id,
+                                    "storage.tenant-delete lease lost during renewal"
+                                );
+                                break;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    tenant = %renew_lease.tenant_id,
+                                    error = %err,
+                                    "storage.tenant-delete lease renewal failed"
+                                );
+                            }
+                        }
+                    }
+                    _ = stop_rx.changed() => break,
+                }
+            }
+        });
+
+        let tenant_store = TenantStore::new(Arc::clone(&self.backend.store), tenant.clone());
+        let mut deleted_total = 0u64;
+        let mut result: Result<()> = Ok(());
+        for kind in SERVER_OBJECT_KINDS {
+            let prefix = match tenant_store.prefix(kind, &[]) {
+                Ok(p) => p,
+                Err(err) => {
+                    result = Err(map_store_error(
+                        &self.backend,
+                        err,
+                        "build tenant delete prefix",
+                    ));
+                    break;
+                }
+            };
+            match tenant_store.delete_prefix(&prefix).await {
+                Ok(n) => {
+                    self.backend.set_healthy(true);
+                    deleted_total = deleted_total.saturating_add(n);
+                }
+                Err(err) => {
+                    result = Err(map_store_error(
+                        &self.backend,
+                        err,
+                        "delete tenant kind prefix",
+                    ));
+                    break;
+                }
+            }
+        }
+
+        let _ = stop_tx.send(true);
+        let _ = renew_task.await;
+        if let Err(err) =
+            intent_store::postgres::release_server_maintenance_lease(&self.pool, &lease).await
+        {
+            tracing::warn!(
+                tenant = %lease.tenant_id,
+                error = %err,
+                "failed to release storage.tenant-delete lease"
+            );
+        }
+
+        result.map(|()| Some(deleted_total))
+    }
+
+    /// Run one pass across `deleted_tenants`, acquiring each tenant's
+    /// `storage.tenant-delete` lease in turn.
+    pub async fn run_tenant_deletion_pass(
+        &self,
+        deleted_tenants: &[ObjTenantId],
+    ) -> TenantDeletionPassSummary {
+        let mut summary = TenantDeletionPassSummary::default();
+        for tenant in deleted_tenants {
+            match self.delete_tenant_objects_for(tenant).await {
+                Ok(Some(deleted)) => {
+                    summary.leases_acquired = summary.leases_acquired.saturating_add(1);
+                    summary.deleted_objects = summary.deleted_objects.saturating_add(deleted);
+                    if deleted > 0 {
+                        tracing::info!(
+                            tenant = %tenant,
+                            deleted_objects = deleted,
+                            "deleted server object kinds for deleted cloud tenant"
+                        );
+                    }
+                }
+                Ok(None) => {
+                    summary.skipped_leased = summary.skipped_leased.saturating_add(1);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        tenant = %tenant,
+                        error = %err,
+                        "deleted-tenant server object cleanup failed"
+                    );
+                    summary.errors = summary.errors.saturating_add(1);
+                }
+            }
+        }
+        summary
+    }
+
+    /// Run the periodic deleted-tenant cleanup loop until `shutdown` resolves.
+    pub async fn serve(self: Arc<Self>, shutdown: impl std::future::Future<Output = ()>) {
+        let mut tick = tokio::time::interval(self.config.poll_interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                () = &mut shutdown => break,
+                _ = tick.tick() => {
+                    match self.discover_deleted_cloud_tenants().await {
+                        Ok(deleted) if !deleted.is_empty() => {
+                            let _ = self.run_tenant_deletion_pass(&deleted).await;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "discover_deleted_cloud_tenants failed"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

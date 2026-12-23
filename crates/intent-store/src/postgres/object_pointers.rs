@@ -688,7 +688,7 @@ impl PgStore {
     }
 
     async fn has_live_object_key(&self, object_key: &str) -> Result<bool> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_read_snapshot().await?;
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM attachments WHERE tenant_id = $1 AND object_key = $2) \
              OR EXISTS(SELECT 1 FROM note_assets WHERE tenant_id = $1 AND object_key = $2) \
@@ -699,9 +699,80 @@ impl PgStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(db)?;
+        if exists {
+            tx.commit().await.map_err(db)?;
+            return Ok(true);
+        }
+
+        // App bundle objects live at `tenants/<tenant>/apps/<app_id>/<bundle_hash_hex>/<file_sha256>`
+        // and are referenced by `intent_app.record_json` (`bundleHash` + `bundleFiles`).
+        if let Some((app_id, hash_hex, file_sha256)) =
+            parse_app_bundle_object_key(self.tenant(), object_key)
+        {
+            let record_json: Option<String> = sqlx::query_scalar(
+                "SELECT record_json FROM intent_app WHERE tenant_id = $1 AND app_id = $2",
+            )
+            .bind(self.tenant())
+            .bind(app_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+            tx.commit().await.map_err(db)?;
+            return Ok(record_json.as_deref().is_some_and(|json| {
+                app_record_references_bundle_file(json, hash_hex, file_sha256)
+            }));
+        }
+
         tx.commit().await.map_err(db)?;
-        Ok(exists)
+        Ok(false)
     }
+}
+
+/// Parse `tenants/<tenant>/apps/<app_id>/<bundle_hash_hex>/<file_sha256>`.
+fn parse_app_bundle_object_key<'a>(
+    tenant: &str,
+    object_key: &'a str,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    let rest = object_key.strip_prefix("tenants/")?;
+    let rest = rest.strip_prefix(tenant)?;
+    let rest = rest.strip_prefix("/apps/")?;
+    let mut parts = rest.split('/');
+    let app_id = parts.next()?;
+    let hash_hex = parts.next()?;
+    let file_sha256 = parts.next()?;
+    if parts.next().is_some() || app_id.is_empty() || hash_hex.is_empty() || file_sha256.is_empty()
+    {
+        return None;
+    }
+    Some((app_id, hash_hex, file_sha256))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AppBundlePointerJson {
+    #[serde(default)]
+    bundle_hash: String,
+    #[serde(default)]
+    bundle_files: std::collections::BTreeMap<String, String>,
+}
+
+fn app_record_references_bundle_file(
+    record_json: &str,
+    expected_hash_hex: &str,
+    expected_file_sha256: &str,
+) -> bool {
+    let Ok(parsed) = serde_json::from_str::<AppBundlePointerJson>(record_json) else {
+        return false;
+    };
+    let hash_hex = parsed
+        .bundle_hash
+        .strip_prefix("sha256:")
+        .unwrap_or(&parsed.bundle_hash);
+    hash_hex == expected_hash_hex
+        && parsed
+            .bundle_files
+            .values()
+            .any(|sha| sha == expected_file_sha256)
 }
 
 /// One tenant's Postgres object-storage pointer tables (`note_assets`,
