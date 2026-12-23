@@ -229,10 +229,10 @@ impl TurnAttachmentRegistry {
     ///   `tool_name` contains `workspace_api` OR `unidentified_input` carries
     ///   the `workspace_api` schema ([`is_workspace_api_input`]) — the oldest
     ///   batch with an `AtToolResult` entry is claimed FIFO.
-    /// - Otherwise, if `echoed_output` carries opencode's
-    ///   `metadata.toolCalls` array listing `N` terminal `workspace_api` calls
-    ///   (`completed` / `error` / `failed`), up to `N` oldest `AtToolResult`
-    ///   batches are claimed in registration order.
+    /// - Otherwise, if `tool_name == "execute"` and `echoed_output` carries
+    ///   opencode's `metadata.toolCalls` array listing `N` terminal
+    ///   `workspace_api` calls (`completed` / `error` / `failed`), up to `N`
+    ///   oldest `AtToolResult` batches are claimed in registration order.
     ///
     /// `unidentified_input` is the call's input ONLY when the frame carried
     /// no authoritative tool identifier — no MCP `server`/`tool` metadata, no
@@ -276,8 +276,10 @@ impl TurnAttachmentRegistry {
                 || unidentified_input.is_some_and(is_workspace_api_input);
             let fallback_limit = if is_workspace_api {
                 1
-            } else {
+            } else if tool_name == "execute" {
                 echoed_output.map_or(0, nested_workspace_api_call_count)
+            } else {
+                0
             };
             if fallback_limit > 0 {
                 for e in entries.iter().filter(|e| is_claimable(e)) {
@@ -850,6 +852,28 @@ mod tests {
         assert!(reg
             .claim_at_tool_result_with_content(&a, Some(&raw_output), Some("ok"), "execute", None)
             .is_empty());
+        // Spoofed metadata.toolCalls on non-execute outer tools must never claim.
+        let spoofed = json!({
+            "metadata": {
+                "toolCalls": [
+                    { "tool": "workspace-mcp.workspace_api", "status": "completed" }
+                ],
+                "truncated": false
+            }
+        });
+        for foreign_outer in ["bash", "read", "web-fetch", "other_execute", ""] {
+            assert!(
+                reg.claim_at_tool_result_with_content(
+                    &a,
+                    Some(&spoofed),
+                    Some("ok"),
+                    foreign_outer,
+                    None
+                )
+                .is_empty(),
+                "non-execute outer tool `{foreign_outer}` must not claim via metadata.toolCalls"
+            );
+        }
         // Batch is still pending.
         assert_eq!(
             ids(&reg.claim_at_tool_result(&a, None, "workspace_api", None)),

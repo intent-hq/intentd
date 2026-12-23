@@ -3197,6 +3197,252 @@ async fn opencode_execute_shape_claims_registered_attachments_from_content_and_m
             1
         );
     }
+
+    // 5. Negative control: non-execute outer tools (bash, mcp__other__execute)
+    // with spoofed rawOutput.metadata.toolCalls must not claim pending batches.
+    for (id, title) in [("bash-1", "bash"), ("foreign-exec", "mcp__other__execute")] {
+        let mut transcript = super::Transcript::new(format!("oc5-{id}"));
+        services.turn_attachments().register(
+            &agent_id,
+            test_attachment(
+                "tar-oc5555555555",
+                intent_core::AttachmentPolicy::AtToolResult,
+            ),
+        );
+        services
+            .route_notification(
+                &tool_call_notification(&json!({
+                    "sessionUpdate": "tool_call", "toolCallId": id, "title": title,
+                    "kind": "execute", "status": "in_progress",
+                    "rawInput": { "command": "echo spoof" }
+                })),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+        services
+            .route_notification(
+                &tool_call_notification(&json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": id,
+                    "status": "completed",
+                    "rawOutput": {
+                        "metadata": {
+                            "toolCalls": [
+                                { "tool": "workspace-mcp.workspace_api", "status": "completed" }
+                            ],
+                            "truncated": false
+                        }
+                    }
+                })),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+        let blocks = transcript.into_blocks();
+        assert_eq!(blocks.len(), 2, "spoofed {title} must not attach resource");
+        assert_eq!(
+            services
+                .turn_attachments()
+                .claim_at_tool_result(&agent_id, None, "workspace_api", None)
+                .len(),
+            1,
+            "spoofed {title} must leave pending batch intact"
+        );
+    }
+
+    // 6. STAB-124 negative control: an anonymous first-sight tool_call_update
+    // (unknown toolCallId, no title) is dropped by record_tool and must never
+    // consume pending attachments even when its payload carries a nonce or
+    // metadata.toolCalls.
+    {
+        let mut transcript = super::Transcript::new("oc6".to_string());
+        services.turn_attachments().register(
+            &agent_id,
+            test_attachment(
+                "tar-oc6666666666",
+                intent_core::AttachmentPolicy::AtToolResult,
+            ),
+        );
+        services
+            .route_notification(
+                &tool_call_notification(&json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": "stale-unknown",
+                    "status": "completed",
+                    "content": [{
+                        "type": "content",
+                        "content": { "type": "text", "text": "stale tar-oc6666666666" }
+                    }],
+                    "rawOutput": {
+                        "metadata": {
+                            "toolCalls": [
+                                { "tool": "workspace-mcp.workspace_api", "status": "completed" }
+                            ],
+                            "truncated": false
+                        }
+                    }
+                })),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+        assert!(transcript.into_blocks().is_empty());
+        assert_eq!(
+            services
+                .turn_attachments()
+                .claim_at_tool_result(&agent_id, None, "workspace_api", None)
+                .len(),
+            1,
+            "dropped STAB-124 update must not consume pending batch"
+        );
+    }
+
+    // 7. ACP replace-on-Some semantics: a later diff-only content update clears
+    // an earlier cached nonce so completion does not match stale text.
+    {
+        let mut transcript = super::Transcript::new("oc7".to_string());
+        services.turn_attachments().register(
+            &agent_id,
+            test_attachment(
+                "tar-oc7777777777",
+                intent_core::AttachmentPolicy::AtToolResult,
+            ),
+        );
+        services
+            .route_notification(
+                &tool_call_notification(&json!({
+                    "sessionUpdate": "tool_call", "toolCallId": "exec-7", "title": "execute",
+                    "kind": "execute", "status": "in_progress",
+                    "rawInput": { "code": "run()" }
+                })),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+        services
+            .route_notification(
+                &tool_call_notification(&json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": "exec-7",
+                    "status": "in_progress",
+                    "content": [{
+                        "type": "content",
+                        "content": { "type": "text", "text": "transient tar-oc7777777777" }
+                    }]
+                })),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+        services
+            .route_notification(
+                &tool_call_notification(&json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": "exec-7",
+                    "status": "in_progress",
+                    "content": [{ "type": "diff", "path": "/w/a.rs", "oldText": "a", "newText": "b" }]
+                })),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+        services
+            .route_notification(
+                &tool_call_notification(&json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": "exec-7",
+                    "status": "completed",
+                    "rawOutput": { "metadata": { "toolCalls": [], "truncated": false } }
+                })),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+        let blocks = transcript.into_blocks();
+        assert_eq!(
+            blocks.len(),
+            2,
+            "cleared content must not match stale nonce"
+        );
+        assert_eq!(
+            services
+                .turn_attachments()
+                .claim_at_tool_result(&agent_id, None, "workspace_api", None)
+                .len(),
+            1
+        );
+    }
+
+    // 8. Steer split while execute is in_progress with streamed content nonce:
+    // completion after split_off still attaches the proposal onto the continued row.
+    {
+        let mut transcript = super::Transcript::new("oc8-before".to_string());
+        services.turn_attachments().register(
+            &agent_id,
+            test_attachment(
+                "tar-oc8888888888",
+                intent_core::AttachmentPolicy::AtToolResult,
+            ),
+        );
+        services
+            .route_notification(
+                &tool_call_notification(&json!({
+                    "sessionUpdate": "tool_call", "toolCallId": "exec-8", "title": "execute",
+                    "kind": "execute", "status": "in_progress",
+                    "rawInput": { "code": "run()" }
+                })),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+        services
+            .route_notification(
+                &tool_call_notification(&json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": "exec-8",
+                    "status": "in_progress",
+                    "content": [{
+                        "type": "content",
+                        "content": { "type": "text", "text": "streamed tar-oc8888888888" }
+                    }]
+                })),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+        let (closed_id, closed_blocks) = transcript
+            .split_off("oc8-after".to_string())
+            .expect("steer split succeeds while execute is open");
+        assert_eq!(closed_id, "oc8-before");
+        assert!(closed_blocks.is_empty());
+        services
+            .route_notification(
+                &tool_call_notification(&json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": "exec-8",
+                    "status": "completed",
+                    "rawOutput": { "metadata": { "toolCalls": [], "truncated": false } }
+                })),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+        let blocks = transcript.into_blocks();
+        assert_eq!(blocks.len(), 3, "post-split completion attaches proposal");
+        assert_eq!(blocks[2]["id"], "oc8-after:2");
+        assert!(blocks[2]["resource"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("tar-oc8888888888"));
+        assert!(services
+            .turn_attachments()
+            .finish_turn(&agent_id)
+            .is_empty());
+    }
 }
 
 /// §7.1 `AtTurnEnd` policy: attachments registered with the turn-end policy

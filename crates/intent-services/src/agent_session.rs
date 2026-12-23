@@ -1283,7 +1283,9 @@ mod transcript {
             if let Some(lines) = tc.edit_lines {
                 self.edit_lines.insert(tc.tool_call_id.clone(), lines);
             }
-            if let Some(text) = &tc.content_text {
+            if completed {
+                self.tool_content_text.remove(&tc.tool_call_id);
+            } else if let Some(text) = &tc.content_text {
                 if text.is_empty() {
                     self.tool_content_text.remove(&tc.tool_call_id);
                 } else {
@@ -9256,7 +9258,9 @@ impl Services {
                 // freshest input — withheld once the call was identified
                 // authoritatively (intent-hq/intent#4491).
                 let known = transcript.tool_name_for(&tc.tool_call_id).is_some();
-                let registered: Vec<Value> = if matches!(tc.status, "completed" | "error") {
+                let registered: Vec<Value> = if matches!(tc.status, "completed" | "error")
+                    && (known || !tc.tool_name.trim().is_empty())
+                {
                     let name = transcript
                         .tool_name_for(&tc.tool_call_id)
                         .unwrap_or(&tc.tool_name)
