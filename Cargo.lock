@@ -3392,6 +3392,7 @@ dependencies = [
  "intent-git",
  "intent-node-connections",
  "intent-object-store",
+ "intent-pty",
  "intent-repo-engine",
  "intent-services",
  "intent-sourcecontrol",

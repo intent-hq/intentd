@@ -65,6 +65,8 @@ async-trait = "0.1"
 # The cloud fixture (tests/cloud_fixture) feeds a real revocation set.
 intent-cloud-auth = { path = "../intent-cloud-auth", version = "0.0.0", features = ["client"] }
 intent-services = { workspace = true, features = ["test-hooks"] }
+# The terminal id test opens a terminal on a served tenant.
+intent-pty = { workspace = true }
 # The identity transition test hands an account to `apply_primary_identity`.
 intent-sourcecontrol = { workspace = true }
 rcgen = { workspace = true }
