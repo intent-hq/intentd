@@ -19,7 +19,10 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use url::Url;
 
-const DB_PREFIX: &str = "intent_accounts_test_";
+// Keep generated names (`<prefix><unix_secs>_<uuid32>`) <= 63 bytes
+// (PostgreSQL `NAMEDATALEN - 1`). A 64-byte name is silently truncated by
+// Postgres on `CREATE DATABASE` while PgBouncer routes by the full string.
+const DB_PREFIX: &str = "intent_acct_";
 const STALE_AFTER_SECS: u64 = 3600;
 pub const CLIENT_REDIRECT: &str = "http://127.0.0.1:53682/callback";
 pub const CLIENT_STATE: &str = "client-state-123";
