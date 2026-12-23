@@ -139,7 +139,7 @@ fn on_machine(home: &intent_core::WorkspaceHome) -> bool {
 
 impl WorkspaceApi for HeadCheckouts {
     fn tenant_kind(&self) -> intent_core::TenantKind {
-        self.services.tenant_kind()
+        WorkspaceApi::tenant_kind(&self.services)
     }
 
     fn specialists_user_dir(&self) -> Option<std::path::PathBuf> {
@@ -305,7 +305,7 @@ mod tests {
     /// Head's watchers must forward `TenantKind` so cloud tenants never watch
     /// the server host's `$HOME` skill or plugin directories (otherwise N
     /// cloud tenants exhaust `fs.inotify.max_user_instances` with EMFILE).
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn head_forwards_cloud_tenant_kind_and_registers_zero_host_watches() {
         let dir = tempfile::tempdir().unwrap();
         let store = intent_store::Store::open(&dir.path().join("state.db"))
@@ -343,6 +343,9 @@ mod tests {
         })
         .await
         .expect("spawn watcher registry");
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
         let snap = health.snapshot().expect("watch health attached");
         assert_eq!(
             snap.total_roots, 0,
