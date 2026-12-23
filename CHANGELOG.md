@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.542] - 2026-12-23
+
+### 🧪 Testing
+
+- *(payload-budget)* Run static param coverage in fast lint and contract checks ([#4700](https://github.com/intent-hq/intentd/pull/4700))
+
+
 ## [0.11.541] - 2026-12-23
 
 ### 🧪 Testing
