@@ -244,25 +244,39 @@ fn find_loop_do(chars: &[char], start: usize) -> Option<usize> {
 }
 
 /// Splits a shell condition string on `;`, `\n`, `&&`, and `||` into simple
-/// commands.
+/// commands, leaving `&&` / `||` inside bash `[[ ... ]]` compound tests intact
+/// for [`command_is_file_wait`].
 fn split_condition_commands(cond: &str) -> Vec<&str> {
     let bytes = cond.as_bytes();
     let mut parts = Vec::new();
     let mut start = 0;
     let mut i = 0;
+    let mut double_bracket_depth = 0usize;
     while i < bytes.len() {
         match bytes[i] {
+            b'[' if bytes.get(i + 1) == Some(&b'[')
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+                && bytes.get(i + 2).is_some_and(u8::is_ascii_whitespace) =>
+            {
+                double_bracket_depth += 1;
+                i += 2;
+            }
+            b']' if double_bracket_depth > 0 && bytes.get(i + 1) == Some(&b']') => {
+                double_bracket_depth -= 1;
+                i += 2;
+            }
             b';' | b'\n' => {
                 parts.push(&cond[start..i]);
+                double_bracket_depth = 0;
                 i += 1;
                 start = i;
             }
-            b'&' if bytes.get(i + 1) == Some(&b'&') => {
+            b'&' if double_bracket_depth == 0 && bytes.get(i + 1) == Some(&b'&') => {
                 parts.push(&cond[start..i]);
                 i += 2;
                 start = i;
             }
-            b'|' if bytes.get(i + 1) == Some(&b'|') => {
+            b'|' if double_bracket_depth == 0 && bytes.get(i + 1) == Some(&b'|') => {
                 parts.push(&cond[start..i]);
                 i += 2;
                 start = i;
@@ -511,11 +525,15 @@ fn scripts() {
     let i = "while [ -f \"$lock\" ]; do :; done";
     let j = "while [ ! -f \"$A\" ] && [ -d \"$(dirname \"$A\")\" ]; do :; done";
     let k = "sh -c 'while [ ! -e \"x\" ]; do :; done'";
+    let l = "while [[ -d \"$DIR\" && ! -f \"$RELEASE\" ]]; do :; done";
+    let m = "while [[ $n -lt 100 && ! -e \"$GO\" ]]; do :; done";
+    let n = "while [[ ! -f \"$GO\" || ! -f \"$ALT\" ]]; do :; done";
+    let o = "while [[ -d \"$DIR\" ]] && [ ! -f \"$GO\" ]; do :; done";
 }
 "#;
         assert_eq!(
             hit_lines(src, true),
-            vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
     }
 
@@ -545,6 +563,7 @@ done
         let src = r##"
 fn safe() {
     let stay_alive = "while [ -d \"$INTENTD_DATA_DIR\" ]; do :; done";
+    let stay_alive_compound = "while [[ -d \"$INTENTD_DATA_DIR\" && $n -lt 100 ]]; do :; done";
     let stay_until = "until [ ! -d \"$INTENTD_DATA_DIR\" ]; do :; done";
     let counter = "i=0; while [ $i -lt 200 ]; do echo $i; i=$((i+1)); done";
     let args = "while [ \"$#\" -gt 0 ]; do shift; done";
