@@ -22,6 +22,21 @@ test-hooks = ["dep:async-trait", "dep:intentd-test-support", "intent-store/test-
 # turns it on, through its `postgres` feature, so the desktop daemon never
 # links the NATS client.
 nats = ["dep:async-nats", "dep:futures-util"]
+# Desktop-only parts, on by default. The workspace dependency turns default
+# features off, so only the desktop daemon (intentd) enables `desktop` and
+# intentd-server links none of them; scripts/check-server-desktop-crates.sh
+# (ci.yml check job) keeps it that way.
+default = ["desktop"]
+desktop = ["local-whisper", "secret-service", "stack-sampling"]
+# In-process whisper.cpp for the `whisper` voice provider. Without it the
+# provider reports Unsupported and `localWhisper` is not advertised.
+local-whisper = ["intent-voice/local-whisper"]
+# App secrets in the Linux Secret Service (zbus). Without it Linux falls back
+# to the store that reports "no credential store on this platform".
+secret-service = ["dep:zbus"]
+# `debug.sampleStacks` through pprof. Without it the method answers
+# Unsupported, as on non-Unix platforms.
+stack-sampling = ["dep:pprof"]
 
 [dependencies]
 # Only for test-hooks (see [features]); a dev-dependency below as well.
@@ -90,7 +105,8 @@ intent-acp = { workspace = true, features = ["test-hooks"] }
 
 [target."cfg(unix)".dependencies]
 nix = { workspace = true, features = ["signal", "process", "fs", "dir"] }
-pprof = "0.15"
+# Only for the `stack-sampling` feature (see [features]).
+pprof = { version = "0.15", optional = true }
 libc = { workspace = true }
 
 [target."cfg(target_os = \"macos\")".dependencies]
@@ -102,7 +118,8 @@ security-framework-sys = "2.17"
 [target."cfg(target_os = \"linux\")".dependencies]
 # App secrets in the Secret Service (PROTOCOL §5.60 "Secret storage"): pure
 # Rust D-Bus, so the musl release builds link no libdbus.
-zbus = { version = "5.19", default-features = false, features = ["tokio"] }
+# Only for the `secret-service` feature (see [features]).
+zbus = { version = "5.19", default-features = false, features = ["tokio"], optional = true }
 
 [target."cfg(windows)".dependencies]
 # Already in the graph (through other crates); the drive-letter form of a

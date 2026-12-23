@@ -729,6 +729,15 @@ jobs:
           GUARDED_FEATURE=test-support ./scripts/check-test-hooks-feature.sh
           GUARDED_FEATURE=northflank-fake ./scripts/check-test-hooks-feature.sh
           GUARDED_FEATURE=agent37-fake ./scripts/check-test-hooks-feature.sh
+      # intent-services' default-on `desktop` feature (local whisper, Linux
+      # Secret Service, stack sampling) is enabled only by intentd. Fail if
+      # whisper-rs, zbus or pprof reach the intentd-server graph, or leave
+      # the desktop one. The regression test runs the check against throwaway
+      # workspaces first (path dependencies only, a few seconds).
+      - name: No desktop-only crates in intentd-server
+        run: |
+          ./scripts/test-check-server-desktop-crates.sh
+          ./scripts/check-server-desktop-crates.sh
       # Services feature crates (intent-svc-*) sit above intent-services with
       # intent-app on top. Fail on a wrong-way edge: core or intent-transport
       # depending on a feature (dev-dependencies too), or a feature-to-feature
@@ -3591,6 +3600,10 @@ jobs:
       # by check-lint, in the feature set they ship with.
       - name: Clippy (server, postgres feature)
         run: ./scripts/ci-lld-retry.sh cargo clippy -p intentd-server --features postgres --all-targets --no-deps -- -D warnings
+      # intent-services as intentd-server links it: without its default
+      # `desktop` feature (check-lint lints the desktop set).
+      - name: Clippy (intent-services, server feature set)
+        run: ./scripts/ci-lld-retry.sh cargo clippy -p intent-services --no-default-features --features nats --lib --no-deps -- -D warnings
       - name: Clippy (router, postgres feature)
         run: ./scripts/ci-lld-retry.sh cargo clippy -p intentd-router --features postgres --all-targets --no-deps -- -D warnings
       - name: Clippy (account API, postgres feature)

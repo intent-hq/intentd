@@ -17,7 +17,10 @@
 use zeroize::Zeroizing;
 
 /// The credential store service of app secrets.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "secret-service")
+))]
 pub(crate) const SERVICE: &str = "dev.intentapp.intentd.app-secrets";
 
 /// The store is missing, locked or refused the call (display only).
@@ -52,10 +55,17 @@ pub(crate) fn split_account(account: &str) -> Option<(String, String)> {
 
 /// No persistent store: every call is unavailable.
 #[cfg_attr(
-    all(any(target_os = "macos", target_os = "linux", windows), not(test)),
+    all(
+        any(
+            target_os = "macos",
+            all(target_os = "linux", feature = "secret-service"),
+            windows
+        ),
+        not(test)
+    ),
     expect(
         dead_code,
-        reason = "macOS, Linux and Windows daemons use their credential store; other platforms use this"
+        reason = "macOS, Windows and Linux desktop daemons use their credential store; intentd-server and other platforms use this"
     )
 )]
 pub(crate) struct MemoryOnly;
@@ -76,14 +86,15 @@ impl AppSecretStore for MemoryOnly {
 }
 
 /// The daemon's store: the Login Keychain on macOS, the Secret Service on
-/// Linux and the Credential Manager on Windows (not in test builds), else
+/// Linux (with the `secret-service` feature, which only the desktop daemon
+/// enables) and the Credential Manager on Windows (not in test builds), else
 /// [`MemoryOnly`].
 pub(crate) fn platform_store() -> std::sync::Arc<dyn AppSecretStore> {
     #[cfg(all(target_os = "macos", not(test)))]
     {
         std::sync::Arc::new(keychain::Keychain)
     }
-    #[cfg(all(target_os = "linux", not(test)))]
+    #[cfg(all(target_os = "linux", feature = "secret-service", not(test)))]
     {
         std::sync::Arc::new(secret_service::SecretService::session())
     }
@@ -91,7 +102,14 @@ pub(crate) fn platform_store() -> std::sync::Arc<dyn AppSecretStore> {
     {
         std::sync::Arc::new(credman::CredentialManager)
     }
-    #[cfg(not(all(any(target_os = "macos", target_os = "linux", windows), not(test))))]
+    #[cfg(not(all(
+        any(
+            target_os = "macos",
+            all(target_os = "linux", feature = "secret-service"),
+            windows
+        ),
+        not(test)
+    )))]
     {
         std::sync::Arc::new(MemoryOnly)
     }
@@ -149,7 +167,7 @@ impl AppSecretStore for FakeStore {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "secret-service"))]
 pub(crate) mod secret_service;
 
 #[cfg(target_os = "macos")]

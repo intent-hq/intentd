@@ -25,7 +25,10 @@ intent-sentry = { workspace = true }
 # Disposable secret stores for the end-to-end tests (`Services::new_repository_fixture`);
 # `test-hooks` adds the payload-budget sweep's (`tests/payload_budget/`)
 # large-state fixture and stub forge.
-intent-services = { workspace = true, features = ["repository-test-fixtures", "test-hooks"] }
+# `desktop`: the payload-budget and owner-only goldens call the real
+# `debug.sampleStacks` and `voice.whisperModels.*`, as the desktop daemon
+# serves them.
+intent-services = { workspace = true, features = ["desktop", "repository-test-fixtures", "test-hooks"] }
 intent-sourcecontrol = { workspace = true }
 # `test-support`: the raw pool, to back-date attachment idempotency keys
 # (`tests/tenant_startup.rs`).

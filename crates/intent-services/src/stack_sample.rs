@@ -7,7 +7,8 @@
 //! report; a fully idle daemon can legitimately produce zero samples). The
 //! rendered report always carries a header stating the parameters, so the
 //! `report` string is never empty even when no samples landed. Non-Unix
-//! platforms return [`Error::Unsupported`].
+//! platforms, and builds without the `stack-sampling` feature (intentd-server:
+//! only the desktop daemon enables it), return [`Error::Unsupported`].
 
 use intent_core::{Error, Result};
 
@@ -42,7 +43,10 @@ pub(crate) fn effective_frequency_hz(frequency_hz: Option<i64>) -> i64 {
 /// a concurrent call is rejected with a typed `Error::Internal` instead of
 /// being queued. The capture (guard install → sleep → report build/render)
 /// runs on the blocking pool so the async runtime is never stalled.
-#[cfg_attr(not(unix), expect(clippy::unused_async))] // only the unix arm awaits
+#[cfg_attr(
+    not(all(unix, feature = "stack-sampling")),
+    expect(clippy::unused_async, reason = "only the sampling arm awaits")
+)]
 pub(crate) async fn sample_stacks(
     duration_ms: Option<i64>,
     frequency_hz: Option<i64>,
@@ -50,15 +54,16 @@ pub(crate) async fn sample_stacks(
     let duration_ms = effective_duration_ms(duration_ms);
     let frequency_hz = effective_frequency_hz(frequency_hz);
 
-    #[cfg(not(unix))]
+    #[cfg(not(all(unix, feature = "stack-sampling")))]
     {
         let _ = (duration_ms, frequency_hz);
         Err(Error::Unsupported(
-            "debug.sampleStacks is not supported on this platform (Unix-only)".to_string(),
+            "debug.sampleStacks is not supported on this platform (Unix desktop daemon only)"
+                .to_string(),
         ))
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "stack-sampling"))]
     {
         /// Panic-safe release of the in-progress flag (dropped inside the
         /// blocking task, so an unwinding capture still releases it).
@@ -95,13 +100,13 @@ pub(crate) async fn sample_stacks(
 /// state — it sets `SIGPROF` to ignore and clears the timer — so without
 /// this snapshot one call would permanently disable any external CPU
 /// profiler already attached to the daemon.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "stack-sampling"))]
 struct SigprofSnapshot {
     action: libc::sigaction,
     timer: libc::itimerval,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "stack-sampling"))]
 fn snapshot_sigprof() -> Option<SigprofSnapshot> {
     // SAFETY: null `act` reads the current disposition without changing it;
     // `getitimer` only reads. Both write into locally owned zeroed structs.
@@ -122,10 +127,10 @@ fn snapshot_sigprof() -> Option<SigprofSnapshot> {
 /// real prior handler is restored: when none existed, `pprof`'s post-drop
 /// state (`SIGPROF` ignored, timer cleared) is kept — restoring `SIG_DFL`
 /// would turn any stray late `SIGPROF` into process termination.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "stack-sampling"))]
 struct RestoreSigprof(Option<SigprofSnapshot>);
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "stack-sampling"))]
 impl Drop for RestoreSigprof {
     fn drop(&mut self) {
         let Some(snap) = &self.0 else { return };
@@ -156,7 +161,7 @@ impl Drop for RestoreSigprof {
 
 /// Blocking capture: install the profiler guard, sleep the window, then
 /// build and render the report. Runs on the blocking pool only.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "stack-sampling"))]
 fn capture(duration_ms: i64, frequency_hz: i64) -> Result<serde_json::Value> {
     // Declared before the guard so it drops after it: the guard's drop wipes
     // the SIGPROF state, then this reinstates any external profiler.
@@ -195,7 +200,7 @@ fn capture(duration_ms: i64, frequency_hz: i64) -> Result<serde_json::Value> {
 /// Render the aggregated report as a human-readable text document: a header
 /// with the effective parameters, then one block per distinct stack (highest
 /// sample count first), each naming its thread and frames.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "stack-sampling"))]
 fn render_report(
     report: &pprof::Report,
     duration_ms: i64,
@@ -258,7 +263,7 @@ mod tests {
 
     /// Force hash collisions so reports exercise the spill file, not just
     /// the in-memory buckets. Reading must not move the next write position.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "stack-sampling"))]
     #[test]
     fn collector_spills_survive_repeated_reports_and_further_samples() {
         use std::collections::BTreeMap;
@@ -293,7 +298,7 @@ mod tests {
     /// A fresh process owns each TMP directory. Inspect it only after that
     /// process exits: dropping a capture guard alone cannot prove cleanup of
     /// a collector retained in a process-global static.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "stack-sampling"))]
     #[test]
     fn sampling_leaves_no_temporary_files_after_process_exit() {
         const WORKER: &str = "INTENT_TEST_STACK_SAMPLE_COUNT";
@@ -419,7 +424,7 @@ mod tests {
         let _serial = CAPTURE_SERIAL.lock().await;
         let result = sample_stacks(Some(0), Some(0)).await;
 
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "stack-sampling"))]
         {
             let v = result.expect("sampling succeeds on unix");
             let report = v["report"].as_str().expect("report is a string");
@@ -431,7 +436,7 @@ mod tests {
             assert!(v["distinctStacks"].is_u64() || v["distinctStacks"].is_i64());
         }
 
-        #[cfg(not(unix))]
+        #[cfg(not(all(unix, feature = "stack-sampling")))]
         {
             let err = result.expect_err("unsupported off unix");
             assert!(matches!(err, Error::Unsupported(_)));
@@ -441,7 +446,7 @@ mod tests {
     /// A pre-existing external `SIGPROF` handler (an attached CPU profiler)
     /// survives a sampling session: `pprof`'s guard drop wipes the SIGPROF
     /// disposition, and `RestoreSigprof` must reinstate the prior handler.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "stack-sampling"))]
     #[tokio::test]
     async fn preexisting_sigprof_handler_is_restored() {
         extern "C" fn external_handler(_: libc::c_int) {}
@@ -482,7 +487,7 @@ mod tests {
     /// Overlapping sessions are rejected: while one capture holds the
     /// process-global profiler, a second call fails with the typed
     /// "already in progress" error instead of queueing.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "stack-sampling"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_sampling_is_rejected() {
         let _serial = CAPTURE_SERIAL.lock().await;

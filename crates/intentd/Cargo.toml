@@ -41,7 +41,9 @@ directories = { workspace = true }
 intent-sourcecontrol = { workspace = true, optional = true }
 intent-core = { workspace = true }
 intent-store = { workspace = true }
-intent-services = { workspace = true }
+# The desktop-only parts (local whisper, Secret Service, stack sampling); the
+# workspace dependency leaves them off for intentd-server.
+intent-services = { workspace = true, features = ["desktop"] }
 zeroize = "1.9"
 intent-app = { workspace = true }
 intent-acp = { workspace = true }
