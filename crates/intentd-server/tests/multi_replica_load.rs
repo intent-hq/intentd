@@ -741,8 +741,8 @@ struct WriteStamp {
 
 #[derive(Debug, Default)]
 struct ObserverTracker {
-    writes: HashMap<String, Vec<WriteStamp>>,
-    events: HashMap<String, Vec<Instant>>,
+    writes: HashMap<String, BTreeMap<i64, WriteStamp>>,
+    events: HashMap<String, HashMap<i64, Instant>>,
 }
 
 #[derive(Debug, Clone)]
@@ -802,6 +802,7 @@ struct SeededTenant {
     ws: CloudWs,
     workspace_id: String,
     note_id: String,
+    note_rev: i64,
     next_id: i64,
     observed: bool,
     phase1_failed: bool,
@@ -1131,7 +1132,7 @@ async fn multi_replica_load_benchmark() {
                 Duration::from_secs(30),
             )
             .await?;
-            let (note_res, _) = ws_rpc_timed(
+            let (created_note, _) = ws_rpc_timed(
                 &mut ws,
                 2,
                 "note.create",
@@ -1143,16 +1144,20 @@ async fn multi_replica_load_benchmark() {
                 Duration::from_secs(30),
             )
             .await?;
-            let note_id = note_res["note"]["id"]
+            let note_id = created_note["note"]["id"]
                 .as_str()
-                .ok_or_else(|| format!("missing note.id for {tenant}: {note_res}"))?
+                .ok_or_else(|| format!("missing note.id for {tenant}: {created_note}"))?
                 .to_owned();
+            let note_rev = created_note["note"]["rev"]
+                .as_i64()
+                .ok_or_else(|| format!("missing note.rev for {tenant}: {created_note}"))?;
             Ok::<SeededTenant, String>(SeededTenant {
                 tenant,
                 token,
                 ws,
                 workspace_id,
                 note_id,
+                note_rev,
                 next_id: 10,
                 observed,
                 phase1_failed: false,
@@ -1230,16 +1235,20 @@ async fn multi_replica_load_benchmark() {
                                 let ev = &val["params"]["event"];
                                 let ev_type = ev.get("type").and_then(Value::as_str);
                                 let ev_note = ev["data"].get("noteId").and_then(Value::as_str);
+                                let ev_rev = ev["data"]["note"].get("rev").and_then(Value::as_i64);
                                 if ev_type == Some("note:updated")
                                     && ev_note == Some(note_id.as_str())
                                 {
-                                    tracker
-                                        .lock()
-                                        .unwrap()
-                                        .events
-                                        .entry(tenant.clone())
-                                        .or_default()
-                                        .push(now);
+                                    if let Some(rev) = ev_rev {
+                                        tracker
+                                            .lock()
+                                            .unwrap()
+                                            .events
+                                            .entry(tenant.clone())
+                                            .or_default()
+                                            .entry(rev)
+                                            .or_insert(now);
+                                    }
                                 }
                             }
                         }
@@ -1358,17 +1367,23 @@ async fn multi_replica_load_benchmark() {
                         latency_us: u64::try_from(dur.as_micros()).unwrap_or(u64::MAX),
                         ok: true,
                     });
-                    if is_write && client.observed {
-                        tracker
-                            .lock()
-                            .unwrap()
-                            .writes
-                            .entry(client.tenant.clone())
-                            .or_default()
-                            .push(WriteStamp {
-                                sent_at,
-                                replied_at,
-                            });
+                    if is_write {
+                        client.note_rev += 1;
+                        if client.observed {
+                            tracker
+                                .lock()
+                                .unwrap()
+                                .writes
+                                .entry(client.tenant.clone())
+                                .or_default()
+                                .insert(
+                                    client.note_rev,
+                                    WriteStamp {
+                                        sent_at,
+                                        replied_at,
+                                    },
+                                );
+                        }
                     }
                 } else {
                     samples.lock().unwrap().push(RpcSample {
@@ -1712,8 +1727,9 @@ async fn multi_replica_load_benchmark() {
     let router_warns = router_log.lines().filter(|l| l.contains(" WARN ")).count();
     let router_errors = router_log.lines().filter(|l| l.contains(" ERROR ")).count();
 
-    // Compute event delivery lag across all observed tenants using monotonic
-    // timestamp matching so a dropped event cannot misalign subsequent writes.
+    // Correlate each observed write with its originating `note:updated` event
+    // by exact `note.rev` so delayed deliveries keep their true tail latency
+    // and a dropped event never shifts or steals a later write's notification.
     let mut ev_e2e_ms: Vec<f64> = Vec::new();
     let mut ev_post_reply_ms: Vec<f64> = Vec::new();
     let mut ev_expected = 0usize;
@@ -1722,24 +1738,18 @@ async fn multi_replica_load_benchmark() {
         let tracker = observer_tracker.lock().unwrap();
         for (tenant, writes) in &tracker.writes {
             ev_expected += writes.len();
-            let arrivals = tracker.events.get(tenant).map_or(&[][..], Vec::as_slice);
-            let mut cursor = 0usize;
-            for (i, w) in writes.iter().enumerate() {
-                let next_sent = writes.get(i + 1).map(|nw| nw.sent_at);
-                while cursor < arrivals.len() && arrivals[cursor] < w.sent_at {
-                    cursor += 1;
-                }
-                if let Some(&arr) = arrivals.get(cursor) {
-                    if next_sent.is_none_or(|ns| arr < ns) {
-                        cursor += 1;
-                        ev_matched += 1;
-                        let e2e = arr.saturating_duration_since(w.sent_at).as_secs_f64() * 1000.0;
-                        let post_reply = arr
-                            .checked_duration_since(w.replied_at)
-                            .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
-                        ev_e2e_ms.push(e2e);
-                        ev_post_reply_ms.push(post_reply);
-                    }
+            let Some(arrivals) = tracker.events.get(tenant) else {
+                continue;
+            };
+            for (rev, w) in writes {
+                if let Some(&arr) = arrivals.get(rev) {
+                    ev_matched += 1;
+                    let e2e = arr.saturating_duration_since(w.sent_at).as_secs_f64() * 1000.0;
+                    let post_reply = arr
+                        .checked_duration_since(w.replied_at)
+                        .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+                    ev_e2e_ms.push(e2e);
+                    ev_post_reply_ms.push(post_reply);
                 }
             }
         }
