@@ -2609,15 +2609,15 @@ async fn host_provider_discovery_concurrent_rpc_coalesces_with_in_flight_prewarm
             log_for("cursor").display()
         ),
     );
+    let dump_wait = intentd_test_support::Barrier::at(&dump_release).sh_wait();
     let dsh = write_bin(
         "dsh",
         &format!(
-            // timing-guard: hold dsh dump-config probe until concurrent RPC coalesces
-            "if [ \"$1\" = --version ]; then\n  echo x >> '{}'\n  echo 0.2.2-rc.5\nelse\n  echo x >> '{}'\n  printf started > '{}'\n  while [ ! -f '{}' ]; do /bin/sleep 0.01; done\n  cat \"$4\"\nfi\n",
+            "if [ \"$1\" = --version ]; then\n  echo x >> '{}'\n  echo 0.2.2-rc.5\nelse\n  echo x >> '{}'\n  printf started > '{}'\n  {}\n  cat \"$4\"\nfi\n",
             log_for("dsh-version").display(),
             log_for("dsh-dump").display(),
             dump_started.display(),
-            dump_release.display(),
+            dump_wait,
         ),
     );
     let pi = write_bin(
@@ -2837,13 +2837,13 @@ async fn host_provider_discovery_prewarm_skipped_in_orchestrator_mode_and_cancel
         let dump_pid = data_dir.join("dsh-dump.pid");
         let dump_release = data_dir.join("dsh-dump.release");
         let dsh = bin_dir.join("dsh");
+        let dump_wait = intentd_test_support::Barrier::at(&dump_release).sh_wait();
         std::fs::write(
             &dsh,
             format!(
-                // timing-guard: held dsh dump-config probe is never released; daemon shutdown must kill and reap it
-                "#!/bin/sh\nif [ \"$1\" = --version ]; then\n  echo 0.2.2-rc.5\nelse\n  printf '%s' \"$$\" > '{}'\n  while [ ! -f '{}' ]; do /bin/sleep 0.01; done\n  cat \"$4\"\nfi\n",
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then\n  echo 0.2.2-rc.5\nelse\n  printf '%s' \"$$\" > '{}'\n  {}\n  cat \"$4\"\nfi\n",
                 dump_pid.display(),
-                dump_release.display(),
+                dump_wait,
             ),
         )
         .expect("write fake dsh");
@@ -3404,21 +3404,23 @@ async fn prepare_provider_adapters_acknowledges_pending_work_over_wss() {
     )
     .unwrap();
     let npx = bin.join("npx");
+    let wait_probe = intentd_test_support::Barrier::sh_wait_expr("$PREPARATION_PROBE_RELEASE");
+    let wait_release = intentd_test_support::Barrier::sh_wait_expr("$PREPARATION_RELEASE");
     std::fs::write(
         &npx,
-        r#"#!/bin/sh
+        format!(
+            r#"#!/bin/sh
 if [ "$1" = --version ]; then
   printf started > "$PREPARATION_PROBE_STARTED"
-  # // timing-guard: version probe is held until acknowledgement arrives
-  while [ ! -f "$PREPARATION_PROBE_RELEASE" ] && [ -d "$(dirname "$PREPARATION_PROBE_RELEASE")" ]; do /bin/sleep 0.01; done
+  {wait_probe}
   printf '10.0.0\n'; exit
 fi
 printf '%s\n' "$@" > "$PREPARATION_REPORT"
 printf '%s' "$$" > "$PREPARATION_STARTED"
-# // timing-guard: hold fake npm until the test observes prompt acknowledgements
-while [ ! -f "$PREPARATION_RELEASE" ] && [ -d "$(dirname "$PREPARATION_RELEASE")" ]; do /bin/sleep 0.01; done
+{wait_release}
 exit 1
-"#,
+"#
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&npx, std::fs::Permissions::from_mode(0o700)).unwrap();

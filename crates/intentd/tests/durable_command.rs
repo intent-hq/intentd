@@ -84,12 +84,8 @@ fn durable_command_survives_owner_loss_and_refuses_reuse() {
     let root = common::test_tempdir("durable-owner-loss");
     let ready = root.path().join("ready");
     let release = root.path().join("release");
-    let shell = format!(
-        // timing-guard: poll the release-file barrier under the command timeout
-        "touch '{}'; while [ ! -f '{}' ]; do sleep 0.02; done; exit 37",
-        ready.display(),
-        release.display()
-    ); // timing-guard: release-file barrier
+    let wait = intentd_test_support::Barrier::at(&release).sh_wait();
+    let shell = format!("touch '{}'; {wait}; exit 37", ready.display());
     let mut owner = run(root.path(), "run-one", &shell, "20");
     wait_file(&ready);
     assert_eq!(result(root.path(), "run-one")["outcome"], "unknown");

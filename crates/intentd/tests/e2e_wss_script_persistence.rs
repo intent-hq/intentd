@@ -1106,12 +1106,11 @@ async fn durable_command_evidence_survives_daemon_restart_over_wss() {
     let ready = data.path().join("child-ready");
     let release = data.path().join("child-release");
     let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let wait = intentd_test_support::Barrier::at(&release).sh_wait();
     let shell = format!(
-        // timing-guard: poll the release-file barrier under the command timeout
-        "touch {}; while [ ! -f {} ]; do sleep 0.02; done; printf retained; exit 29",
+        "touch {}; {wait}; printf retained; exit 29",
         quote(ready.to_str().unwrap()),
-        quote(release.to_str().unwrap())
-    ); // timing-guard: explicit release-file barrier, bounded by command timeout
+    );
     let command = format!(
         "{} command-run --record-dir {} --invocation wss-run --timeout-seconds 90 -- /bin/sh -c {}",
         quote(env!("CARGO_BIN_EXE_intentd")),

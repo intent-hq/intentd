@@ -5307,14 +5307,16 @@ fn stop_during_probe_case(contended: bool) {
     let dir = tempfile::tempdir().unwrap();
     let fixture = indexing_fixture(dir.path());
     let binary = fixture.paths.daemon_binary("0.1.0");
+    let wait_probe = intentd_test_support::Barrier::sh_wait_expr("$INTENTD_DATA_DIR/probe-release");
     let source = fs::read_to_string(&binary).unwrap().replace(
         "call|status)",
-        r#"call|status)
-    if [ "${BLOCK_START_PROBE:-}" = 1 ]; then
+        &format!(
+            r#"call|status)
+    if [ "${{BLOCK_START_PROBE:-}}" = 1 ]; then
       touch "$INTENTD_DATA_DIR/probe-parked"
-      # // timing-guard: deterministic probe barrier released after real stop
-      while [ ! -f "$INTENTD_DATA_DIR/probe-release" ]; do sleep 0.01; done
-    fi"#,
+      {wait_probe}
+    fi"#
+        ),
     );
     fs::write(binary, source).unwrap();
     let base = dead_url();

@@ -418,6 +418,62 @@ fn barrier_wait_gives_up_after_its_deadline() {
     }
 }
 
+#[test]
+fn barrier_sh_wait_expr_releases_and_abandons_under_set_e() {
+    let dir = tempfile::Builder::new()
+        .prefix("intentd-test-support-")
+        .tempdir()
+        .unwrap();
+    let release = dir.path().join("expr-release");
+    let arrive = dir.path().join("expr-arrived");
+    let wait = Barrier::sh_wait_expr("$REL");
+    let script = format!("set -e; : > \"{}\"; {wait}; exit 0", arrive.display());
+    let mut cmd = sh(&script);
+    cmd.env("REL", &release);
+    let mut guard = GuardedChild::spawn(&mut cmd).unwrap();
+    wait_until("expr wait to start", || arrive.exists());
+    Barrier::at(&release).release();
+    assert_eq!(
+        exit_code_within_bound(&mut guard, "released expr barrier"),
+        Some(0)
+    );
+
+    let missing_dir = tempfile::Builder::new()
+        .prefix("intentd-test-support-")
+        .tempdir()
+        .unwrap();
+    let missing_release = missing_dir.path().join("never");
+    let missing_arrive = dir.path().join("missing-arrived");
+    let wait_missing = Barrier::sh_wait_expr("$REL");
+    let script_missing = format!(
+        "set -e; : > \"{}\"; {wait_missing}; exit 0",
+        missing_arrive.display()
+    );
+    let mut cmd_missing = sh(&script_missing);
+    cmd_missing.env("REL", &missing_release);
+    let mut guard_missing = GuardedChild::spawn(&mut cmd_missing).unwrap();
+    wait_until("missing-dir expr wait to start", || missing_arrive.exists());
+    missing_dir.close().unwrap();
+    assert_eq!(
+        exit_code_within_bound(&mut guard_missing, "expr barrier with removed dir"),
+        Some(Barrier::ABANDONED_EXIT_CODE)
+    );
+
+    let wait_short = Barrier::sh_wait_expr_with_deadline("$1", Duration::from_millis(100));
+    let mut cmd_short = Command::new("/bin/sh");
+    cmd_short
+        .args(["-c", &format!("set -e; {wait_short}; exit 0"), "sh"])
+        .arg(dir.path().join("unreleased"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut guard_short = GuardedChild::spawn(&mut cmd_short).unwrap();
+    assert_eq!(
+        exit_code_within_bound(&mut guard_short, "expr barrier past deadline"),
+        Some(Barrier::ABANDONED_EXIT_CODE)
+    );
+}
+
 /// The poll budget a [`Barrier::sh_wait`] snippet gives up after.
 fn sh_wait_polls(barrier: &Barrier) -> u64 {
     let wait = barrier.sh_wait();
@@ -729,24 +785,24 @@ fn terminate_sweeps_children_spawned_by_escaped_descendant_during_grace() {
     // Escaped foreign-group child waits until `trigger_file` appears (written
     // by the polite parent's SIGTERM handler), then spawns a great-grandchild
     // in its own process group before the parent finishes exiting cleanly.
+    let wait_trigger = Barrier::at(&trigger_file).sh_wait();
+    let wait_nested = Barrier::at(&nested_pid_file).sh_wait();
     let escaped_script = format!(
         "printf '%s' \"$$\" > '{ep}.tmp' && mv '{ep}.tmp' '{ep}'; \
-         while [ ! -f '{trig}' ]; do sleep 0.01; done; \
+         {wait_trigger}; \
          perl -e 'setpgrp(0, 0); exec @ARGV' sleep 600 </dev/null >/dev/null 2>&1 & \
          printf '%s' \"$!\" > '{np}.tmp' && mv '{np}.tmp' '{np}'; \
          wait",
         ep = escaped_pid_file.display(),
-        trig = trigger_file.display(),
         np = nested_pid_file.display(),
-    ); // timing-guard: shell loop waiting on explicit trigger file during SIGTERM grace
+    );
     let parent_script = format!(
         "perl -e 'setpgrp(0, 0); exec @ARGV' sh -c '{escaped}' </dev/null >/dev/null 2>&1 & \
-         trap 'touch \"{trig}\"; while [ ! -f \"{np}\" ]; do sleep 0.01; done; exit 0' TERM; \
+         trap 'touch \"{trig}\"; {wait_nested}; exit 0' TERM; \
          while :; do sleep 0.05; done",
         escaped = escaped_script.replace('\'', "'\\''"),
         trig = trigger_file.display(),
-        np = nested_pid_file.display(),
-    ); // timing-guard: shell trap waiting for nested child pid before clean exit
+    ); // timing-guard: shell loop stays alive until SIGTERM arrives
 
     let mut guard = GuardedChild::spawn(&mut sh(&parent_script)).unwrap();
     let parent_pid = guard.id();

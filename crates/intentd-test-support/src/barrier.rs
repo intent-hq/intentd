@@ -49,8 +49,16 @@ impl Barrier {
     /// [`uncapped_test_timeout`](crate::uncapped_test_timeout).
     #[must_use]
     pub fn new(data_dir: &Path, name: &str) -> Self {
+        Self::at(data_dir.join(format!("barrier-{name}")))
+    }
+
+    /// A barrier whose release file sits at `path`, holding for at most
+    /// [`DEFAULT_HOLD_DEADLINE`] stretched by
+    /// [`uncapped_test_timeout`](crate::uncapped_test_timeout).
+    #[must_use]
+    pub fn at(path: impl Into<PathBuf>) -> Self {
         Self {
-            path: data_dir.join(format!("barrier-{name}")),
+            path: path.into(),
             // uncapped-budget: allow — a leak bound that must outlive the test (killed or not), not a wait
             deadline: crate::uncapped_test_timeout(DEFAULT_HOLD_DEADLINE),
         }
@@ -116,6 +124,56 @@ impl Barrier {
         )
     }
 
+    /// Shell snippet like [`Barrier::sh_wait`], for a reusable script whose
+    /// release path comes from a shell variable or positional parameter at
+    /// runtime (`"$RELEASE"`, `"$1"`, `"${FAKE_RELEASE}"`). `path_expr` is
+    /// interpolated inside double quotes.
+    ///
+    /// Holds for at most [`DEFAULT_HOLD_DEADLINE`] stretched by
+    /// [`uncapped_test_timeout`](crate::uncapped_test_timeout); exits with
+    /// [`Barrier::ABANDONED_EXIT_CODE`] once the path's parent directory
+    /// disappears or the hold deadline elapses. POSIX `sh`; uses only double
+    /// quotes (so it also fits inside a single-quoted `trap` handler) and is
+    /// safe under `set -e`.
+    #[must_use]
+    pub fn sh_wait_expr(path_expr: &str) -> String {
+        // uncapped-budget: allow — a leak bound that must outlive the test (killed or not), not a wait
+        let deadline = crate::uncapped_test_timeout(DEFAULT_HOLD_DEADLINE);
+        Self::sh_wait_expr_with_deadline(path_expr, deadline)
+    }
+
+    /// [`Barrier::sh_wait_expr`] with an explicit (unstretched) hold deadline.
+    #[must_use]
+    pub fn sh_wait_expr_with_deadline(path_expr: &str, deadline: Duration) -> String {
+        let id = NEXT_WAIT_ID.fetch_add(1, Ordering::Relaxed);
+        let path_var = format!("_intentd_barrier_path_{id}");
+        let dir_var = format!("_intentd_barrier_dir_{id}");
+        let polled = format!("_intentd_barrier_polls_{id}");
+        let polls = max_polls_for(deadline);
+        let code = Self::ABANDONED_EXIT_CODE;
+        let held = deadline.as_secs_f64();
+        let interval = POLL_INTERVAL.as_secs_f64();
+        let abandon = |why: &str| {
+            format!(
+                "echo \"intentd-test-support: barrier ${{{path_var}}} abandoned: {why}\" >&2; exit {code}"
+            )
+        };
+        // timing-guard: poll interval
+        format!(
+            "{path_var}=\"{path_expr}\"; \
+             {dir_var}=\"${{{path_var}%/*}}\"; \
+             if [ \"${{{dir_var}}}\" = \"${{{path_var}}}\" ]; then {dir_var}=\".\"; \
+             elif [ -z \"${{{dir_var}}}\" ]; then {dir_var}=\"/\"; fi; \
+             {polled}=0; while [ ! -e \"${{{path_var}}}\" ]; do \
+             if [ ! -d \"${{{dir_var}}}\" ]; then {gone}; fi; \
+             if [ \"${{{polled}}}\" -ge {polls} ]; then {late}; fi; \
+             {polled}=$(({polled} + 1)); \
+             sleep {interval}; done",
+            gone = abandon("its directory is gone"),
+            late = abandon(&format!("still held after {held}s")),
+        )
+    }
+
     /// Shell snippet that marks the barrier as reached (see [`Barrier::entered`]).
     #[must_use]
     pub fn sh_arrive(&self) -> String {
@@ -130,8 +188,7 @@ impl Barrier {
 
     /// Polls [`Barrier::sh_wait`] makes before giving up (at least one).
     fn max_polls(&self) -> u64 {
-        let polls = self.deadline.as_nanos().div_ceil(POLL_INTERVAL.as_nanos());
-        u64::try_from(polls).unwrap_or(u64::MAX).max(1)
+        max_polls_for(self.deadline)
     }
 
     fn entered_path(&self) -> PathBuf {
@@ -139,4 +196,9 @@ impl Barrier {
         path.push(".entered");
         path.into()
     }
+}
+
+fn max_polls_for(deadline: Duration) -> u64 {
+    let polls = deadline.as_nanos().div_ceil(POLL_INTERVAL.as_nanos());
+    u64::try_from(polls).unwrap_or(u64::MAX).max(1)
 }

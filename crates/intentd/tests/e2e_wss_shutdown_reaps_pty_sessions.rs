@@ -192,8 +192,9 @@ fn pid_dead(pid: i32) -> bool {
 /// `pidfile`, so the test never observes a pid whose traps are not yet active.
 /// The direct shell then sleeps forever (killed by the daemon's group sweep).
 fn straggler_body(flag: &Path, pidfile: &Path) -> String {
+    let wait_flag = intentd_test_support::Barrier::at(flag).sh_wait();
     format!(
-        r#"sh -c 'trap "" TERM HUP; : > "{f}"; sleep 300' & echo $! > "{p}"; while [ ! -e "{f}" ]; do sleep 0.05; done; sleep 300"#,
+        r#"sh -c 'trap "" TERM HUP; : > "{f}"; sleep 300' & echo $! > "{p}"; {wait_flag}; sleep 300"#,
         f = flag.display(),
         p = pidfile.display()
     )

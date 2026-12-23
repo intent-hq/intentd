@@ -36,10 +36,8 @@ async fn start_monitor_wakes_starter_with_exit_status() {
     let agent = monitor_owner(&h, "builder").await;
     let gate = tempfile::tempdir().unwrap();
     let gate_path = gate.path().join("go");
-    let command = format!(
-        "while [ ! -e '{}' ]; do sleep 0.05; done; exit 3",
-        gate_path.display()
-    );
+    let wait = intentd_test_support::Barrier::at(&gate_path).sh_wait();
+    let command = format!("{wait}; exit 3");
     let id = create_simple(&h, "long build", &command, ScriptMode::Command).await;
     let (run, armed) = agent_start_armed(&h, &agent, &id).await;
     assert_eq!(armed["ok"], true, "{armed}");
@@ -208,10 +206,7 @@ async fn start_and_explicit_monitor_after_completed_auto_monitor() {
     let agent = monitor_owner(&h, "builder").await;
     let gate = tempfile::tempdir().unwrap();
     let gate_path = gate.path().join("go");
-    let command = format!(
-        "while [ ! -e '{}' ]; do sleep 0.05; done",
-        gate_path.display()
-    );
+    let command = intentd_test_support::Barrier::at(&gate_path).sh_wait();
     let id = create_simple(&h, "rerun build", &command, ScriptMode::Command).await;
     let (_, first) = agent_start_armed(&h, &agent, &id).await;
     std::fs::write(&gate_path, b"").unwrap();

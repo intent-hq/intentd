@@ -464,13 +464,12 @@ fn hold_ref_updates(dir: &Path) -> (PathBuf, PathBuf) {
     intent_git::node_git::configure_receive_hooks(dir).unwrap();
     let (locked, release) = (dir.join("locked"), dir.join("release"));
     let hook = dir.join("node-git-hooks").join("reference-transaction");
+    let wait_release = intentd_test_support::Barrier::at(&release).sh_wait();
     std::fs::write(
         &hook,
         format!(
-            "#!/bin/sh\ncat >/dev/null\n[ \"$1\" = prepared ] || exit 0\n: > '{}'\n\
-             n=0\nwhile [ ! -e '{}' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done\n",
+            "#!/bin/sh\ncat >/dev/null\n[ \"$1\" = prepared ] || exit 0\n: > '{}'\n{wait_release}\n",
             locked.display(),
-            release.display()
         ),
     )
     .unwrap();

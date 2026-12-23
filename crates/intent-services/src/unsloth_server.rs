@@ -3828,10 +3828,8 @@ mod tests {
         /// out, so a respawned child from the same stub waits for its own.
         fn run_until_released(dir: &Path) -> String {
             let flag = release_flag(dir);
-            format!(
-                "while [ ! -e '{flag}' ]; do sleep 0.02; done; rm -f '{flag}'",
-                flag = flag.display()
-            )
+            let wait = intentd_test_support::Barrier::at(&flag).sh_wait();
+            format!("{wait}; rm -f '{flag}'", flag = flag.display())
         }
 
         fn release_flag(dir: &Path) -> PathBuf {
@@ -4533,6 +4531,7 @@ mod tests {
             let port = spawn_stub_http("unused").await;
             let ready = dir.path().join("logged");
             let script_path = dir.path().join("unsloth");
+            let wait_ready = intentd_test_support::Barrier::at(&ready).sh_wait();
             let script = format!(
                 r#"#!/bin/sh
 case "$1" in
@@ -4544,7 +4543,7 @@ case "$1" in
     exec sleep 300
     ;;
   start)
-    while [ ! -f '{ready}' ]; do sleep 0.01; done
+    {wait_ready}
     echo "Model load failed: Model load cancelled" >&2
     exit 1
     ;;
@@ -5571,9 +5570,9 @@ esac
                 .replace("127.0.0.1:8888", &format!("127.0.0.1:{port}"))
                 .replace('\'', "");
             let binary_path = dir.path().join("unsloth");
+            let wait_release = intentd_test_support::Barrier::at(&release_mint).sh_wait();
             let script = format!(
-                "#!/bin/sh\ncase \"$1\" in\n  run)\n    if [ \"${START_API_KEY_MARKER_ENV}\" = \"1\" ]; then\n      echo \"{START_API_KEY_PREFIX}sk-early-secret-key\"\n    fi\n    sleep 300\n    ;;\n  start)\n    while [ ! -e '{release}' ]; do sleep 0.02; done\n    mkdir -p '{cfg}' && cat > '{cfg}/opencode.json' <<'EOF'\n{config_body}\nEOF\n    ;;\nesac\n",
-                release = release_mint.display(),
+                "#!/bin/sh\ncase \"$1\" in\n  run)\n    if [ \"${START_API_KEY_MARKER_ENV}\" = \"1\" ]; then\n      echo \"{START_API_KEY_PREFIX}sk-early-secret-key\"\n    fi\n    sleep 300\n    ;;\n  start)\n    {wait_release}\n    mkdir -p '{cfg}' && cat > '{cfg}/opencode.json' <<'EOF'\n{config_body}\nEOF\n    ;;\nesac\n",
                 cfg = cfg_dir.display(),
             );
             std::fs::write(&binary_path, script).expect("write stub");
@@ -5641,9 +5640,9 @@ esac
             let binary_path = dir.path().join("unsloth");
             // `run` emits no early key (older CLI); `start` prints a CLI progress
             // line and waits for the test callback to observe it before finishing.
+            let wait_release = intentd_test_support::Barrier::at(&release_mint).sh_wait();
             let script = format!(
-                "#!/bin/sh\ncase \"$1\" in\n  run) sleep 300 ;;\n  start)\n    echo 'Downloading model [=====>..................]  25% 4.2 GiB / 16.7 GiB | 42.1 MiB/s | ETA 5m 02s'\n    while [ ! -e '{release}' ]; do sleep 0.02; done\n    mkdir -p '{cfg}' && cat > '{cfg}/opencode.json' <<'EOF'\n{config_body}\nEOF\n    ;;\nesac\n",
-                release = release_mint.display(),
+                "#!/bin/sh\ncase \"$1\" in\n  run) sleep 300 ;;\n  start)\n    echo 'Downloading model [=====>..................]  25% 4.2 GiB / 16.7 GiB | 42.1 MiB/s | ETA 5m 02s'\n    {wait_release}\n    mkdir -p '{cfg}' && cat > '{cfg}/opencode.json' <<'EOF'\n{config_body}\nEOF\n    ;;\nesac\n",
                 cfg = cfg_dir.display(),
             );
             std::fs::write(&binary_path, script).expect("write stub");
@@ -5790,9 +5789,9 @@ esac
                 .replace("127.0.0.1:8888", &format!("127.0.0.1:{port}"))
                 .replace('\'', "");
             let binary_path = dir.path().join("unsloth");
+            let wait_release = intentd_test_support::Barrier::at(&release_mint).sh_wait();
             let script = format!(
-                "#!/bin/sh\ncase \"$1\" in\n  run) sleep 300 ;;\n  start)\n    echo 'Downloading model [=========>..............]  40% 8.0 GiB / 20.0 GiB | 50.0 MiB/s'\n    while [ ! -e '{release}' ]; do sleep 0.02; done\n    mkdir -p '{cfg}' && cat > '{cfg}/opencode.json' <<'EOF'\n{config_body}\nEOF\n    ;;\nesac\n",
-                release = release_mint.display(),
+                "#!/bin/sh\ncase \"$1\" in\n  run) sleep 300 ;;\n  start)\n    echo 'Downloading model [=========>..............]  40% 8.0 GiB / 20.0 GiB | 50.0 MiB/s'\n    {wait_release}\n    mkdir -p '{cfg}' && cat > '{cfg}/opencode.json' <<'EOF'\n{config_body}\nEOF\n    ;;\nesac\n",
                 cfg = cfg_dir.display(),
             );
             std::fs::write(&binary_path, script).expect("write stub");
@@ -5900,9 +5899,9 @@ esac
                 .replace("127.0.0.1:8888", &format!("127.0.0.1:{port}"))
                 .replace('\'', "");
             let binary_path = dir.path().join("unsloth");
+            let wait_release = intentd_test_support::Barrier::at(&release_mint).sh_wait();
             let script = format!(
-                "#!/bin/sh\ncase \"$1\" in\n  run)\n    echo \"{START_API_KEY_PREFIX}sk-rejected-early-key\"\n    sleep 300\n    ;;\n  start)\n    while [ ! -e '{release}' ]; do sleep 0.02; done\n    mkdir -p '{cfg}' && cat > '{cfg}/opencode.json' <<'EOF'\n{config_body}\nEOF\n    ;;\nesac\n",
-                release = release_mint.display(),
+                "#!/bin/sh\ncase \"$1\" in\n  run)\n    echo \"{START_API_KEY_PREFIX}sk-rejected-early-key\"\n    sleep 300\n    ;;\n  start)\n    {wait_release}\n    mkdir -p '{cfg}' && cat > '{cfg}/opencode.json' <<'EOF'\n{config_body}\nEOF\n    ;;\nesac\n",
                 cfg = cfg_dir.display(),
             );
             std::fs::write(&binary_path, script).expect("write stub");

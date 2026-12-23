@@ -7,9 +7,12 @@
 use super::*;
 
 /// Writes `$1` to the file `$2`, then waits for the file `$3`.
-const GATE: &str =
-    // timing-guard: shell poll interval while the agent waits for the test's go file
-    r#"printf %s "$1" > "$2.tmp" && mv "$2.tmp" "$2"; while [ ! -f "$3" ]; do sleep 0.1; done"#;
+fn gate_script() -> String {
+    format!(
+        r#"printf %s "$1" > "$2.tmp" && mv "$2.tmp" "$2"; {}"#,
+        intentd_test_support::Barrier::sh_wait_expr("$3"),
+    )
+}
 
 /// The text of `path` once it exists.
 async fn written(path: &Path) -> String {
@@ -72,8 +75,9 @@ async fn a_remote_agents_commits_reach_head_before_its_turn_ends() {
     // `ws.git.commit` pushes before it answers: head has the commit while
     // the turn is still running.
     let (hash_1, go_1) = (gates.join("hash-1"), gates.join("go-1"));
+    let gate = gate_script();
     let code = format!(
-        r#"wsapi await ws.file.write("a.txt", "a"); const c = await ws.git.commit("first", {{ userRequested: true }}); await ws.host.exec({{ command: "sh", args: ["-c", {GATE:?}, "sh", c.hash, {hash:?}, {go:?}] }}); return JSON.stringify({{ marker: "commit-1", c }});"#,
+        r#"wsapi await ws.file.write("a.txt", "a"); const c = await ws.git.commit("first", {{ userRequested: true }}); await ws.host.exec({{ command: "sh", args: ["-c", {gate:?}, "sh", c.hash, {hash:?}, {go:?}] }}); return JSON.stringify({{ marker: "commit-1", c }});"#,
         hash = hash_1.display().to_string(),
         go = go_1.display().to_string(),
     );
@@ -104,10 +108,13 @@ async fn a_remote_agents_commits_reach_head_before_its_turn_ends() {
     // commits with git, reports, and blocks.
     let start = gates.join("start");
     let (hash_2, go_2) = (gates.join("hash-2"), gates.join("go-2"));
-    // timing-guard: shell poll interval until the parent's turn has ended
-    let commit_script = r#"while [ ! -f "$1" ]; do sleep 0.1; done; echo b > b.txt && git add -A && git -c user.name=t -c user.email=t@t.invalid commit -qm child && git rev-parse HEAD"#;
+    let commit_script = format!(
+        "{}; echo b > b.txt && git add -A && git -c user.name=t -c user.email=t@t.invalid commit -qm child && git rev-parse HEAD",
+        intentd_test_support::Barrier::sh_wait_expr("$1"),
+    );
+    let gate = gate_script();
     let child_prompt = format!(
-        r#"wsapi const x = await ws.host.exec({{ command: "sh", args: ["-c", {commit_script:?}, "sh", {start:?}] }}); const h = x.stdout.trim(); let r; try {{ r = await ws.agent.reportToParent("committed " + h); }} catch (e) {{ r = "ERR:" + String(e); }} await ws.host.exec({{ command: "sh", args: ["-c", {GATE:?}, "sh", typeof r === "string" ? r : h, {hash:?}, {go:?}] }}); return JSON.stringify({{ marker: "child-1", r }});"#,
+        r#"wsapi const x = await ws.host.exec({{ command: "sh", args: ["-c", {commit_script:?}, "sh", {start:?}] }}); const h = x.stdout.trim(); let r; try {{ r = await ws.agent.reportToParent("committed " + h); }} catch (e) {{ r = "ERR:" + String(e); }} await ws.host.exec({{ command: "sh", args: ["-c", {gate:?}, "sh", typeof r === "string" ? r : h, {hash:?}, {go:?}] }}); return JSON.stringify({{ marker: "child-1", r }});"#,
         start = start.display().to_string(),
         hash = hash_2.display().to_string(),
         go = go_2.display().to_string(),

@@ -409,6 +409,7 @@ fn line_has_fixed_sleep_cases() {
         ("sleep \"0.2\"", true),
         ("sleep '2'", true),
         ("sleep {secs}\\n\\", true),
+        // shell-wait-loop: allow — fixed_sleep_lint fixture testing sleep inside a shell loop
         ("while [ ! -e x ]; do sleep 0.05; done", true),
         ("sleep 0.2; sleep 60 &", true),
         ("thread::sleep(Duration::from_secs(1)); // sleep 60 &", true),

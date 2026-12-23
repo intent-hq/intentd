@@ -1237,11 +1237,8 @@ async fn remote_agent_in_home_checkout_runs_saved_and_one_off_scripts() {
 
     // 1. Saved command script with relative `cwd` inside the home checkout.
     let saved_gate = scratch.path().join("saved.go");
-    let saved_cmd = format!(
-        // timing-guard: the saved script waits for the test's gate file before exiting
-        "while [ ! -f {} ]; do sleep 0.05; done; echo saved:$(pwd -P)",
-        saved_gate.display()
-    );
+    let saved_wait = intentd_test_support::Barrier::at(&saved_gate).sh_wait();
+    let saved_cmd = format!("{saved_wait}; echo saved:$(pwd -P)");
     let saved_wsapi = format!(
         r#"wsapi const c = await ws.script.create("home-saved", {saved_cmd:?}, "command", {{ cwd: "sub", purpose: "saved" }}); const id = c.id ?? c.script.id; const st = await ws.script.start(id); const m = await ws.script.monitor(id, {{ ttlMs: 600000 }}); return JSON.stringify({{ marker: "turn-saved", id, st, m }});"#
     );
@@ -1298,11 +1295,8 @@ async fn remote_agent_in_home_checkout_runs_saved_and_one_off_scripts() {
 
     // 2. One-off command script at the home checkout root with non-zero exit status.
     let oneoff_gate = scratch.path().join("oneoff.go");
-    let oneoff_cmd = format!(
-        // timing-guard: the one-off script waits for the test's gate file before exiting
-        "while [ ! -f {} ]; do sleep 0.05; done; echo oneoff:$(pwd -P); exit 4",
-        oneoff_gate.display()
-    );
+    let oneoff_wait = intentd_test_support::Barrier::at(&oneoff_gate).sh_wait();
+    let oneoff_cmd = format!("{oneoff_wait}; echo oneoff:$(pwd -P); exit 4");
     let oneoff_wsapi = format!(
         r#"wsapi const c = await ws.script.create("home-oneoff", {oneoff_cmd:?}, "command", {{ purpose: "oneOff" }}); const id = c.id ?? c.script.id; const st = await ws.script.start(id); return JSON.stringify({{ marker: "turn-oneoff", id, st }});"#
     );

@@ -87,18 +87,21 @@ fn success_receipt_invalidates_on_cache_deletion_and_partial_damage() {
 fn fake_npx(dir: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let binary = dir.join("npx");
+    let wait_release = intentd_test_support::Barrier::sh_wait_expr("$RELEASE");
     std::fs::write(
         &binary,
-        r#"#!/bin/sh
+        format!(
+            r#"#!/bin/sh
 printf '%s\n' "$@" > "$REPORT"
 printf '%s' "$$" > "$STARTED"
 for last do :; done
 if [ -n "$RELEASE" ]; then
-  while [ ! -f "$RELEASE" ]; do /bin/sleep 0.01; done
+  {wait_release}
 fi
 if [ "$FAIL" = 1 ]; then exit 1; fi
 /bin/cp "$FIXTURE_RECEIPT" "$(dirname "$last")/receipt.json"
-"#,
+"#
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();

@@ -6823,9 +6823,9 @@ async fn work_counts_starting_agent_and_clears_once_ready_or_stopped() {
         submodules: Vec::new(),
         setup: Some(intent_core::node_link::SetupCommand {
             script: format!(
-                "touch '{}' && while [ ! -f '{}' ]; do sleep 0.05; done",
+                "touch '{}'; {}",
                 started_file.display(),
-                release_file.display()
+                intentd_test_support::Barrier::at(&release_file).sh_wait(),
             ),
             timeout_secs: Some(30),
             branch_name: "main".into(),
@@ -6863,9 +6863,9 @@ async fn work_counts_starting_agent_and_clears_once_ready_or_stopped() {
         submodules: Vec::new(),
         setup: Some(intent_core::node_link::SetupCommand {
             script: format!(
-                "touch '{}' && while [ ! -f '{}' ]; do sleep 0.05; done",
+                "touch '{}'; {}",
                 started2.display(),
-                release2.display()
+                intentd_test_support::Barrier::at(&release2).sh_wait(),
             ),
             timeout_secs: Some(30),
             branch_name: "main".into(),
@@ -6962,9 +6962,9 @@ async fn work_counts_home_open_setup_calls_pushes_and_stops() {
             submodules: Vec::new(),
             setup: Some(SetupCommand {
                 script: format!(
-                    "touch '{}' && while [ ! -f '{}' ]; do sleep 0.05; done",
+                    "touch '{}'; {}",
                     setup_started.display(),
-                    setup_release.display()
+                    intentd_test_support::Barrier::at(&setup_release).sh_wait(),
                 ),
                 timeout_secs: Some(30),
                 branch_name: "main".into(),
@@ -7140,9 +7140,9 @@ async fn node_runner_cancels_turn_waiting_for_startup_readiness_immediately() {
         submodules: Vec::new(),
         setup: Some(intent_core::node_link::SetupCommand {
             script: format!(
-                "touch '{}' && while [ ! -f '{}' ]; do sleep 0.05; done",
+                "touch '{}'; {}",
                 started_file.display(),
-                release_file.display()
+                intentd_test_support::Barrier::at(&release_file).sh_wait(),
             ),
             timeout_secs: Some(30),
             branch_name: "main".into(),
@@ -7315,9 +7315,9 @@ async fn node_runner_stacked_interrupts_cancel_intermediate_without_busy_refusal
         submodules: Vec::new(),
         setup: Some(intent_core::node_link::SetupCommand {
             script: format!(
-                "touch '{}' && while [ ! -f '{}' ]; do sleep 0.05; done",
+                "touch '{}'; {}",
                 started_file.display(),
-                release_file.display()
+                intentd_test_support::Barrier::at(&release_file).sh_wait(),
             ),
             timeout_secs: Some(30),
             branch_name: "main".into(),
