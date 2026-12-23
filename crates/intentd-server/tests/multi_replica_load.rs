@@ -17,8 +17,8 @@
 //!    successful RPC, plus zero dual-ownership log audit.
 //!
 //! Writes a Markdown summary (`report.md`) and CSV time-series/breakdowns
-//! (`pg_connections.csv`, `request_latencies.csv`, `failover_tenants.csv`) to
-//! `L1_REPORT_DIR` (or a temporary directory if unset) and prints `report.md`.
+//! (`pg_connections.csv`, `request_latencies.csv`, `failover_tenants.csv`) when
+//! `L1_REPORT_DIR` is set, and always prints `report.md` to stdout.
 //!
 //! Marked `#[ignore]` so it never runs in default CI. Run via:
 //! ```text
@@ -62,10 +62,10 @@ use intentd_server::placement::{MAX_TENANTS_ENV, REBALANCE_ENV};
 use intentd_server::{INTERNAL_ADDR_ENV, NATS_URL_ENV};
 use intentd_test_support::mtls::{generate_mtls_bundle, try_connect_tls_client, MtlsPaths};
 use intentd_test_support::nats::NatsServer;
-use intentd_test_support::{test_timeout, GuardedChild};
+use intentd_test_support::{test_timeout, uncapped_test_timeout, GuardedChild};
 use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, Semaphore};
+use tokio::sync::{oneshot, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::tungstenite::http;
@@ -80,12 +80,14 @@ const SECRETS_KEY_ID: &str = "k1";
 const PHASE_RAMP_UP: u8 = 0;
 const PHASE_STEADY: u8 = 1;
 const PHASE_FAILOVER: u8 = 2;
+const PHASE_SETTLE: u8 = 3;
 
 fn phase_name(phase: u8) -> &'static str {
     match phase {
         PHASE_RAMP_UP => "ramp_up",
         PHASE_STEADY => "steady",
         PHASE_FAILOVER => "failover",
+        PHASE_SETTLE => "settle",
         _ => "unknown",
     }
 }
@@ -750,6 +752,7 @@ struct FailoverTenantResult {
     old_epoch: i64,
     new_holder: String,
     new_epoch: i64,
+    had_active_client: bool,
     disconnect_ms: Option<f64>,
     lease_claimed_ms: Option<f64>,
     rpc_recovered_ms: Option<f64>,
@@ -801,10 +804,11 @@ struct SeededTenant {
     note_id: String,
     next_id: i64,
     observed: bool,
+    phase1_failed: bool,
 }
 
-/// Audit server logs for overlapping `(tenant, epoch)` ownership intervals or
-/// unexpected errors/fences/timeouts.
+/// Audit server logs for two distinct instances serving the same
+/// `(tenant, epoch)` token, or unexpected errors/fences/timeouts.
 struct LogAudit {
     dual_ownership_conflicts: Vec<String>,
     server_warns: BTreeMap<String, usize>,
@@ -819,8 +823,9 @@ struct LogAudit {
 fn normalize_warn_line(line: &str) -> String {
     let body = line.split_once(" WARN ").map_or(line, |(_, rest)| rest);
     let trimmed = body.trim();
-    if trimmed.len() > 140 {
-        format!("{}...", &trimmed[..140])
+    if trimmed.chars().count() > 140 {
+        let prefix: String = trimmed.chars().take(140).collect();
+        format!("{prefix}...")
     } else {
         trimmed.to_owned()
     }
@@ -1011,7 +1016,7 @@ async fn multi_replica_load_benchmark() {
                             count(*) FILTER (WHERE state = 'idle in transaction')::bigint, \
                             count(*) FILTER (WHERE state = 'active' AND wait_event_type IS NOT NULL)::bigint \
                      FROM pg_stat_activity \
-                     WHERE datname = current_database() \
+                     WHERE datname = current_database() AND backend_type = 'client backend' \
                      GROUP BY 1",
                 )
                 .fetch_all(&pool)
@@ -1072,7 +1077,8 @@ async fn multi_replica_load_benchmark() {
     }
 
     let placement_timeout = Duration::from_secs(120 + (cfg.tenants as u64 / 2));
-    let initial_leases = tokio::time::timeout(test_timeout(placement_timeout), async {
+    // uncapped-budget: allow — manual #[ignore] load benchmark scales timeout with tenant count
+    let initial_leases = tokio::time::timeout(uncapped_test_timeout(placement_timeout), async {
         loop {
             let leases = live_tenant_leases(&pool).await;
             if leases.len() >= cfg.tenants {
@@ -1149,6 +1155,7 @@ async fn multi_replica_load_benchmark() {
                 note_id,
                 next_id: 10,
                 observed,
+                phase1_failed: false,
             })
         });
     }
@@ -1257,6 +1264,7 @@ async fn multi_replica_load_benchmark() {
     let steady_start = Instant::now();
 
     let stop_steady = Arc::new(AtomicBool::new(false));
+    let stop_steady_notify = Arc::new(Notify::new());
     let rpc_samples: Arc<Mutex<Vec<RpcSample>>> = Arc::new(Mutex::new(Vec::new()));
     let owner_changes_during_steady = Arc::new(AtomicU64::new(0));
 
@@ -1264,13 +1272,20 @@ async fn multi_replica_load_benchmark() {
     let lease_watcher = {
         let pool = monitor_pool.clone();
         let stop = Arc::clone(&stop_steady);
+        let notify = Arc::clone(&stop_steady_notify);
         let baseline = leases_before_steady.clone();
         let changes = Arc::clone(&owner_changes_during_steady);
         tokio::spawn(async move {
             let mut prev = baseline;
             while !stop.load(Ordering::Relaxed) {
-                // timing-guard: 2s polling interval for steady-state lease stability check
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::select! {
+                    () = notify.notified() => break,
+                    // timing-guard: 2s polling interval for steady-state lease stability check
+                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 let cur = live_tenant_leases(&pool).await;
                 for (tenant, (h, tok)) in &cur {
                     if let Some((ph, ptok)) = prev.get(tenant) {
@@ -1363,6 +1378,7 @@ async fn multi_replica_load_benchmark() {
                             .unwrap_or(u64::MAX),
                         ok: false,
                     });
+                    client.phase1_failed = true;
                     break;
                 }
                 // timing-guard: per-client steady-state request pacing interval
@@ -1375,14 +1391,19 @@ async fn multi_replica_load_benchmark() {
     // timing-guard: steady-state benchmark duration window
     tokio::time::sleep(Duration::from_secs(cfg.steady_secs)).await;
     stop_steady.store(true, Ordering::Relaxed);
+    stop_steady_notify.notify_waiters();
     let mut returned_clients: Vec<SeededTenant> = Vec::with_capacity(cfg.active_clients);
     while let Some(res) = steady_tasks.join_next().await {
         if let Ok(client) = res {
             returned_clients.push(client);
         }
     }
-    let _ = lease_watcher.await;
     let steady_elapsed = steady_start.elapsed();
+    phase.store(PHASE_SETTLE, Ordering::Relaxed);
+    let _ = lease_watcher.await;
+    let leases_after_steady = live_tenant_leases(&pool).await;
+    let tbl_after_steady = snapshot_table_stats(&pool).await;
+    let db_after_steady = snapshot_db_stats(&pool).await;
 
     // Give observers a short settle window to finish receiving in-flight events.
     // timing-guard: settle window for final in-flight NATS events before stopping observers
@@ -1391,10 +1412,6 @@ async fn multi_replica_load_benchmark() {
     for h in observer_handles {
         let _ = h.await;
     }
-
-    let leases_after_steady = live_tenant_leases(&pool).await;
-    let tbl_after_steady = snapshot_table_stats(&pool).await;
-    let db_after_steady = snapshot_db_stats(&pool).await;
 
     // Count exact steady-state owner/epoch diffs too.
     let mut steady_epoch_diffs = 0u64;
@@ -1412,6 +1429,7 @@ async fn multi_replica_load_benchmark() {
     // Phase 2: SIGKILL failover of srv-1
     // -------------------------------------------------------------------------
     let mut failover_results: Vec<FailoverTenantResult> = Vec::new();
+    let mut recovery_join_errors: Vec<String> = Vec::new();
     let mut failover_wall_elapsed = Duration::ZERO;
     let mut killed_instance = String::new();
     let mut killed_tenant_count = 0usize;
@@ -1427,13 +1445,28 @@ async fn multi_replica_load_benchmark() {
             .collect();
         killed_tenant_count = affected_map.len();
 
-        let (affected_clients, unaffected_clients): (Vec<SeededTenant>, Vec<SeededTenant>) =
+        let (affected_all, unaffected_all): (Vec<SeededTenant>, Vec<SeededTenant>) =
             returned_clients
                 .into_iter()
                 .partition(|c| affected_map.contains_key(&c.tenant));
+        let active_affected_tenants: BTreeSet<String> =
+            affected_all.iter().map(|c| c.tenant.clone()).collect();
+        let mut failed_affected_tenants: BTreeSet<String> = BTreeSet::new();
+        let mut affected_clients: Vec<SeededTenant> = Vec::with_capacity(affected_all.len());
+        for c in affected_all {
+            if c.phase1_failed {
+                failed_affected_tenants.insert(c.tenant);
+            } else {
+                affected_clients.push(c);
+            }
+        }
+        let unaffected_clients: Vec<SeededTenant> = unaffected_all
+            .into_iter()
+            .filter(|c| !c.phase1_failed)
+            .collect();
 
         let stop_failover_bg = Arc::new(AtomicBool::new(false));
-        let kill_at = Instant::now();
+        let (kill_tx, kill_rx) = tokio::sync::watch::channel::<Option<Instant>>(None);
 
         // Spawn unaffected clients continuing steady RPCs during failover.
         let mut bg_tasks = tokio::task::JoinSet::new();
@@ -1463,7 +1496,7 @@ async fn multi_replica_load_benchmark() {
                         break;
                     }
                     // timing-guard: background unaffected client request cadence during failover
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    tokio::time::sleep(Duration::from_millis(interval_ms)).await;
                 }
             });
         }
@@ -1475,36 +1508,47 @@ async fn multi_replica_load_benchmark() {
             let affected = affected_map.clone();
             let claimed = Arc::clone(&lease_claimed_at);
             let killed = killed_instance.clone();
+            let mut kill_rx = kill_rx.clone();
             tokio::spawn(async move {
-                let _ = tokio::time::timeout(test_timeout(Duration::from_secs(180)), async {
-                    loop {
-                        let cur = live_tenant_leases(&pool).await;
-                        let now_ms = kill_at.elapsed().as_secs_f64() * 1000.0;
-                        let done = {
-                            let mut guard = claimed.lock().unwrap();
-                            for (tenant, &old_epoch) in &affected {
-                                if guard.contains_key(tenant) {
-                                    continue;
-                                }
-                                if let Some((holder, epoch)) = cur.get(tenant) {
-                                    if holder != &killed && *epoch > old_epoch {
-                                        guard.insert(
-                                            tenant.clone(),
-                                            (now_ms, holder.clone(), *epoch),
-                                        );
+                let Some(kill_at) = kill_rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|g| *g)
+                else {
+                    return;
+                };
+                // uncapped-budget: allow — manual #[ignore] load benchmark scales failover timeout with tenant count
+                let _ =
+                    tokio::time::timeout(uncapped_test_timeout(Duration::from_secs(180)), async {
+                        loop {
+                            let cur = live_tenant_leases(&pool).await;
+                            let now_ms = kill_at.elapsed().as_secs_f64() * 1000.0;
+                            let done = {
+                                let mut guard = claimed.lock().unwrap();
+                                for (tenant, &old_epoch) in &affected {
+                                    if guard.contains_key(tenant) {
+                                        continue;
+                                    }
+                                    if let Some((holder, epoch)) = cur.get(tenant) {
+                                        if holder != &killed && *epoch > old_epoch {
+                                            guard.insert(
+                                                tenant.clone(),
+                                                (now_ms, holder.clone(), *epoch),
+                                            );
+                                        }
                                     }
                                 }
+                                guard.len() >= affected.len()
+                            };
+                            if done {
+                                return;
                             }
-                            guard.len() >= affected.len()
-                        };
-                        if done {
-                            return;
+                            // timing-guard: 250ms poll interval measuring lease takeover latency after SIGKILL
+                            tokio::time::sleep(Duration::from_millis(250)).await;
                         }
-                        // timing-guard: 250ms poll interval measuring lease takeover latency after SIGKILL
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
-                })
-                .await;
+                    })
+                    .await;
             })
         };
 
@@ -1514,14 +1558,15 @@ async fn multi_replica_load_benchmark() {
         for mut client in affected_clients {
             let router_port = router.port;
             let sem = Arc::clone(&reconnect_sem);
+            let mut kill_rx = kill_rx.clone();
             recovery_tasks.spawn(async move {
                 // 1. Wait for disconnect on old socket.
-                let disconnect_ms =
+                let disconnect_at =
                     tokio::time::timeout(test_timeout(Duration::from_secs(30)), async {
                         loop {
                             match client.ws.next().await {
                                 Some(Ok(Message::Close(_)) | Err(_)) | None => {
-                                    return kill_at.elapsed().as_secs_f64() * 1000.0;
+                                    return Instant::now();
                                 }
                                 Some(Ok(_)) => {}
                             }
@@ -1530,10 +1575,27 @@ async fn multi_replica_load_benchmark() {
                     .await
                     .ok();
 
+                // Wait until SIGKILL has fired before measuring elapsed times or reconnecting.
+                let Some(kill_at) = kill_rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|g| *g)
+                else {
+                    return (
+                        client.tenant,
+                        None,
+                        Err("kill signal channel closed before SIGKILL".to_owned()),
+                    );
+                };
+                let disconnect_ms = disconnect_at
+                    .map(|t| t.saturating_duration_since(kill_at).as_secs_f64() * 1000.0);
+
                 // 2. Reconnect through router and execute first post-failover RPC.
                 let _permit = sem.acquire_owned().await.unwrap();
+                // uncapped-budget: allow — manual #[ignore] load benchmark scales failover timeout with tenant count
                 let rpc_res: Result<f64, String> =
-                    tokio::time::timeout(test_timeout(Duration::from_secs(180)), async {
+                    tokio::time::timeout(uncapped_test_timeout(Duration::from_secs(180)), async {
                         loop {
                             if let Ok(mut ws) =
                                 connect_cloud_ws(router_port, &client.tenant, &client.token).await
@@ -1571,14 +1633,21 @@ async fn multi_replica_load_benchmark() {
             });
         }
 
-        // SIGKILL srv-1 now!
+        // SIGKILL srv-1 now and broadcast the exact kill timestamp once the server and tap are dead.
+        let kill_at = Instant::now();
         servers[0].sigkill().await;
+        let _ = kill_tx.send(Some(kill_at));
 
         let mut client_recovery: HashMap<String, (Option<f64>, Result<f64, String>)> =
             HashMap::new();
         while let Some(res) = recovery_tasks.join_next().await {
-            if let Ok((tenant, disc, rec)) = res {
-                client_recovery.insert(tenant, (disc, rec));
+            match res {
+                Ok((tenant, disc, rec)) => {
+                    client_recovery.insert(tenant, (disc, rec));
+                }
+                Err(err) => {
+                    recovery_join_errors.push(format!("recovery task join error: {err}"));
+                }
             }
         }
         let _ = lease_takeover_task.await;
@@ -1593,9 +1662,20 @@ async fn multi_replica_load_benchmark() {
                 .get(&tenant)
                 .cloned()
                 .map_or((None, String::new(), 0), |(ms, h, e)| (Some(ms), h, e));
+            let had_active_client = active_affected_tenants.contains(&tenant);
             let (disconnect_ms, rpc_recovered_ms, error) = match client_recovery.remove(&tenant) {
                 Some((disc, Ok(rec))) => (disc, Some(rec), None),
                 Some((disc, Err(err))) => (disc, None, Some(err)),
+                None if failed_affected_tenants.contains(&tenant) => (
+                    None,
+                    None,
+                    Some("client failed during Phase-1 steady state before failover".to_owned()),
+                ),
+                None if had_active_client => (
+                    None,
+                    None,
+                    Some("recovery task exited without reporting a result".to_owned()),
+                ),
                 None => (None, None, None),
             };
             failover_results.push(FailoverTenantResult {
@@ -1604,6 +1684,7 @@ async fn multi_replica_load_benchmark() {
                 old_epoch,
                 new_holder,
                 new_epoch,
+                had_active_client,
                 disconnect_ms,
                 lease_claimed_ms,
                 rpc_recovered_ms,
@@ -1631,7 +1712,8 @@ async fn multi_replica_load_benchmark() {
     let router_warns = router_log.lines().filter(|l| l.contains(" WARN ")).count();
     let router_errors = router_log.lines().filter(|l| l.contains(" ERROR ")).count();
 
-    // Compute event delivery lag across all observed tenants.
+    // Compute event delivery lag across all observed tenants using monotonic
+    // timestamp matching so a dropped event cannot misalign subsequent writes.
     let mut ev_e2e_ms: Vec<f64> = Vec::new();
     let mut ev_post_reply_ms: Vec<f64> = Vec::new();
     let mut ev_expected = 0usize;
@@ -1641,30 +1723,27 @@ async fn multi_replica_load_benchmark() {
         for (tenant, writes) in &tracker.writes {
             ev_expected += writes.len();
             let arrivals = tracker.events.get(tenant).map_or(&[][..], Vec::as_slice);
-            let matched = writes.len().min(arrivals.len());
-            ev_matched += matched;
-            for i in 0..matched {
-                let w = &writes[i];
-                let arr = arrivals[i];
-                let e2e = arr.saturating_duration_since(w.sent_at).as_secs_f64() * 1000.0;
-                let post_reply = arr
-                    .checked_duration_since(w.replied_at)
-                    .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
-                ev_e2e_ms.push(e2e);
-                ev_post_reply_ms.push(post_reply);
+            let mut cursor = 0usize;
+            for (i, w) in writes.iter().enumerate() {
+                let next_sent = writes.get(i + 1).map(|nw| nw.sent_at);
+                while cursor < arrivals.len() && arrivals[cursor] < w.sent_at {
+                    cursor += 1;
+                }
+                if let Some(&arr) = arrivals.get(cursor) {
+                    if next_sent.is_none_or(|ns| arr < ns) {
+                        cursor += 1;
+                        ev_matched += 1;
+                        let e2e = arr.saturating_duration_since(w.sent_at).as_secs_f64() * 1000.0;
+                        let post_reply = arr
+                            .checked_duration_since(w.replied_at)
+                            .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+                        ev_e2e_ms.push(e2e);
+                        ev_post_reply_ms.push(post_reply);
+                    }
+                }
             }
         }
     }
-
-    // Write Markdown + CSV reports.
-    let report_dir = match &cfg.report_dir {
-        Some(dir) => {
-            std::fs::create_dir_all(dir).expect("create L1_REPORT_DIR");
-            dir.clone()
-        }
-        None => work_dir.path().join("report"),
-    };
-    std::fs::create_dir_all(&report_dir).expect("create report dir");
 
     let pg_samples_vec = pg_samples.lock().unwrap().clone();
     let rpc_samples_vec = rpc_samples.lock().unwrap().clone();
@@ -1697,13 +1776,17 @@ async fn multi_replica_load_benchmark() {
         router_errors,
     );
 
-    std::fs::write(report_dir.join("report.md"), &md).expect("write report.md");
-    write_pg_connections_csv(&report_dir.join("pg_connections.csv"), &pg_samples_vec);
-    write_request_latencies_csv(&report_dir.join("request_latencies.csv"), &rpc_samples_vec);
-    write_failover_csv(&report_dir.join("failover_tenants.csv"), &failover_results);
-
     println!("\n{md}");
-    println!("Reports written to: {}", report_dir.display());
+    if let Some(report_dir) = &cfg.report_dir {
+        std::fs::create_dir_all(report_dir).expect("create L1_REPORT_DIR");
+        std::fs::write(report_dir.join("report.md"), &md).expect("write report.md");
+        write_pg_connections_csv(&report_dir.join("pg_connections.csv"), &pg_samples_vec);
+        write_request_latencies_csv(&report_dir.join("request_latencies.csv"), &rpc_samples_vec);
+        write_failover_csv(&report_dir.join("failover_tenants.csv"), &failover_results);
+        println!("Reports written to: {}", report_dir.display());
+    } else {
+        println!("Reports not persisted (set L1_REPORT_DIR to write report.md and CSVs).");
+    }
 
     // Drop the isolated Postgres DB cleanly before exit.
     monitor_pool.close().await;
@@ -1718,6 +1801,12 @@ async fn multi_replica_load_benchmark() {
         audit.dual_ownership_conflicts
     );
     if !cfg.skip_failover {
+        assert!(
+            recovery_join_errors.is_empty(),
+            "failover had {} recovery task join errors: {:?}",
+            recovery_join_errors.len(),
+            &recovery_join_errors[..recovery_join_errors.len().min(5)]
+        );
         let unrecovered_leases: Vec<&str> = failover_results
             .iter()
             .filter(|r| r.lease_claimed_ms.is_none())
@@ -1728,6 +1817,17 @@ async fn multi_replica_load_benchmark() {
             "failover left {} tenants without a new lease holder: {:?}",
             unrecovered_leases.len(),
             &unrecovered_leases[..unrecovered_leases.len().min(10)]
+        );
+        let unrecovered_clients: Vec<String> = failover_results
+            .iter()
+            .filter(|r| r.had_active_client && (r.rpc_recovered_ms.is_none() || r.error.is_some()))
+            .map(|r| format!("{}: {:?}", r.tenant, r.error))
+            .collect();
+        assert!(
+            unrecovered_clients.is_empty(),
+            "failover left {} active affected clients unrecovered: {:?}",
+            unrecovered_clients.len(),
+            &unrecovered_clients[..unrecovered_clients.len().min(10)]
         );
     }
 }

@@ -17,7 +17,7 @@
 #   L1_STEADY_SECS        Steady-state measurement duration in seconds (default: 30)
 #   L1_REQ_INTERVAL_MS    Per-client request pacing in ms (default: 500)
 #   L1_SKIP_FAILOVER      Set to 1 to skip the SIGKILL failover phase (default: 0)
-#   L1_REPORT_DIR         Output directory for report.md and CSVs (required or tempdir)
+#   L1_REPORT_DIR         Output directory for report.md and CSVs (optional; files written only when set)
 #   L1_EXTRA_SERVER_ENV   Comma-separated K=V extra env vars for each intentd-server
 #   L1_CPU_MASK           CPU mask for taskset on Linux (default: 0-7)
 #   L1_PROFILE            Cargo profile: release (default) or debug
@@ -27,7 +27,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INTENTD_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-CPU_MASK="${L1_CPU_MASK:-0-7}"
+CPU_MASK="${L1_CPU_MASK-0-7}"
 PROFILE="${L1_PROFILE:-release}"
 BUILD_JOBS="${L1_BUILD_JOBS:-8}"
 
@@ -57,18 +57,18 @@ fi
 echo "[l1] building intentd-router, intentd-server, and multi_replica_load (${PROFILE}, jobs=${BUILD_JOBS})..." >&2
 (
   cd "${INTENTD_DIR}"
-  "${TASKSET_PREFIX[@]}" cargo build "${CARGO_PROFILE_ARGS[@]}" -j "${BUILD_JOBS}" \
+  ${TASKSET_PREFIX[@]+"${TASKSET_PREFIX[@]}"} cargo build ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} -j "${BUILD_JOBS}" \
     -p intentd-router --bin intentd-router --features postgres
-  "${TASKSET_PREFIX[@]}" cargo build "${CARGO_PROFILE_ARGS[@]}" -j "${BUILD_JOBS}" \
+  ${TASKSET_PREFIX[@]+"${TASKSET_PREFIX[@]}"} cargo build ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} -j "${BUILD_JOBS}" \
     -p intentd-server --bin intentd-server --features postgres
-  "${TASKSET_PREFIX[@]}" cargo test "${CARGO_PROFILE_ARGS[@]}" -j "${BUILD_JOBS}" \
+  ${TASKSET_PREFIX[@]+"${TASKSET_PREFIX[@]}"} cargo test ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} -j "${BUILD_JOBS}" \
     --no-run -p intentd-server --features postgres --test multi_replica_load
 )
 
 run_bench() {
   (
     cd "${INTENTD_DIR}"
-    "${TASKSET_PREFIX[@]}" cargo test "${CARGO_PROFILE_ARGS[@]}" \
+    ${TASKSET_PREFIX[@]+"${TASKSET_PREFIX[@]}"} cargo test ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} \
       -p intentd-server --features postgres --test multi_replica_load \
       -- --ignored --nocapture --test-threads=1
   )
@@ -79,12 +79,11 @@ if [ -n "${INTENT_STORE_TEST_PG_URL:-}" ]; then
   exit $?
 fi
 
-# Locate scratch_postgres.py from the monorepo checkout or worktree.
+# Locate scratch_postgres.py from the monorepo checkout or explicit override.
 SCRATCH_PG=""
 for candidate in \
   "${SCRATCH_POSTGRES_SCRIPT:-}" \
-  "${INTENTD_DIR}/../../scripts/scratch_postgres.py" \
-  "${INTENTD_DIR}/../../.dev/worktrees/mono-l1/scripts/scratch_postgres.py"; do
+  "${INTENTD_DIR}/../../scripts/scratch_postgres.py"; do
   if [ -n "${candidate}" ] && [ -f "${candidate}" ]; then
     SCRATCH_PG="${candidate}"
     break
@@ -96,11 +95,11 @@ if [ -z "${SCRATCH_PG}" ]; then
   exit 2
 fi
 
-exec python3 "${SCRATCH_PG}" --label l1-load -- bash -c '
+exec ${TASKSET_PREFIX[@]+"${TASKSET_PREFIX[@]}"} python3 "${SCRATCH_PG}" --label l1-load -- bash -c '
   set -euo pipefail
   cd "$1"
   shift
   exec "$@"
-' _ "${INTENTD_DIR}" "${TASKSET_PREFIX[@]}" cargo test "${CARGO_PROFILE_ARGS[@]}" \
+' _ "${INTENTD_DIR}" cargo test ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} \
   -p intentd-server --features postgres --test multi_replica_load \
   -- --ignored --nocapture --test-threads=1
