@@ -81,7 +81,7 @@ fn mint(owner: &ServedTenant) -> u64 {
     let id = owner
         .services()
         .pty()
-        .spawn(SpawnSpec::new("pty-id-floor-test", "/bin/true"))
+        .spawn(SpawnSpec::new("pty-id-floor-test", "true"))
         .expect("open a terminal");
     id.to_string()
         .strip_prefix("pty-")
@@ -89,12 +89,15 @@ fn mint(owner: &ServedTenant) -> u64 {
         .expect("a pty-{n} id")
 }
 
-/// The owner crashes: its work stops and its lease is freed, with the
-/// tenant still open, so another instance can claim it at once.
-async fn crash(mut owner: ServedTenant) {
-    owner.fence().fire("test: the owner crashed");
-    owner.stopped().await;
-    owner.lease().release().await.expect("release the lease");
+/// The owner stops as a crashed one would: its work (and its terminals)
+/// ends and its lease is freed with the tenant still open, so another
+/// instance can claim it at once.
+async fn stop(mut owner: ServedTenant) {
+    owner.fence().fire("test: the owner is gone");
+    tokio::time::timeout(common::wait(), owner.stopped())
+        .await
+        .expect("the owner stopped");
+    assert!(owner.lease().release().await.expect("release the lease"));
 }
 
 /// The tenant's stored counter.
@@ -155,7 +158,7 @@ async fn an_owner_after_a_failover_never_reissues_a_terminal_id() {
     );
     assert_eq!(last, first + 1);
     let after_a = floor(&pool, &tenant).await.expect("the owner reserved ids");
-    crash(a).await;
+    stop(a).await;
 
     let b = serve(&pool, &tenant, dir_b.path(), &format!("orch-b-{run}"))
         .await
@@ -165,12 +168,17 @@ async fn an_owner_after_a_failover_never_reissues_a_terminal_id() {
         next > last,
         "the new owner reissued id {next} (the last owner reached {last})"
     );
+    let reserved_by_a = PER_INSTANCE_CEILING + after_a.parse::<u64>().unwrap();
+    assert!(
+        next >= reserved_by_a,
+        "the new owner's id {next} is inside the last owner's block (up to {reserved_by_a})"
+    );
     let after_b = floor(&pool, &tenant).await.expect("the owner reserved ids");
     assert!(
         after_b.parse::<u64>().unwrap() > after_a.parse::<u64>().unwrap(),
         "the new owner did not reserve a fresh block ({after_a} then {after_b})"
     );
-    b.fence().fire("test: done");
+    stop(b).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -180,7 +188,7 @@ async fn a_replica_reserves_no_terminal_ids() {
     let tenant = format!("pty-replica-{run}");
     let (owner_dir, replica_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
 
-    let mut owner = serve(&pool, &tenant, owner_dir.path(), &format!("orch-o-{run}"))
+    let owner = serve(&pool, &tenant, owner_dir.path(), &format!("orch-o-{run}"))
         .await
         .expect("serve as the owner");
     let reserved = floor(&pool, &tenant).await;
@@ -207,9 +215,10 @@ async fn a_replica_reserves_no_terminal_ids() {
         "the replica reserved ids"
     );
 
-    replica.shutdown().await;
-    owner.fence().fire("test: done");
-    owner.stopped().await;
+    tokio::time::timeout(common::wait(), replica.shutdown())
+        .await
+        .expect("the replica stopped");
+    stop(owner).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -238,5 +247,5 @@ async fn an_owner_with_an_unusable_counter_gives_the_tenant_back() {
         .await
         .expect("serve with a repaired counter");
     assert!(mint(&owner) >= PER_INSTANCE_CEILING + 7);
-    owner.fence().fire("test: done");
+    stop(owner).await;
 }
