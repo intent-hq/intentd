@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.544] - 2026-12-23
+
+### 🚀 Features
+
+- *(agents)* Add per-agent auto-approve proposed workspaces switch ([#4705](https://github.com/intent-hq/intentd/pull/4705))
+
+
 ## [0.11.543] - 2026-12-23
 
 ### 🚀 Features
