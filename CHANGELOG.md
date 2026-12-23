@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.546] - 2026-12-23
+
+### 🧪 Testing
+
+- *(storage)* Add real SIGKILL failover e2e and stop writing config.toml in intentd-server (A7-O10) ([#4710](https://github.com/intent-hq/intentd/pull/4710))
+
+
 ## [0.11.545] - 2026-12-23
 
 ### 🧪 Testing
