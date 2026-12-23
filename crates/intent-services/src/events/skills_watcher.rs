@@ -367,8 +367,14 @@ async fn debounce_loop(
             let _ = tx.send(SkillsMsg::Change(scope));
         }),
     };
-    linked.refresh_user().await;
-    let mut user_baseline = user_catalog().await;
+    if !tenant.is_cloud() {
+        linked.refresh_user().await;
+    }
+    let mut user_baseline = if tenant.is_cloud() {
+        0
+    } else {
+        user_catalog().await
+    };
     let mut user_deadline: Option<tokio::time::Instant> = None;
     for (id, path) in &workspace_paths {
         linked.refresh(id, path).await;
@@ -441,17 +447,19 @@ async fn debounce_loop(
             () = sleep_until(next_deadline), if next_deadline.is_some() => {
                 if user_deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
                     user_deadline = None;
-                    linked.refresh_user().await;
-                    // Past the scan bounds a workspace's merged scan can
-                    // truncate differently from this user-only one, so a
-                    // change hidden here may still shift its catalog. Its
-                    // cache was invalidated on the change; only the event is skipped.
-                    let fingerprint = user_catalog().await;
-                    if fingerprint != user_baseline {
-                        user_baseline = fingerprint;
-                        let now = tokio::time::Instant::now();
-                        for ws_id in workspace_paths.keys() {
-                            pending.insert(ws_id.clone(), now);
+                    if !tenant.is_cloud() {
+                        linked.refresh_user().await;
+                        // Past the scan bounds a workspace's merged scan can
+                        // truncate differently from this user-only one, so a
+                        // change hidden here may still shift its catalog. Its
+                        // cache was invalidated on the change; only the event is skipped.
+                        let fingerprint = user_catalog().await;
+                        if fingerprint != user_baseline {
+                            user_baseline = fingerprint;
+                            let now = tokio::time::Instant::now();
+                            for ws_id in workspace_paths.keys() {
+                                pending.insert(ws_id.clone(), now);
+                            }
                         }
                     }
                 }
@@ -884,5 +892,42 @@ mod tests {
             events.iter().any(|e| e.workspace_id == ws_id),
             "resume must emit for an edit made while suspended even though the cache was refreshed, got {events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn cloud_tenant_skips_user_catalog_and_linked_host_watches() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let (_db, bus, _sub) = bus_and_sub().await;
+        let hub = SharedWatchHub::new();
+        let health = crate::events::WatchHealth::default();
+        health.attach(&hub);
+        let catalog_reads = Arc::new(AtomicU64::new(0));
+        let reads = Arc::clone(&catalog_reads);
+        let catalog: UserCatalog = Arc::new(move || {
+            let reads = Arc::clone(&reads);
+            Box::pin(async move {
+                reads.fetch_add(1, Ordering::SeqCst);
+                1
+            })
+        });
+
+        let watcher = SkillsWatcher::start_with(&hub, bus, Vec::new(), catalog, TenantKind::Cloud);
+        watcher.barrier().await;
+        assert_eq!(
+            catalog_reads.load(Ordering::SeqCst),
+            0,
+            "cloud tenant must not scan host user-tier skills catalog"
+        );
+        let snap = health.snapshot().expect("watch health attached");
+        assert_eq!(
+            snap.total_roots, 0,
+            "cloud tenant must not register host user-tier or linked skill watches: {snap:?}"
+        );
+        assert_eq!(
+            snap.active_streams, 0,
+            "cloud tenant must not open OS inotify streams: {snap:?}"
+        );
+        watcher.shutdown().await;
     }
 }
