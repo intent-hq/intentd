@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.543] - 2026-12-23
+
+### 🚀 Features
+
+- *(storage)* Add workspace/tenant deletion, daily orphan sweep, and staging/quota jobs (A7-O8) ([#4697](https://github.com/intent-hq/intentd/pull/4697))
+
+### 🐛 Bug Fixes
+
+- *(server)* Keep desktop-only crates out of intentd-server ([#4701](https://github.com/intent-hq/intentd/pull/4701))
+- *(acp)* Claim proposal cards from opencode execute content and metadata ([#4703](https://github.com/intent-hq/intentd/pull/4703))
+
+
 ## [0.11.542] - 2026-12-23
 
 ### 🧪 Testing
