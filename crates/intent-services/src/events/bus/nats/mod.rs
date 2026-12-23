@@ -129,7 +129,8 @@ fn is_loopback(host: &str) -> bool {
 /// The tenant fabrics of one connection, told about its state.
 #[derive(Default)]
 struct Fabrics {
-    fabrics: Mutex<Vec<Registered>>,
+    /// The registered buses; entries whose fabric is gone are pruned.
+    entries: Mutex<Vec<Registered>>,
     /// The number of the next bus, for its origin.
     next: AtomicU64,
     /// The connection's state as the buses see it. Held while the buses are
@@ -162,13 +163,13 @@ struct Registered {
 
 impl Fabrics {
     fn add(&self, registered: Registered) {
-        let mut fabrics = self.fabrics.lock().expect("nats fabrics");
+        let mut fabrics = self.entries.lock().expect("nats fabrics");
         fabrics.retain(|entry| entry.fabric.upgrade().is_some());
         fabrics.push(registered);
     }
 
     fn live(&self) -> Vec<(Registered, SequencedFabric)> {
-        let mut fabrics = self.fabrics.lock().expect("nats fabrics");
+        let mut fabrics = self.entries.lock().expect("nats fabrics");
         fabrics.retain(|entry| entry.fabric.upgrade().is_some());
         fabrics
             .iter()

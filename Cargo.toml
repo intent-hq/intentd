@@ -65,14 +65,17 @@ intent-providers = { path = "crates/intent-providers", version = "0.11.542" }
 intent-pty = { path = "crates/intent-pty", version = "0.11.542" }
 intent-search = { path = "crates/intent-search", version = "0.11.542" }
 intent-sentry = { path = "crates/intent-sentry", version = "0.11.542" }
-intent-services = { path = "crates/intent-services", version = "0.11.542" }
+# Default features off: intent-services `desktop` (local whisper, Secret
+# Service, stack sampling) is enabled only by the desktop daemon (intentd), so
+# intentd-server stays without it. intent-voice likewise (local whisper).
+intent-services = { path = "crates/intent-services", version = "0.11.542", default-features = false }
 intent-sourcecontrol = { path = "crates/intent-sourcecontrol", version = "0.11.542" }
 intent-store = { path = "crates/intent-store", version = "0.11.542" }
 intent-svc-remote = { path = "crates/intent-svc-remote", version = "0.11.542" }
 intent-svc-runtime = { path = "crates/intent-svc-runtime", version = "0.11.542" }
 intent-svc-transfer = { path = "crates/intent-svc-transfer", version = "0.11.542" }
 intent-transport = { path = "crates/intent-transport", version = "0.11.542" }
-intent-voice = { path = "crates/intent-voice", version = "0.4.1" }
+intent-voice = { path = "crates/intent-voice", version = "0.4.1", default-features = false }
 
 # Terminal column widths for `intentd agents` (already locked through miette).
 unicode-width = "0.1"
