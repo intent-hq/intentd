@@ -735,15 +735,20 @@ async fn daily_orphan_sweep_deletes_only_old_unreferenced_objects_and_preserves_
     // Seed a live installed app record + bundle object.
     let app_hash = "1".repeat(64);
     let app_file_sha = "2".repeat(64);
+    let live_app_bytes = b"live-app-bytes".to_vec();
     let live_app_key = tenant_store
         .key(ObjectKind::Apps, &["live-app", &app_hash, &app_file_sha])
         .unwrap();
     tenant_store
         .put(
             &live_app_key,
-            PutBody::from_bytes(b"live-app-bytes".to_vec()),
+            PutBody::from_bytes(live_app_bytes.clone()),
             PutOptions::default(),
         )
+        .await
+        .unwrap();
+    obj_store
+        .try_reserve_object_usage(live_app_bytes.len() as u64, DEFAULT_QUOTA_BYTES)
         .await
         .unwrap();
     let app_record_json = json!({
@@ -854,8 +859,35 @@ async fn daily_orphan_sweep_deletes_only_old_unreferenced_objects_and_preserves_
     assert!(object_exists(&tenant_store, &live_app_key).await);
     assert!(object_exists(&tenant_store, &repo_key).await);
 
-    // Quota was released for the deleted orphan bytes.
-    assert_eq!(obj_store.get_object_usage().await.unwrap(), live_ws_bytes);
+    // Quota was released for the deleted orphan bytes and reconciled to exact live bytes.
+    let expected_live_bytes = live_ws_bytes + live_app_bytes.len() as u64;
+    assert_eq!(
+        obj_store.get_object_usage().await.unwrap(),
+        expected_live_bytes
+    );
+
+    // 3. Stranded-quota recovery: simulate a failed quota-release DB write or
+    // mid-cleanup crash that left `tenant_object_usage` inflated after objects
+    // were already deleted. The next orphan sweep authoritatively reconciles
+    // `tenant_object_usage` back to `expected_live_bytes`.
+    obj_store
+        .set_object_usage(expected_live_bytes + 4_096)
+        .await
+        .unwrap();
+    assert_eq!(
+        obj_store.get_object_usage().await.unwrap(),
+        expected_live_bytes + 4_096
+    );
+    let repair_report = maintenance
+        .sweep_orphan_objects(DEFAULT_ORPHAN_MIN_AGE, future_now)
+        .await
+        .unwrap();
+    assert_eq!(repair_report.deleted, 0);
+    assert_eq!(
+        obj_store.get_object_usage().await.unwrap(),
+        expected_live_bytes,
+        "orphan sweep must authoritatively repair stranded tenant_object_usage"
+    );
 
     served.drain(None).await;
 }

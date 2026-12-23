@@ -2265,16 +2265,21 @@ pub struct ObjectTenantMaintenance {
 
 #[cfg(feature = "postgres")]
 impl ObjectTenantMaintenance {
-    async fn release_quota(&self, bytes: u64) {
+    async fn release_quota(&self, bytes: u64) -> Result<()> {
         if bytes == 0 {
-            return;
+            return Ok(());
         }
-        if let Err(err) = self.object_store.release_object_usage(bytes).await {
+        self.object_store.release_object_usage(bytes).await?;
+        Ok(())
+    }
+
+    async fn release_quota_best_effort(&self, bytes: u64) {
+        if let Err(err) = self.release_quota(bytes).await {
             tracing::warn!(
                 tenant = %self.object_store.tenant(),
                 bytes,
                 error = %err,
-                "failed to release tenant object usage quota"
+                "failed to release tenant object usage quota (daily sweep reconciliation will repair)"
             );
         }
     }
@@ -2336,7 +2341,7 @@ impl ObjectStorageMaintenance for ObjectTenantMaintenance {
                             }
                             Err(err) => {
                                 if page_bytes > 0 {
-                                    self.release_quota(page_bytes).await;
+                                    self.release_quota_best_effort(page_bytes).await;
                                 }
                                 return Err(map_store_error(
                                     &self.backend,
@@ -2347,7 +2352,7 @@ impl ObjectStorageMaintenance for ObjectTenantMaintenance {
                         }
                     }
                     if page_bytes > 0 {
-                        self.release_quota(page_bytes).await;
+                        self.release_quota(page_bytes).await?;
                     }
                     match page.next_continuation_token {
                         Some(next) => token = Some(next),
@@ -2375,6 +2380,7 @@ impl ObjectStorageMaintenance for ObjectTenantMaintenance {
         Box::pin(async move {
             let _guard = self.maintenance_lock.lock().await;
             let mut report = OrphanSweepReport::default();
+            let mut live_app_bytes = 0u64;
             for kind in SERVER_OBJECT_KINDS {
                 let prefix = self
                     .tenant_store
@@ -2405,6 +2411,15 @@ impl ObjectStorageMaintenance for ObjectTenantMaintenance {
                             .is_ok_and(|age| age >= min_age);
                         if !is_old {
                             report.skipped_fresh = report.skipped_fresh.saturating_add(1);
+                            if kind == ObjectKind::Apps
+                                && self
+                                    .object_store
+                                    .has_live_object_key(meta.key.as_str())
+                                    .await
+                                    .unwrap_or(true)
+                            {
+                                live_app_bytes = live_app_bytes.saturating_add(meta.size);
+                            }
                             continue;
                         }
                         // Re-check Postgres AFTER listing so any row committed
@@ -2417,13 +2432,16 @@ impl ObjectStorageMaintenance for ObjectTenantMaintenance {
                             Ok(live) => live,
                             Err(err) => {
                                 if page_bytes > 0 {
-                                    self.release_quota(page_bytes).await;
+                                    self.release_quota_best_effort(page_bytes).await;
                                 }
                                 return Err(err);
                             }
                         };
                         if live {
                             report.skipped_referenced = report.skipped_referenced.saturating_add(1);
+                            if kind == ObjectKind::Apps {
+                                live_app_bytes = live_app_bytes.saturating_add(meta.size);
+                            }
                             continue;
                         }
                         match self.tenant_store.delete(&meta.key).await {
@@ -2439,7 +2457,7 @@ impl ObjectStorageMaintenance for ObjectTenantMaintenance {
                             }
                             Err(err) => {
                                 if page_bytes > 0 {
-                                    self.release_quota(page_bytes).await;
+                                    self.release_quota_best_effort(page_bytes).await;
                                 }
                                 return Err(map_store_error(
                                     &self.backend,
@@ -2450,7 +2468,7 @@ impl ObjectStorageMaintenance for ObjectTenantMaintenance {
                         }
                     }
                     if page_bytes > 0 {
-                        self.release_quota(page_bytes).await;
+                        self.release_quota(page_bytes).await?;
                     }
                     match page.next_continuation_token {
                         Some(next) => token = Some(next),
@@ -2458,6 +2476,12 @@ impl ObjectStorageMaintenance for ObjectTenantMaintenance {
                     }
                 }
             }
+            // Authoritatively reconcile `tenant_object_usage` from live pointer
+            // rows plus live app bundle objects so quota stranded by an earlier
+            // partial failure, cancellation, or DB release error is always recovered.
+            self.object_store
+                .reconcile_object_usage(live_app_bytes)
+                .await?;
             Ok(report)
         })
     }
