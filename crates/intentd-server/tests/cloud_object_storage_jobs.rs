@@ -1425,7 +1425,7 @@ async fn orphan_sweep_partial_mid_page_failure_releases_progress_and_recovers_on
         tenant_store
             .put(
                 &key,
-                PutBody::from_bytes(vec![0xABu8; orphan_size as usize]),
+                PutBody::from_bytes(vec![0xABu8; 300]),
                 PutOptions::default(),
             )
             .await
