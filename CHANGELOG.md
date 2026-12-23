@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.541] - 2026-12-23
+
+### 🧪 Testing
+
+- Replace raw shell file-wait loops with Barrier and add lint ([#4696](https://github.com/intent-hq/intentd/pull/4696))
+
+
 ## [0.11.540] - 2026-12-23
 
 ### 🚀 Features
