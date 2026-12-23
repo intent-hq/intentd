@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.548] - 2026-12-23
+
+### 🐛 Bug Fixes
+
+- *(server)* Forward tenant_kind in HeadCheckouts to prevent cloud host inotify leak ([#4715](https://github.com/intent-hq/intentd/pull/4715))
+
+
 ## [0.11.547] - 2026-12-23
 
 ### 📚 Documentation
