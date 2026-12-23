@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.547] - 2026-12-23
+
+### 📚 Documentation
+
+- Update the assistant app guide for the simplified settings pages ([#4711](https://github.com/intent-hq/intentd/pull/4711))
+
+
 ## [0.11.546] - 2026-12-23
 
 ### 🧪 Testing
