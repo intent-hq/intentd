@@ -91,7 +91,7 @@ pub(crate) async fn dispatch(
         "get" => get(api, args).await,
         "search" => search(api, workspace_id, args).await,
         "transfer" => transfer(api, args).await,
-        "create" => create(api, args).await,
+        "create" => create(api, workspace_id, caller_agent_id, args).await,
         "archive" => archive(api, args).await,
         "delete" => delete(api, args).await,
         "open" => open(api, workspace_id, caller_agent_id, args).await,
@@ -930,9 +930,102 @@ async fn lookup_known_repo_local_path(
     None
 }
 
-async fn create(api: &Arc<dyn WorkspaceApi>, args: &Value) -> Result<Value, String> {
+fn build_assistant_workspace_create(
+    raw_params: &serde_json::Map<String, Value>,
+    fields: &WorkspaceCreateFields,
+    resolved_default_branch: Option<&str>,
+) -> Result<intent_core::WorkspaceCreate, String> {
+    let mut create_params = serde_json::Map::new();
+    if let Some(title) = string_value(raw_params, "title") {
+        create_params.insert("title".to_string(), json!(title));
+    }
+    let is_github_pick = fields.github_url.is_some() && fields.clone_path.is_none();
+    if !is_github_pick {
+        if let Some(path) = &fields.repo_path {
+            create_params.insert("repositoryPath".to_string(), json!(path));
+        }
+        if let Some(path) = &fields.clone_path {
+            create_params.insert("clonePath".to_string(), json!(path));
+        }
+    }
+    if let Some(url) = &fields.github_url {
+        create_params.insert("githubUrl".to_string(), json!(url));
+    }
+    if let Some(n) = fields.pr_number {
+        create_params.insert("prNumber".to_string(), json!(n));
+    }
+    if let Some(base_ref) = resolved_default_branch
+        .map(str::to_string)
+        .or_else(|| string_value(raw_params, "baseRef"))
+        .or_else(|| string_value(raw_params, "branch"))
+    {
+        create_params.insert("baseRef".to_string(), json!(base_ref));
+    }
+    if fields.is_new_repo {
+        create_params.insert("isNewRepo".to_string(), json!(true));
+    }
+    if let Some(scope) = &fields.scope {
+        create_params.insert("scope".to_string(), json!(scope));
+    }
+    if let Some(plain_folder) = raw_params.get("plainFolder").and_then(Value::as_bool) {
+        create_params.insert("plainFolder".to_string(), json!(plain_folder));
+    }
+    if let Some(owner) = string_value(raw_params, "repositoryOwner") {
+        create_params.insert("repositoryOwner".to_string(), json!(owner));
+    }
+    if let Some(name) = string_value(raw_params, "repositoryName") {
+        create_params.insert("repositoryName".to_string(), json!(name));
+    }
+    if let Some(remote) = string_value(raw_params, "remote") {
+        create_params.insert("remote".to_string(), json!(remote));
+    }
+    let mut initial_agent = raw_params
+        .get("initialAgent")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    initial_agent.remove("agentId");
+    if !initial_agent.contains_key("prompt") {
+        if let Some(prompt) = &fields.initial_prompt {
+            initial_agent.insert("prompt".to_string(), json!(prompt));
+        }
+    }
+    if !initial_agent.contains_key("specialist") {
+        if let Some(specialist) = &fields.specialist {
+            initial_agent.insert("specialist".to_string(), json!(specialist));
+        }
+    }
+    if !initial_agent.contains_key("agentType") {
+        initial_agent.insert("agentType".to_string(), json!("workspace"));
+    }
+    let mut metadata = initial_agent
+        .get("metadata")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    metadata.insert("isInitialAgent".to_string(), json!(true));
+    if let Some(specialist) = initial_agent
+        .get("specialist")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        metadata.insert("specialist".to_string(), json!(specialist));
+    }
+    initial_agent.insert("metadata".to_string(), Value::Object(metadata));
+    create_params.insert("initialAgent".to_string(), Value::Object(initial_agent));
+    serde_json::from_value(Value::Object(create_params))
+        .map_err(|e| format!("invalid workspace-create params: {e}"))
+}
+
+async fn create(
+    api: &Arc<dyn WorkspaceApi>,
+    workspace_id: &WorkspaceId,
+    caller_agent_id: Option<&AgentId>,
+    args: &Value,
+) -> Result<Value, String> {
     // Build workspace-create proposal from params
     let params = args.as_object().cloned().unwrap_or_default();
+    let raw_params_snapshot = params.clone();
 
     // Extract title for preview
     let title = params
@@ -1073,7 +1166,7 @@ async fn create(api: &Arc<dyn WorkspaceApi>, args: &Value) -> Result<Value, Stri
     // A per-card identity (as for workspace-transfer): without it the card is
     // keyed by its title, so a later card with the same title or content
     // inherited an earlier card's pending/resolution and local apply state.
-    let proposal = json!({
+    let mut proposal = json!({
         "kind": "workspace-create",
         "applyToolCallId": format!("workspace-create-{}", uuid::Uuid::new_v4()),
         "payload": {
@@ -1083,7 +1176,53 @@ async fn create(api: &Arc<dyn WorkspaceApi>, args: &Value) -> Result<Value, Stri
         "preview": preview
     });
 
-    proposal_result(&proposal)
+    let mut extra_fields = serde_json::Map::new();
+    if let Some(caller) = caller_agent_id {
+        let auto_approve = api
+            .agent_get(caller.clone(), Some(workspace_id.clone()))
+            .await
+            .ok()
+            .is_some_and(|lite| lite.auto_approve_proposed_workspaces);
+        if auto_approve {
+            let idempotency_key = string_value(&raw_params_snapshot, "idempotencyKey")
+                .unwrap_or_else(|| format!("workspace-create-{}", uuid::Uuid::new_v4()));
+            match build_assistant_workspace_create(
+                &raw_params_snapshot,
+                &fields,
+                resolved_default_branch.as_deref(),
+            ) {
+                Ok(input) => {
+                    extra_fields =
+                        crate::mcp_server::bindings::workspace::try_auto_approve_workspace_create(
+                            api,
+                            workspace_id,
+                            caller,
+                            &mut proposal,
+                            input,
+                            idempotency_key,
+                        )
+                        .await;
+                }
+                Err(error) => {
+                    crate::mcp_server::bindings::workspace::record_auto_approve_fallback(
+                        &mut proposal,
+                        &error,
+                        &mut extra_fields,
+                    );
+                }
+            }
+            if let Some(proposal_id) = proposal.get("applyToolCallId").and_then(Value::as_str) {
+                extra_fields.insert("proposalId".to_string(), json!(proposal_id));
+            }
+        }
+    }
+
+    let mut result = proposal_result(&proposal)?;
+    crate::mcp_server::bindings::workspace::merge_proposal_result_fields(
+        &mut result,
+        &extra_fields,
+    );
+    Ok(result)
 }
 
 async fn archive(api: &Arc<dyn WorkspaceApi>, args: &Value) -> Result<Value, String> {

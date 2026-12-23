@@ -36156,6 +36156,26 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn agent_record_auto_approved_proposal(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        proposal_id: String,
+        created_workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.require_agent_member_in(&agent_id, &workspace_id)
+                .await?;
+            self.agent_record_auto_approved_proposal_op(
+                workspace_id,
+                agent_id,
+                proposal_id,
+                created_workspace_id,
+            )
+            .await
+        })
+    }
+
     fn agent_mark_seen(
         &self,
         workspace_id: WorkspaceId,

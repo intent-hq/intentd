@@ -8631,6 +8631,7 @@ impl Services {
             notifications_muted: false,
             pinned: false,
             permission_policy: None,
+            auto_approve_proposed_workspaces: false,
             goal: None,
             goal_set_by: None,
             harness_version: harness_version.to_string(),
@@ -10416,6 +10417,7 @@ impl Services {
             "notificationsMuted",
             "pinned",
             "permissionPolicy",
+            "autoApproveProposedWorkspaces",
         ];
         for key in obj.keys() {
             if !allowed.contains(&key.as_str()) {
@@ -10632,6 +10634,15 @@ impl Services {
                 "permissionPolicy" => {
                     session.permission_policy = parse_permission_policy_change(&session, value)?;
                 }
+                "autoApproveProposedWorkspaces" => {
+                    session.auto_approve_proposed_workspaces =
+                        value.as_bool().ok_or_else(|| {
+                            Error::InvalidParams(
+                                "agent.update: `autoApproveProposedWorkspaces` must be a boolean"
+                                    .to_string(),
+                            )
+                        })?;
+                }
                 _ => unreachable!("guarded by allow-list above"),
             }
         }
@@ -10679,11 +10690,14 @@ impl Services {
                 metadata.remove(intent_core::CHIEF_PROMPT_VERSION_KEY);
             }
         }
-        // User preferences (mute, sidebar pin, permission policy) are not
-        // agent activity.
+        // User preferences (mute, sidebar pin, permission policy,
+        // auto-approve proposed workspaces) are not agent activity.
         let preference_only = !obj.is_empty()
             && obj.keys().all(|key| {
-                key == "notificationsMuted" || key == "pinned" || key == "permissionPolicy"
+                key == "notificationsMuted"
+                    || key == "pinned"
+                    || key == "permissionPolicy"
+                    || key == "autoApproveProposedWorkspaces"
             });
         let workspace_id = session.workspace_id.clone();
         // Muting drops the session out of the workspace unread derivation
@@ -10745,6 +10759,15 @@ impl Services {
                     &workspace_id,
                     &agent_id,
                     session.permission_policy.as_deref(),
+                )
+                .await?;
+        }
+        if obj.contains_key("autoApproveProposedWorkspaces") {
+            self.store
+                .set_agent_auto_approve_proposed_workspaces(
+                    &workspace_id,
+                    &agent_id,
+                    session.auto_approve_proposed_workspaces,
                 )
                 .await?;
         }
@@ -13975,6 +13998,75 @@ impl Services {
             MAX_DETAIL_LEN,
         )
         .await
+    }
+
+    /// Record an auto-approved `workspace-create` proposal directly as
+    /// `"applied"` with its created workspace link, emitting `agent:updated`
+    /// without delivering a system wake notice (the calling agent is mid-turn
+    /// and receives the created workspace in its tool result).
+    pub(crate) async fn agent_record_auto_approved_proposal_op(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        proposal_id: String,
+        created_workspace_id: WorkspaceId,
+    ) -> Result<()> {
+        if proposal_id.trim().is_empty() {
+            return Err(Error::InvalidParams("proposalId is required".to_string()));
+        }
+        if proposal_id.len() > MAX_MESSAGE_ID_LEN {
+            return Err(Error::InvalidParams(format!(
+                "proposalId exceeds maximum length of {MAX_MESSAGE_ID_LEN}"
+            )));
+        }
+        let lock = self.pending_question_mutation_locks.lock_for(&agent_id);
+        let _guard = lock.lock().await;
+
+        let session = self.store.get_agent_session_summary(&agent_id).await?;
+        if session.workspace_id != workspace_id {
+            return Err(Error::NotFound(format!("agent session {agent_id}")));
+        }
+
+        let record = |session: &AgentSession| {
+            let remaining: Vec<intent_core::PendingProposal> = session
+                .pending_proposals()
+                .into_iter()
+                .filter(|p| p.proposal_id != proposal_id)
+                .collect();
+            let mut resolutions = session.proposal_resolutions();
+            resolutions.insert(proposal_id.clone(), json!(PROPOSAL_OUTCOME_APPLIED));
+            while resolutions.len() > MAX_PROPOSAL_RESOLUTIONS {
+                let Some(oldest) = resolutions.keys().next().cloned() else {
+                    break;
+                };
+                resolutions.shift_remove(&oldest);
+            }
+            let mut created_workspaces = session.proposal_created_workspaces();
+            created_workspaces.insert(proposal_id.clone(), json!(created_workspace_id.as_str()));
+            created_workspaces.retain(|id, _| resolutions.contains_key(id));
+            let data = json!({
+                "pendingProposals": remaining,
+                "proposalResolutions": resolutions,
+                "proposalCreatedWorkspaces": created_workspaces,
+            });
+            Some((
+                MetadataKeys::default()
+                    .set_metadata_key(
+                        intent_core::PROPOSAL_CREATED_WORKSPACES_KEY,
+                        Value::Object(created_workspaces),
+                    )
+                    .set_metadata_key(
+                        intent_core::PROPOSAL_RESOLUTIONS_KEY,
+                        Value::Object(resolutions),
+                    )
+                    .set_metadata_key(intent_core::PENDING_PROPOSALS_KEY, json!(remaining)),
+                data,
+            ))
+        };
+        let _ = self
+            .edit_agent_metadata_announced(&workspace_id, &agent_id, record)
+            .await?;
+        Ok(())
     }
 
     /// [`Services::agent_resolve_proposal_op`] with a daemon-chosen `detail`

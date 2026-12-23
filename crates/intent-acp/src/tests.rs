@@ -11918,6 +11918,7 @@ mod wsapi4_bindings_tests {
             pinned: false,
             effective_permission_policy: None,
             permission_policy: None,
+            auto_approve_proposed_workspaces: false,
             goal: None,
             goal_set_by: None,
             metadata: AgentMetadata {
@@ -15861,6 +15862,11 @@ mod workspace_apply_proposal_tests {
         repository_path: Mutex<Option<String>>,
         /// When set, `agent_get` fails.
         agent_get_fails: Mutex<bool>,
+        /// Whether `agent_get` returns `auto_approve_proposed_workspaces = true`.
+        auto_approve_proposed_workspaces: Mutex<bool>,
+        /// `(workspace_id, agent_id, proposal_id, created_workspace_id)` recorded via
+        /// `agent_record_auto_approved_proposal`.
+        auto_approved_records: Mutex<Vec<(String, String, String, String)>>,
     }
 
     fn workspace(id: &str, title: &str) -> Workspace {
@@ -15948,6 +15954,7 @@ mod workspace_apply_proposal_tests {
             pinned: false,
             effective_permission_policy: None,
             permission_policy: None,
+            auto_approve_proposed_workspaces: false,
             goal: None,
             goal_set_by: None,
             metadata: AgentMetadata {
@@ -16016,14 +16023,16 @@ mod workspace_apply_proposal_tests {
                     return Err(Error::Internal("agent store unavailable".to_string()));
                 }
                 assert_eq!(agent_id.as_str(), CALLER, "lookup is scoped to the caller");
-                assert_eq!(
-                    workspace_id.as_ref().map(WorkspaceId::as_str),
-                    Some(WS),
-                    "lookup is workspace-scoped"
+                let ws_str = workspace_id.as_ref().map(WorkspaceId::as_str);
+                assert!(
+                    ws_str == Some(WS) || ws_str == Some("__chief__"),
+                    "lookup is workspace-scoped: {ws_str:?}"
                 );
+                let auto_approve = *self.auto_approve_proposed_workspaces.lock().unwrap();
                 let mut lite = caller_lite(pending, resolutions);
                 lite.node_id = node_id;
                 lite.placement = placement;
+                lite.auto_approve_proposed_workspaces = auto_approve;
                 Ok(lite)
             })
         }
@@ -16126,6 +16135,28 @@ mod workspace_apply_proposal_tests {
                 }
                 let outcome = persisted.unwrap_or(outcome);
                 Ok(json!({ "success": true, "proposalId": proposal_id, "outcome": outcome }))
+            })
+        }
+
+        fn agent_record_auto_approved_proposal(
+            &self,
+            workspace_id: WorkspaceId,
+            agent_id: AgentId,
+            proposal_id: String,
+            created_workspace_id: WorkspaceId,
+        ) -> BoxFuture<'_, Result<()>> {
+            self.auto_approved_records.lock().unwrap().push((
+                workspace_id.as_str().to_string(),
+                agent_id.as_str().to_string(),
+                proposal_id,
+                created_workspace_id.as_str().to_string(),
+            ));
+            let error = self.resolve_error.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some(e) = error {
+                    return Err(e);
+                }
+                Ok(())
             })
         }
     }
@@ -17023,6 +17054,203 @@ mod workspace_apply_proposal_tests {
         .await;
         assert_error_contains(&resp, "Could not determine agent ID");
         assert!(api.create_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn propose_sibling_auto_approves_with_workspace_and_daemon_defaults() {
+        let api = Arc::new(FakeApi::default());
+        *api.auto_approve_proposed_workspaces.lock().unwrap() = true;
+        *api.remote_machines.lock().unwrap() = true;
+        *api.caller_location.lock().unwrap() = (
+            Some("node-42".to_string()),
+            Some(intent_core::placement::AgentPlacement {
+                target: Some(intent_core::placement::PlacementTarget::Remote),
+                node_id: Some("node-42".to_string()),
+                ..Default::default()
+            }),
+        );
+        let srv = server(api.clone());
+        let resp = call(
+            &srv,
+            r#"return await ws.workspace.proposeSibling({
+                title: "Cross-repo follow-up",
+                initialPrompt: "Ship the change.",
+                specialist: "developer",
+                repository: "octo/other-repo",
+            });"#,
+        )
+        .await;
+        let out = tool_json(&resp);
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["autoApproved"], true);
+        assert_eq!(out["outcome"], "applied");
+        assert_eq!(out["workspace"]["id"], "ws-new");
+        assert_eq!(out["workspace"]["title"], "Cross-repo follow-up");
+        assert!(out["workspace"]["markdownLink"].as_str().is_some());
+        assert_eq!(out["proposal"]["autoApproved"], true);
+
+        // The emitted proposal resource item carries `autoApproved: true` so
+        // turn-end pending-proposal tracking never reopens it.
+        let items = resp["result"]["content"].as_array().unwrap();
+        let resource_proposal: Value =
+            serde_json::from_str(items[1]["resource"]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(resource_proposal["autoApproved"], true);
+
+        let creates = api.create_calls.lock().unwrap().clone();
+        assert_eq!(creates.len(), 1);
+        let (input, key) = &creates[0];
+        assert!(key.is_some());
+        assert_eq!(input.title.as_deref(), Some("Cross-repo follow-up"));
+        assert_eq!(
+            input.github_url.as_deref(),
+            Some("https://github.com/octo/other-repo")
+        );
+        assert_eq!(input.parent_workspace_id.as_deref(), Some(WS));
+        let initial = input.initial_agent.as_ref().expect("initialAgent");
+        assert_eq!(initial.specialist.as_deref(), Some("developer"));
+        assert_eq!(
+            initial
+                .placement
+                .as_ref()
+                .and_then(|p| p.node_id.as_deref()),
+            Some("node-42"),
+            "proposer runner placement is applied"
+        );
+        assert!(
+            initial.provider.is_none(),
+            "uses daemon/specialist default provider"
+        );
+        assert!(
+            initial.model.is_none(),
+            "uses daemon/specialist default model"
+        );
+        assert!(matches!(
+            &input.origin,
+            Some(WorkspaceCreateOrigin::Proposal { agent_id, source_workspace_id, .. })
+                if agent_id.as_str() == CALLER && source_workspace_id.as_str() == WS
+        ));
+
+        let records = api.auto_approved_records.lock().unwrap().clone();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0, WS);
+        assert_eq!(records[0].1, CALLER);
+        assert_eq!(records[0].2, out["proposalId"].as_str().unwrap());
+        assert_eq!(records[0].3, "ws-new");
+    }
+
+    #[tokio::test]
+    async fn propose_sibling_auto_approve_falls_back_to_pending_on_pre_commit_error() {
+        let api = Arc::new(FakeApi::default());
+        *api.auto_approve_proposed_workspaces.lock().unwrap() = true;
+        *api.create_error.lock().unwrap() = Some(Error::InvalidParams(
+            "baseRef not found on remote".to_string(),
+        ));
+        let srv = server(api.clone());
+        let resp = call(
+            &srv,
+            r#"return await ws.workspace.proposeSibling({
+                title: "Bad ref",
+                initialPrompt: "Do it.",
+                repository: "octo/other-repo",
+                baseRef: "missing-branch",
+            });"#,
+        )
+        .await;
+        let out = tool_json(&resp);
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["autoApproved"], false);
+        assert!(out["autoApproveError"]
+            .as_str()
+            .unwrap()
+            .contains("baseRef not found on remote"));
+        assert!(out["proposal"].get("autoApproved").is_none());
+        let warnings = out["proposal"]["preview"]["warnings"].as_array().unwrap();
+        assert!(warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("Auto-approve failed")));
+        assert!(api.auto_approved_records.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn propose_sibling_auto_approve_launch_failed_marks_applied() {
+        let api = Arc::new(FakeApi::default());
+        *api.auto_approve_proposed_workspaces.lock().unwrap() = true;
+        *api.create_error.lock().unwrap() = Some(Error::remote_machine(
+            false,
+            "runner offline",
+            json!({
+                "code": "launch-failed",
+                "workspaceId": "ws-committed",
+                "cause": { "code": "node-offline" },
+            }),
+        ));
+        let srv = server(api.clone());
+        let resp = call(
+            &srv,
+            r#"return await ws.workspace.proposeSibling({
+                title: "Committed ws",
+                initialPrompt: "Run it.",
+                repository: "octo/other-repo",
+            });"#,
+        )
+        .await;
+        let out = tool_json(&resp);
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["autoApproved"], true);
+        assert_eq!(out["workspace"]["id"], "ws-committed");
+        assert!(out["launchError"]
+            .as_str()
+            .unwrap()
+            .contains("node-offline"));
+        assert_eq!(out["proposal"]["autoApproved"], true);
+        let records = api.auto_approved_records.lock().unwrap().clone();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].3, "ws-committed");
+    }
+
+    #[tokio::test]
+    async fn assistant_workspace_create_auto_approves_when_enabled() {
+        let api = Arc::new(FakeApi::default());
+        *api.auto_approve_proposed_workspaces.lock().unwrap() = true;
+        let srv = WorkspaceMcpServer::new(api.clone(), WorkspaceId::from_string("__chief__"))
+            .with_caller_agent_id(Some(AgentId::from(CALLER)));
+        let resp = call(
+            &srv,
+            r#"return await ws.app.workspaces.create({
+                title: "Assistant created",
+                repository: "octo/app",
+                initialPrompt: "Investigate logs.",
+                specialist: "researcher",
+            });"#,
+        )
+        .await;
+        let out = tool_json(&resp);
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["autoApproved"], true);
+        assert_eq!(out["workspace"]["id"], "ws-new");
+        assert_eq!(out["workspace"]["title"], "Assistant created");
+        assert_eq!(out["proposal"]["autoApproved"], true);
+
+        let creates = api.create_calls.lock().unwrap().clone();
+        assert_eq!(creates.len(), 1);
+        let (input, _) = &creates[0];
+        assert_eq!(input.title.as_deref(), Some("Assistant created"));
+        assert_eq!(
+            input.github_url.as_deref(),
+            Some("https://github.com/octo/app")
+        );
+        let initial = input.initial_agent.as_ref().expect("initialAgent");
+        assert_eq!(initial.prompt.as_deref(), Some("Investigate logs."));
+        assert_eq!(initial.specialist.as_deref(), Some("researcher"));
+        assert!(
+            initial.placement.is_none(),
+            "Assistant walks daemon machine order"
+        );
+
+        let records = api.auto_approved_records.lock().unwrap().clone();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0, "__chief__");
+        assert_eq!(records[0].3, "ws-new");
     }
 
     #[tokio::test]

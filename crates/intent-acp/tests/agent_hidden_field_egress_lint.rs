@@ -113,10 +113,16 @@ const ALLOWLIST: Allowlist<'static> = Allowlist {
             "ws.app.chats.",
         ),
     ],
-    hand_picked_bindings: &[(
-        "crates/intent-acp/src/mcp_server/bindings/workspace.rs",
-        "archive() reads agent_list only to refuse while other agents run; the error names blockers by name/id and no row is returned",
-    )],
+    hand_picked_bindings: &[
+        (
+            "crates/intent-acp/src/mcp_server/bindings/workspace.rs",
+            "archive() reads agent_list only to refuse while other agents run (error names blockers by name/id), and propose_sibling() reads agent_get only for proposer placement and auto_approve_proposed_workspaces; no row is returned",
+        ),
+        (
+            "crates/intent-acp/src/mcp_server/bindings/app/workspaces.rs",
+            "create() reads agent_get only to check auto_approve_proposed_workspaces for the calling agent; no row is serialized or returned",
+        ),
+    ],
     wake_metadata_builders: &[(
         "build_event_notification_metadata",
         "wake metadata (build_event_notification_metadata)",

@@ -36130,6 +36130,163 @@ async fn agent_update_pinned_mixed_edit_and_validation() {
     assert!(svc.agent_get_session_op(id).await.unwrap().pinned);
 }
 
+#[tokio::test]
+async fn agent_update_auto_approve_proposed_workspaces_preserves_activity_timestamp_and_validates()
+{
+    let (_t, svc, ws, bus) = setup_with_bus().await;
+    let id = create_agent(&svc, &ws, "AutoApprove").await;
+    let old = "2020-01-01T00:00:00.000Z";
+    let mut session = svc
+        .store
+        .get_agent_session_with_transcript(&id)
+        .await
+        .unwrap();
+    session.updated_at = old.to_string();
+    svc.store.update_agent_session(&ws, &session).await.unwrap();
+
+    // Default false: always present on AgentLite, omitted on AgentSession.
+    let initial_lite = svc
+        .agent_get_op(id.clone(), Some(ws.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&initial_lite).unwrap()["autoApproveProposedWorkspaces"],
+        json!(false)
+    );
+    let initial_session = svc.agent_get_session_op(id.clone()).await.unwrap();
+    assert!(serde_json::to_value(&initial_session)
+        .unwrap()
+        .get("autoApproveProposedWorkspaces")
+        .is_none());
+
+    let mut sub = bus.subscribe(SubscriptionFilter {
+        event_types: vec![AGENT_UPDATED.to_string()],
+        ..Default::default()
+    });
+
+    for enabled in [true, true, false, true] {
+        let response = svc
+            .agent_update_op(
+                id.clone(),
+                json!({ "autoApproveProposedWorkspaces": enabled }),
+            )
+            .await
+            .expect("toggle autoApproveProposedWorkspaces");
+        assert_eq!(response["agent"]["autoApproveProposedWorkspaces"], enabled);
+        assert_eq!(response["agent"]["updatedAt"], old);
+        let batch = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(2)),
+            sub.recv(),
+        )
+        .await
+        .expect("event arrives")
+        .expect("subscription open");
+        let event = batch
+            .iter()
+            .find(|e| e.event_type == AGENT_UPDATED)
+            .unwrap();
+        assert_eq!(
+            event.data,
+            json!({ "agentId": id.0, "autoApproveProposedWorkspaces": enabled })
+        );
+        let stored = svc.agent_get_session_op(id.clone()).await.unwrap();
+        assert_eq!(stored.updated_at, old);
+        assert_eq!(stored.auto_approve_proposed_workspaces, enabled);
+    }
+
+    // Session wire form serves true when enabled.
+    let enabled_session = svc.agent_get_session_op(id.clone()).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&enabled_session).unwrap()["autoApproveProposedWorkspaces"],
+        json!(true)
+    );
+
+    // Mixed edit updates updatedAt and both fields.
+    svc.agent_update_op(
+        id.clone(),
+        json!({ "autoApproveProposedWorkspaces": false, "name": "Renamed" }),
+    )
+    .await
+    .expect("mixed update");
+    let after = svc.agent_get_session_op(id.clone()).await.unwrap();
+    assert!(after.updated_at.as_str() > old);
+    assert!(!after.auto_approve_proposed_workspaces);
+    assert_eq!(after.name, "Renamed");
+
+    // Non-boolean values rejected with -32602.
+    for bad in [json!(null), json!("yes"), json!(1)] {
+        let err = svc
+            .agent_update_op(id.clone(), json!({ "autoApproveProposedWorkspaces": bad }))
+            .await
+            .expect_err("non-boolean rejected");
+        assert!(
+            matches!(&err, Error::InvalidParams(msg) if msg.contains("`autoApproveProposedWorkspaces` must be a boolean")),
+            "{err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn agent_record_auto_approved_proposal_persists_without_wake_notice() {
+    let (_t, svc, ws, bus) = setup_with_bus().await;
+    let id = create_agent(&svc, &ws, "AutoApproveRecord").await;
+    let mut sub = bus.subscribe(SubscriptionFilter {
+        event_types: vec![AGENT_UPDATED.to_string()],
+        ..Default::default()
+    });
+
+    svc.agent_record_auto_approved_proposal_op(
+        ws.clone(),
+        id.clone(),
+        "workspace-create-123".to_string(),
+        WorkspaceId::from_string("ws-created-1"),
+    )
+    .await
+    .expect("record auto-approved proposal");
+
+    let batch = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        sub.recv(),
+    )
+    .await
+    .expect("event arrives")
+    .expect("subscription open");
+    let event = batch
+        .iter()
+        .find(|e| e.event_type == AGENT_UPDATED)
+        .unwrap();
+    assert_eq!(
+        event.data["proposalResolutions"]["workspace-create-123"],
+        json!("applied")
+    );
+    assert_eq!(
+        event.data["proposalCreatedWorkspaces"]["workspace-create-123"],
+        json!("ws-created-1")
+    );
+    assert_eq!(event.data["pendingProposals"], json!([]));
+
+    let lite = svc
+        .agent_get_op(id.clone(), Some(ws.clone()))
+        .await
+        .unwrap();
+    assert!(lite.metadata.pending_proposals.is_empty());
+    assert_eq!(
+        lite.metadata
+            .proposal_resolutions
+            .get("workspace-create-123"),
+        Some(&json!("applied"))
+    );
+    assert_eq!(
+        lite.metadata
+            .proposal_created_workspaces
+            .get("workspace-create-123"),
+        Some(&json!("ws-created-1"))
+    );
+    // No wake notice appended to the transcript.
+    let session = svc.agent_get_session_op(id).await.unwrap();
+    assert!(session.messages.is_empty());
+}
+
 /// Name-only updates fold into `agent:renamed` (not `agent:updated`), matching
 /// the existing `agent.rename` semantics.
 #[tokio::test]

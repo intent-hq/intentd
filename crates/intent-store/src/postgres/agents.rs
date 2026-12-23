@@ -147,6 +147,7 @@ pub(super) fn map_session(row: &PgRow, heavy: bool) -> Result<AgentSession> {
         notifications_muted: col::<i64>(row, "notifications_muted")? != 0,
         pinned: col::<i64>(row, "pinned")? != 0,
         permission_policy: col(row, "permission_policy")?,
+        auto_approve_proposed_workspaces: col::<i64>(row, "auto_approve_proposed_workspaces")? != 0,
         goal: col(row, "goal")?,
         goal_set_by: crate::agent_repo::goal_set_by_from_db(col(row, "goal_set_by")?),
         harness_version: col(row, "harness_version")?,
@@ -409,7 +410,7 @@ fn statuses(list: &[AgentStatus]) -> Result<Vec<String>> {
     list.iter().map(enum_to_db).collect()
 }
 
-/// Bind the 44 [`SESSION_COLUMNS`] values as `$2..$45`.
+/// Bind the 45 [`SESSION_COLUMNS`] values as `$2..$46`.
 fn bind_session<'q>(
     query: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
     s: &'q AgentSession,
@@ -458,6 +459,7 @@ fn bind_session<'q>(
         .bind(i64::from(s.notifications_muted))
         .bind(i64::from(s.pinned))
         .bind(&s.permission_policy)
+        .bind(i64::from(s.auto_approve_proposed_workspaces))
         .bind(&s.goal)
         .bind(crate::agent_repo::goal_set_by_to_db(
             s.goal_set_by.as_ref(),
@@ -575,7 +577,7 @@ impl PgStore {
             "INSERT INTO agent_session (tenant_id, {SESSION_COLUMNS}) VALUES ($1, \
              $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, \
              $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, \
-             $36, $37, $38, $39, $40, $41, $42, $43, $44, $45)"
+             $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46)"
         );
         Ok(bind_session(
             sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(self.tenant()),
@@ -1849,6 +1851,11 @@ impl PgStore {
                  WHERE tenant_id = $1 AND id = $2 AND workspace_id = $3 \
                  AND notifications_muted <> $4"
             }
+            "auto_approve_proposed_workspaces" => {
+                "UPDATE agent_session SET auto_approve_proposed_workspaces = $4 \
+                 WHERE tenant_id = $1 AND id = $2 AND workspace_id = $3 \
+                 AND auto_approve_proposed_workspaces <> $4"
+            }
             _ => {
                 "UPDATE agent_session SET pinned = $4 \
                  WHERE tenant_id = $1 AND id = $2 AND workspace_id = $3 AND pinned <> $4"
@@ -1902,6 +1909,21 @@ impl PgStore {
     ) -> Result<bool> {
         self.set_preference(workspace_id, id, "pinned", pinned)
             .await
+    }
+
+    pub async fn set_agent_auto_approve_proposed_workspaces(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        enabled: bool,
+    ) -> Result<bool> {
+        self.set_preference(
+            workspace_id,
+            id,
+            "auto_approve_proposed_workspaces",
+            enabled,
+        )
+        .await
     }
 
     /// Run a conditional single-statement write `sql` (binding the tenant,

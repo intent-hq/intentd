@@ -211,23 +211,19 @@ fn github_https_url(repo: &RepoRef) -> String {
 /// (PROTOCOL §5.1 "Proposer placement"): the backend, its machine, or a new
 /// sandbox from its E2B entry. `None` without `remoteInitialAgent`, for an
 /// unknown caller, or a remote caller not yet bound to a machine.
-async fn proposer_placement(
+fn proposer_placement_from_lite(
     api: &Arc<dyn WorkspaceApi>,
-    workspace_id: &WorkspaceId,
-    caller_agent_id: Option<&AgentId>,
+    lite: Option<&intent_core::AgentLite>,
 ) -> Option<AgentPlacement> {
     if !api.remote_machines_capability() {
         return None;
     }
-    let lite = api
-        .agent_get(caller_agent_id?.clone(), Some(workspace_id.clone()))
-        .await
-        .ok()?;
-    let node_id = lite.node_id.filter(|id| !id.is_empty());
-    match lite.placement {
+    let lite = lite?;
+    let node_id = lite.node_id.clone().filter(|id| !id.is_empty());
+    match lite.placement.as_ref() {
         Some(placed) if placed.target == Some(PlacementTarget::E2b) => Some(AgentPlacement {
             target: Some(PlacementTarget::E2b),
-            cloud_machine_id: placed.cloud_machine_id,
+            cloud_machine_id: placed.cloud_machine_id.clone(),
             ..AgentPlacement::default()
         }),
         placed if placed.is_some() || node_id.is_some() => node_id.map(|id| AgentPlacement {
@@ -240,6 +236,216 @@ async fn proposer_placement(
             ..AgentPlacement::default()
         }),
     }
+}
+
+fn push_proposal_warning(proposal: &mut Value, warning: String) {
+    let Some(preview) = proposal.get_mut("preview").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let warnings = preview
+        .entry("warnings".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(arr) = warnings.as_array_mut() {
+        arr.push(Value::String(warning));
+    }
+}
+
+pub(crate) fn merge_proposal_result_fields(
+    result: &mut Value,
+    fields: &serde_json::Map<String, Value>,
+) {
+    if fields.is_empty() {
+        return;
+    }
+    if let Some(obj) = result.as_object_mut() {
+        for (k, v) in fields {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(text) = result
+        .get_mut("__mcpContentItems")
+        .and_then(Value::as_array_mut)
+        .and_then(|items| items.first_mut())
+        .and_then(|item| item.get_mut("text"))
+    {
+        if let Some(mut body) = text
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        {
+            if let Some(obj) = body.as_object_mut() {
+                for (k, v) in fields {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+            *text = json!(serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".to_string()));
+        }
+    }
+}
+
+pub(crate) fn record_auto_approve_fallback(
+    proposal: &mut Value,
+    error: &str,
+    fields: &mut serde_json::Map<String, Value>,
+) {
+    push_proposal_warning(
+        proposal,
+        format!("Auto-approve failed: {error}. Review and click Apply to retry."),
+    );
+    fields.insert("autoApproved".to_string(), json!(false));
+    fields.insert("autoApproveError".to_string(), json!(error));
+}
+
+/// Automatically create the proposed workspace using workspace and daemon
+/// defaults when the proposing agent has `autoApproveProposedWorkspaces` on.
+/// On success (or post-commit `launch-failed`), stamps `proposal.autoApproved`
+/// and records the applied resolution without delivering a user-applied wake.
+/// On pre-commit failure, leaves the proposal pending with a preview warning.
+pub(crate) async fn try_auto_approve_workspace_create(
+    api: &Arc<dyn WorkspaceApi>,
+    ws: &WorkspaceId,
+    caller: &AgentId,
+    proposal: &mut Value,
+    mut input: WorkspaceCreate,
+    idempotency_key: String,
+) -> serde_json::Map<String, Value> {
+    let mut fields = serde_json::Map::new();
+    let Some(proposal_id) = proposal_identity(proposal).map(str::to_string) else {
+        record_auto_approve_fallback(proposal, "proposal has no stable identity", &mut fields);
+        return fields;
+    };
+    input.origin_request = None;
+    input.origin = Some(WorkspaceCreateOrigin::Proposal {
+        proposal_id: proposal_id.clone(),
+        agent_id: caller.clone(),
+        source_workspace_id: ws.clone(),
+    });
+    let fallback_title = input.title.clone().unwrap_or_default();
+    match api.create_workspace(input, Some(idempotency_key)).await {
+        Ok(created) => {
+            proposal["autoApproved"] = json!(true);
+            let resolve_warning = match api
+                .agent_record_auto_approved_proposal(
+                    ws.clone(),
+                    caller.clone(),
+                    proposal_id.clone(),
+                    created.workspace.id.clone(),
+                )
+                .await
+            {
+                Ok(()) => None,
+                Err(e) => Some(format!(
+                    "workspace {} was created (auto-approved) but the proposal could not be marked applied: {e}; link it for the user with `workspace.markdownLink`",
+                    created.workspace.id.as_str()
+                )),
+            };
+            let mut ws_json = json!({
+                "id": created.workspace.id.as_str(),
+                "title": created.workspace.title,
+                "branch": created.workspace.branch,
+                "path": created.workspace.effective_path(),
+            });
+            super::insert_workspace_links(&mut ws_json);
+            fields.insert("autoApproved".to_string(), json!(true));
+            fields.insert("outcome".to_string(), json!(PROPOSAL_OUTCOME_APPLIED));
+            fields.insert("workspace".to_string(), ws_json);
+            if let Some(mut agent) = created.initial_agent {
+                strip_agent_hidden_fields(&mut agent);
+                fields.insert("initialAgent".to_string(), agent);
+            }
+            if let Some(warning) = resolve_warning {
+                fields.insert("resolveWarning".to_string(), json!(warning));
+            }
+            fields
+        }
+        Err(error) => {
+            let data = structured_error_data(&error);
+            let code = data
+                .as_ref()
+                .and_then(|d| d.get("code"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let message = map_err(error);
+            if let (Some(data), Some("launch-failed")) = (data.as_ref(), code.as_deref()) {
+                if let Some(workspace_id) = data
+                    .get("workspaceId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    let cause_code = data
+                        .pointer("/cause/code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    proposal["autoApproved"] = json!(true);
+                    let resolve_warning = match api
+                        .agent_record_auto_approved_proposal(
+                            ws.clone(),
+                            caller.clone(),
+                            proposal_id.clone(),
+                            WorkspaceId::from_string(workspace_id),
+                        )
+                        .await
+                    {
+                        Ok(()) => None,
+                        Err(e) => Some(format!(
+                            "workspace {workspace_id} was created (auto-approved) but the proposal could not be marked applied: {e}"
+                        )),
+                    };
+                    let mut ws_json = json!({
+                        "id": workspace_id,
+                        "title": fallback_title,
+                    });
+                    super::insert_workspace_links(&mut ws_json);
+                    let (_, markdown_link) = super::workspace_links(workspace_id, &fallback_title);
+                    fields.insert("autoApproved".to_string(), json!(true));
+                    fields.insert("outcome".to_string(), json!(PROPOSAL_OUTCOME_APPLIED));
+                    fields.insert("workspace".to_string(), ws_json);
+                    fields.insert(
+                        "launchError".to_string(),
+                        json!(format!(
+                            "launch-failed ({cause_code}): {message} Workspace {workspace_id} was created, \
+                             but its first agent did not start. Do not propose or apply this again; \
+                             tell the user and link the workspace as {markdown_link}."
+                        )),
+                    );
+                    if let Some(warning) = resolve_warning {
+                        fields.insert("resolveWarning".to_string(), json!(warning));
+                    }
+                    return fields;
+                }
+            }
+            let formatted = match (
+                code.as_deref(),
+                data.as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(Value::as_str),
+            ) {
+                (Some(code), Some(reason)) => format!("{code} ({reason}): {message}"),
+                (Some(code), None) => format!("{code}: {message}"),
+                (None, _) => message,
+            };
+            record_auto_approve_fallback(proposal, &formatted, &mut fields);
+            fields
+        }
+    }
+}
+
+fn build_workspace_create_from_proposal(proposal: &Value) -> Result<WorkspaceCreate, String> {
+    let mut params = proposal
+        .get("payload")
+        .and_then(|p| p.get("params"))
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| "proposal has no payload.params object".to_string())?;
+    if let Some(stamp) = proposal.get("placement").filter(|p| p.is_object()) {
+        if let Some(initial_agent) = params
+            .get_mut("initialAgent")
+            .and_then(Value::as_object_mut)
+        {
+            initial_agent.insert("placement".to_string(), stamp.clone());
+        }
+    }
+    serde_json::from_value(Value::Object(params))
+        .map_err(|e| format!("invalid proposal params: {e}"))
 }
 
 async fn propose_sibling(
@@ -461,35 +667,45 @@ async fn propose_sibling(
     });
     // Outside `payload.params`, so a client that does not know the stamp
     // still creates a local initial agent.
-    if let Some(placement) = proposer_placement(api, workspace_id, caller_agent_id).await {
+    let caller_lite = match caller_agent_id {
+        Some(caller) => api
+            .agent_get(caller.clone(), Some(workspace_id.clone()))
+            .await
+            .ok(),
+        None => None,
+    };
+    if let Some(placement) = proposer_placement_from_lite(api, caller_lite.as_ref()) {
         proposal["placement"] = serde_json::to_value(placement)
             .map_err(|error| format!("Could not encode the proposer placement: {error}"))?;
+    }
+    let mut extra_fields = serde_json::Map::new();
+    if let (Some(caller), Some(lite)) = (caller_agent_id, caller_lite.as_ref()) {
+        if lite.auto_approve_proposed_workspaces {
+            match build_workspace_create_from_proposal(&proposal) {
+                Ok(input) => {
+                    extra_fields = try_auto_approve_workspace_create(
+                        api,
+                        workspace_id,
+                        caller,
+                        &mut proposal,
+                        input,
+                        idempotency_key,
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    record_auto_approve_fallback(&mut proposal, &error, &mut extra_fields);
+                }
+            }
+        }
     }
     let mut result = super::app::workspaces::proposal_result(&proposal)?;
     // Surface the stable handle applyProposal accepts across resolution
     // (additive): the idempotencyKey only addresses the proposal while pending.
     if let Some(proposal_id) = proposal_identity(&proposal).map(str::to_string) {
-        if let Some(obj) = result.as_object_mut() {
-            obj.insert("proposalId".to_string(), json!(proposal_id));
-        }
-        if let Some(text) = result
-            .get_mut("__mcpContentItems")
-            .and_then(Value::as_array_mut)
-            .and_then(|items| items.first_mut())
-            .and_then(|item| item.get_mut("text"))
-        {
-            if let Some(mut body) = text
-                .as_str()
-                .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.insert("proposalId".to_string(), json!(proposal_id));
-                }
-                *text =
-                    json!(serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".to_string()));
-            }
-        }
+        extra_fields.insert("proposalId".to_string(), json!(proposal_id));
     }
+    merge_proposal_result_fields(&mut result, &extra_fields);
     Ok(result)
 }
 

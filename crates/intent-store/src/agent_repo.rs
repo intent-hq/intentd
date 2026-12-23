@@ -114,7 +114,7 @@ pub(crate) const SESSION_COLUMNS: &str = "id, workspace_id, backend_session_id, 
     file_blocks, is_background, metadata, stop_reason, \
     stop_reason_timestamp, stop_reason_error_code, stop_reason_provider_id, \
     reasoning_effort, effort_levels, task_graph_enabled, harness_version, \
-    harness_features, retired_at, notifications_muted, pinned, permission_policy, goal, goal_set_by";
+    harness_features, retired_at, notifications_muted, pinned, permission_policy, auto_approve_proposed_workspaces, goal, goal_set_by";
 
 /// The `FROM` clause for a full [`SESSION_COLUMNS`] read in `SQLite`. The
 /// stored prompt (~70 KB per agent on a busy host) lives in
@@ -187,7 +187,7 @@ pub(crate) const SESSION_SUMMARY_COLUMNS: &str = "id, workspace_id, backend_sess
     attention_request_kind, attention_request_reason, attention_request_timestamp, delegation_depth, \
     context_references, file_blocks, is_background, metadata, \
     stop_reason, stop_reason_timestamp, stop_reason_error_code, stop_reason_provider_id, reasoning_effort, \
-    effort_levels, harness_version, harness_features, retired_at, notifications_muted, pinned, permission_policy, goal, goal_set_by";
+    effort_levels, harness_version, harness_features, retired_at, notifications_muted, pinned, permission_policy, auto_approve_proposed_workspaces, goal, goal_set_by";
 
 /// Top-level `metadata` keys holding prompt copies: the behavior prompt, the
 /// specialist's generated prompt and the spawn message. They are most of a
@@ -1423,6 +1423,7 @@ fn bind_session_insert<'q>(
         .bind(i64::from(s.notifications_muted))
         .bind(i64::from(s.pinned))
         .bind(&s.permission_policy)
+        .bind(i64::from(s.auto_approve_proposed_workspaces))
         .bind(&s.goal)
         .bind(goal_set_by_to_db(s.goal_set_by.as_ref())?))
 }
@@ -1434,6 +1435,7 @@ fn bind_session_insert<'q>(
 enum SessionPreference {
     NotificationsMuted,
     Pinned,
+    AutoApproveProposedWorkspaces,
 }
 
 impl SessionPreference {
@@ -1448,6 +1450,10 @@ impl SessionPreference {
                 "UPDATE agent_session SET pinned=? \
                  WHERE id=? AND workspace_id=? AND pinned != ?"
             }
+            Self::AutoApproveProposedWorkspaces => {
+                "UPDATE agent_session SET auto_approve_proposed_workspaces=? \
+                 WHERE id=? AND workspace_id=? AND auto_approve_proposed_workspaces != ?"
+            }
         }
     }
 
@@ -1455,6 +1461,7 @@ impl SessionPreference {
         match self {
             Self::NotificationsMuted => "set notifications muted",
             Self::Pinned => "set pinned",
+            Self::AutoApproveProposedWorkspaces => "set auto approve proposed workspaces",
         }
     }
 }
@@ -2389,6 +2396,23 @@ impl Store {
         policy: Option<&str>,
     ) -> Result<bool> {
         dispatch!(self, backend => backend.set_agent_permission_policy(workspace_id, id, policy).await)
+    }
+
+    /// Set the session's `auto_approve_proposed_workspaces` preference (0229).
+    /// Same contract as [`Store::set_agent_pinned`]: returns `true` when the
+    /// stored value changed, never advances the activity timestamp, and is
+    /// the only writer of the column.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn set_agent_auto_approve_proposed_workspaces(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        enabled: bool,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.set_agent_auto_approve_proposed_workspaces(workspace_id, id, enabled).await)
     }
 
     /// Compare-and-set the session's conversation goal (0199) and its
@@ -4940,6 +4964,21 @@ impl crate::SqliteStore {
             .await
     }
 
+    pub async fn set_agent_auto_approve_proposed_workspaces(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        enabled: bool,
+    ) -> Result<bool> {
+        self.set_agent_session_preference(
+            workspace_id,
+            id,
+            SessionPreference::AutoApproveProposedWorkspaces,
+            enabled,
+        )
+        .await
+    }
+
     pub async fn set_agent_permission_policy(
         &self,
         workspace_id: &WorkspaceId,
@@ -6821,6 +6860,7 @@ fn map_session_row_with_heavy_cols(
         notifications_muted: col::<i64>(row, "notifications_muted")? != 0,
         pinned: col::<i64>(row, "pinned")? != 0,
         permission_policy: col(row, "permission_policy")?,
+        auto_approve_proposed_workspaces: col::<i64>(row, "auto_approve_proposed_workspaces")? != 0,
         goal: col(row, "goal")?,
         goal_set_by: goal_set_by_from_db(col(row, "goal_set_by")?),
         harness_version: col(row, "harness_version")?,
@@ -11563,6 +11603,80 @@ mod tests {
                 .expect("reload")
                 .pinned
         );
+    }
+
+    #[tokio::test]
+    async fn auto_approve_proposed_workspaces_is_a_preference_that_survives_stale_full_row_update()
+    {
+        let tmp = TempDb::new("test-agent-auto-approve-ws");
+        let store = Store::open(&tmp).await.expect("create test store");
+        let ws = WorkspaceId("ws-auto-approve".to_string());
+        insert_test_workspace(&store, &ws).await;
+        let agent = AgentId("agent-auto-approve".to_string());
+        let old = "2020-01-01T00:00:00.000Z";
+        seed_unread_top_level_session(&store, &ws, &agent, old).await;
+
+        let stale = store
+            .get_agent_session_with_transcript(&agent)
+            .await
+            .expect("load session");
+        assert!(
+            !stale.auto_approve_proposed_workspaces,
+            "new sessions default to false"
+        );
+
+        for (enabled, changed) in [(true, true), (true, false), (false, true), (true, true)] {
+            assert_eq!(
+                store
+                    .set_agent_auto_approve_proposed_workspaces(&ws, &agent, enabled)
+                    .await
+                    .expect("set auto approve"),
+                changed
+            );
+            let stored = store
+                .get_agent_session_with_transcript(&agent)
+                .await
+                .expect("reload");
+            assert_eq!(stored.auto_approve_proposed_workspaces, enabled);
+            assert_eq!(
+                stored.updated_at, old,
+                "auto_approve_proposed_workspaces is not agent activity"
+            );
+        }
+
+        store
+            .update_agent_session(&ws, &stale)
+            .await
+            .expect("stale full-row update");
+        assert!(
+            store
+                .get_agent_session_with_transcript(&agent)
+                .await
+                .expect("reload")
+                .auto_approve_proposed_workspaces,
+            "full-row update must not clobber auto_approve_proposed_workspaces"
+        );
+
+        assert!(matches!(
+            store
+                .set_agent_auto_approve_proposed_workspaces(
+                    &WorkspaceId("wrong-workspace".to_string()),
+                    &agent,
+                    false
+                )
+                .await,
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            store
+                .set_agent_auto_approve_proposed_workspaces(
+                    &ws,
+                    &AgentId("agent-missing".to_string()),
+                    true
+                )
+                .await,
+            Err(Error::NotFound(_))
+        ));
     }
 
     /// A muted session (`notifications_muted = 1`) never counts as unread:

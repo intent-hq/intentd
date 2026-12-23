@@ -513,6 +513,8 @@ CREATE TABLE IF NOT EXISTS agent_session (
     -- sqlite: 0224_agent_session_stop_reason_error.sql
     stop_reason_error_code text,
     stop_reason_provider_id text,
+    -- sqlite: 0229_agent_session_auto_approve_proposed_workspaces.sql
+    auto_approve_proposed_workspaces bigint NOT NULL DEFAULT 0,
     PRIMARY KEY (tenant_id, id)
 );
 
