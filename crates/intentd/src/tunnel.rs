@@ -905,11 +905,13 @@ esac
         // First serve run prints the address and waits for the exit marker,
         // then dies; later runs never print, so the restart loop keeps
         // failing (short address timeout) and the address must stay absent.
-        let script = r#"#!/bin/sh
+        let wait_exit = intentd_test_support::Barrier::sh_wait_expr("$dir/exit-now");
+        let script = format!(
+            r#"#!/bin/sh
 key=""
 for arg in "$@"; do
   case "$arg" in
-    --key=*) key="${arg#--key=}" ;;
+    --key=*) key="${{arg#--key=}}" ;;
   esac
 done
 dir=$(dirname "$key")
@@ -922,14 +924,15 @@ case "$1" in
     n=$((n+1))
     echo "$n" > "$dir/runs"
     if [ "$n" -eq 1 ]; then
-      printf '{"listenAddr":"tcTest"}\n'
-      while [ ! -f "$dir/exit-now" ]; do sleep 0.1; done
+      printf '{{"listenAddr":"tcTest"}}\n'
+      {wait_exit}
       exit 1
     fi
     exec sleep 600
     ;;
 esac
-"#;
+"#
+        );
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         let sup =

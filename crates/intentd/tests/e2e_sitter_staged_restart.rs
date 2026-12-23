@@ -158,6 +158,7 @@ fn write_held_fake_tailcat(dir: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join("fake-tailcat-held.sh");
     let release = format!("${{{FAKE_TAILCAT_RELEASE_ENV}}}");
+    let wait_release = Barrier::sh_wait_expr(&release);
     let script = format!(
         r#"#!/bin/sh
 key=""
@@ -170,7 +171,7 @@ case "$1" in
   genkey)
     echo $$ > "{release}.pid"
     : > "{release}.entered"
-    while [ ! -e "{release}" ]; do sleep 0.05; done
+    {wait_release}
     printf 'key-%s' $$ > "$key"
     ;;
   serve)

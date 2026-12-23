@@ -3064,11 +3064,12 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
+        let wait_flag = intentd_test_support::Barrier::at(&flag).sh_wait();
         let mut spec = SpawnSpec::new("scope-straggler", "sh");
         spec.args = vec![
             "-c".into(),
             format!(
-                r#"sh -c 'trap "" TERM HUP; : > "{f}"; sleep 300' & echo "straggler-$!"; while [ ! -e "{f}" ]; do sleep 0.05; done; exit 0"#,
+                r#"sh -c 'trap "" TERM HUP; : > "{f}"; sleep 300' & echo "straggler-$!"; {wait_flag}; exit 0"#,
                 f = flag.display()
             ),
         ];

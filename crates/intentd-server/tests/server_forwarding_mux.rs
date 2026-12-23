@@ -1400,6 +1400,7 @@ async fn forwarded_host_exec_outlives_each_trigger() {
         let started = dir.path().join(format!("{trigger:?}.started"));
         let release = dir.path().join(format!("{trigger:?}.release"));
         let done = dir.path().join(format!("{trigger:?}.done"));
+        let wait_release = intentd_test_support::Barrier::sh_wait_expr("$2");
         let mut call = unary_envelope(
             "alpha",
             stream_id,
@@ -1410,8 +1411,7 @@ async fn forwarded_host_exec_outlives_each_trigger() {
                 "command": "sh",
                 "args": [
                     "-c",
-                    // timing-guard: the child polls for the release file the test writes; sh has no portable file wait.
-                    "touch \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.02; done; echo finished > \"$3\"; echo finished",
+                    format!("touch \"$1\"; {wait_release}; echo finished > \"$3\"; echo finished"),
                     "sh", started, release, done,
                 ],
                 "timeoutMs": 120_000,
@@ -1502,6 +1502,7 @@ fn held_host_exec(
     started: &Path,
     release: &Path,
 ) -> ForwardEnvelope {
+    let wait_release = intentd_test_support::Barrier::sh_wait_expr("$2");
     unary_envelope(
         "alpha",
         stream_id,
@@ -1512,8 +1513,7 @@ fn held_host_exec(
             "command": "sh",
             "args": [
                 "-c",
-                // timing-guard: the child polls for the release file the test writes; sh has no portable file wait.
-                "touch \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.02; done; echo finished",
+                format!("touch \"$1\"; {wait_release}; echo finished"),
                 "sh", started, release,
             ],
             "timeoutMs": 120_000,

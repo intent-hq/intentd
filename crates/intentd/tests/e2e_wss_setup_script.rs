@@ -621,13 +621,14 @@ async fn setup_script_executes_on_create() {
     let test_run_id = Uuid::new_v4().simple().to_string();
 
     // Create a workspace with a setup script that writes a marker file + env vars
+    let wait_setup = intentd_test_support::Barrier::sh_wait_expr(&format!(
+        "${{WORKTREE_PATH}}/.setup-release-{test_run_id}"
+    ));
     let marker_script = format!(
         r#"#!/bin/sh
 set -e
 # Write env vars to a file in the worktree (hermetic, not /tmp)
-	while [ ! -f "${{WORKTREE_PATH}}/.setup-release-{test_run_id}" ]; do
-	  sleep 0.1
-	done
+{wait_setup}
 echo "MAIN_CHECKOUT=${{MAIN_CHECKOUT}}" > "${{WORKTREE_PATH}}/setup-env-{test_run_id}.txt"
 echo "WORKTREE_PATH=${{WORKTREE_PATH}}" >> "${{WORKTREE_PATH}}/setup-env-{test_run_id}.txt"
 echo "BRANCH_NAME=${{BRANCH_NAME}}" >> "${{WORKTREE_PATH}}/setup-env-{test_run_id}.txt"
@@ -733,11 +734,12 @@ touch "${{WORKTREE_PATH}}/.setup-ran-{test_run_id}"
 
     // Test that a failing script doesn't fail workspace.create
     let failing_run_id = Uuid::new_v4().simple().to_string();
+    let wait_fail = intentd_test_support::Barrier::sh_wait_expr(&format!(
+        "${{WORKTREE_PATH}}/.setup-fail-release-{failing_run_id}"
+    ));
     let failing_script = format!(
         r#"#!/bin/sh
-while [ ! -f "${{WORKTREE_PATH}}/.setup-fail-release-{failing_run_id}" ]; do
-  sleep 0.1
-done
+{wait_fail}
 touch "${{WORKTREE_PATH}}/.setup-fail-ran-{failing_run_id}"
 exit 1
 "#

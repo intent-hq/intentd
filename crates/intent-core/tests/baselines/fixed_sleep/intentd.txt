@@ -11,7 +11,7 @@ crates/intentd/tests/e2e_core_orphan_trash_sweep.rs 1
 crates/intentd/tests/e2e_hook_lifecycle.rs 2
 crates/intentd/tests/e2e_mcp_bridge_resilience.rs 1
 crates/intentd/tests/e2e_pty_job_control.rs 6
-crates/intentd/tests/e2e_sitter_staged_restart.rs 5
+crates/intentd/tests/e2e_sitter_staged_restart.rs 4
 crates/intentd/tests/e2e_transport.rs 3
 crates/intentd/tests/e2e_wss_agent_config_option.rs 1
 crates/intentd/tests/e2e_wss_agent_create_name_explicitly_set.rs 1
@@ -85,7 +85,7 @@ crates/intentd/tests/e2e_wss_server_pairing.rs 2
 crates/intentd/tests/e2e_wss_settings_atomic_rollback.rs 1
 crates/intentd/tests/e2e_wss_settings_live_reload.rs 3
 crates/intentd/tests/e2e_wss_setup_lifecycle.rs 2
-crates/intentd/tests/e2e_wss_setup_script.rs 10
+crates/intentd/tests/e2e_wss_setup_script.rs 8
 crates/intentd/tests/e2e_wss_shutdown_reaps_provider_tree.rs 4
 crates/intentd/tests/e2e_wss_shutdown_reaps_pty_sessions.rs 5
 crates/intentd/tests/e2e_wss_specialist_frontmatter_model.rs 1

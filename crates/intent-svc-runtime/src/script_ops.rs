@@ -8051,8 +8051,9 @@ mod tests {
     /// its pid is written to `pidfile`. `tail` runs in the direct shell after
     /// the traps are confirmed active.
     fn straggler_command(flag: &std::path::Path, pidfile: &std::path::Path, tail: &str) -> String {
+        let wait_flag = intentd_test_support::Barrier::at(flag).sh_wait();
         format!(
-            r#"sh -c 'trap "" TERM HUP; : > "{f}"; sleep 300' & echo $! > "{p}"; while [ ! -e "{f}" ]; do sleep 0.05; done; {tail}"#,
+            r#"sh -c 'trap "" TERM HUP; : > "{f}"; sleep 300' & echo $! > "{p}"; {wait_flag}; {tail}"#,
             f = flag.display(),
             p = pidfile.display()
         )
@@ -8147,8 +8148,9 @@ mod tests {
 
         let h = harness().await;
         let (flag, pidfile) = straggler_paths("noisy");
+        let wait_flag = intentd_test_support::Barrier::at(&flag.0).sh_wait();
         let cmd = format!(
-            r#"sh -c 'trap "" TERM HUP; : > "{f}"; while :; do echo noise; sleep 0.001; done' & echo $! > "{p}"; while [ ! -e "{f}" ]; do sleep 0.05; done; wait"#,
+            r#"sh -c 'trap "" TERM HUP; : > "{f}"; while :; do echo noise; sleep 0.001; done' & echo $! > "{p}"; {wait_flag}; wait"#,
             f = flag.0.display(),
             p = pidfile.0.display()
         );

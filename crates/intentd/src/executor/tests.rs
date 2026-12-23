@@ -1938,8 +1938,8 @@ async fn a_plain_stop_leaves_the_agents_scripts_running() {
             script_id: "s1".into(),
             spawn_id: "spawn-1".into(),
             command: format!(
-                "while [ ! -e '{}' ]; do sleep 0.1; done; exit 7",
-                release.display()
+                "{}; exit 7",
+                intentd_test_support::Barrier::at(&release).sh_wait()
             ),
             mode: intent_core::ScriptMode::Command,
             cwd: None,

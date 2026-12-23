@@ -109,10 +109,10 @@ async fn a_remote_agents_failed_setup_runs_again_for_the_user_and_the_agent() {
 
     // The retry waits for `go`, so the test can work in the checkout while
     // it runs, as the agent may.
-    set_script(
-        // timing-guard: the script's own poll for the test's `go` file
-        "echo ran >> setup-runs.txt\nwhile [ ! -f go ]; do sleep 0.1; done\necho fixed-by-user\n",
-    );
+    let wait_go = intentd_test_support::Barrier::sh_wait_expr("go");
+    set_script(&format!(
+        "echo ran >> setup-runs.txt\n{wait_go}\necho fixed-by-user\n"
+    ));
     // The agent's status can still read as working just after its turn
     // ended: a user's retry is refused `agent-busy` until it settles.
     let mut id = 200;
