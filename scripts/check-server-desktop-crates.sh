@@ -53,7 +53,7 @@ crate_names() {
     args+=(--features "$2")
   fi
   (cd "$manifest_dir" &&
-    cargo tree "${flags[@]}" --manifest-path "$manifest" "${args[@]}" \
+    cargo tree ${flags[@]+"${flags[@]}"} --manifest-path "$manifest" "${args[@]}" \
       -e normal,build --target "$target" --prefix none --format '{p}') |
     awk '{ print $1 }' | sort -u
 }
@@ -70,7 +70,7 @@ fi
 failed=0
 for crate in "${crates[@]}"; do
   if grep -qxF "$crate" <<<"$server_graph"; then
-    echo "::error::$crate is in the production graph of $server ($target${server_features:+, --features $server_features}). It is desktop-only: gate it behind intent-services' \`desktop\` feature. Find the edge with: cargo tree -p $server ${server_features:+--features $server_features }-e features --target $target -i $crate"
+    echo "::error::$crate is in the production graph of $server ($target${server_features:+, --features $server_features}). It is desktop-only: gate it behind intent-services' \`desktop\` feature. Find the edge with: cargo tree -p $server ${server_features:+--features $server_features }-e normal,build,features --target $target -i $crate"
     failed=1
   fi
   if ! grep -qxF "$crate" <<<"$desktop_graph"; then
