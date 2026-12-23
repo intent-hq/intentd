@@ -16,7 +16,7 @@
 # method-registries lists every table a daemon method must be registered in.
 
 MONOREPO_ROOT := ../..
-FORWARDED_TARGETS := check test test-changed test-select test-stress gate list-tests update-method-goldens update-surface-goldens coverage-changed fmt clippy check-windows check-macos lint-sources
+FORWARDED_TARGETS := check check-changed test test-changed test-select test-stress gate list-tests update-method-goldens update-surface-goldens coverage-changed coverage-e2e coverage-all fmt shear clippy clippy-postgres check-windows check-macos lint-sources
 
 # Forward only to the intent monorepo: an unrelated Makefile two levels up
 # must not be mistaken for it, so ../../.gitmodules has to name this path.

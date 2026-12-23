@@ -31,7 +31,7 @@ fail() {
 # it.
 targets=$(grep -E '^FORWARDED_TARGETS[[:space:]]*:=' "$forwarder" | sed 's/^[^=]*:=[[:space:]]*//')
 [[ -n "$targets" ]] || fail "could not read FORWARDED_TARGETS from $forwarder"
-for required in check test test-changed test-select test-stress gate list-tests update-method-goldens update-surface-goldens; do
+for required in check check-changed test test-changed test-select test-stress gate list-tests update-method-goldens update-surface-goldens coverage-changed coverage-e2e coverage-all fmt shear clippy clippy-postgres check-windows check-macos lint-sources; do
   [[ " $targets " == *" $required "* ]] || fail "FORWARDED_TARGETS lacks '$required': $targets"
 done
 
@@ -124,6 +124,11 @@ case_name="variables pass through"
 run_make "$monorepo/packages/intentd" RESUME=1 BASE=abc GATE_FORCE=1 test-changed
 expect_status 0
 expect_log "test-changed RESUME=1 BASE=abc GATE_FORCE=1"
+
+case_name="check-changed variables pass through"
+run_make "$monorepo/packages/intentd" BASE=abc check-changed
+expect_status 0
+expect_log "check-changed RESUME= BASE=abc GATE_FORCE="
 
 # A test-select filterset reaches the root as a command-line variable with
 # regex anchors, spaces and apostrophes intact (the root requires that origin).
