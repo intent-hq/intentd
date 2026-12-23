@@ -345,15 +345,30 @@ impl ScriptOutputStore {
     }
 
     /// Whether the run's log exists.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired by the script output cleanup change")
-    )]
     pub(crate) fn exists(&self, workspace_id: &str, script_id: &str, run_id: &str) -> Result<bool> {
         let key = Self::run_key(workspace_id, script_id, run_id)?;
         self.storage
             .exists(&key)
             .map_err(|e| self.key_err(&key, &e))
+    }
+
+    /// Read the complete current compacted log bytes for a run, or `None` when
+    /// the run has no local log (used by the cloud snapshot uploader, A7 §3.4).
+    pub(crate) fn read_all_bytes(
+        &self,
+        workspace_id: &str,
+        script_id: &str,
+        run_id: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        let key = Self::run_key(workspace_id, script_id, run_id)?;
+        let Some(mut file) = self.open_read(&key)? else {
+            return Ok(None);
+        };
+        let err = |e: io::Error| self.key_err(&key, &e);
+        file.seek(SeekFrom::Start(0)).map_err(err)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(err)?;
+        Ok(Some(bytes))
     }
 
     /// The last `max_lines` lines (at least 1) of a run's log and its total
@@ -957,6 +972,91 @@ fn open_append(
         }
     }
     Ok((file, on_disk, len))
+}
+
+/// Compute [`TailText`] from in-memory snapshot bytes with the exact same line
+/// model as [`ScriptOutputStore::tail`].
+pub(crate) fn tail_from_bytes(bytes: &[u8], max_lines: usize) -> TailText {
+    let n = max_lines.max(1);
+    let scan_len = if bytes.last() == Some(&b'\n') {
+        bytes.len() - 1
+    } else {
+        bytes.len()
+    };
+    let mut newlines = 0usize;
+    let mut cut = 0usize;
+    for i in (0..scan_len).rev() {
+        if bytes[i] == b'\n' {
+            newlines += 1;
+            if newlines == n {
+                cut = i + 1;
+                break;
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes[cut..]).into_owned();
+    let mut total_newlines = 0usize;
+    let mut has_output = false;
+    for &b in bytes {
+        if b == b'\n' {
+            total_newlines += 1;
+        } else if !b.is_ascii_whitespace() {
+            has_output = true;
+        }
+    }
+    TailText {
+        text,
+        total_lines: total_newlines + 1,
+        has_output,
+    }
+}
+
+/// Compute [`CursorTail`] from in-memory snapshot bytes with the exact same
+/// windowing semantics as [`ScriptOutputStore::cursor_tail`].
+pub(crate) fn cursor_tail_from_bytes(bytes: &[u8], max_lines: usize, max_bytes: u64) -> CursorTail {
+    let n = max_lines.max(1);
+    let len = bytes.len();
+    let mut newlines = 0usize;
+    let mut cut = 0usize;
+    for i in (0..len).rev() {
+        if bytes[i] == b'\n' {
+            newlines += 1;
+            if newlines == n {
+                cut = i + 1;
+                break;
+            }
+        }
+    }
+    let max_len = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let slice = if len - cut > max_len {
+        let mut start = len - max_len;
+        if start > 0 && bytes[start - 1] != b'\n' {
+            if let Some(pos) = bytes[start..].iter().position(|&b| b == b'\n') {
+                if start + pos + 1 < len {
+                    start += pos + 1;
+                }
+            }
+        }
+        &bytes[start..]
+    } else {
+        &bytes[cut..]
+    };
+    let mut total_newlines = 0usize;
+    for &b in bytes {
+        if b == b'\n' {
+            total_newlines += 1;
+        }
+    }
+    let total_lines = total_newlines + 1;
+    let len_u64 = len as u64;
+    let slice_len = slice.len() as u64;
+    CursorTail {
+        bytes: slice.to_vec(),
+        start: len_u64 - slice_len,
+        end: len_u64,
+        log_start: 0,
+        total_lines,
+    }
 }
 
 /// The trailing `n` `'\n'`-delimited lines, read backwards in chunks. A single

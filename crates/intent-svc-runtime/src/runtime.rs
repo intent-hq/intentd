@@ -106,6 +106,7 @@ impl RuntimeStateExt for Services {
         )
         .with_settings(self.settings_registry())
         .with_output_store(self.script_output_store())
+        .with_output_archive(self.feature_script_output_archive())
         .with_tasks(self.feature_store_tasks().clone())
         .with_machine_runs(self.runtime().machine_runs.clone())
         .with_home_ptys(self.runtime().home_ptys.clone())

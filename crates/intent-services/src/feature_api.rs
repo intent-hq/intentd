@@ -38,7 +38,7 @@ pub use crate::checkout_ownership::CheckoutReservationGuard;
 pub use crate::repository_host::{LocalRepositoryHost, RepositoryHost};
 pub use crate::storage_ports::{
     AppBundleFile, AppBundles, AssetBlobChunk, AssetBlobData, AssetBlobSummary, AssetBlobs,
-    AttachmentBlobBytes, AttachmentBlobs, ImportedAttachmentBlob, KeptAttachmentBlob,
+    AttachmentBlobBytes, AttachmentBlobs, ImportedAttachmentBlob, KeptAttachmentBlob, LiveRunCheck,
     LocalAppBundles, LocalAssetBlobs, LocalAttachmentBlobs, LocalScriptOutputArchive,
     PlacedAttachmentBlob, SavedAssetBlob, ScriptOutputArchive, UploadStagingBudget,
     UploadStagingLease, DEFAULT_UPLOAD_STAGING_BUDGET_BYTES,

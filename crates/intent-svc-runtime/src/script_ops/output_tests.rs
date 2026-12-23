@@ -291,3 +291,169 @@ async fn script_output_cap_is_read_live_at_run_start() {
     let text = output_text(&h.services, &h.ws, &id, Some(2)).await;
     assert!(text.contains("60000"), "newest bytes kept: {text:?}");
 }
+
+#[intent_test_macros::daemon_test]
+async fn script_output_snapshot_uploads_at_run_end_and_serves_without_local_log() {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use base64::Engine as _;
+    use intent_core::blob::{BlobStorage, LocalBlobStorage};
+    use intent_core::BoxFuture;
+    use intent_services::feature_api::ScriptOutputArchive;
+
+    type SnapshotMap = HashMap<(String, String, String), Vec<Vec<u8>>>;
+
+    struct MemoryArchive {
+        live_dir: std::path::PathBuf,
+        snapshots: Mutex<SnapshotMap>,
+    }
+
+    impl ScriptOutputArchive for MemoryArchive {
+        fn is_archive_enabled(&self) -> bool {
+            true
+        }
+
+        fn live_storage(&self) -> Arc<dyn BlobStorage> {
+            Arc::new(LocalBlobStorage::new(self.live_dir.clone()))
+        }
+
+        fn put_snapshot<'a>(
+            &'a self,
+            workspace_id: &'a str,
+            script_id: &'a str,
+            run_id: &'a str,
+            bytes: Vec<u8>,
+        ) -> BoxFuture<'a, intent_core::Result<()>> {
+            let key = (
+                workspace_id.to_owned(),
+                script_id.to_owned(),
+                run_id.to_owned(),
+            );
+            Box::pin(async move {
+                self.snapshots.lock().unwrap().entry(key).or_default().push(bytes);
+                Ok(())
+            })
+        }
+
+        fn get_snapshot<'a>(
+            &'a self,
+            workspace_id: &'a str,
+            script_id: &'a str,
+            run_id: &'a str,
+        ) -> BoxFuture<'a, intent_core::Result<Option<Vec<u8>>>> {
+            let key = (
+                workspace_id.to_owned(),
+                script_id.to_owned(),
+                run_id.to_owned(),
+            );
+            Box::pin(async move {
+                Ok(self
+                    .snapshots
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .and_then(|v| v.last())
+                    .cloned())
+            })
+        }
+
+        fn delete_run<'a>(
+            &'a self,
+            workspace_id: &'a str,
+            script_id: &'a str,
+            run_id: &'a str,
+        ) -> BoxFuture<'a, intent_core::Result<()>> {
+            let key = (
+                workspace_id.to_owned(),
+                script_id.to_owned(),
+                run_id.to_owned(),
+            );
+            Box::pin(async move {
+                self.snapshots.lock().unwrap().remove(&key);
+                Ok(())
+            })
+        }
+
+        fn delete_script<'a>(
+            &'a self,
+            workspace_id: &'a str,
+            script_id: &'a str,
+        ) -> BoxFuture<'a, intent_core::Result<()>> {
+            let (ws, sc) = (workspace_id.to_owned(), script_id.to_owned());
+            Box::pin(async move {
+                self.snapshots
+                    .lock()
+                    .unwrap()
+                    .retain(|(w, s, _), _| w != &ws || s != &sc);
+                Ok(())
+            })
+        }
+
+        fn delete_workspace<'a>(
+            &'a self,
+            workspace_id: &'a str,
+        ) -> BoxFuture<'a, intent_core::Result<()>> {
+            let ws = workspace_id.to_owned();
+            Box::pin(async move {
+                self.snapshots.lock().unwrap().retain(|(w, _, _), _| w != &ws);
+                Ok(())
+            })
+        }
+    }
+
+    let data = WorktreeDir::new();
+    let archive = Arc::new(MemoryArchive {
+        live_dir: data.0.join("script-output"),
+        snapshots: Mutex::new(HashMap::new()),
+    });
+    let mut h = harness().await;
+    h.services = h
+        .services
+        .clone()
+        .with_script_output_archive(Arc::clone(&archive) as Arc<dyn ScriptOutputArchive>);
+
+    let id = create_simple(&h, "snap-echo", "printf 'alpha\\nbeta\\ngamma\\n'", ScriptMode::Command)
+        .await;
+    run_to_exit(&h.services, &h.ws, &id).await;
+    let run = h.services.script_status(h.ws.clone(), id.clone()).await.unwrap()["runId"]
+        .as_str()
+        .expect("run id")
+        .to_string();
+
+    // Snapshot uploader wrote at run end.
+    let uploads = archive
+        .snapshots
+        .lock()
+        .unwrap()
+        .get(&(h.ws.as_str().to_owned(), id.clone(), run.clone()))
+        .map_or(0, Vec::len);
+    assert!(uploads >= 1, "expected at least one snapshot upload at run end");
+
+    // Simulate a holder without the local log file (fresh empty dir + same archive).
+    let fresh_dir = WorktreeDir::new();
+    let archive2 = Arc::new(MemoryArchive {
+        live_dir: fresh_dir.0.join("script-output"),
+        snapshots: Mutex::new(archive.snapshots.lock().unwrap().clone()),
+    });
+    let svc2 = crate::test_runtime::with_runtime(Services::new_isolated(h.services.store().clone()))
+        .with_script_output_archive(archive2 as Arc<dyn ScriptOutputArchive>);
+
+    let text = output_text(&svc2, &h.ws, &id, Some(10)).await;
+    assert!(
+        text.contains("alpha") && text.contains("gamma"),
+        "expected snapshot fallback output on holder without local log, got {text:?}"
+    );
+    let cursor = svc2
+        .script_output_cursor(h.ws.clone(), id.clone(), Some(10))
+        .await
+        .expect("cursor fallback");
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(cursor["data"].as_str().unwrap())
+        .unwrap();
+    let decoded_str = String::from_utf8_lossy(&decoded);
+    assert!(
+        decoded_str.contains("alpha") && decoded_str.contains("gamma"),
+        "expected cursor fallback output, got {decoded_str:?}"
+    );
+}

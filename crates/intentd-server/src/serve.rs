@@ -853,15 +853,16 @@ fn follow_settings(services: &Services, fence: &TenantFence) -> SettingsFollower
 /// Choose the tenant's four storage ports for `kind` (A7 design §2.3).
 ///
 /// `TenantKind::SelfHosted` keeps local disk implementations unchanged.
-/// `TenantKind::Cloud` swaps `AttachmentBlobs` and `AssetBlobs` to S3-backed
-/// object implementations when `object_storage` is configured, or fails closed
-/// with `cloud-managed` (`UnconfiguredCloud*`) when absent (step O6).
-/// `AppBundles` and `ScriptOutputArchive` move to S3 in step O7.
+/// `TenantKind::Cloud` swaps all four ports (`AttachmentBlobs`, `AssetBlobs`,
+/// `AppBundles`, `ScriptOutputArchive`) to S3-backed object implementations
+/// when `object_storage` is configured, or fails closed with `cloud-managed`
+/// (`UnconfiguredCloud*`) when absent (steps O6–O7).
 fn apply_tenant_storage_ports(
     services: Services,
     kind: TenantKind,
     tenant: &str,
     dir: &Path,
+    scratch: &Path,
     object_storage: Option<Arc<crate::object_storage::ObjectStorageBackend>>,
 ) -> Result<Services> {
     match kind {
@@ -878,38 +879,34 @@ fn apply_tenant_storage_ports(
             .with_script_output_archive(Arc::new(
                 intent_services::storage_ports::LocalScriptOutputArchive::new(dir.to_path_buf()),
             ))),
-        TenantKind::Cloud => {
-            let services = match object_storage {
-                Some(backend) => {
-                    let obj_store =
-                        intent_store::postgres::TenantObjectStore::new(services.store())?;
-                    let att = backend.attachment_blobs(
-                        tenant,
-                        services.store().clone(),
-                        obj_store.clone(),
-                    )?;
-                    let assets = backend.asset_blobs(tenant, obj_store)?;
-                    services
-                        .with_upload_staging_budget(backend.staging_budget())
-                        .with_attachment_blobs(att)
-                        .with_asset_blobs(assets)
-                }
-                None => services
-                    .with_attachment_blobs(Arc::new(
-                        crate::object_storage::UnconfiguredCloudAttachmentBlobs,
-                    ))
-                    .with_asset_blobs(Arc::new(crate::object_storage::UnconfiguredCloudAssetBlobs)),
-            };
-            Ok(services
-                .with_app_bundles(Arc::new(
-                    intent_services::storage_ports::LocalAppBundles::new(dir.join("apps")),
+        TenantKind::Cloud => match object_storage {
+            Some(backend) => {
+                let obj_store = intent_store::postgres::TenantObjectStore::new(services.store())?;
+                let att = backend.attachment_blobs(
+                    tenant,
+                    services.store().clone(),
+                    obj_store.clone(),
+                )?;
+                let assets = backend.asset_blobs(tenant, obj_store.clone())?;
+                let apps = backend.app_bundles(tenant, obj_store.clone())?;
+                let scripts = backend.script_output_archive(tenant, scratch, obj_store)?;
+                Ok(services
+                    .with_upload_staging_budget(backend.staging_budget())
+                    .with_attachment_blobs(att)
+                    .with_asset_blobs(assets)
+                    .with_app_bundles(apps)
+                    .with_script_output_archive(scripts))
+            }
+            None => Ok(services
+                .with_attachment_blobs(Arc::new(
+                    crate::object_storage::UnconfiguredCloudAttachmentBlobs,
                 ))
+                .with_asset_blobs(Arc::new(crate::object_storage::UnconfiguredCloudAssetBlobs))
+                .with_app_bundles(Arc::new(crate::object_storage::UnconfiguredCloudAppBundles))
                 .with_script_output_archive(Arc::new(
-                    intent_services::storage_ports::LocalScriptOutputArchive::new(
-                        dir.to_path_buf(),
-                    ),
-                )))
-        }
+                    crate::object_storage::UnconfiguredCloudScriptOutputArchive::new(scratch),
+                ))),
+        },
     }
 }
 
@@ -1004,12 +1001,14 @@ fn tenant_services(
         .with_scratch_root(scratch.clone())
         .with_models_cache_dir(&scratch)
         .with_provider_profiles_store(provider_profiles)
-        .with_apps_dir(dir)
-        .with_script_output_dir(dir)
         .with_orchestrator_mode(true)
         .with_tenant_kind(kind);
-    if !kind.is_cloud() {
+    if kind.is_cloud() {
+        services = services.with_script_output_dir(&scratch);
+    } else {
         services = services
+            .with_apps_dir(dir)
+            .with_script_output_dir(dir)
             .with_assets_root(dir.join("assets"))
             .with_chief_cwd_root(chief_cwd_root(dir));
     }
@@ -1018,6 +1017,7 @@ fn tenant_services(
         kind,
         tenant,
         dir,
+        &scratch,
         object_storage,
     )?);
 

@@ -820,6 +820,12 @@ pub struct AppBundleFile {
 
 /// Port for installed Intent app library bundles (A7 design §2.3, §3.3).
 pub trait AppBundles: Send + Sync + 'static {
+    /// Whether this port stores bundle files in object storage (cloud tenant)
+    /// rather than under a local `<apps_root>/<app>/<hash>/` directory.
+    fn is_object_backed(&self) -> bool {
+        false
+    }
+
     /// Persist all files of an app bundle identified by `(app_id, bundle_hash)`.
     /// Idempotent when the same `(app_id, bundle_hash)` is already stored.
     ///
@@ -833,6 +839,8 @@ pub trait AppBundles: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<()>>;
 
     /// Read one file `path` from the installed bundle `(app_id, bundle_hash)`.
+    /// On object-backed storage, `file_sha256` carries the file's content hash
+    /// from the app record (`path -> sha256`, A7 §3.3).
     /// Returns `Ok(None)` when the file does not exist or breaks path rules.
     ///
     /// # Errors
@@ -842,6 +850,7 @@ pub trait AppBundles: Send + Sync + 'static {
         app_id: &'a str,
         bundle_hash: &'a str,
         path: &'a str,
+        file_sha256: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>>>;
 
     /// Best-effort removal of a superseded bundle hash after a replace.
@@ -921,6 +930,7 @@ impl AppBundles for LocalAppBundles {
         app_id: &'a str,
         bundle_hash: &'a str,
         path: &'a str,
+        _file_sha256: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
         let dir = self.bundle_dir(app_id, bundle_hash);
         let read_path = path.to_owned();
@@ -954,9 +964,20 @@ impl AppBundles for LocalAppBundles {
 // ScriptOutputArchive
 // ---------------------------------------------------------------------------
 
+/// Predicate passed to [`ScriptOutputArchive::sweep_expired`] identifying
+/// whether `(workspace_id, script_id, run_id)` is currently running.
+pub type LiveRunCheck<'a> = Box<dyn Fn(&str, &str, &str) -> bool + Send + Sync + 'a>;
+
 /// Port for per-run script output logs and cross-failover snapshots
 /// (A7 design §2.3, §3.4).
 pub trait ScriptOutputArchive: Send + Sync + 'static {
+    /// Whether this port archives snapshots to durable object storage (cloud
+    /// tenant). `false` for local/self-hosted storage where live logs are
+    /// already durable on disk.
+    fn is_archive_enabled(&self) -> bool {
+        false
+    }
+
     /// Local [`BlobStorage`] backing live append writers (under
     /// `<data_dir>/script-output` for local tenants, or under
     /// `<tenant>/scratch/script-output` for server tenants).
@@ -1016,6 +1037,18 @@ pub trait ScriptOutputArchive: Send + Sync + 'static {
     /// # Errors
     /// When the archive delete fails.
     fn delete_workspace<'a>(&'a self, workspace_id: &'a str) -> BoxFuture<'a, Result<()>>;
+
+    /// Delete archived snapshots last updated more than `max_age` ago,
+    /// skipping runs for which `is_live(workspace_id, script_id, run_id)`
+    /// returns true. Returns `(deleted, skipped_live, failed)`.
+    /// No-op for local storage.
+    fn sweep_expired<'a>(
+        &'a self,
+        _max_age: std::time::Duration,
+        _is_live: LiveRunCheck<'a>,
+    ) -> BoxFuture<'a, (usize, usize, usize)> {
+        Box::pin(async { (0, 0, 0) })
+    }
 }
 
 /// Local-disk [`ScriptOutputArchive`]: live logs live under
@@ -1197,7 +1230,7 @@ mod tests {
             .await
             .unwrap();
         let got = bundles
-            .read_file("demo-app", "sha256:abcdef", "index.html")
+            .read_file("demo-app", "sha256:abcdef", "index.html", None)
             .await
             .unwrap();
         assert_eq!(got.as_deref(), Some(b"<h1>hi</h1>".as_slice()));
@@ -1205,7 +1238,7 @@ mod tests {
         bundles.delete_bundle("demo-app", "sha256:abcdef").await;
         assert_eq!(
             bundles
-                .read_file("demo-app", "sha256:abcdef", "index.html")
+                .read_file("demo-app", "sha256:abcdef", "index.html", None)
                 .await
                 .unwrap(),
             None

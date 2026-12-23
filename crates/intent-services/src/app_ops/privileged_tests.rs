@@ -1272,19 +1272,27 @@ async fn a_cloud_tenant_refuses_app_exec_and_fs_on_the_server() {
         intent_core::TenantKind::Cloud,
     ] {
         let Fx { dir, svc, ws, root } = fx().await;
-        let f = Fx {
+        // Workspace-path `app.install` is refused on cloud tenants (A7 §10 Q5),
+        // so seed the installed bundle before switching `svc` to `kind`.
+        let seed_fx = Fx {
             dir,
-            svc: svc.with_tenant_kind(kind),
-            ws,
-            root,
+            svc: svc.clone(),
+            ws: ws.clone(),
+            root: root.clone(),
         };
         let app = install_level3(
-            &f,
+            &seed_fx,
             "cloud-app",
             &["exec"],
             json!({ "exec": { "commands": ["sh"] } }),
         )
         .await;
+        let f = Fx {
+            dir: seed_fx.dir,
+            svc: svc.with_tenant_kind(kind),
+            ws,
+            root,
+        };
         // The cloud refusal comes before the feature check, so the fs calls
         // need no fs grant: self-hosted refuses them for the missing feature.
         f.approve_with(

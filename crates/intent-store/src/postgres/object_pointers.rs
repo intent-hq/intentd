@@ -150,6 +150,29 @@ async fn lock_object_usage_row(tx: &mut WriteTx, tenant: &str) -> Result<u64> {
     non_negative_u64(bytes, "tenant_object_usage.bytes")
 }
 
+/// Decrement `tenant_object_usage.bytes` by `freed_bytes` (clamped at 0) inside
+/// an existing fenced write transaction `tx`, so pointer deletion and quota
+/// release commit or roll back atomically.
+async fn release_object_usage_in_tx(
+    tx: &mut WriteTx,
+    tenant: &str,
+    freed_bytes: u64,
+) -> Result<()> {
+    if freed_bytes == 0 {
+        return Ok(());
+    }
+    let current = lock_object_usage_row(tx, tenant).await?;
+    let next = current.saturating_sub(freed_bytes);
+    let next_i64 = checked_i64(next, "tenant_object_usage.bytes")?;
+    sqlx::query("UPDATE tenant_object_usage SET bytes = $2 WHERE tenant_id = $1")
+        .bind(tenant)
+        .bind(next_i64)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    Ok(())
+}
+
 impl PgStore {
     async fn insert_note_asset(&self, asset: &NoteAssetRecord) -> Result<bool> {
         if asset.size < 0 {
@@ -393,6 +416,26 @@ impl PgStore {
         Ok(rows.iter().map(row_to_snapshot).collect())
     }
 
+    async fn list_expired_script_output_snapshots(
+        &self,
+        cutoff_iso: &str,
+    ) -> Result<Vec<ScriptOutputSnapshotRecord>> {
+        let mut tx = self.begin().await?;
+        let rows = sqlx::query(
+            "SELECT workspace_id, script_id, run_id, seq, bytes, object_key, updated_at \
+             FROM script_output_snapshot \
+             WHERE tenant_id = $1 AND updated_at COLLATE \"C\" < $2 \
+             ORDER BY workspace_id COLLATE \"C\", script_id COLLATE \"C\", run_id COLLATE \"C\"",
+        )
+        .bind(self.tenant())
+        .bind(cutoff_iso)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(rows.iter().map(row_to_snapshot).collect())
+    }
+
     async fn delete_script_output_snapshot(
         &self,
         workspace_id: &WorkspaceId,
@@ -434,6 +477,94 @@ impl PgStore {
         tx.commit().await.map_err(db)?;
         let mut deleted: Vec<ScriptOutputSnapshotRecord> =
             rows.iter().map(row_to_snapshot).collect();
+        deleted.sort_by(|a, b| {
+            a.script_id
+                .cmp(&b.script_id)
+                .then_with(|| a.run_id.cmp(&b.run_id))
+        });
+        Ok(deleted)
+    }
+
+    async fn delete_script_output_snapshot_and_release_usage(
+        &self,
+        workspace_id: &WorkspaceId,
+        script_id: &str,
+        run_id: &str,
+    ) -> Result<Option<ScriptOutputSnapshotRecord>> {
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(
+            "DELETE FROM script_output_snapshot \
+             WHERE tenant_id = $1 AND workspace_id = $2 AND script_id = $3 AND run_id = $4 \
+             RETURNING workspace_id, script_id, run_id, seq, bytes, object_key, updated_at",
+        )
+        .bind(self.tenant())
+        .bind(&workspace_id.0)
+        .bind(script_id)
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        let deleted = row.as_ref().map(row_to_snapshot);
+        if let Some(ref rec) = deleted {
+            let freed = u64::try_from(rec.bytes).unwrap_or(0);
+            release_object_usage_in_tx(&mut tx, self.tenant(), freed).await?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(deleted)
+    }
+
+    async fn delete_script_output_snapshots_for_script_and_release_usage(
+        &self,
+        workspace_id: &WorkspaceId,
+        script_id: &str,
+    ) -> Result<Vec<ScriptOutputSnapshotRecord>> {
+        let mut tx = self.begin_write().await?;
+        let rows = sqlx::query(
+            "DELETE FROM script_output_snapshot \
+             WHERE tenant_id = $1 AND workspace_id = $2 AND script_id = $3 \
+             RETURNING workspace_id, script_id, run_id, seq, bytes, object_key, updated_at",
+        )
+        .bind(self.tenant())
+        .bind(&workspace_id.0)
+        .bind(script_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        let mut deleted: Vec<ScriptOutputSnapshotRecord> =
+            rows.iter().map(row_to_snapshot).collect();
+        let freed: u64 = deleted
+            .iter()
+            .map(|r| u64::try_from(r.bytes).unwrap_or(0))
+            .sum();
+        release_object_usage_in_tx(&mut tx, self.tenant(), freed).await?;
+        tx.commit().await.map_err(db)?;
+        deleted.sort_by(|a, b| a.run_id.cmp(&b.run_id));
+        Ok(deleted)
+    }
+
+    async fn delete_workspace_script_output_snapshots_and_release_usage(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<ScriptOutputSnapshotRecord>> {
+        let mut tx = self.begin_write().await?;
+        let rows = sqlx::query(
+            "DELETE FROM script_output_snapshot \
+             WHERE tenant_id = $1 AND workspace_id = $2 \
+             RETURNING workspace_id, script_id, run_id, seq, bytes, object_key, updated_at",
+        )
+        .bind(self.tenant())
+        .bind(&workspace_id.0)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        let mut deleted: Vec<ScriptOutputSnapshotRecord> =
+            rows.iter().map(row_to_snapshot).collect();
+        let freed: u64 = deleted
+            .iter()
+            .map(|r| u64::try_from(r.bytes).unwrap_or(0))
+            .sum();
+        release_object_usage_in_tx(&mut tx, self.tenant(), freed).await?;
+        tx.commit().await.map_err(db)?;
         deleted.sort_by(|a, b| {
             a.script_id
                 .cmp(&b.script_id)
@@ -724,6 +855,20 @@ impl TenantObjectStore {
             .await
     }
 
+    /// List all `script_output_snapshot` pointers for this tenant whose
+    /// `updated_at` RFC3339 UTC timestamp is strictly older than `cutoff_iso`.
+    ///
+    /// # Errors
+    /// `Error::Internal` on database error.
+    pub async fn list_expired_script_output_snapshots(
+        &self,
+        cutoff_iso: &str,
+    ) -> Result<Vec<ScriptOutputSnapshotRecord>> {
+        self.store
+            .list_expired_script_output_snapshots(cutoff_iso)
+            .await
+    }
+
     /// Delete one `script_output_snapshot` row on the fenced write path,
     /// returning the removed row if it existed.
     ///
@@ -753,6 +898,56 @@ impl TenantObjectStore {
     ) -> Result<Vec<ScriptOutputSnapshotRecord>> {
         self.store
             .delete_workspace_script_output_snapshots(workspace_id)
+            .await
+    }
+
+    /// Atomically delete one `script_output_snapshot` row and decrement
+    /// `tenant_object_usage` by its `bytes` in a single fenced transaction.
+    ///
+    /// # Errors
+    /// `Error::NotOwner` when this process lost the tenant; `Error::StoreBusy`
+    /// past the writer wait budget; `Error::Internal` on database error.
+    pub async fn delete_script_output_snapshot_and_release_usage(
+        &self,
+        workspace_id: &WorkspaceId,
+        script_id: &str,
+        run_id: &str,
+    ) -> Result<Option<ScriptOutputSnapshotRecord>> {
+        self.store
+            .delete_script_output_snapshot_and_release_usage(workspace_id, script_id, run_id)
+            .await
+    }
+
+    /// Atomically delete all `script_output_snapshot` rows for `(workspace_id,
+    /// script_id)` and decrement `tenant_object_usage` by their summed `bytes`
+    /// in a single fenced transaction.
+    ///
+    /// # Errors
+    /// `Error::NotOwner` when this process lost the tenant; `Error::StoreBusy`
+    /// past the writer wait budget; `Error::Internal` on database error.
+    pub async fn delete_script_output_snapshots_for_script_and_release_usage(
+        &self,
+        workspace_id: &WorkspaceId,
+        script_id: &str,
+    ) -> Result<Vec<ScriptOutputSnapshotRecord>> {
+        self.store
+            .delete_script_output_snapshots_for_script_and_release_usage(workspace_id, script_id)
+            .await
+    }
+
+    /// Atomically delete all `script_output_snapshot` rows for `workspace_id`
+    /// and decrement `tenant_object_usage` by their summed `bytes` in a single
+    /// fenced transaction.
+    ///
+    /// # Errors
+    /// `Error::NotOwner` when this process lost the tenant; `Error::StoreBusy`
+    /// past the writer wait budget; `Error::Internal` on database error.
+    pub async fn delete_workspace_script_output_snapshots_and_release_usage(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<ScriptOutputSnapshotRecord>> {
+        self.store
+            .delete_workspace_script_output_snapshots_and_release_usage(workspace_id)
             .await
     }
 

@@ -160,6 +160,10 @@ pub(crate) struct AppRecord {
     pub(crate) update_url: Option<String>,
     #[serde(default)]
     pub(crate) signature: Option<Signature>,
+    /// Bundle-relative path -> lowercase hex SHA-256 for object-backed app
+    /// bundles (A7 §3.3). Stored in the app record; stripped in `to_wire`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) bundle_files: BTreeMap<String, String>,
 }
 
 impl AppRecord {
@@ -174,6 +178,7 @@ impl AppRecord {
     ) -> Value {
         let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
         if let Some(obj) = v.as_object_mut() {
+            obj.remove("bundleFiles");
             if !source_present {
                 obj.insert("source".into(), Value::Null);
             }
@@ -1012,6 +1017,11 @@ impl Services {
         }
         let workspace_id = req_str(params, "workspaceId")?.to_owned();
         let path = req_str(params, "path")?.to_owned();
+        if self.tenant_kind().is_cloud() {
+            return Err(Error::CloudManaged(
+                "app.install from a workspace path is not supported on a cloud tenant; upload an app package instead".to_owned(),
+            ));
+        }
 
         let dir = self.install_source(&workspace_id, &path).await?;
         let read = tokio::task::spawn_blocking(move || read_validated_bundle(&dir))
@@ -1043,15 +1053,25 @@ impl Services {
             package: package_path,
             claim,
         } = claim;
+        let scratch_base = self.configured_scratch_root().map(Path::to_path_buf);
         // The claim rides the unpack worker and comes back with its result,
         // so a cancelled request releases it only when the worker ends.
         let unpacked = tokio::task::spawn_blocking(move || {
             let read = (|| -> Result<ValidatedBundle> {
                 // `tempdir` is created 0700 and deleted on drop, on every path.
-                let scratch = tempfile::Builder::new()
-                    .prefix("intent-app-package-")
-                    .tempdir()
-                    .map_err(|e| Error::Internal(format!("app package scratch dir failed: {e}")))?;
+                let scratch = if let Some(base) = scratch_base {
+                    std::fs::create_dir_all(&base).map_err(|e| {
+                        Error::Internal(format!("app package scratch dir failed: {e}"))
+                    })?;
+                    tempfile::Builder::new()
+                        .prefix("intent-app-package-")
+                        .tempdir_in(&base)
+                } else {
+                    tempfile::Builder::new()
+                        .prefix("intent-app-package-")
+                        .tempdir()
+                }
+                .map_err(|e| Error::Internal(format!("app package scratch dir failed: {e}")))?;
                 package::unpack_package(&package_path, scratch.path())?;
                 read_validated_bundle(scratch.path())
             })();
@@ -1104,6 +1124,16 @@ impl Services {
             Some(old) if !approval_reset && !dry_run => old.approval.clone(),
             _ => Approval::pending(),
         };
+        let bundle_files_map = if self.app_bundles().is_object_backed() {
+            use sha2::Digest as _;
+            bundle
+                .files
+                .iter()
+                .map(|f| (f.path.clone(), bundle::hex(&sha2::Sha256::digest(&f.bytes))))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         let record = AppRecord {
             id: manifest.id.clone(),
             name: manifest.name.clone(),
@@ -1129,6 +1159,7 @@ impl Services {
             publisher: manifest.publisher.clone(),
             update_url: manifest.update_url.clone(),
             signature,
+            bundle_files: bundle_files_map,
         };
         let replaced = existing.is_some();
         if dry_run {
@@ -1195,10 +1226,20 @@ impl Services {
                 bytes: f.bytes,
             })
             .collect();
+        let is_new_hash = existing
+            .as_ref()
+            .is_none_or(|old| old.bundle_hash != record.bundle_hash);
         self.app_bundles()
             .write_bundle(&record.id, &record.bundle_hash, bundle_files)
             .await?;
-        self.save_app(&record).await?;
+        if let Err(err) = self.save_app(&record).await {
+            if is_new_hash {
+                self.app_bundles()
+                    .delete_bundle(&record.id, &record.bundle_hash)
+                    .await;
+            }
+            return Err(err);
+        }
         if replaced {
             self.apps
                 .sessions()
@@ -1432,9 +1473,10 @@ impl Services {
         if expected.is_some_and(|h| h != record.bundle_hash) {
             return Err(hash_mismatch(&record.bundle_hash));
         }
+        let file_sha = record.bundle_files.get(&path).map(String::as_str);
         let bytes = self
             .app_bundles()
-            .read_file(&record.id, &record.bundle_hash, &path)
+            .read_file(&record.id, &record.bundle_hash, &path, file_sha)
             .await?
             .ok_or_else(|| app_refusal("file-not-found", "no such file in the bundle"))?;
         Ok(json!({
