@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.545] - 2026-12-23
+
+### 🧪 Testing
+
+- *(storage)* Add cloud tenant disk census, failover e2e, and fix three cloud leaks (A7-O10) ([#4707](https://github.com/intent-hq/intentd/pull/4707))
+
+
 ## [0.11.544] - 2026-12-23
 
 ### 🚀 Features
