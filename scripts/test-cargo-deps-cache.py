@@ -11,6 +11,7 @@ import subprocess
 import tarfile
 import threading
 import tempfile
+import tomllib
 import unittest
 
 
@@ -556,6 +557,122 @@ class ArtifactFilterAndRoundTripTests(unittest.TestCase):
             cache.normalize_vendor_mtimes(shallow2)
             mtime3 = int((shallow2 / "vendor/whisper-rs-sys/build.rs").stat().st_mtime)
             self.assertNotEqual(mtime2, mtime3)
+
+
+class ServerProfileTests(unittest.TestCase):
+    def test_server_profile_key_is_isolated_from_release_and_tracks_debug_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_fixture_repo(Path(tmp))
+            base_env = {"CARGO_HOME": str(Path(tmp) / "cargo-home")}
+            k_release = cache.compute_key(repo, "server-images", "", "release", repo / "target", base_env)
+            k_server = cache.compute_key(repo, "server-images", "", "server", repo / "target", base_env)
+            k_server_debug = cache.compute_key(
+                repo,
+                "server-images",
+                "",
+                "server",
+                repo / "target",
+                {**base_env, "CARGO_PROFILE_SERVER_DEBUG": "true"},
+            )
+            self.assertNotEqual(k_release, k_server)
+            self.assertIn("-server-server-images-", k_server)
+            self.assertNotEqual(k_server, k_server_debug)
+
+    def test_server_profile_round_trip_filters_workspace_server_crates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_fixture_repo(Path(tmp))
+            for name in ("intentd-server", "intentd-router", "intent-accounts", "intentd-repos", "intent-repo-engine"):
+                crate_dir = repo / "crates" / name
+                crate_dir.mkdir(parents=True, exist_ok=True)
+                (crate_dir / "Cargo.toml").write_text(
+                    f'[package]\nname = "{name}"\nversion = "0.0.0"\n', encoding="utf-8"
+                )
+            target_dir = repo / "target"
+            for rel in (
+                "server/deps/libserde-0123456789abcdef.rlib",
+                "server/deps/libintentd_server-0123456789abcdef.rlib",
+                "server/deps/intentd_server-0123456789abcdef",
+                "server/deps/intent_repo_pre_receive-0123456789abcdef",
+                "server/build/openssl-sys-0123456789abcdef/out/libssl.a",
+                "server/build/intentd-server-0123456789abcdef/output",
+                "server/.fingerprint/serde-0123456789abcdef/invoked.timestamp",
+                "server/.fingerprint/intent-repo-engine-0123456789abcdef/invoked.timestamp",
+                "server/intentd-server",
+            ):
+                p = target_dir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("payload", encoding="utf-8")
+
+            with FakeWebDav() as dav:
+                env = {
+                    "INTENT_SCCACHE_ENDPOINT": dav.url,
+                    "INTENT_SCCACHE_TOKEN": dav.token,
+                    "CARGO_HOME": str(Path(tmp) / "cargo-home"),
+                }
+                sargs = cache.parse_args(
+                    ["save", "--flavor", "server-images", "--profile", "server", "--target-dir", str(target_dir)]
+                )
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(cache.cmd_save(repo, sargs, env), 0)
+                self.assertIn("saved ", out.getvalue())
+
+                for p in sorted(target_dir.rglob("*"), reverse=True):
+                    if p.is_file():
+                        p.unlink()
+                    else:
+                        p.rmdir()
+
+                rargs = cache.parse_args(
+                    ["restore", "--flavor", "server-images", "--profile", "server", "--target-dir", str(target_dir)]
+                )
+                out2 = io.StringIO()
+                with contextlib.redirect_stdout(out2):
+                    self.assertEqual(cache.cmd_restore(repo, rargs, env), 0)
+                self.assertIn("restored ", out2.getvalue())
+
+                self.assertTrue((target_dir / "server/deps/libserde-0123456789abcdef.rlib").is_file())
+                self.assertTrue((target_dir / "server/build/openssl-sys-0123456789abcdef/out/libssl.a").is_file())
+                self.assertTrue((target_dir / "server/.fingerprint/serde-0123456789abcdef/invoked.timestamp").is_file())
+                self.assertFalse((target_dir / "server/deps/libintentd_server-0123456789abcdef.rlib").exists())
+                self.assertFalse((target_dir / "server/deps/intentd_server-0123456789abcdef").exists())
+                self.assertFalse((target_dir / "server/deps/intent_repo_pre_receive-0123456789abcdef").exists())
+                self.assertFalse((target_dir / "server/build/intentd-server-0123456789abcdef/output").exists())
+                self.assertFalse((target_dir / "server/.fingerprint/intent-repo-engine-0123456789abcdef/invoked.timestamp").exists())
+                self.assertFalse((target_dir / "server/intentd-server").exists())
+
+    def test_server_images_profile_contract(self):
+        cargo = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        profiles = cargo.get("profile", {})
+        self.assertEqual(
+            profiles.get("server"),
+            {
+                "inherits": "release",
+                "lto": "thin",
+                "codegen-units": 1,
+                "strip": "debuginfo",
+            },
+        )
+        self.assertEqual(profiles.get("dist"), {"inherits": "release", "lto": "thin"})
+        self.assertNotIn("release", profiles)
+
+        workflow = (ROOT / ".github/workflows/server-images.yml").read_text(encoding="utf-8")
+        dockerfile = (ROOT / "packaging/server/Dockerfile").read_text(encoding="utf-8")
+        for label, text in (("server-images.yml", workflow), ("packaging/server/Dockerfile", dockerfile)):
+            self.assertIn("cargo build --locked --profile server", text, label)
+            self.assertNotIn("cargo build --locked --release", text, label)
+            self.assertNotIn("CARGO_PROFILE_RELEASE_STRIP", text, label)
+            self.assertNotIn("target/release/", text, label)
+            for binary in (
+                "intentd-server",
+                "intentd-router",
+                "intentd-accounts",
+                "intentd-repos",
+                "intent-repo-pre-receive",
+            ):
+                self.assertIn(f"target/server/{binary}", text, f"{label}: {binary}")
+        self.assertIn("scripts/cargo-deps-cache.py restore --flavor server-images --profile server", workflow)
+        self.assertIn("scripts/cargo-deps-cache.py save --flavor server-images --profile server", workflow)
 
 
 if __name__ == "__main__":

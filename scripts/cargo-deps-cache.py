@@ -50,6 +50,7 @@ BUILD_ENV_KEYS = (
     "CARGO_PROFILE_TEST_DEBUG",
     "CARGO_PROFILE_RELEASE_DEBUG",
     "CARGO_PROFILE_DIST_DEBUG",
+    "CARGO_PROFILE_SERVER_DEBUG",
     "RUSTFLAGS",
     "CARGO_ENCODED_RUSTFLAGS",
     "CARGO_LLVM_COV_TARGET_DIR",
@@ -687,7 +688,7 @@ def parse_args(argv):
     parser.add_argument("action", choices=("restore", "save", "key"))
     parser.add_argument("--flavor", required=True, help="Logical CI build flavor (e.g. check-lint, coverage-build, daemon-dist)")
     parser.add_argument("--target", default="", help="Cargo target triple when cross-compiling")
-    parser.add_argument("--profile", default="debug", help="Cargo profile output directory (debug, release, dist)")
+    parser.add_argument("--profile", default="debug", help="Cargo profile output directory (debug, release, dist, server)")
     parser.add_argument("--target-dir", default="", help="Cargo target directory (defaults to CARGO_TARGET_DIR or <repo>/target)")
     parser.add_argument("--repo-root", default="", help="Override repository root")
     return parser.parse_args(argv)

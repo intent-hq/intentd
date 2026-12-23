@@ -25,11 +25,11 @@
 # and cargo-dist ignore them (`publish = false`, `dist = false`).
 #
 # Two jobs, so the compile keeps the CI caches of the other Rust jobs: `build`
-# compiles the three release binaries on a routed Rust runner (sccache plus
-# the prebuilt-dependency cache, flavor `server-images`), and `image` packages
-# them on a hosted runner, which has Docker and the Postgres service: the
-# Dockerfile's `prebuilt` stage copies them in, then packaging/server/smoke.sh
-# runs each image against Postgres.
+# compiles the server binaries (`--profile server`) on a routed Rust runner
+# (sccache plus the prebuilt-dependency cache, flavor `server-images`), and
+# `image` packages them on a hosted runner, which has Docker and the Postgres
+# service: the Dockerfile's `prebuilt` stage copies them in, then
+# packaging/server/smoke.sh runs each image against Postgres.
 #
 # Pushes use the workflow's GITHUB_TOKEN (packages: write). GHCR creates each
 # package private on its first push; an organization owner links it to
@@ -97,8 +97,6 @@ jobs:
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: 0
-      # Keep symbol names for backtraces, drop the rest of the debug info.
-      CARGO_PROFILE_RELEASE_STRIP: debuginfo
       # The commit `--version` reports (crates/intentd-server/build.rs).
       INTENTD_BUILD_COMMIT: ${{ github.sha }}
       # crates.io resilience, as in ci.yml (scripts/test-ci-cargo-network.py).
@@ -142,18 +140,18 @@ jobs:
           INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
-        run: python3 -I -B scripts/cargo-deps-cache.py restore --flavor server-images --profile release
+        run: python3 -I -B scripts/cargo-deps-cache.py restore --flavor server-images --profile server
       - name: Build the server binaries
         id: build
         shell: bash
         run: |
           start=$SECONDS
-          ./scripts/ci-lld-retry.sh cargo build --locked --release \
+          ./scripts/ci-lld-retry.sh cargo build --locked --profile server \
             -p intentd-server -p intentd-router -p intent-accounts -p intentd-repos -p intent-repo-engine \
             --features intentd-server/postgres,intentd-router/postgres,intent-accounts/postgres,intentd-repos/postgres,intent-repo-engine/postgres
           echo "seconds=$((SECONDS - start))" >> "$GITHUB_OUTPUT"
           mkdir -p dist
-          cp target/release/intentd-server target/release/intentd-router target/release/intentd-accounts target/release/intentd-repos target/release/intent-repo-pre-receive dist/
+          cp target/server/intentd-server target/server/intentd-router target/server/intentd-accounts target/server/intentd-repos target/server/intent-repo-pre-receive dist/
           ls -l dist
       - name: Save prebuilt Cargo dependencies
         shell: bash
@@ -161,13 +159,13 @@ jobs:
           INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
-        run: python3 -I -B scripts/cargo-deps-cache.py save --flavor server-images --profile release
+        run: python3 -I -B scripts/cargo-deps-cache.py save --flavor server-images --profile server
       - name: Record the build time
         shell: bash
         env:
           BUILD_SECONDS: ${{ steps.build.outputs.seconds }}
         run: |
-          echo "Release build of the server binaries: ${BUILD_SECONDS} s" >> "$GITHUB_STEP_SUMMARY"
+          echo "Server profile build of the server binaries: ${BUILD_SECONDS} s" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           name: server-binaries

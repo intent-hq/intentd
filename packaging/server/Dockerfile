@@ -47,15 +47,14 @@ COPY . .
 # "unknown commit" (the build context has no .git).
 ARG INTENTD_BUILD_COMMIT=
 ENV INTENTD_BUILD_COMMIT=${INTENTD_BUILD_COMMIT} \
-    CARGO_TERM_PROGRESS_WHEN=never \
-    CARGO_PROFILE_RELEASE_STRIP=debuginfo
+    CARGO_TERM_PROGRESS_WHEN=never
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --locked --release \
+    cargo build --locked --profile server \
       -p intentd-server -p intentd-router -p intent-accounts -p intentd-repos -p intent-repo-engine \
       --features intentd-server/postgres,intentd-router/postgres,intent-accounts/postgres,intentd-repos/postgres,intent-repo-engine/postgres \
  && mkdir -p /out \
- && cp target/release/intentd-server target/release/intentd-router target/release/intentd-accounts target/release/intentd-repos target/release/intent-repo-pre-receive /out/
+ && cp target/server/intentd-server target/server/intentd-router target/server/intentd-accounts target/server/intentd-repos target/server/intent-repo-pre-receive /out/
 
 FROM scratch AS prebuilt
 COPY intentd-server intentd-router intentd-accounts intentd-repos intent-repo-pre-receive /out/

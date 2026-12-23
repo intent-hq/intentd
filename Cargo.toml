@@ -221,3 +221,12 @@ strip = "none"
 [profile.dist]
 inherits = "release"
 lto = "thin"
+
+# Server container images (.github/workflows/server-images.yml,
+# packaging/server/Dockerfile): thin LTO and a single codegen unit shrink
+# images for faster pulls while keeping symbols for readable panic backtraces.
+[profile.server]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
