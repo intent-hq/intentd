@@ -266,3 +266,401 @@ pub fn request_writes_from_env() {
         intent_transport::request_role::enable_request_write_scope();
     }
 }
+
+#[cfg(feature = "postgres")]
+pub async fn tenant_lease_row(
+    pool: &intent_store::postgres::PgPool,
+    tenant: &str,
+) -> (String, i64) {
+    sqlx::query_as(
+        "SELECT COALESCE(holder, ''), token FROM lease \
+         WHERE tenant_id = $1 AND scope = 'tenant' AND lease_key = ''",
+    )
+    .bind(tenant)
+    .fetch_one(pool)
+    .await
+    .expect("read tenant lease row")
+}
+
+#[cfg(feature = "postgres")]
+pub async fn try_tenant_lease_row(
+    pool: &intent_store::postgres::PgPool,
+    tenant: &str,
+) -> Option<(String, i64)> {
+    sqlx::query_as(
+        "SELECT COALESCE(holder, ''), token FROM lease \
+         WHERE tenant_id = $1 AND scope = 'tenant' AND lease_key = ''",
+    )
+    .bind(tenant)
+    .fetch_optional(pool)
+    .await
+    .expect("read optional tenant lease row")
+}
+
+#[cfg(feature = "postgres")]
+fn with_database(url: &str, name: &str) -> String {
+    let (head, query) = url
+        .split_once('?')
+        .map_or((url, None), |(h, q)| (h, Some(q)));
+    let base = head.rsplit_once('/').map_or(head, |(b, _)| b);
+    match query {
+        Some(q) => format!("{base}/{name}?{q}"),
+        None => format!("{base}/{name}"),
+    }
+}
+
+/// Create an isolated migrated Postgres database so `tenant_placement` rows
+/// driven by real `intentd-server` child processes never collide with other
+/// tests sharing the cluster.
+#[cfg(feature = "postgres")]
+pub async fn fresh_isolated_db() -> Option<(String, intent_store::postgres::PgPool)> {
+    let Ok(base) = std::env::var("INTENT_STORE_TEST_PG_URL") else {
+        assert!(
+            std::env::var("INTENT_STORE_REQUIRE_PG").as_deref() != Ok("1"),
+            "INTENT_STORE_REQUIRE_PG=1 but INTENT_STORE_TEST_PG_URL is unset"
+        );
+        eprintln!("skipping: INTENT_STORE_TEST_PG_URL is unset");
+        return None;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let name = format!("intent_store_test_{now}_{}", uuid::Uuid::new_v4().simple());
+    let admin = intent_store::postgres::connect(&base, 1)
+        .await
+        .expect("connect admin db");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .expect("create isolated test database");
+    admin.close().await;
+    let url = with_database(&base, &name);
+    let pool = intent_store::postgres::connect(&url, 8)
+        .await
+        .expect("connect isolated db");
+    intent_store::postgres::migrate(&pool)
+        .await
+        .expect("migrate isolated db");
+    Some((url, pool))
+}
+
+/// Configuration for spawning a real `intentd-server` OS child process in
+/// dynamic placement mode (`INTENTD_SERVER_PLACEMENT=dynamic`).
+#[cfg(feature = "postgres")]
+pub struct DynamicServerChildConfig<'a> {
+    pub db_url: &'a str,
+    pub instance: &'a str,
+    pub data_dir: &'a std::path::Path,
+    pub log_path: &'a std::path::Path,
+    pub secrets_key_b64: &'a str,
+    pub extra_env: &'a [(&'a str, &'a str)],
+}
+
+/// Spawn a real `intentd-server` OS child process under `GuardedChild` (so
+/// panics never leak an orphan process).
+#[cfg(feature = "postgres")]
+pub fn spawn_dynamic_server_child(
+    cfg: &DynamicServerChildConfig<'_>,
+) -> intentd_test_support::GuardedChild {
+    std::fs::create_dir_all(cfg.data_dir).expect("create child server data dir");
+    let log_file = std::fs::File::create(cfg.log_path).expect("create child server log");
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_intentd-server"));
+    cmd.env("INTENTD_POSTGRES_URL", cfg.db_url)
+        .env_remove("INTENTD_POSTGRES_TENANTS")
+        .env(intentd_server::placement::PLACEMENT_ENV, "dynamic")
+        .env(intentd_server::placement::MAX_TENANTS_ENV, "4")
+        .env("INTENTD_SERVER_INSTANCE", cfg.instance)
+        .env("INTENTD_SERVER_INTERNAL_ADDR", "127.0.0.1:9")
+        .env("INTENTD_SERVER_WS_PORT", "0")
+        .env("INTENTD_DATA_DIR", cfg.data_dir)
+        .env("RUST_LOG", "info")
+        .env("NO_COLOR", "1")
+        .env("INTENTD_SECRETS_KEY", cfg.secrets_key_b64)
+        .env("INTENTD_SECRETS_KEY_ID", "k1")
+        .env_remove(intentd_server::REPLICA_ENV)
+        .env_remove(intentd_server::REQUEST_WRITES_ENV)
+        .env_remove(intentd_server::HANDOFF_ENV)
+        .env_remove(intentd_server::placement::REBALANCE_ENV)
+        .env(intentd_server::CLAIM_WAIT_ENV, "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(log_file.try_clone().expect("clone log handle"))
+        .stderr(log_file);
+    for (k, v) in cfg.extra_env {
+        cmd.env(k, v);
+    }
+    intentd_test_support::GuardedChild::spawn(&mut cmd).expect("spawn real intentd-server")
+}
+
+/// Wait for a spawned dynamic `intentd-server` child process to claim `tenant`'s
+/// lease at an epoch strictly greater than `after_epoch`.
+#[cfg(feature = "postgres")]
+pub async fn wait_for_child_lease_claim(
+    pool: &intent_store::postgres::PgPool,
+    tenant: &str,
+    instance: &str,
+    after_epoch: i64,
+    timeout: Duration,
+    child: &mut intentd_test_support::GuardedChild,
+    log_path: &std::path::Path,
+) -> i64 {
+    tokio::time::timeout(intentd_test_support::test_timeout(timeout), async {
+        loop {
+            if let Some((holder, token)) = try_tenant_lease_row(pool, tenant).await {
+                if holder == instance && token > after_epoch {
+                    return token;
+                }
+            }
+            if let Some(status) = child.try_wait().expect("poll child intentd-server") {
+                panic!(
+                    "real intentd-server child {instance} exited early ({status}); log:\n{}",
+                    std::fs::read_to_string(log_path).unwrap_or_default()
+                );
+            }
+            // timing-guard: poll interval while waiting for child intentd-server to claim lease
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "real intentd-server child {instance} never claimed tenant lease; log:\n{}",
+            std::fs::read_to_string(log_path).unwrap_or_default()
+        )
+    })
+}
+
+/// Minimal loopback mock of the internal accounts API (`GET /internal/v1/jwks`,
+/// `GET /internal/v1/revocations`, `GET /internal/v1/tenants/{id}/members`) for
+/// real `intentd-server` child processes serving cloud tenants.
+#[cfg(feature = "postgres")]
+pub struct MockCloudAccounts {
+    base_url: String,
+    signer: intent_cloud_auth::Es256Signer,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(feature = "postgres")]
+impl MockCloudAccounts {
+    pub const ISSUER: &'static str = "https://accounts.staging.test";
+
+    /// Start the mock accounts HTTP server on a free loopback port, listing
+    /// `admin_user` as an `Admin` member of `tenant`.
+    pub async fn start(tenant: String, admin_user: String) -> Self {
+        let signer = intent_cloud_auth::Es256Signer::generate("k1").expect("generate ES256 signer");
+        let jwks_body = serde_json::to_string(&intent_cloud_auth::Jwks {
+            keys: vec![signer.public_jwk()],
+        })
+        .expect("serialize JWKS");
+        let revocations_body = r#"{"revocations":[]}"#.to_owned();
+        let members_body = serde_json::to_string(&json!({
+            "tenant": { "id": tenant, "generation": 1 },
+            "members": [{ "user": admin_user, "role": intent_core::HostMemberRole::Admin }],
+        }))
+        .expect("serialize members");
+        let members_path = format!("/internal/v1/tenants/{tenant}/members");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock accounts listener");
+        let port = listener.local_addr().expect("mock accounts addr").port();
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let jwks_body = jwks_body.clone();
+                let revocations_body = revocations_body.clone();
+                let members_body = members_body.clone();
+                let members_path = members_path.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let (status, body) = if path == "/internal/v1/jwks" {
+                        ("200 OK", jwks_body.as_str())
+                    } else if path.starts_with("/internal/v1/revocations") {
+                        ("200 OK", revocations_body.as_str())
+                    } else if path == members_path {
+                        ("200 OK", members_body.as_str())
+                    } else {
+                        ("404 Not Found", r#"{"error":"not found"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        Self {
+            base_url: format!("http://127.0.0.1:{port}"),
+            signer,
+            task,
+        }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Mint a signed ES256 admin access token for `user` on `tenant`.
+    pub fn admin_token(&self, tenant: &str, user: &str, sid: &str) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs()
+            .cast_signed();
+        self.signer
+            .sign(&intent_cloud_auth::AccessClaims {
+                iss: Self::ISSUER.into(),
+                aud: intent_cloud_auth::audience_for(tenant),
+                sub: user.into(),
+                tid: tenant.into(),
+                role: intent_cloud_auth::TenantRole::Admin,
+                sid: sid.into(),
+                generation: 1,
+                iat: now - 5,
+                nbf: now - 5,
+                exp: now + 3600,
+                jti: format!("j-{sid}"),
+                name: Some(format!("{user} name")),
+                avatar: None,
+            })
+            .expect("sign cloud access token")
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl Drop for MockCloudAccounts {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Extract `internal_port=Some(<N>)` from the child `intentd-server` log line
+/// `"multi-tenant client listener started"`.
+#[cfg(feature = "postgres")]
+fn parse_logged_internal_port(log: &str) -> Option<u16> {
+    for line in log.lines() {
+        if !line.contains("multi-tenant client listener started") {
+            continue;
+        }
+        if let Some(after) = line.split("internal_port=Some(").nth(1) {
+            let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(port) = digits.parse::<u16>() {
+                if port > 0 {
+                    return Some(port);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Wait for a spawned dynamic `intentd-server` child process to publish its
+/// internal router mTLS port, mount `tenant`, complete cloud revocation
+/// catch-up, and accept an authenticated cloud WebSocket upgrade over the
+/// router mTLS hop (`X-Intent-Router-Protocol: 1`, `X-Intent-Tenant`,
+/// `Authorization: Bearer <token>`).
+#[cfg(feature = "postgres")]
+pub async fn wait_for_child_cloud_ws(
+    instance: &str,
+    tenant: &str,
+    mtls: &intentd_test_support::mtls::MtlsBundle,
+    token: &str,
+    child: &mut intentd_test_support::GuardedChild,
+    log_path: &std::path::Path,
+) -> Wss {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    let tls_cfg = intent_transport::build_internal_client_tls_config(
+        &mtls.client_cert,
+        &mtls.client_key,
+        &mtls.ca,
+    )
+    .expect("build router mTLS client config");
+    let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+
+    let mut last_err = String::new();
+    tokio::time::timeout(wait(), async {
+        loop {
+            if let Some(status) = child.try_wait().expect("poll child intentd-server") {
+                panic!(
+                    "real intentd-server child {instance} exited before WS ready ({status}); log:\n{}",
+                    std::fs::read_to_string(log_path).unwrap_or_default()
+                );
+            }
+            let log = std::fs::read_to_string(log_path).unwrap_or_default();
+            if let Some(port) = parse_logged_internal_port(&log) {
+                if let Ok(tcp) = TcpStream::connect(("127.0.0.1", port)).await {
+                    let server_name = ServerName::try_from("localhost").unwrap();
+                    match connector.connect(server_name, tcp).await {
+                        Ok(tls) => {
+                            let mut req = format!("wss://localhost:{port}/ws")
+                                .into_client_request()
+                                .expect("build WS request");
+                            let headers = req.headers_mut();
+                            headers.insert(
+                                "X-Intent-Router-Protocol",
+                                intent_transport::ROUTER_PROTOCOL_VERSION
+                                    .to_string()
+                                    .parse()
+                                    .unwrap(),
+                            );
+                            headers.insert("X-Intent-Tenant", tenant.parse().unwrap());
+                            headers.insert(
+                                "Authorization",
+                                format!("Bearer {token}").parse().unwrap(),
+                            );
+                            match tokio_tungstenite::client_async(req, tls).await {
+                                Ok((ws, _)) => return ws,
+                                Err(err) => {
+                                    let status = refused_status(&err);
+                                    if matches!(status, Some(421 | 503))
+                                        || matches!(
+                                            err,
+                                            tokio_tungstenite::tungstenite::Error::Io(_)
+                                        )
+                                    {
+                                        last_err = format!("{err}");
+                                    } else {
+                                        panic!(
+                                            "real intentd-server child {instance} refused cloud WS upgrade unexpectedly ({err}); log:\n{log}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            last_err = format!("mTLS connect: {err}");
+                        }
+                    }
+                }
+            }
+            // timing-guard: poll interval waiting for child cloud-tenant internal mTLS listener and revocation catch-up
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "real intentd-server child {instance} never accepted cloud WS upgrade (last_err: {last_err}); log:\n{}",
+            std::fs::read_to_string(log_path).unwrap_or_default()
+        )
+    })
+}

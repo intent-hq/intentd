@@ -210,8 +210,8 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match intent_core::Config::resolve() {
-        Ok(config) => intentd_server::process::setup(&config.data_dir, ceiling),
+    match intent_core::config::resolve_data_dir() {
+        Ok(data_dir) => intentd_server::process::setup(&data_dir, ceiling),
         Err(error) => {
             tracing::error!(%error, "data dir");
             return ExitCode::FAILURE;
@@ -357,9 +357,7 @@ async fn serve(
             "{TENANTS_ENV} is unset: serving the default tenant"
         );
     }
-    let data_dir = intent_core::Config::resolve()
-        .map_err(|e| format!("data dir: {e}"))?
-        .data_dir;
+    let data_dir = intent_core::config::resolve_data_dir().map_err(|e| format!("data dir: {e}"))?;
     let instance = instance_id(std::env::var(INSTANCE_ENV).ok().as_deref());
     let internal_addr = internal_addr_from_env(std::env::var(INTERNAL_ADDR_ENV).ok().as_deref())?;
     let claim_wait = claim_wait_from_env(std::env::var(CLAIM_WAIT_ENV).ok().as_deref())?;

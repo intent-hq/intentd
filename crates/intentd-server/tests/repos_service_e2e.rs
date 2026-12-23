@@ -17,10 +17,11 @@
 
 #![cfg(all(unix, feature = "postgres"))]
 
+mod common;
 mod lease_timing;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -61,11 +62,8 @@ use intentd_repos::tls::{repos_tls_config, PEER_ROLE_REPOS, PEER_ROLE_SERVER};
 use intentd_server::listen::{
     INTERNAL_CA_ENV, INTERNAL_CERT_ENV, INTERNAL_KEY_ENV, INTERNAL_PORT_ENV,
 };
-use intentd_server::placement::{MAX_TENANTS_ENV, PLACEMENT_ENV, REBALANCE_ENV};
 use intentd_server::repos::{ReposServiceClient, ReposServiceHost, REPOS_URL_ENV};
 use intentd_server::serve::serve_tenant_with_kind_and_repos;
-use intentd_server::{CLAIM_WAIT_ENV, HANDOFF_ENV, REPLICA_ENV, REQUEST_WRITES_ENV};
-use intentd_test_support::GuardedChild;
 use lease_timing::{lease_timing, short_lease};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -1752,68 +1750,6 @@ impl MockGitHubServer {
     }
 }
 
-async fn tenant_lease_row(pool: &PgPool, tenant: &str) -> (String, i64) {
-    sqlx::query_as(
-        "SELECT COALESCE(holder, ''), token FROM lease \
-         WHERE tenant_id = $1 AND scope = 'tenant' AND lease_key = ''",
-    )
-    .bind(tenant)
-    .fetch_one(pool)
-    .await
-    .expect("read tenant lease row")
-}
-
-async fn try_tenant_lease_row(pool: &PgPool, tenant: &str) -> Option<(String, i64)> {
-    sqlx::query_as(
-        "SELECT COALESCE(holder, ''), token FROM lease \
-         WHERE tenant_id = $1 AND scope = 'tenant' AND lease_key = ''",
-    )
-    .bind(tenant)
-    .fetch_optional(pool)
-    .await
-    .expect("read optional tenant lease row")
-}
-
-fn with_database(url: &str, name: &str) -> String {
-    let (head, query) = url
-        .split_once('?')
-        .map_or((url, None), |(h, q)| (h, Some(q)));
-    let base = head.rsplit_once('/').map_or(head, |(b, _)| b);
-    match query {
-        Some(q) => format!("{base}/{name}?{q}"),
-        None => format!("{base}/{name}"),
-    }
-}
-
-/// Create an isolated migrated Postgres database so `tenant_placement` rows
-/// driven by a real `intentd-server` child process never collide with other
-/// tests sharing the cluster.
-async fn fresh_isolated_db() -> Option<(String, PgPool)> {
-    let Ok(base) = std::env::var("INTENT_STORE_TEST_PG_URL") else {
-        assert!(
-            std::env::var("INTENT_STORE_REQUIRE_PG").as_deref() != Ok("1"),
-            "INTENT_STORE_REQUIRE_PG=1 but INTENT_STORE_TEST_PG_URL is unset"
-        );
-        eprintln!("skipping: INTENT_STORE_TEST_PG_URL is unset");
-        return None;
-    };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_secs();
-    let name = format!("intent_store_test_{now}_{}", uuid::Uuid::new_v4().simple());
-    let admin = pg::connect(&base, 1).await.expect("connect admin db");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .expect("create isolated test database");
-    admin.close().await;
-    let url = with_database(&base, &name);
-    let pool = pg::connect(&url, 8).await.expect("connect isolated db");
-    pg::migrate(&pool).await.expect("migrate isolated db");
-    Some((url, pool))
-}
-
 /// A3d-R10 failover e2e: real `intentd-server` child process (`srv-holder-1`)
 /// holds the cloud tenant lease alongside `intentd-repos` + Postgres + `MinIO`.
 /// After seeding the cloud workspace and home push, `srv-holder-1` (real OS
@@ -1826,7 +1762,7 @@ async fn fresh_isolated_db() -> Option<(String, PgPool)> {
 /// merges a PR against mock GitHub — with zero clones on either server's disk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_zero_clones() {
-    let Some((db_url, pool)) = fresh_isolated_db().await else {
+    let Some((db_url, pool)) = common::fresh_isolated_db().await else {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -2109,7 +2045,7 @@ async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_z
     }
     assert_no_repo_data(&seed_data_dir);
 
-    let (_, seed_epoch) = tenant_lease_row(&pool, &tenant).await;
+    let (_, seed_epoch) = common::tenant_lease_row(&pool, &tenant).await;
     served_seed
         .fence()
         .fire("test: hand off to real server process");
@@ -2125,68 +2061,37 @@ async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_z
         .expect("register cloud tenant in tenant_placement");
 
     let server1_data_dir = dir.path().join("server1-data");
-    std::fs::create_dir_all(&server1_data_dir).unwrap();
     let server1_log = dir.path().join("srv-holder-1.log");
-    let log_file = std::fs::File::create(&server1_log).unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_intentd-server"));
-    cmd.env("INTENTD_POSTGRES_URL", &db_url)
-        .env_remove("INTENTD_POSTGRES_TENANTS")
-        .env(PLACEMENT_ENV, "dynamic")
-        .env(MAX_TENANTS_ENV, "4")
-        .env("INTENTD_SERVER_INSTANCE", "srv-holder-1")
-        .env("INTENTD_SERVER_INTERNAL_ADDR", "127.0.0.1:9")
-        .env("INTENTD_SERVER_WS_PORT", "0")
-        .env("INTENTD_DATA_DIR", &server1_data_dir)
-        .env(REPOS_URL_ENV, &repos_url)
-        .env(INTERNAL_PORT_ENV, "0")
-        .env(INTERNAL_CERT_ENV, &srv_cert_path)
-        .env(INTERNAL_KEY_ENV, &srv_key_path)
-        .env(INTERNAL_CA_ENV, &ca_cert_path)
-        .env("RUST_LOG", "info")
-        .env("NO_COLOR", "1")
-        .env(
-            "INTENTD_SECRETS_KEY",
-            "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU=",
-        )
-        .env("INTENTD_SECRETS_KEY_ID", "k1")
-        .env_remove(REPLICA_ENV)
-        .env_remove(REQUEST_WRITES_ENV)
-        .env_remove(HANDOFF_ENV)
-        .env_remove(REBALANCE_ENV)
-        .env(CLAIM_WAIT_ENV, "0")
-        .stdin(Stdio::null())
-        .stdout(log_file.try_clone().unwrap())
-        .stderr(log_file);
-    let mut holder1_child = GuardedChild::spawn(&mut cmd).expect("spawn real intentd-server");
+    let srv_cert_str = srv_cert_path.to_string_lossy().into_owned();
+    let srv_key_str = srv_key_path.to_string_lossy().into_owned();
+    let ca_cert_str = ca_cert_path.to_string_lossy().into_owned();
+    let extra_env = [
+        (REPOS_URL_ENV, repos_url.as_str()),
+        (INTERNAL_PORT_ENV, "0"),
+        (INTERNAL_CERT_ENV, srv_cert_str.as_str()),
+        (INTERNAL_KEY_ENV, srv_key_str.as_str()),
+        (INTERNAL_CA_ENV, ca_cert_str.as_str()),
+    ];
+    let mut holder1_child = common::spawn_dynamic_server_child(&common::DynamicServerChildConfig {
+        db_url: &db_url,
+        instance: "srv-holder-1",
+        data_dir: &server1_data_dir,
+        log_path: &server1_log,
+        secrets_key_b64: "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU=",
+        extra_env: &extra_env,
+    });
 
     // Wait for the real `intentd-server` child process to claim the cloud tenant lease.
-    let epoch1 = tokio::time::timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(30)),
-        async {
-            loop {
-                if let Some((holder, token)) = try_tenant_lease_row(&pool, &tenant).await {
-                    if holder == "srv-holder-1" && token > seed_epoch {
-                        return token;
-                    }
-                }
-                if let Some(status) = holder1_child.try_wait().expect("poll srv-holder-1") {
-                    panic!(
-                        "real intentd-server child srv-holder-1 exited early ({status}); log:\n{}",
-                        std::fs::read_to_string(&server1_log).unwrap_or_default()
-                    );
-                }
-                // timing-guard: poll interval while waiting for child intentd-server to claim lease
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        },
+    let epoch1 = common::wait_for_child_lease_claim(
+        &pool,
+        &tenant,
+        "srv-holder-1",
+        seed_epoch,
+        Duration::from_secs(30),
+        &mut holder1_child,
+        &server1_log,
     )
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "real intentd-server child srv-holder-1 never claimed tenant lease; log:\n{}",
-            std::fs::read_to_string(&server1_log).unwrap_or_default()
-        )
-    });
+    .await;
 
     let holder1_log_text = std::fs::read_to_string(&server1_log).unwrap_or_default();
     assert!(
@@ -2272,7 +2177,7 @@ async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_z
     .await
     .expect("server 2 timed out claiming tenant lease after srv-holder-1 SIGKILL");
 
-    let (holder2, epoch2) = tenant_lease_row(&pool, &tenant).await;
+    let (holder2, epoch2) = common::tenant_lease_row(&pool, &tenant).await;
     assert_eq!(holder2, "srv-holder-2");
     assert!(
         epoch2 > epoch1,

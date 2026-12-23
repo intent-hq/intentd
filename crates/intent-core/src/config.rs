@@ -394,8 +394,14 @@ impl Config {
 }
 
 /// The data dir [`Config::resolve`] uses: `INTENTD_DATA_DIR`, else the
-/// platform default.
-fn resolve_data_dir() -> Result<PathBuf> {
+/// platform default. Resolves the path without reading or creating
+/// `config.toml` (for `intentd-server`, whose tenant settings live in
+/// Postgres rather than a local `config.toml`).
+///
+/// # Errors
+///
+/// Returns `Error::Internal` if the platform data directory cannot be resolved.
+pub fn resolve_data_dir() -> Result<PathBuf> {
     match std::env::var_os("INTENTD_DATA_DIR") {
         Some(p) => Ok(PathBuf::from(p)),
         None => directories::ProjectDirs::from("", "", "intentd")

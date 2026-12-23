@@ -17,6 +17,14 @@
 //!    attachment path with the home detached, `note.readAsset` (note image and
 //!    status image), `app.readBundle`, and `script.output`.
 //!
+//! 3. `cloud_tenant_process_kill_failover_e2e` spawns real `intentd-server` OS
+//!    child processes (reusing `common::spawn_dynamic_server_child`), commits
+//!    cloud-tenant objects over authenticated WebSocket RPC, starts an
+//!    uncommitted mid-upload, abruptly `SIGKILL`s holder 1 and deletes its
+//!    data dir, then verifies on replacement child holder 2: byte parity for
+//!    all reads, no committed pointer to a missing object, clean mid-upload
+//!    retry with consistent quota, and a clean disk census.
+//!
 //! Needs `--features postgres` and `INTENT_STORE_TEST_PG_URL` (skipped without
 //! the URL unless `INTENT_STORE_REQUIRE_PG=1`). S3 tests run against real
 //! `MinIO` and fail if `minio` is absent when `INTENTD_REQUIRE_MINIO=1`.
@@ -49,10 +57,19 @@ use intent_services::object_storage_jobs::WORKSPACE_OBJECT_DELETE_JOB;
 use intent_services::retention::TenantSweepTiming;
 use intent_services::storage_ports::AttachmentSource;
 use intent_services::{Services, SubscriptionFilter};
-use intent_store::postgres::{self as pg, PgPool, SecretKeyring};
+use intent_store::postgres::{
+    self as pg, add_tenant_placement, PgPool, PlacementKind, SecretKeyring, TenantId as PgTenantId,
+    LEASE_TTL,
+};
 use intent_store::{AttachmentRecord, OrchestratorOnly};
+use intentd_server::cloud_auth::ACCOUNTS_INTERNAL_URL_ENV;
+use intentd_server::listen::{
+    INSECURE_ENV, INTERNAL_CA_ENV, INTERNAL_CERT_ENV, INTERNAL_KEY_ENV, INTERNAL_PORT_ENV,
+    PUBLIC_DOMAIN_ENV, TLS_DIR_ENV,
+};
 use intentd_server::object_storage::{
-    ObjectStorageBackend, DEFAULT_QUOTA_BYTES, DEFAULT_STAGING_BUDGET_BYTES,
+    ObjectStorageBackend, DEFAULT_QUOTA_BYTES, DEFAULT_STAGING_BUDGET_BYTES, S3_ACCESS_KEY_ENV,
+    S3_BUCKET_ENV, S3_ENDPOINT_ENV, S3_FORCE_PATH_STYLE_ENV, S3_REGION_ENV, S3_SECRET_KEY_ENV,
 };
 use intentd_server::serve::{serve_tenant_with_kind_and_deps, LeaseTiming, ServedTenant};
 use lease_timing::{lease_timing, short_lease};
@@ -1437,4 +1454,821 @@ async fn cloud_tenant_failover_e2e() {
     );
 
     holder2.drain(None).await;
+}
+
+/// Read `tenant_object_usage.bytes` directly from Postgres for `tenant`.
+async fn pg_object_usage_bytes(pool: &PgPool, tenant: &str) -> u64 {
+    let bytes: Option<i64> =
+        sqlx::query_scalar("SELECT bytes FROM tenant_object_usage WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_optional(pool)
+            .await
+            .expect("query tenant_object_usage");
+    u64::try_from(bytes.unwrap_or(0)).expect("non-negative tenant_object_usage")
+}
+
+/// Real OS process-kill (`SIGKILL`) failover e2e on Postgres + `MinIO`:
+///
+/// Reuses the shared `common::spawn_dynamic_server_child` harness (factored out
+/// of `repos_service_e2e`):
+/// 1. Real `intentd-server` child process #1 (`srv-holder-1`) claims a cloud
+///    tenant via dynamic placement with `INTENTD_OBJECTS_S3_*` pointed at
+///    `MinIO`. Over a real WebSocket RPC connection it commits an attachment,
+///    note image, status image, and installed app bundle, and starts a
+///    **mid-upload** (`file.attachmentUpload.begin` + `chunk` with an
+///    `idempotencyKey`, left uncommitted).
+/// 2. `srv-holder-1` is abruptly killed with `SIGKILL` (`kill_tree()`) without
+///    releasing its lease, and its local `INTENTD_DATA_DIR` is deleted.
+/// 3. Replacement `intentd-server` child process #2 (`srv-holder-2`, fresh
+///    `INTENTD_DATA_DIR`, cold S3 client & LRU cache) acquires the expired
+///    tenant lease at a strictly higher epoch. Over a real WebSocket RPC
+///    connection it proves:
+///    - **Kill after upload:** `file.getAttachmentInfo`, `file.read` of the
+///      detached-home attachment path and placed attachment, `note.readAsset`
+///      (note image + status image), `app.readBundle`, and `script.output`
+///      (from the stored snapshot) all return identical bytes.
+///    - **Kill mid-upload:** no committed pointer exists for the killed
+///      in-flight upload, committing the dead `uploadId` is refused cleanly,
+///      retrying `file.attachmentUpload.begin` with the same `idempotencyKey`
+///      + `chunk` + `commit` succeeds and reads back identical bytes, and
+///      `tenant_object_usage` stays exact (no leaked reservation).
+///    - **Disk census on replacement holder:** zero files or symlinks exist
+///      under `srv-holder-2`'s `INTENTD_DATA_DIR` outside
+///      `tenants/<escaped>/scratch/` (and process-wide `node-git-hooks/`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_tenant_process_kill_failover_e2e() {
+    let Some((db_url, pool)) = common::fresh_isolated_db().await else {
+        return;
+    };
+    let Some(minio) = intentd_test_support::minio::MinioServer::start().await else {
+        return;
+    };
+
+    let run = run_id();
+    let bucket = format!("intent-a7-o10-sigkill-{run}");
+    let s3 = minio_s3(&minio, bucket.clone()).await;
+    let backend = Arc::new(ObjectStorageBackend::new(
+        Arc::clone(&s3) as Arc<dyn ObjectStore>,
+        DEFAULT_QUOTA_BYTES,
+        DEFAULT_STAGING_BUDGET_BYTES,
+    ));
+
+    let tenant = format!("a7-o10-sigkill-{run}");
+    let pg_tenant = PgTenantId::new(&tenant).expect("valid tenant id");
+    // 32 bytes of 0x73 base64-encoded — matches `test_keyring()`.
+    let secrets_key_b64 = base64::engine::general_purpose::STANDARD.encode([0x73u8; 32]);
+
+    // -------------------------------------------------------------------------
+    // Phase 0: Seed a persisted cloud workspace with a detached cloud home, a
+    // detached-home attachment copy in S3, and a settled script output snapshot
+    // in S3, then release the bootstrap holder cleanly.
+    // -------------------------------------------------------------------------
+    let seed_dir = tempfile::tempdir().unwrap();
+    let mut seed_served = serve_tenant_with_kind_and_deps(
+        pool.clone(),
+        &tenant,
+        seed_dir.path(),
+        "srv-seed",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::Cloud,
+        None,
+        Some(Arc::clone(&backend)),
+    )
+    .await
+    .expect("serve seed cloud tenant");
+    let seed_svc = seed_served
+        .services()
+        .clone()
+        .with_remote_launch_port(Arc::new(CensusRemoteLaunchPort));
+
+    let created_ws = with_caller(
+        owner(),
+        seed_svc.create_workspace(
+            WorkspaceCreate {
+                title: Some("SIGKILL Failover Workspace".into()),
+                ..Default::default()
+            },
+            None,
+        ),
+    )
+    .await
+    .expect("seed create_workspace");
+    let ws = created_ws.workspace.id;
+
+    // Seed a detached-home attachment copy in S3 + Postgres pointer.
+    let detached_att_bytes = b"sigkill-detached-home-attachment-bytes-9876543210";
+    let detached_att_path = ".intent/attachments/sigkill-doc.txt";
+    let detached_att_id = uuid::Uuid::new_v4().to_string();
+    let kept = seed_svc
+        .attachment_blobs()
+        .keep_home_copy(
+            &ws,
+            &detached_att_id,
+            None,
+            detached_att_path,
+            &AttachmentSource::Bytes(detached_att_bytes),
+        )
+        .await
+        .expect("seed keep_home_copy");
+    assert!(kept.kept);
+    seed_svc
+        .store()
+        .insert_attachment(&AttachmentRecord {
+            id: detached_att_id.clone(),
+            workspace_id: ws.clone(),
+            file_name: "sigkill-doc.txt".into(),
+            mime_type: Some("text/plain".into()),
+            size: i64::try_from(detached_att_bytes.len()).unwrap(),
+            uploaded_at: intent_core::now_iso(),
+            stored_path: detached_att_path.into(),
+            object_key: kept.object_key.clone(),
+            sha256: kept.sha256.clone(),
+        })
+        .await
+        .expect("seed insert_attachment");
+    seed_svc
+        .store()
+        .set_workspace_home(
+            &ws,
+            &WorkspaceHome {
+                home_id: HomeId::new(),
+                node_id: None,
+                cloud_machine_id: Some("cloud-home-sigkill".into()),
+                name: "detached-sigkill-home".into(),
+                state: HomeState::Detached,
+                since: intent_core::now_iso(),
+                last_backup_at: None,
+                backup_warning: false,
+                setup: None,
+            },
+        )
+        .await
+        .expect("seed detached workspace home");
+
+    // Seed a settled script run and output snapshot in S3.
+    let script_created = with_caller(
+        owner(),
+        seed_svc.script_create(
+            ws.clone(),
+            intent_core::ScriptCreateParams {
+                purpose: None,
+                name: "sigkill-script".into(),
+                command: "echo sigkill".into(),
+                mode: ScriptMode::Command,
+                cwd: None,
+                env: None,
+                category: None,
+                auto_start: None,
+                script_id: None,
+            },
+        ),
+    )
+    .await
+    .expect("seed script_create");
+    let script_id = script_created["id"].as_str().unwrap().to_owned();
+    let script_run_id = format!("run-sigkill-{run}");
+    let script_bytes = b"sigkill-line-1\nsigkill-line-2\nsigkill-line-3\n";
+    seed_svc
+        .store()
+        .admit_script_run(&ws, &script_id, &script_run_id)
+        .await
+        .expect("seed admit_script_run");
+    assert!(seed_svc
+        .store()
+        .settle_script_run(
+            &ws,
+            &script_id,
+            &script_run_id,
+            &intent_core::ScriptLastRun {
+                run_id: Some(script_run_id.clone()),
+                outcome: intent_core::ScriptRunOutcome::Succeeded,
+                exit_code: Some(0),
+                started_at: Some(intent_core::now_iso()),
+                stopped_at: intent_core::now_iso(),
+                error: None,
+                started_by: None,
+                exit_reason: None,
+            },
+            false,
+        )
+        .await
+        .expect("seed settle_script_run"));
+    seed_svc
+        .script_output_archive()
+        .put_snapshot(
+            ws.as_str(),
+            &script_id,
+            &script_run_id,
+            script_bytes.to_vec(),
+        )
+        .await
+        .expect("seed put_snapshot");
+
+    let (_, seed_epoch) = common::tenant_lease_row(&pool, &tenant).await;
+    seed_served.drain(None).await;
+    seed_served.fence().fire("hand off to real child holder 1");
+    seed_served.stopped().await;
+    assert!(seed_served
+        .lease()
+        .release()
+        .await
+        .expect("release seed lease"));
+    drop(seed_svc);
+    drop(seed_served);
+    drop(seed_dir);
+
+    add_tenant_placement(&pool, &pg_tenant, PlacementKind::Cloud)
+        .await
+        .expect("register cloud tenant in tenant_placement");
+
+    // -------------------------------------------------------------------------
+    // Phase 1: Real `intentd-server` OS child process #1 (`srv-holder-1`)
+    // uploads live attachment, note image, status image, and app bundle over
+    // WebSocket RPC, starts an uncommitted mid-upload, and is killed with
+    // SIGKILL.
+    // -------------------------------------------------------------------------
+    let work_dir = tempfile::tempdir().unwrap();
+    let mtls_dir = work_dir.path().join("internal-mtls");
+    std::fs::create_dir_all(&mtls_dir).unwrap();
+    let mtls_bundle = intentd_test_support::mtls::generate_mtls_bundle();
+    let mtls_paths = mtls_bundle.write_to(&mtls_dir);
+    let mtls_cert_str = mtls_paths.server_cert.to_string_lossy().into_owned();
+    let mtls_key_str = mtls_paths.server_key.to_string_lossy().into_owned();
+    let mtls_ca_str = mtls_paths.ca.to_string_lossy().into_owned();
+
+    let public_domain = "cloud.test";
+    let accounts = common::MockCloudAccounts::start(tenant.clone(), "u-o10-owner".into()).await;
+    let token1 = accounts.admin_token(&tenant, "u-o10-owner", "s-sigkill-1");
+
+    let server1_data_dir = work_dir.path().join("server1-data");
+    let server1_listen_dir = work_dir.path().join("server1-listen");
+    std::fs::create_dir_all(&server1_listen_dir).unwrap();
+    let server1_tls = server1_listen_dir.join("tls");
+    let server1_log = work_dir.path().join("srv-holder-1.log");
+
+    let minio_endpoint = minio.endpoint_url();
+    let minio_access = minio.access_key().to_owned();
+    let minio_secret = minio.secret_key().to_owned();
+    let server1_tls_str = server1_tls.to_string_lossy().into_owned();
+    let env1 = [
+        (S3_BUCKET_ENV, bucket.as_str()),
+        (S3_REGION_ENV, "us-east-2"),
+        (S3_ENDPOINT_ENV, minio_endpoint.as_str()),
+        (S3_FORCE_PATH_STYLE_ENV, "true"),
+        (S3_ACCESS_KEY_ENV, minio_access.as_str()),
+        (S3_SECRET_KEY_ENV, minio_secret.as_str()),
+        (INSECURE_ENV, "1"),
+        (PUBLIC_DOMAIN_ENV, public_domain),
+        (TLS_DIR_ENV, server1_tls_str.as_str()),
+        (ACCOUNTS_INTERNAL_URL_ENV, accounts.base_url()),
+        (
+            intent_cloud_auth::ISSUER_ENV,
+            common::MockCloudAccounts::ISSUER,
+        ),
+        (INTERNAL_PORT_ENV, "0"),
+        (INTERNAL_CERT_ENV, mtls_cert_str.as_str()),
+        (INTERNAL_KEY_ENV, mtls_key_str.as_str()),
+        (INTERNAL_CA_ENV, mtls_ca_str.as_str()),
+    ];
+    let mut holder1 = common::spawn_dynamic_server_child(&common::DynamicServerChildConfig {
+        db_url: &db_url,
+        instance: "srv-holder-1",
+        data_dir: &server1_data_dir,
+        log_path: &server1_log,
+        secrets_key_b64: &secrets_key_b64,
+        extra_env: &env1,
+    });
+
+    let epoch1 = common::wait_for_child_lease_claim(
+        &pool,
+        &tenant,
+        "srv-holder-1",
+        seed_epoch,
+        Duration::from_secs(30),
+        &mut holder1,
+        &server1_log,
+    )
+    .await;
+    let mut ws1 = common::wait_for_child_cloud_ws(
+        "srv-holder-1",
+        &tenant,
+        &mtls_bundle,
+        &token1,
+        &mut holder1,
+        &server1_log,
+    )
+    .await;
+    common::result(
+        &common::ws_rpc(
+            &mut ws1,
+            1,
+            "client.hello",
+            json!({ "clientId": "sigkill-client-1" }),
+        )
+        .await,
+    );
+
+    // 1a. Committed attachment upload on holder 1 (`file.placeAttachment`).
+    let placed_att_bytes = b"sigkill-holder1-placed-attachment-bytes";
+    let placed_att = common::result(
+        &common::ws_rpc(
+            &mut ws1,
+            2,
+            "file.placeAttachment",
+            json!({
+                "workspaceId": WorkspaceId::chief().as_str(),
+                "fileName": "holder1-placed.txt",
+                "data": base64::engine::general_purpose::STANDARD.encode(placed_att_bytes),
+                "mimeType": "text/plain",
+            }),
+        )
+        .await,
+    )
+    .clone();
+    let placed_att_id = placed_att["attachmentId"].as_str().unwrap().to_owned();
+    let placed_att_path = placed_att["path"].as_str().unwrap().to_owned();
+
+    // 1b. Committed note image + status image on holder 1.
+    let note_img_bytes = b"\x89PNG\r\n\x1a\nsigkill-note-image-bytes";
+    let saved_note_img = common::result(
+        &common::ws_rpc(
+            &mut ws1,
+            3,
+            "note.saveAsset",
+            json!({
+                "workspaceId": ws.as_str(),
+                "data": base64::engine::general_purpose::STANDARD.encode(note_img_bytes),
+                "mimeType": "image/png",
+                "originalName": "sigkill-note.png",
+            }),
+        )
+        .await,
+    )
+    .clone();
+    let note_img_id = saved_note_img["assetId"].as_str().unwrap().to_owned();
+
+    let status_img_bytes = b"\x89PNG\r\n\x1a\nsigkill-status-image-bytes";
+    let saved_status_img = common::result(
+        &common::ws_rpc(
+            &mut ws1,
+            4,
+            "note.saveAsset",
+            json!({
+                "workspaceId": ws.as_str(),
+                "data": base64::engine::general_purpose::STANDARD.encode(status_img_bytes),
+                "mimeType": "image/png",
+                "originalName": "sigkill-status.png",
+            }),
+        )
+        .await,
+    )
+    .clone();
+    let status_img_id = saved_status_img["assetId"].as_str().unwrap().to_owned();
+    common::result(
+        &common::ws_rpc(
+            &mut ws1,
+            5,
+            "workspace.update",
+            json!({
+                "workspaceId": ws.as_str(),
+                "statusImageAssetId": status_img_id,
+            }),
+        )
+        .await,
+    );
+
+    // 1c. Committed app install on holder 1.
+    let app_id = "sigkill-failover-app";
+    let manifest_bytes = app_manifest(app_id, "2.0.0");
+    let bundle_bytes = b"<html><body>sigkill-real-process-bundle</body></html>";
+    let zip = build_stored_zip(&[
+        ("intent-app.json", &manifest_bytes),
+        ("index.html", bundle_bytes),
+    ]);
+    let app_begun = common::result(
+        &common::ws_rpc(
+            &mut ws1,
+            6,
+            "file.attachmentUpload.begin",
+            json!({
+                "purpose": "app-package",
+                "fileName": "sigkill.intentapp",
+                "sizeBytes": zip.len(),
+                "sha256": sha256_hex(&zip),
+            }),
+        )
+        .await,
+    )
+    .clone();
+    let app_upload_id = app_begun["uploadId"].as_str().unwrap().to_owned();
+    common::result(
+        &common::ws_rpc(
+            &mut ws1,
+            7,
+            "file.attachmentUpload.chunk",
+            json!({
+                "uploadId": app_upload_id,
+                "seq": 0,
+                "data": base64::engine::general_purpose::STANDARD.encode(&zip),
+            }),
+        )
+        .await,
+    );
+    common::result(
+        &common::ws_rpc(
+            &mut ws1,
+            8,
+            "app.install",
+            json!({ "uploadId": app_upload_id }),
+        )
+        .await,
+    );
+
+    // 1d. MID-UPLOAD on holder 1: begin + chunk staged in holder 1's scratch/,
+    //     NEVER committed before SIGKILL.
+    let mid_upload_bytes = b"sigkill-mid-upload-recovered-payload-424242";
+    let mid_upload_sha = sha256_hex(mid_upload_bytes);
+    let mid_upload_idem = format!("sigkill-mid-upload-idem-{run}");
+    let mid_begun = common::result(
+        &common::ws_rpc(
+            &mut ws1,
+            9,
+            "file.attachmentUpload.begin",
+            json!({
+                "workspaceId": WorkspaceId::chief().as_str(),
+                "fileName": "mid-upload.txt",
+                "sizeBytes": mid_upload_bytes.len(),
+                "sha256": mid_upload_sha,
+                "mimeType": "text/plain",
+                "idempotencyKey": mid_upload_idem,
+            }),
+        )
+        .await,
+    )
+    .clone();
+    let dead_upload_id = mid_begun["uploadId"].as_str().unwrap().to_owned();
+    common::result(
+        &common::ws_rpc(
+            &mut ws1,
+            10,
+            "file.attachmentUpload.chunk",
+            json!({
+                "uploadId": dead_upload_id,
+                "seq": 0,
+                "data": base64::engine::general_purpose::STANDARD.encode(mid_upload_bytes),
+            }),
+        )
+        .await,
+    );
+
+    let usage_before_kill = pg_object_usage_bytes(&pool, &tenant).await;
+    let expected_committed_before_kill = (detached_att_bytes.len()
+        + script_bytes.len()
+        + placed_att_bytes.len()
+        + note_img_bytes.len()
+        + status_img_bytes.len()
+        + manifest_bytes.len()
+        + bundle_bytes.len()) as u64;
+    assert_eq!(
+        usage_before_kill, expected_committed_before_kill,
+        "quota before SIGKILL must match committed objects only (no mid-upload leak)"
+    );
+
+    // Abrupt OS SIGKILL of holder 1 (lease is NOT released) and delete its disk.
+    drop(ws1);
+    holder1
+        .kill_tree()
+        .expect("SIGKILL real intentd-server holder 1");
+    let _ = holder1.wait();
+    std::fs::remove_dir_all(&server1_data_dir).expect("delete killed holder 1 data dir");
+
+    // -------------------------------------------------------------------------
+    // Phase 2: Replacement real `intentd-server` OS child process #2
+    // (`srv-holder-2`) with fresh data dir and cold S3 client claims the
+    // expired lease, proves byte parity for all reads, proves mid-upload
+    // recovery + quota consistency, and passes the disk census.
+    // -------------------------------------------------------------------------
+    let token2 = accounts.admin_token(&tenant, "u-o10-owner", "s-sigkill-2");
+    let server2_data_dir = work_dir.path().join("server2-data");
+    let server2_listen_dir = work_dir.path().join("server2-listen");
+    std::fs::create_dir_all(&server2_listen_dir).unwrap();
+    let server2_tls = server2_listen_dir.join("tls");
+    let server2_log = work_dir.path().join("srv-holder-2.log");
+    let server2_tls_str = server2_tls.to_string_lossy().into_owned();
+    let env2 = [
+        (S3_BUCKET_ENV, bucket.as_str()),
+        (S3_REGION_ENV, "us-east-2"),
+        (S3_ENDPOINT_ENV, minio_endpoint.as_str()),
+        (S3_FORCE_PATH_STYLE_ENV, "true"),
+        (S3_ACCESS_KEY_ENV, minio_access.as_str()),
+        (S3_SECRET_KEY_ENV, minio_secret.as_str()),
+        (INSECURE_ENV, "1"),
+        (PUBLIC_DOMAIN_ENV, public_domain),
+        (TLS_DIR_ENV, server2_tls_str.as_str()),
+        (ACCOUNTS_INTERNAL_URL_ENV, accounts.base_url()),
+        (
+            intent_cloud_auth::ISSUER_ENV,
+            common::MockCloudAccounts::ISSUER,
+        ),
+        (INTERNAL_PORT_ENV, "0"),
+        (INTERNAL_CERT_ENV, mtls_cert_str.as_str()),
+        (INTERNAL_KEY_ENV, mtls_key_str.as_str()),
+        (INTERNAL_CA_ENV, mtls_ca_str.as_str()),
+    ];
+    let mut holder2 = common::spawn_dynamic_server_child(&common::DynamicServerChildConfig {
+        db_url: &db_url,
+        instance: "srv-holder-2",
+        data_dir: &server2_data_dir,
+        log_path: &server2_log,
+        secrets_key_b64: &secrets_key_b64,
+        extra_env: &env2,
+    });
+
+    let epoch2 = common::wait_for_child_lease_claim(
+        &pool,
+        &tenant,
+        "srv-holder-2",
+        epoch1,
+        LEASE_TTL + Duration::from_secs(30),
+        &mut holder2,
+        &server2_log,
+    )
+    .await;
+    assert!(
+        epoch2 > epoch1,
+        "replacement holder epoch ({epoch2}) must exceed SIGKILL'd holder epoch ({epoch1})"
+    );
+    let mut ws2 = common::wait_for_child_cloud_ws(
+        "srv-holder-2",
+        &tenant,
+        &mtls_bundle,
+        &token2,
+        &mut holder2,
+        &server2_log,
+    )
+    .await;
+    common::result(
+        &common::ws_rpc(
+            &mut ws2,
+            1,
+            "client.hello",
+            json!({ "clientId": "sigkill-client-2" }),
+        )
+        .await,
+    );
+
+    // 2a. Kill-after-upload verification: file.getAttachmentInfo + attachment reads.
+    let detached_info = common::result(
+        &common::ws_rpc(
+            &mut ws2,
+            2,
+            "file.getAttachmentInfo",
+            json!({ "attachmentId": detached_att_id }),
+        )
+        .await,
+    )
+    .clone();
+    assert_eq!(detached_info["exists"], true);
+    let detached_read = common::result(
+        &common::ws_rpc(
+            &mut ws2,
+            3,
+            "file.read",
+            json!({ "workspaceId": ws.as_str(), "path": detached_att_path }),
+        )
+        .await,
+    )
+    .clone();
+    assert_eq!(
+        detached_read.as_str().unwrap().as_bytes(),
+        detached_att_bytes
+    );
+
+    let placed_info = common::result(
+        &common::ws_rpc(
+            &mut ws2,
+            4,
+            "file.getAttachmentInfo",
+            json!({ "attachmentId": placed_att_id }),
+        )
+        .await,
+    )
+    .clone();
+    assert_eq!(placed_info["exists"], true);
+    let placed_read = common::result(
+        &common::ws_rpc(
+            &mut ws2,
+            5,
+            "file.read",
+            json!({
+                "workspaceId": WorkspaceId::chief().as_str(),
+                "path": placed_att_path,
+            }),
+        )
+        .await,
+    )
+    .clone();
+    assert_eq!(placed_read.as_str().unwrap().as_bytes(), placed_att_bytes);
+
+    // 2b. note.readAsset (note image + status image + statusImageAssetId).
+    let note_img2 = common::result(
+        &common::ws_rpc(
+            &mut ws2,
+            6,
+            "note.readAsset",
+            json!({ "workspaceId": ws.as_str(), "asset": note_img_id }),
+        )
+        .await,
+    )
+    .clone();
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(note_img2["data"].as_str().unwrap())
+            .unwrap(),
+        note_img_bytes
+    );
+
+    let ws2_get = common::result(
+        &common::ws_rpc(
+            &mut ws2,
+            7,
+            "workspace.get",
+            json!({ "workspaceId": ws.as_str() }),
+        )
+        .await,
+    )
+    .clone();
+    assert_eq!(
+        ws2_get["workspace"]["statusImageAssetId"].as_str(),
+        Some(status_img_id.as_str())
+    );
+    let status_img2 = common::result(
+        &common::ws_rpc(
+            &mut ws2,
+            8,
+            "note.readAsset",
+            json!({ "workspaceId": ws.as_str(), "asset": status_img_id }),
+        )
+        .await,
+    )
+    .clone();
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(status_img2["data"].as_str().unwrap())
+            .unwrap(),
+        status_img_bytes
+    );
+
+    // 2c. app.readBundle.
+    let bundle2 = common::result(
+        &common::ws_rpc(
+            &mut ws2,
+            9,
+            "app.readBundle",
+            json!({ "appId": app_id, "path": "index.html" }),
+        )
+        .await,
+    )
+    .clone();
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(bundle2["contentBase64"].as_str().unwrap())
+            .unwrap(),
+        bundle_bytes
+    );
+
+    // 2d. script.output from the stored snapshot.
+    let out2 = common::result(
+        &common::ws_rpc(
+            &mut ws2,
+            10,
+            "script.output",
+            json!({ "workspaceId": ws.as_str(), "scriptId": script_id, "maxLines": 50 }),
+        )
+        .await,
+    )
+    .clone();
+    assert!(
+        out2.as_str()
+            .unwrap()
+            .contains("sigkill-line-1\nsigkill-line-2\nsigkill-line-3"),
+        "unexpected script.output on replacement child holder: {out2}"
+    );
+
+    // 2e. Kill-mid-upload verification:
+    // - No committed pointer exists for `mid_upload_idem` (no pointer to a missing object).
+    let missing_idem_resp = common::ws_rpc(
+        &mut ws2,
+        11,
+        "file.getAttachmentInfo",
+        json!({
+            "workspaceId": WorkspaceId::chief().as_str(),
+            "idempotencyKey": mid_upload_idem,
+        }),
+    )
+    .await;
+    assert!(
+        missing_idem_resp.get("error").is_some(),
+        "killed mid-upload must not have a committed pointer: {missing_idem_resp}"
+    );
+
+    // - Attempting to commit the dead uploadId from holder 1 fails cleanly.
+    let dead_commit_resp = common::ws_rpc(
+        &mut ws2,
+        12,
+        "file.attachmentUpload.commit",
+        json!({ "uploadId": dead_upload_id }),
+    )
+    .await;
+    assert!(
+        dead_commit_resp.get("error").is_some(),
+        "dead uploadId from killed holder 1 must not commit: {dead_commit_resp}"
+    );
+
+    // - Retry path: begin again with the SAME idempotencyKey, chunk, commit,
+    //   and read back the exact bytes.
+    let retry_begun = common::result(
+        &common::ws_rpc(
+            &mut ws2,
+            13,
+            "file.attachmentUpload.begin",
+            json!({
+                "workspaceId": WorkspaceId::chief().as_str(),
+                "fileName": "mid-upload.txt",
+                "sizeBytes": mid_upload_bytes.len(),
+                "sha256": mid_upload_sha,
+                "mimeType": "text/plain",
+                "idempotencyKey": mid_upload_idem,
+            }),
+        )
+        .await,
+    )
+    .clone();
+    let retry_upload_id = retry_begun["uploadId"].as_str().unwrap().to_owned();
+    common::result(
+        &common::ws_rpc(
+            &mut ws2,
+            14,
+            "file.attachmentUpload.chunk",
+            json!({
+                "uploadId": retry_upload_id,
+                "seq": 0,
+                "data": base64::engine::general_purpose::STANDARD.encode(mid_upload_bytes),
+            }),
+        )
+        .await,
+    );
+    let recovered = common::result(
+        &common::ws_rpc(
+            &mut ws2,
+            15,
+            "file.attachmentUpload.commit",
+            json!({ "uploadId": retry_upload_id }),
+        )
+        .await,
+    )
+    .clone();
+    let recovered_path = recovered["path"].as_str().unwrap().to_owned();
+    let recovered_read = common::result(
+        &common::ws_rpc(
+            &mut ws2,
+            16,
+            "file.read",
+            json!({
+                "workspaceId": WorkspaceId::chief().as_str(),
+                "path": recovered_path,
+            }),
+        )
+        .await,
+    )
+    .clone();
+    assert_eq!(
+        recovered_read.as_str().unwrap().as_bytes(),
+        mid_upload_bytes
+    );
+
+    // - Quota consistency: `tenant_object_usage` equals exact committed bytes.
+    let usage_after_recovery = pg_object_usage_bytes(&pool, &tenant).await;
+    assert_eq!(
+        usage_after_recovery,
+        usage_before_kill + mid_upload_bytes.len() as u64,
+        "quota after mid-upload recovery must equal committed bytes with zero leaked reservation"
+    );
+
+    // 2f. Disk census on replacement holder `srv-holder-2`: zero files outside
+    //     `tenants/<escaped>/scratch/` (and process-wide `node-git-hooks/`).
+    let stray_holder2 = collect_stray_files_outside_tenant_scratch(&server2_data_dir, &tenant);
+    assert!(
+        stray_holder2.is_empty(),
+        "replacement child holder srv-holder-2 wrote outside scratch/: {stray_holder2:?}"
+    );
+
+    drop(ws2);
+    holder2
+        .kill_tree()
+        .expect("stop replacement intentd-server holder 2");
+    let _ = holder2.wait();
 }
