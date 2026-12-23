@@ -1233,7 +1233,7 @@ move noticeably. Older machines show no CPU or memory. Newer agent sessions see 
 sub-agents onto the least busy one. An agent started without a **Start on** choice runs on the first row that can run
 it. A sub-agent that an agent starts without naming a machine (or naming only a platform) runs
 where its parent runs when that place has the platform, provider, model and room for it;
-otherwise it goes to the first row that can take it, by the order or by **Least busy** below.
+otherwise it goes to the first row that can take it, by the order or by capacity below.
 Naming a machine always starts it there. Older versions may differ: they kept a remote agent's
 sub-agents on its machine even when it was full. An agent can ask for an **isolated** sub-agent when
 parallel sub-agents would edit the same files or run colliding builds: it gets
@@ -1255,13 +1255,13 @@ the busiest of their agent slots, memory and CPU load (load average where the sy
 Machines whose load is unknown (not connected) come next, then cloud entries (each agent there
 starts a new sandbox), and last the rows that are nearly full or short of memory; rows with
 similar load keep the list's order. Each row is still
-checked as before, so a row that can't take the agent is skipped. With **Least busy**, the New
-Workspace **Runner** picker lists **Auto (least busy)** first and preselects it, unless a runner was
+checked as before, so a row that can't take the agent is skipped. With **Prioritize by list order**
+off, the New Workspace **Runner** picker lists **Auto** first and preselects it, unless a runner was
 chosen there before. **Start on** for a proposed workspace lists it too, but keeps the proposing
 agent's own place preselected when the proposal names one. Picking a specific runner always starts
 the agent there. Each runner row's menu also sets its **Runner role**: **Automatic** (default for
 machines and the host itself), **Overflow** (default for cloud entries — bursts when automatic
-runners are busy under **Least busy**, and follows list order under **Prioritize by list order**), or **On
+runners are busy while **Prioritize by list order** is off, and follows list order while it is on), or **On
 request** (skipped by general automatic placement, while still matching platform-constrained or
 explicit requests). Members can open a row's menu to see its role read-only; older apps without role
 controls keep the daemon's defaults. Older versions may differ. A backend started as an
@@ -2464,8 +2464,8 @@ needs to be set up again. If the script fails or runs longer than 10 minutes, th
 workspace is still archived and its card's status shows the failure.
 
 Intent can archive idle workspaces automatically. It is off by default; turn on
-**Settings → Storage → Archive idle workspaces** (`/settings?tab=storage#storage`)
-and set the number of days (7 when first turned on), or set `autoArchiveIdleAfterDays`
+**Settings → Storage → Archive idle workspaces** (`/settings?tab=storage#storage`;
+older versions may have it under **Workspaces**) and set the number of days (7 when first turned on), or set `autoArchiveIdleAfterDays`
 (`0` = off) under `[workspace]` in `config.toml`. A workspace with no messages, note
 edits or agent activity for that long is archived, unless an agent, script, hook or
 PR monitor is still running, it is shared with guests, or it has uncommitted changes
@@ -2505,7 +2505,7 @@ the machine. The automatic purge retries every hour. Older versions refused
 the purge while the workspace had any remote agent.
 <!-- Sources: packages/intentd/crates/intent-services/src/retire.rs (drain_remote_agents_for_purge); packages/intentd/crates/intent-svc-remote/src/purge_drain.rs; packages/cloudlands-fe/src/features/home/HomeWorkspaceCard.svelte. -->
 To purge automatically, turn on **Settings → Storage → Free disk space
-for archived workspaces** and set the number of days (7 when first turned on), or set
+for archived workspaces** (older versions may have it under **Workspaces**) and set the number of days (7 when first turned on), or set
 `purgeArchivedAfterDays` in `config.toml`. It is off by default, runs about once an
 hour, and skips workspaces with uncommitted changes or with unpushed commits in a
 nested repository (such as a submodule), unless Intent saw those commits merged in a
