@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.540] - 2026-12-23
+
+### 🚀 Features
+
+- *(storage)* Add S3 object implementations for app bundles and script output snapshots (A7-O7) ([#4692](https://github.com/intent-hq/intentd/pull/4692))
+
+
 ## [0.11.539] - 2026-12-22
 
 ### 🚀 Features
