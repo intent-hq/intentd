@@ -549,17 +549,17 @@ Open Settings and use these sidebar labels (English labels shown):
 | Section | What it contains | Canonical link |
 | --- | --- | --- |
 | Providers | AI coding CLIs and default model | `/settings?tab=providers#providers` |
-| Instructions | Instructions added to every agent's system prompt | `/settings?tab=agent-behavior#global-instructions` |
+| Instructions | Instructions added to every agent's system prompt, and tool use approvals | `/settings?tab=agent-behavior#global-instructions` |
 | Connections | Integrations, MCP servers and plugins | `/settings?tab=connections#integrations` |
-| Token Savings | RTK, tool output and retention, agent features, tool approvals | `/settings?tab=token-savings#cli-optimization` |
+| Token Savings | Agent features, and under **Advanced** RTK, tool output and retention, and agent limits | `/settings?tab=token-savings#cli-optimization` |
 | Machines | Local machine, connected backend and saved remote connections | `/settings?tab=devices#devices` |
 | Mobile | Intent Mobile pairing and Remote Access | `/settings?tab=mobile#mobile` |
-| General | Notifications, updates, external apps, terminal and GitHub link behavior | `/settings?tab=app-behavior#notifications` |
-| Appearance | Theme, colors, language, fonts, and chat display (such as Full width) | `/settings?tab=display#theme` |
-| Performance | Animations and effects, agent backend | `/settings?tab=performance#agent-backend` |
+| General | Notifications, updates, privacy, external apps, terminal and GitHub link behavior, Git and shell | `/settings?tab=app-behavior#notifications` |
+| Appearance | Theme, colors, language, fonts, chat display (such as Full width) and workspace navigation | `/settings?tab=display#theme` |
+| Performance | Animations and effects | Open **Performance** in the Settings sidebar |
 | Inputs | Notch, voice dictation, autocomplete, keyboard shortcuts, hardware | `/settings?tab=input#keyboard-shortcuts` |
-| Workspaces | Git, shell, workspace and archiving defaults | `/settings?tab=setup#git-workspace` |
-| Advanced | Labs, connection, data, reset | `/settings?tab=advanced#connection` |
+| Storage | Disk usage, cleanup, archiving and the worktrees location | `/settings?tab=storage#storage` |
+| Advanced | Labs, agent backend, connection, data, reset | `/settings?tab=advanced#connection` |
 
 To find a setting by name, type in **Search settings** at the top of the Settings
 sidebar (Cmd+F or Ctrl+F focuses it). You can type immediately. If the index is still
@@ -571,8 +571,9 @@ label to open that tab. Escape clears the search. Older versions may have no sea
 Starting with the desktop release that reorganizes Settings, the sidebar uses the
 labels above. Earlier releases use **Agent defaults**, **Input and shortcuts** and
 **Workspace setup**, show Token Savings and Performance settings under **Advanced**
-or **Appearance**, and put the Notch dock under **Appearance**. Old links open the
-new location.
+or **Appearance**, and put the Notch dock under **Appearance**. Older versions may also
+have a **Workspaces** tab for Git, shell and archiving settings. Old links open the new
+location.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/SettingsSidebarNav.svelte; src/routes/(app)/settings/{+page.svelte,settings-hash-tab.ts}; src/features/settings/search/{SettingsSearchField.svelte,settings-search-index.ts}; src/shared/app-ui-targets.ts. Test-build behavior pending its frontend release. -->
 
@@ -876,8 +877,8 @@ custom specialist instructions can override the defaults.
 **Secret requests.** On by default unless the user turned it off; a config file
 created while it was off by default may also hold it off. To check or change it, open
 **Settings → Token Savings** (`/settings?tab=token-savings#cli-optimization`; in earlier
-releases, **Agent defaults → Advanced**) and find **Secret requests**, directly under
-**Host command execution** in **Agent features**; it stays off and unavailable while Host
+releases, **Agent defaults → Advanced**) and find **Secret requests** in **Agent
+features**; it stays off and unavailable while Host
 command execution is off. A change applies to top-level workspace agents created
 afterwards, not to existing agents, sub-agents, background hooks or Assistant chat. When
 such an agent asks for a secret such as an API key, a "Secret requested" card with a
@@ -1119,8 +1120,8 @@ finding the QR control.
 
 ## Find work on another device
 
-<!-- Machine rail (desktop app only): describe when asked. It is a Labs feature until the
-desktop release that moves its switch to Settings → Appearance; label it Labs before then.
+<!-- Machine rail (desktop app only): describe when asked. It has no setting: it is on unless
+the user turned it off in an older version, which keeps it off.
 With the rail enabled, a machine's update, startup, and connection recovery screen
 leaves the rail available to switch to another machine. Each machine keeps its own
 tabs and drafts. Desktop release notes and app update progress belong to the app;
@@ -1188,8 +1189,8 @@ under Runners offers **Install a runner** and, when cloud runners can be added, 
 providers. Running agents on other machines and cloud machines is available whenever the
 backend supports it, with no Labs switch (older versions had a Labs **Remote agents** switch).
 To copy a host's runners (exposed machines, invite-only nodes, cloud entries, and runner
-order/strategy) and saved hosts to another connected host, use **Transfer machines…** under
-Hosts (or **Transfer machines here…** in a host row's **…** menu), or run
+order/strategy) and saved hosts to another connected host, use **Transfer** in the
+destination host row's **…** menu under Hosts (older versions may differ), or run
 `intentd machines transfer <target>` from the CLI (`intentd machines list` lists saved hosts
 and runners). The transfer is copy-only: nothing is removed from the source host and existing
 entries on the destination are kept. Older desktop apps without transfer controls can run
@@ -1232,7 +1233,7 @@ move noticeably. Older machines show no CPU or memory. Newer agent sessions see 
 sub-agents onto the least busy one. An agent started without a **Start on** choice runs on the first row that can run
 it. A sub-agent that an agent starts without naming a machine (or naming only a platform) runs
 where its parent runs when that place has the platform, provider, model and room for it;
-otherwise it goes to the first row that can take it, by the order or by **Least busy** below.
+otherwise it goes to the first row that can take it, by the order or by capacity below.
 Naming a machine always starts it there. Older versions may differ: they kept a remote agent's
 sub-agents on its machine even when it was full. An agent can ask for an **isolated** sub-agent when
 parallel sub-agents would edit the same files or run colliding builds: it gets
@@ -1246,21 +1247,21 @@ it, and to the host's owner its agents and script runs are named after the host 
 agents' rows show no machine badge unless that process cannot be reached or refused access.
 Other members see **This computer (isolated)** as those agents' machine. Older versions may
 differ: they show that name to everyone, list it as a row or offer it in **Start on**, and
-removing that row is safe (the next isolated sub-agent adds it again). Pending frontend release (not in
-current builds): below the list, the owner can turn **Use runner order** off to prefer the
-least busy runner. Reordering controls are hidden while the switch is off. An agent started without a **Start on**
+removing that row is safe (the next isolated sub-agent adds it again). Below the list, the owner
+can turn **Prioritize by list order** off to prefer the least busy runner (older versions may
+call it **Use runner order**). Reordering controls are hidden while the switch is off. An agent started without a **Start on**
 choice tries the rows from the least loaded: connected machines and the host itself are compared by
 the busiest of their agent slots, memory and CPU load (load average where the system has one).
 Machines whose load is unknown (not connected) come next, then cloud entries (each agent there
 starts a new sandbox), and last the rows that are nearly full or short of memory; rows with
 similar load keep the list's order. Each row is still
-checked as before, so a row that can't take the agent is skipped. With **Least busy**, the New
-Workspace **Runner** picker lists **Auto (least busy)** first and preselects it, unless a runner was
+checked as before, so a row that can't take the agent is skipped. With **Prioritize by list order**
+off, the New Workspace **Runner** picker lists **Auto** first and preselects it, unless a runner was
 chosen there before. **Start on** for a proposed workspace lists it too, but keeps the proposing
 agent's own place preselected when the proposal names one. Picking a specific runner always starts
 the agent there. Each runner row's menu also sets its **Runner role**: **Automatic** (default for
 machines and the host itself), **Overflow** (default for cloud entries — bursts when automatic
-runners are busy under **Least busy**, and follows list order under **Use runner order**), or **On
+runners are busy while **Prioritize by list order** is off, and follows list order while it is on), or **On
 request** (skipped by general automatic placement, while still matching platform-constrained or
 explicit requests). Members can open a row's menu to see its role read-only; older apps without role
 controls keep the daemon's defaults. Older versions may differ. A backend started as an
@@ -1974,11 +1975,8 @@ the frontend release containing intent-hq/cloudlands-fe#4777; until then the rai
 shows even with one machine. With that release, the rail shows only while the window
 holds two or more machines. With one machine the rail is hidden and the title bar shows
 the machine status menu; picking another machine there adds it to the window and
-the rail appears. The rail's switch is
-Settings → Appearance → Machine rail, starting with the desktop release that moves it
-out of Labs; until then it is Settings → Advanced → Labs → Machine rail and is a Labs
-feature. Starting with the desktop release that turns it on by default, the rail is on
-unless the user turned it off; a user who turned it off keeps it off.
+the rail appears. The rail has no setting: it is on unless the user turned it off in
+an older version (Settings → Appearance or Labs), which keeps it off.
 Frame windows require the frontend release containing intent-hq/cloudlands-fe#4691.
 Until that release, the window's own machine stays first in the rail and cannot be
 moved or removed; describe the behavior below only with that release.
@@ -1999,7 +1997,7 @@ Cmd+1–9 (Ctrl+1–9 on Windows/Linux) selects devices in displayed rail order:
 guest hosts, as displayed. Cmd+Alt+1–9 (Ctrl+Alt+1–9 on Windows/Linux) continues
 to select Home/workspace tabs using the numbering above whether the rail is visible
 or hidden. User-customized shortcuts take precedence. -->
-<!-- Sources (paths relative to packages/cloudlands-fe): src/features/machine-rail/MachineRail.svelte; src/lib/components/settings/MachineRailSettings.svelte; src/main/machine-rail.ts; src/main/machine-rail-state.ts; src/main/frames.ts; src/main/frame-sessions.ts; src/main/window.ts (saved frames). -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/features/machine-rail/MachineRail.svelte; src/main/machine-rail.ts (machineRailEnabled preference); src/main/machine-rail-state.ts; src/main/frames.ts; src/main/frame-sessions.ts; src/main/window.ts (saved frames). -->
 
 <!-- Sources: packages/cloudlands-fe/src/lib/components/chat/AgentCard.svelte (toggle-pinned menu item); packages/cloudlands-fe/src/lib/components/workspace/{WorkspaceAgentsList.svelte,workspace-agents-list-utils.ts}; packages/intentd/crates/intent-services/src/agent_ops.rs (agent.update pinned). -->
 
@@ -2044,8 +2042,9 @@ agents on remote machines, do not use this setting. Codex works differently: wit
 this setting on, it edits files in the workspace freely and asks only before writing
 outside the workspace or using the network.
 
-To change the default for every chat, open **Settings → Token Savings → Tool
-approvals** (**Agent defaults → Advanced** in earlier releases): **Ask each time**, **Allow all** (the default), **Allow reads only**, or
+To change the default for every chat, open **Settings → Instructions → Tool
+Use → Ask for approval** (older versions may differ: **Settings → Token Savings → Tool
+approvals**, or **Agent defaults → Advanced**): **Ask each time**, **Allow all** (the default), **Allow reads only**, or
 **Deny all**. A chat's own setting wins. If the backend was started with the
 `INTENTD_PERMISSION_POLICY` environment variable, that value replaces this default.
 An Assistant settings card cannot change this setting.
@@ -2465,8 +2464,8 @@ needs to be set up again. If the script fails or runs longer than 10 minutes, th
 workspace is still archived and its card's status shows the failure.
 
 Intent can archive idle workspaces automatically. It is off by default; turn on
-**Workspaces → Archive idle workspaces** (`/settings?tab=setup#git-workspace`)
-and set the number of days (7 when first turned on), or set `autoArchiveIdleAfterDays`
+**Settings → Storage → Archive idle workspaces** (`/settings?tab=storage#storage`;
+older versions may have it under **Workspaces**) and set the number of days (7 when first turned on), or set `autoArchiveIdleAfterDays`
 (`0` = off) under `[workspace]` in `config.toml`. A workspace with no messages, note
 edits or agent activity for that long is archived, unless an agent, script, hook or
 PR monitor is still running, it is shared with guests, or it has uncommitted changes
@@ -2505,16 +2504,16 @@ show only that the purge failed). Purge again once the machine is online, or rem
 the machine. The automatic purge retries every hour. Older versions refused
 the purge while the workspace had any remote agent.
 <!-- Sources: packages/intentd/crates/intent-services/src/retire.rs (drain_remote_agents_for_purge); packages/intentd/crates/intent-svc-remote/src/purge_drain.rs; packages/cloudlands-fe/src/features/home/HomeWorkspaceCard.svelte. -->
-To purge automatically, turn on **Workspaces → Free disk space for
-archived workspaces** and set the number of days (7 when first turned on), or set
+To purge automatically, turn on **Settings → Storage → Free disk space
+for archived workspaces** (older versions may have it under **Workspaces**) and set the number of days (7 when first turned on), or set
 `purgeArchivedAfterDays` in `config.toml`. It is off by default, runs about once an
 hour, and skips workspaces with uncommitted changes or with unpushed commits in a
 nested repository (such as a submodule), unless Intent saw those commits merged in a
 pull request; CoW and Direct workspaces get the stricter check above.
 
 For broader temporary-work cleanup and disk pressure monitoring, apps with the
-**Settings → Storage** tab show current temporary disk usage, a dual-axis chart of
-available disk space (left axis) and consumption rate (right axis), and a prioritized
+**Settings → Storage** tab show disk usage (available, used by Intent and safe to
+reclaim) at the top and, in the collapsed **Cleanup candidates** disclosure, a prioritized
 list of safe-to-delete Intent-managed directories (stale OS temp files, orphaned
 staging folders, logs, per-repo caches, untracked build artifacts in idle or archived
 workspaces, and clean archived workspaces) that you can delete manually. The checkbox
@@ -2524,8 +2523,9 @@ shows its workspace name and targeted git repository when applicable (older vers
 omit the repository). Older versions without that tab still apply configured `storage.*`
 settings in `config.toml`.
 Workspaces in active use, actual source repositories, git-tracked build directories,
-and workspaces with uncommitted or unpushed work are never included. **Proactive disk
-cleanup** (`storage.autoCleanupEnabled`) is off by default; when turned on, Intent
+and workspaces with uncommitted or unpushed work are never included. **Proactive
+cleanup** (`storage.autoCleanupEnabled`) is off by default, and its limits show only once
+it is on; when turned on, Intent
 deletes prioritized items automatically if available space falls below the threshold
 (default 10 GiB) or the consumption rate predicts running out within the configured
 horizon (default 4 hours), stopping once target free space (default 20 GiB) is reached.
@@ -2941,7 +2941,7 @@ In Chief, claims use an administrator’s desktop connection.
 
 ## Add context, run a task, and find results
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/workspace/multi-select-sidebar-tabs.ts; src/store/renderer/slices/sidebar-nav/sidebar-nav-selectors.ts; src/lib/components/workspace/{WorkspaceLayout,MultiSelectTabbedSidebar,WorkspaceAgentsList,WorkspaceShellList,NoteMetadataBar}.svelte; src/lib/components/settings/SidebarIconsSettings.svelte; src/lib/components/workspace/sidebar/{SidebarSectionTabs,WorkspaceSidebarRail,WorkspaceProgressCard,WorkspaceTokenUsage,WorkspaceStatusImage,AddContextSection,ContextPanel,ContextItemRow,NotesPanel,ExpandableFileSearch,SidebarHeaderAction,SidebarActionIcon,ChangesRefreshAction,SidebarPrDropdown}.svelte; src/features/external-editors/components/OpenComboButton.svelte; src/lib/components/layout/panel-system/PanelTabBar.svelte; src/lib/components/icons/DisclosureIcon.svelte; src/store/renderer/slices/sidebar-nav/sagas/sidebar-section-navigation-saga.ts; src/lib/utils/shortcut-bindings.ts; messages/en.json. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/workspace/multi-select-sidebar-tabs.ts; src/store/renderer/slices/sidebar-nav/sidebar-nav-selectors.ts; src/lib/components/workspace/{WorkspaceLayout,MultiSelectTabbedSidebar,WorkspaceAgentsList,WorkspaceShellList,NoteMetadataBar}.svelte; src/features/settings/WorkspaceNavigationSettings.svelte; src/lib/components/workspace/sidebar/{SidebarSectionTabs,WorkspaceSidebarRail,WorkspaceProgressCard,WorkspaceTokenUsage,WorkspaceStatusImage,AddContextSection,ContextPanel,ContextItemRow,NotesPanel,ExpandableFileSearch,SidebarHeaderAction,SidebarActionIcon,ChangesRefreshAction,SidebarPrDropdown}.svelte; src/features/external-editors/components/OpenComboButton.svelte; src/lib/components/layout/panel-system/PanelTabBar.svelte; src/lib/components/icons/DisclosureIcon.svelte; src/store/renderer/slices/sidebar-nav/sagas/sidebar-section-navigation-saga.ts; src/lib/utils/shortcut-bindings.ts; messages/en.json. -->
 
 Use the icon tabs above the expanded sidebar's content panel to switch sections.
 They share available width up to a compact limit, then stay grouped at the left.
@@ -2954,9 +2954,9 @@ above **Agents** until you choose a section. Otherwise **People** follows
 **Agents**. The **Agents** tab shows the main agent's avatar, or a robot while no
 main agent is available.
 To hide a section icon from the collapsed sidebar's rail, right-click it there and
-choose **Hide from sidebar**, or turn it off in **Settings → Appearance → Collapsed
-sidebar icons**; turn it back on there. **Context**, **Changes**, **Files**,
-**Browsers** and **Shells** can be hidden; **Agents** always shows. The expanded
+choose **Hide from sidebar**, or click its tile in **Settings → Appearance → Workspace
+navigation**; click the tile again to show it. **Context**, **Changes**, **Files**,
+**Browsers**, **Shells** and **Related** can be hidden; **Agents** always shows. The expanded
 sidebar keeps every section tab. The choice applies to every workspace and every host
 in the app. Older versions may differ.
 A token-usage total appears beside **Agents** once tokens have been used. It
