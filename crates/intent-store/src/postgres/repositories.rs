@@ -1341,12 +1341,7 @@ impl PgStore {
         include_attachment_object_columns: bool,
     ) -> Result<TransferColumns> {
         let tables: Vec<&str> = TRANSFER_TABLES.iter().map(|(t, _)| *t).collect();
-        let object_col_filter = if include_attachment_object_columns {
-            "AND (c.relname = 'attachments' OR a.attname NOT IN ('object_key', 'sha256'))"
-        } else {
-            "AND a.attname NOT IN ('object_key', 'sha256')"
-        };
-        let sql = format!(
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT c.relname::text, a.attname::text, format_type(a.atttypid, a.atttypmod) \
              FROM pg_catalog.pg_attribute a \
              JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
@@ -1355,14 +1350,15 @@ impl PgStore {
              AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' \
              AND a.attname NOT IN ('tenant_id', 'row_seq', 'claim_epoch', 'claim_token', \
              'claim_expires_at') \
-             {object_col_filter} \
-             ORDER BY c.relname, a.attnum"
-        );
-        let rows: Vec<(String, String, String)> = sqlx::query_as(&sql)
-            .bind(&tables)
-            .fetch_all(conn)
-            .await
-            .map_err(|e| Error::Internal(format!("transfer table columns failed: {e}")))?;
+             AND (($2 AND c.relname = 'attachments') \
+                  OR a.attname NOT IN ('object_key', 'sha256')) \
+             ORDER BY c.relname, a.attnum",
+        )
+        .bind(&tables)
+        .bind(include_attachment_object_columns)
+        .fetch_all(conn)
+        .await
+        .map_err(|e| Error::Internal(format!("transfer table columns failed: {e}")))?;
         let mut columns = TransferColumns::new();
         for (table, column, ty) in rows {
             columns.entry(table).or_default().push((column, ty));
