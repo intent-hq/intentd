@@ -31,7 +31,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
-use intent_core::placement::{AgentPlacement, AgentPlatform, PlacementTarget, PlatformAvailability};
+use intent_core::placement::{
+    AgentPlacement, AgentPlatform, PlacementTarget, PlatformAvailability,
+};
 use intent_core::remote_launch::{
     EffectiveIsolation, RemoteLaunchNeeds, RemoteLaunchRequest, RemotePlacementView,
 };
@@ -41,9 +43,7 @@ use intent_core::{
     WorkspaceCreateAttachment, WorkspaceCreateAttachmentKind, WorkspaceCreateInitialAgent,
     WorkspaceHome, WorkspaceId, WorkspaceStatus, WorkspaceUpdate,
 };
-use intent_object_store::{
-    ObjectStore, S3ObjectStore, S3ObjectStoreConfig, StaticCredentials,
-};
+use intent_object_store::{ObjectStore, S3ObjectStore, S3ObjectStoreConfig, StaticCredentials};
 use intent_services::feature_api::feature_ports::{RemoteLaunchPort, RemoteRuntime};
 use intent_services::retention::TenantSweepTiming;
 use intent_services::storage_ports::AttachmentSource;
@@ -93,7 +93,11 @@ impl RemoteLaunchPort for CensusRemoteLaunchPort {
                 os: intent_core::nodes::NodeOs::Linux,
                 arch: intent_core::nodes::NodeArch::X86_64,
             };
-            Ok(PlatformAvailability::new([plat], [plat], intent_core::now_iso()))
+            Ok(PlatformAvailability::new(
+                [plat],
+                [plat],
+                intent_core::now_iso(),
+            ))
         })
     }
 
@@ -428,7 +432,11 @@ fn census_walker_flags_any_file_outside_tenant_scratch() {
     std::fs::create_dir_all(tenant_dir.join("scratch/staging")).unwrap();
     std::fs::write(tenant_dir.join("scratch/staging/part.tmp"), b"ephemeral").unwrap();
     std::fs::create_dir_all(data_dir.path().join("node-git-hooks")).unwrap();
-    std::fs::write(data_dir.path().join("node-git-hooks/update"), b"#!/bin/sh\n").unwrap();
+    std::fs::write(
+        data_dir.path().join("node-git-hooks/update"),
+        b"#!/bin/sh\n",
+    )
+    .unwrap();
 
     assert!(
         collect_stray_files_outside_tenant_scratch(data_dir.path(), tenant).is_empty(),
@@ -442,7 +450,11 @@ fn census_walker_flags_any_file_outside_tenant_scratch() {
     std::fs::write(data_dir.path().join("stray-root.json"), b"{}").unwrap();
 
     let stray = collect_stray_files_outside_tenant_scratch(data_dir.path(), tenant);
-    assert_eq!(stray.len(), 2, "expected both stray writes to be flagged: {stray:?}");
+    assert_eq!(
+        stray.len(),
+        2,
+        "expected both stray writes to be flagged: {stray:?}"
+    );
     assert!(stray.iter().any(|p| p.ends_with("assets/leak.png")));
     assert!(stray.iter().any(|p| p == "stray-root.json"));
 }
@@ -633,7 +645,9 @@ async fn cloud_tenant_disk_census() {
                 .to_owned();
             (created_ws.workspace.id, att_id)
         }
-        Err(Error::RemoteMachine(ref pf)) if pf.data.get("code").and_then(Value::as_str) == Some("launch-failed") => {
+        Err(Error::RemoteMachine(ref pf))
+            if pf.data.get("code").and_then(Value::as_str) == Some("launch-failed") =>
+        {
             // Workspace and creation-time attachment succeeded; only remote
             // execution launch failed because no live execution node is dialed.
             let ws_id = WorkspaceId::from(
@@ -747,13 +761,7 @@ async fn cloud_tenant_disk_census() {
         Caller::Agent {
             agent_id: pub_agent.clone(),
         },
-        svc.file_publish(
-            pub_ws,
-            Some(pub_agent),
-            publish_rel.into(),
-            None,
-            None,
-        ),
+        svc.file_publish(pub_ws, Some(pub_agent), publish_rel.into(), None, None),
     )
     .await
     .expect("6. ws.file.publish");
@@ -767,7 +775,10 @@ async fn cloud_tenant_disk_census() {
     let app_upload_id = upload_app_package(&svc, &zip).await;
     with_caller(
         owner(),
-        svc.app_call("app.install".into(), params(&json!({ "uploadId": app_upload_id }))),
+        svc.app_call(
+            "app.install".into(),
+            params(&json!({ "uploadId": app_upload_id })),
+        ),
     )
     .await
     .expect("7a. app.install");
@@ -888,41 +899,35 @@ async fn cloud_tenant_disk_census() {
         .expect("11a. workspace_export_start");
     let export_id = exported["exportId"].as_str().unwrap().to_owned();
 
-    let (archive_size, archive_sha, manifest_val) =
-        tokio::time::timeout(common::wait(), async {
-            loop {
-                let batch = rx.recv().await.expect("event bus open");
-                for ev in batch {
-                    if ev.event_type == "workspace:transfer:ready"
-                        && ev.data.get("exportId").and_then(Value::as_str)
-                            == Some(export_id.as_str())
-                    {
-                        let size = ev.data["archiveSizeBytes"].as_u64().unwrap();
-                        let sha = ev.data["archiveSha256"].as_str().unwrap().to_owned();
-                        let manifest = ev.data["manifest"].clone();
-                        return (size, sha, manifest);
-                    }
-                    if ev.event_type == "workspace:transfer:failed"
-                        && ev.data.get("exportId").and_then(Value::as_str)
-                            == Some(export_id.as_str())
-                    {
-                        panic!("workspace export failed: {}", ev.data);
-                    }
+    let (archive_size, archive_sha, manifest_val) = tokio::time::timeout(common::wait(), async {
+        loop {
+            let batch = rx.recv().await.expect("event bus open");
+            for ev in batch {
+                if ev.event_type == "workspace:transfer:ready"
+                    && ev.data.get("exportId").and_then(Value::as_str) == Some(export_id.as_str())
+                {
+                    let size = ev.data["archiveSizeBytes"].as_u64().unwrap();
+                    let sha = ev.data["archiveSha256"].as_str().unwrap().to_owned();
+                    let manifest = ev.data["manifest"].clone();
+                    return (size, sha, manifest);
+                }
+                if ev.event_type == "workspace:transfer:failed"
+                    && ev.data.get("exportId").and_then(Value::as_str) == Some(export_id.as_str())
+                {
+                    panic!("workspace export failed: {}", ev.data);
                 }
             }
-        })
-        .await
-        .expect("workspace export reaches ready");
+        }
+    })
+    .await
+    .expect("workspace export reaches ready");
 
     let mut chunks = Vec::new();
     let mut seq = 0u64;
     loop {
-        let part = with_caller(
-            owner(),
-            svc.workspace_export_read(export_id.clone(), seq),
-        )
-        .await
-        .expect("11b. workspace_export_read");
+        let part = with_caller(owner(), svc.workspace_export_read(export_id.clone(), seq))
+            .await
+            .expect("11b. workspace_export_read");
         let total_chunks = part["totalChunks"].as_u64().unwrap();
         let data = part["data"].as_str().unwrap().to_owned();
         chunks.push((seq, data));
@@ -951,7 +956,10 @@ async fn cloud_tenant_disk_census() {
         .await
         .expect("12b. O8 delete_workspace_objects");
     let _ = maint
-        .sweep_orphan_objects(Duration::from_secs(24 * 60 * 60), std::time::SystemTime::now())
+        .sweep_orphan_objects(
+            Duration::from_secs(24 * 60 * 60),
+            std::time::SystemTime::now(),
+        )
         .await
         .expect("12c. O8 sweep_orphan_objects");
 
@@ -1166,7 +1174,10 @@ async fn cloud_tenant_failover_e2e() {
     let app_upload = upload_app_package(&svc1, &zip).await;
     with_caller(
         owner(),
-        svc1.app_call("app.install".into(), params(&json!({ "uploadId": app_upload }))),
+        svc1.app_call(
+            "app.install".into(),
+            params(&json!({ "uploadId": app_upload })),
+        ),
     )
     .await
     .expect("holder 1 app.install");
@@ -1219,7 +1230,12 @@ async fn cloud_tenant_failover_e2e() {
         .await
         .expect("holder 1 settle_script_run"));
     svc1.script_output_archive()
-        .put_snapshot(ws.as_str(), &script_id, &script_run_id, script_bytes.to_vec())
+        .put_snapshot(
+            ws.as_str(),
+            &script_id,
+            &script_run_id,
+            script_bytes.to_vec(),
+        )
         .await
         .expect("holder 1 put_snapshot");
 
