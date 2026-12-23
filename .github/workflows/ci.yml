@@ -803,6 +803,14 @@ jobs:
         env:
           INTENTD_ASSERT_BOUND_CALLER: "1"
         run: "cargo test -p intent-svc-transfer --lib transfer_selection_contract::"
+      # Static payload-budget catalog and router-parameter coverage: runs in
+      # seconds with no seeded daemon so router parameter drift fails in the
+      # fast contract job (and in check-lint via the `*_lint` glob) instead of
+      # surfacing minutes later in coverage-changed (intentd#4680).
+      - name: Payload budget catalog and parameter coverage
+        env:
+          INTENTD_ASSERT_BOUND_CALLER: "1"
+        run: cargo test -p intent-app --test payload_budget_lint
       # Real claude-agent-acp contract (claude_adapter_contract): the pinned
       # adapter moves by auto-merging rolling PRs (auto-pin-acp-adapters.yml),
       # so every PR and merge-queue run installs the exact pin and checks that

@@ -534,6 +534,22 @@ def thread_sizing_violations(workflow):
 
 INSTALLER_STEP = "Installer guard tests (install_ps1_*)"
 INSTALLER_RUN = "cargo test -p intentd-sitter --test 'install_ps1_*'"
+PAYLOAD_BUDGET_LINT_STEP = "Payload budget catalog and parameter coverage"
+PAYLOAD_BUDGET_LINT_RUN = "cargo test -p intent-app --test payload_budget_lint"
+
+
+def payload_budget_lint_guard_violations(workflow):
+    """Static payload-budget catalog/param coverage runs unconditionally in check-contracts.
+
+    In intentd#4680, router parameter drift passed check-contracts and local
+    test-select and only surfaced 16 minutes into coverage-changed.
+    """
+    steps = [s for s in workflow["jobs"]["check-contracts"]["steps"] if s.get("name") == PAYLOAD_BUDGET_LINT_STEP]
+    if (len(steps) != 1
+            or PAYLOAD_BUDGET_LINT_RUN not in str(steps[0].get("run", "")).splitlines()
+            or "if" in steps[0] or steps[0].get("continue-on-error")):
+        return [f"check-contracts: {PAYLOAD_BUDGET_LINT_STEP} must run {PAYLOAD_BUDGET_LINT_RUN} unconditionally"]
+    return []
 
 
 def installer_guard_violations(workflow, root=ROOT):
@@ -869,7 +885,9 @@ def postgres_sharding_violations(workflow):
 def violations(workflow, policy):
     errors = (coverage_budget_violations(workflow) + profile_pool_violations(workflow)
               + thread_sizing_violations(workflow) + named_test_violations(workflow)
-              + installer_guard_violations(workflow) + postgres_feature_violations(workflow)
+              + installer_guard_violations(workflow)
+              + payload_budget_lint_guard_violations(workflow)
+              + postgres_feature_violations(workflow)
               + postgres_sharding_violations(workflow))
     found = set()
     for name, job, step in test_steps(workflow):
@@ -912,6 +930,7 @@ def violations(workflow, policy):
 # this inventory explicit so scanner omissions cannot also erase mutations.
 REQUIRED_TEST_STEPS = {
     ("check-contracts", "Real import and public session contract"): 1,
+    ("check-contracts", "Payload budget catalog and parameter coverage"): 1,
     ("check-contracts", "Real Claude adapter utility-session contract"): 1,
     ("check-contracts", "Stack guards with the Postgres store compiled in"): 1,
     ("check-lint", "Source lints"): 1,
@@ -1366,11 +1385,28 @@ else:
                 ["crates/intentd-sitter/tests/install_ps1_new.rs must fail without pwsh under INTENTD_CI_EXPECT_PWSH"],
             )
 
+    def test_payload_budget_lint_step_runs_unconditionally_in_check_contracts(self):
+        expected = f"check-contracts: {PAYLOAD_BUDGET_LINT_STEP} must run {PAYLOAD_BUDGET_LINT_RUN} unconditionally"
+        self.assertEqual(payload_budget_lint_guard_violations(self.workflow), [])
+        mutations = {
+            "wrong target": lambda s: s.update(run="cargo test -p intent-app --test payload_budget"),
+            "optional": lambda s: s.update({"continue-on-error": True}),
+            "conditional": lambda s: s.update({"if": "github.event_name == 'push'"}),
+            "disabled": lambda s: s.update({"if": False}),
+            "renamed": lambda s: s.update(name="Payload budget check"),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(mutation=label):
+                workflow = copy.deepcopy(self.workflow)
+                mutate(next(s for s in workflow["jobs"]["check-contracts"]["steps"] if s.get("name") == PAYLOAD_BUDGET_LINT_STEP))
+                self.assertIn(expected, violations(workflow, "1"))
+
 
 # Independently audited from ci.yml: every step that names tests, and how many
 # names (filters, listing proofs, test targets) the check resolves in it.
 NAMED_TEST_STEPS = {
     ("check-contracts", "Real import and public session contract"): 1,
+    ("check-contracts", "Payload budget catalog and parameter coverage"): 1,
     ("check-contracts", "Real Claude adapter utility-session contract"): 1,
     ("check-contracts", "Stack guards with the Postgres store compiled in"): 10,
     ("check-lint", "Source lints"): 1,

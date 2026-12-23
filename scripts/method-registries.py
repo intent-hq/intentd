@@ -58,7 +58,7 @@ REPLICA_RESOURCE = f"{TRANSPORT}/src/replica_resource.rs"
 GOLDENS = f"{TRANSPORT}/tests/goldens"
 HELLO_FIXTURE = f"{TRANSPORT}/tests/fixtures/hello-capabilities.json"
 PAYLOAD_ROWS = "crates/intent-app/tests/payload_budget/rows.rs"
-PAYLOAD_BULK = "crates/intent-app/tests/payload_budget/bulk.rs"
+PAYLOAD_BULK = "crates/intent-app/tests/payload_budget/seed_spec.rs"
 UNBOUND_OWNER = "crates/intent-app/tests/unbound_owner_only_methods.rs"
 WRITE_SCOPE = "crates/intentd-server/tests/request_write_scope.rs"
 
@@ -276,7 +276,7 @@ class Tree:
             "replica_forward_deadlines.txt": golden_methods(read(f"{GOLDENS}/replica_forward_deadlines.txt"), 0),
         }
         self.payload_rows = read(PAYLOAD_ROWS)
-        self.payload_bulk = read(PAYLOAD_BULK)
+        self.payload_bulk = {m for m, _ in entries(read(PAYLOAD_BULK), "BULK_METHODS", PAYLOAD_BULK)}
         self.write_scope = read(WRITE_SCOPE)
         self.capabilities = capabilities_announced(read(CLIENT))
         self.fixture_capabilities = capabilities_in_fixture(read(HELLO_FIXTURE))
@@ -351,11 +351,11 @@ def check(tree, method):
         add(quoted in tree.payload_rows, "payload budget row", PAYLOAD_ROWS,
             f"{payload} methods need a sweep row (or a CANNOT_EXERCISE entry with its reason)")
     elif payload == "bulk":
-        add(quoted in tree.payload_bulk, "payload budget bulk method", PAYLOAD_BULK,
-            "bulk methods need an entry in METHODS (and only on a transfer connection)")
+        add(method in tree.payload_bulk, "payload budget bulk method", PAYLOAD_BULK,
+            "bulk methods need an entry in BULK_METHODS (plus a cap check in bulk.rs, and only on a transfer connection)")
     elif payload is None and not channel_only:
-        add(quoted in tree.payload_rows or quoted in tree.payload_bulk, "payload budget row", PAYLOAD_ROWS,
-            f"needed if you classify it bounded or proxy (bulk: {PAYLOAD_BULK} METHODS)", "maybe")
+        add(quoted in tree.payload_rows or method in tree.payload_bulk, "payload budget row", PAYLOAD_ROWS,
+            f"needed if you classify it bounded or proxy (bulk: {PAYLOAD_BULK} BULK_METHODS)", "maybe")
     if router:
         if label == "RequestSafe":
             add(quoted in tree.write_scope, "RequestSafe fixture", WRITE_SCOPE,

@@ -32,15 +32,8 @@ use serde_json::json;
 use crate::harness::{Client, Daemon, Reply};
 use crate::rows::Ctx;
 
-/// Every `BulkTransfer` method this module checks.
-pub const METHODS: &[&str] = &[
-    "app.fs.read",
-    "app.readBundle",
-    "file.readChunk",
-    "git.showFileChunk",
-    "note.readAssetChunk",
-    "workspace.export.read",
-];
+// The list of BulkTransfer methods checked here lives in `seed_spec::BULK_METHODS`
+// so `payload_budget_lint` validates catalog coverage without compiling the sweep.
 
 /// Worktree-relative directory (git-ignored) holding the bulk files.
 const BULK_DIR: &str = "ignored/bulk";

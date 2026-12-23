@@ -10,7 +10,7 @@
 
 use serde_json::{json, Value};
 
-use crate::seed::{self, Seeded};
+use crate::seed_spec::{self as seed, Seeded};
 
 /// Items a maximal page of a byte-budgeted forge read must reach: the stub
 /// upstreams fill every item with ~16 KiB of text, so the daemon's 480,000-byte
@@ -1871,7 +1871,7 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
             vec![v(
                 "default",
                 json!({ "workspaceId": ws, "query": "payload budget", "requestId": "r-codebase" }),
-                Items("/matches", crate::proxies::SEARCH_INLINE_MAX),
+                Items("/matches", seed::SEARCH_INLINE_MAX),
             )],
         ),
         row(
