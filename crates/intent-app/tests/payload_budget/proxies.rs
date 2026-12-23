@@ -669,7 +669,7 @@ pub fn repo_config_json() -> String {
 
 /// Inline replies carry at most this many codebase hits; more stream as
 /// events (`search_ops::INLINE_THRESHOLD`).
-pub const SEARCH_INLINE_MAX: usize = 25;
+pub use crate::seed_spec::SEARCH_INLINE_MAX;
 
 /// A context engine answering the largest inline page: exactly
 /// [`SEARCH_INLINE_MAX`] hits with long previews.

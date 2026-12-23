@@ -20,6 +20,7 @@
 //! parsed outside the router; their rows declare params by hand too.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use intentd_test_support::source_lint::workspace_root;
 
@@ -196,15 +197,44 @@ fn dispatch_body(src: &str) -> &str {
     }
 }
 
+fn router_source() -> &'static str {
+    static SRC: OnceLock<String> = OnceLock::new();
+    SRC.get_or_init(|| {
+        let path = crates_path("intent-transport/src/router.rs");
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    })
+}
+
+fn intent_core_sources() -> &'static [String] {
+    static FILES: OnceLock<Vec<String>> = OnceLock::new();
+    FILES.get_or_init(|| {
+        let mut paths = Vec::new();
+        rust_files(&crate_dir("intent-core"), &mut paths);
+        paths
+            .into_iter()
+            .map(|file| std::fs::read_to_string(&file).expect("read source"))
+            .collect()
+    })
+}
+
+fn traits_source() -> &'static str {
+    static SRC: OnceLock<String> = OnceLock::new();
+    SRC.get_or_init(|| {
+        std::fs::read_to_string(crate_dir("intent-core").join("traits.rs")).expect("read traits.rs")
+    })
+}
+
 /// Params each of `methods` reads in `router.rs`; methods without a router
 /// arm are absent from the map.
 pub fn router_params(methods: &[&str]) -> BTreeMap<String, ArmParams> {
-    let path = crates_path("intent-transport/src/router.rs");
-    let src =
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let helpers = helper_bodies(&src);
+    router_params_from_source(router_source(), methods)
+}
+
+/// Pure source-text scan of router arms, exposed for unit tests.
+pub fn router_params_from_source(src: &str, methods: &[&str]) -> BTreeMap<String, ArmParams> {
+    let helpers = helper_bodies(src);
     let helper_keys = helper_keys(&helpers);
-    let dispatch = dispatch_body(&src);
+    let dispatch = dispatch_body(src);
     let mut out = BTreeMap::new();
     for method in methods {
         let Some(body) = arm_body(dispatch, method) else {
@@ -298,10 +328,7 @@ fn serde_attr<'a>(attr: &'a str, key: &str) -> Option<&'a str> {
 /// The serde field names of `pub struct name` in `intent-core`, or `None`
 /// when no such struct exists.
 pub fn struct_keys(name: &str) -> Option<BTreeSet<String>> {
-    let mut files = Vec::new();
-    rust_files(&crate_dir("intent-core"), &mut files);
-    for file in files {
-        let src = std::fs::read_to_string(&file).expect("read source");
+    for src in intent_core_sources() {
         let lines: Vec<&str> = src.lines().collect();
         let Some(start) = lines.iter().position(|l| {
             l.trim_start()
@@ -357,8 +384,7 @@ pub fn struct_keys(name: &str) -> Option<BTreeSet<String>> {
 
 /// The parameter type (last path segment) of `WorkspaceApi::fn_name`.
 fn api_param_type(fn_name: &str) -> Option<String> {
-    let src = std::fs::read_to_string(crate_dir("intent-core").join("traits.rs"))
-        .expect("read traits.rs");
+    let src = traits_source();
     let at = src.find(&format!("fn {fn_name}("))?;
     let sig = src[at..].split(") ->").next()?;
     let ty = sig.rsplit(':').next()?.trim().trim_end_matches(',').trim();
@@ -400,9 +426,7 @@ pub fn parse_fn_keys(file: &str, parse_fn: &str, var: &str) -> (BTreeSet<String>
 /// deserializes into the parameter of the `WorkspaceApi` method it calls,
 /// otherwise the row-declared parse function (`parse`), otherwise unknown.
 pub fn opaque_source(method: &str, parse: Option<(&str, &str, &str)>) -> OpaqueSource {
-    let src = std::fs::read_to_string(crates_path("intent-transport/src/router.rs"))
-        .expect("read router.rs");
-    let body: String = arm_body(dispatch_body(&src), method)
+    let body: String = arm_body(dispatch_body(router_source()), method)
         .unwrap_or_default()
         .chars()
         .filter(|c| !c.is_whitespace())
