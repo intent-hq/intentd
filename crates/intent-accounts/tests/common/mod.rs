@@ -19,7 +19,10 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use url::Url;
 
-const DB_PREFIX: &str = "intent_accounts_test_";
+// Keep generated names (`<prefix><unix_secs>_<uuid32>`) <= 63 bytes
+// (PostgreSQL `NAMEDATALEN - 1`). A 64-byte name is silently truncated by
+// Postgres on `CREATE DATABASE` while PgBouncer routes by the full string.
+const DB_PREFIX: &str = "intent_acct_";
 const STALE_AFTER_SECS: u64 = 3600;
 pub const CLIENT_REDIRECT: &str = "http://127.0.0.1:53682/callback";
 pub const CLIENT_STATE: &str = "client-state-123";
@@ -27,9 +30,10 @@ pub const CLIENT_STATE: &str = "client-state-123";
 /// A fresh, migrated account database, or `None` (skip) without Postgres.
 pub async fn test_db() -> Option<PgPool> {
     let url = fresh_db().await?;
+    let options = intent_store::postgres::connect_options(&url).expect("parse the test url");
     let pool = PgPoolOptions::new()
         .max_connections(8)
-        .connect(&url)
+        .connect_with(options)
         .await
         .expect("connect to the test database");
     intent_accounts::migrate(&pool).await.expect("migrate");
@@ -63,9 +67,11 @@ async fn fresh_db() -> Option<String> {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
         .as_secs();
+    let server_options =
+        intent_store::postgres::connect_options(&base).expect("parse the test server url");
     let server = PgPoolOptions::new()
         .max_connections(1)
-        .connect(&base)
+        .connect_with(server_options)
         .await
         .expect("connect to the test server");
     drop_stale(&server, now).await;

@@ -137,10 +137,15 @@ fn main() -> ExitCode {
 }
 
 async fn run(command: Command, url: &str, settings: Option<ServeSettings>) -> Result<(), String> {
+    // Use the store's URL parser so PlanetScale's `sslrootcert=system` maps
+    // to sqlx's bundled webpki roots (with `sslmode=verify-full` enforced)
+    // instead of trying to open a local file literally named `system`.
+    let options = intent_store::postgres::connect_options(url)
+        .map_err(|e| format!("connect to the account database: {e}"))?;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(POOL_CONNECTIONS)
         .acquire_timeout(std::time::Duration::from_secs(10))
-        .connect(url)
+        .connect_with(options)
         .await
         .map_err(|e| format!("connect to the account database: {e}"))?;
     match command {
