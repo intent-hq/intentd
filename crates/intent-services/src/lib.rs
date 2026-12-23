@@ -21079,20 +21079,16 @@ impl Services {
                 }
                 Err(e) => return Err(e),
             }
-            // For cloud tenants with object storage configured, enqueue the
-            // retry-safe keyed job to delete `attachments/<ws>/`,
-            // `note-assets/<ws>/`, and `script-output/<ws>/` under the
-            // server-tenant STS role (A7 §6). Self-hosted tenants and the
-            // desktop delete local script output directly as before.
-            if services.object_storage_maintenance().is_some() {
-                services.enqueue_workspace_object_delete(&id).await;
-            } else {
-                services
-                    .ports
-                    .runtime()
-                    .delete_workspace_script_output(&services, &id)
-                    .await;
-            }
+            // Delete local/scratch script output right away; on cloud tenants
+            // with object storage configured, S3 deletion of `attachments/<ws>/`,
+            // `note-assets/<ws>/`, and `script-output/<ws>/` + quota release is
+            // owned by the retry-safe `storage.workspace-delete` keyed job (A7 §6).
+            services
+                .ports
+                .runtime()
+                .delete_workspace_script_output(&services, &id)
+                .await;
+            services.enqueue_workspace_object_delete(&id).await;
             // Cancel any pending debounced lastActivity derivation
             // (monorepo#3623): the timer must not outlive the workspace —
             // it would fire against the deleted row and log a spurious

@@ -475,6 +475,7 @@ impl ObjectStorageBackend {
             backend: Arc::clone(self),
             tenant_store,
             object_store,
+            maintenance_lock: tokio::sync::Mutex::new(()),
         }))
     }
 }
@@ -2256,6 +2257,10 @@ pub struct ObjectTenantMaintenance {
     backend: Arc<ObjectStorageBackend>,
     tenant_store: TenantStore,
     object_store: TenantObjectStore,
+    /// Serializes `delete_workspace_objects` and `sweep_orphan_objects` on this
+    /// tenant's owner process so they never double-release quota for the same
+    /// deleted object.
+    maintenance_lock: tokio::sync::Mutex<()>,
 }
 
 #[cfg(feature = "postgres")]
@@ -2283,25 +2288,80 @@ impl ObjectStorageMaintenance for ObjectTenantMaintenance {
     ) -> BoxFuture<'a, Result<WorkspaceObjectDeleteReport>> {
         let ws = workspace_id.as_str().to_owned();
         Box::pin(async move {
+            let _guard = self.maintenance_lock.lock().await;
             let mut report = WorkspaceObjectDeleteReport::default();
             for kind in WORKSPACE_OBJECT_KINDS {
-                let prefix = self.tenant_store.prefix(kind, &[&ws]).map_err(|e| {
+                // `ObjectScriptOutputArchive` encodes workspace segments via
+                // `encode_s3_segment` (escaping `_` and `.`), whereas
+                // attachments and note assets use the raw workspace ID.
+                let seg = if kind == ObjectKind::ScriptOutput {
+                    encode_s3_segment(&ws)
+                } else {
+                    ws.clone()
+                };
+                let prefix = self.tenant_store.prefix(kind, &[&seg]).map_err(|e| {
                     map_store_error(&self.backend, e, "build workspace delete prefix")
                 })?;
-                let bytes = sum_prefix_bytes(&self.tenant_store, &prefix)
-                    .await
-                    .map_err(|e| map_store_error(&self.backend, e, "measure workspace prefix"))?;
-                let deleted = self
+                // List and delete page-by-page, releasing quota for each
+                // actually-deleted object before returning on any error so
+                // partial S3 failures never leak or double-release quota.
+                let mut token: Option<String> = None;
+                loop {
+                    let page = self
+                        .tenant_store
+                        .list(
+                            &prefix,
+                            ListOptions {
+                                continuation_token: token,
+                                ..ListOptions::default()
+                            },
+                        )
+                        .await
+                        .map_err(|e| {
+                            map_store_error(&self.backend, e, "list workspace prefix for delete")
+                        })?;
+                    self.backend.set_healthy(true);
+                    let mut page_bytes = 0u64;
+                    for meta in page.objects {
+                        match self.tenant_store.delete(&meta.key).await {
+                            Ok(()) => {
+                                self.backend.set_healthy(true);
+                                report.deleted_objects = report.deleted_objects.saturating_add(1);
+                                report.deleted_bytes =
+                                    report.deleted_bytes.saturating_add(meta.size);
+                                page_bytes = page_bytes.saturating_add(meta.size);
+                            }
+                            Err(ObjectStoreError::NotFound { .. }) => {
+                                self.backend.set_healthy(true);
+                            }
+                            Err(err) => {
+                                if page_bytes > 0 {
+                                    self.release_quota(page_bytes).await;
+                                }
+                                return Err(map_store_error(
+                                    &self.backend,
+                                    err,
+                                    "delete workspace object",
+                                ));
+                            }
+                        }
+                    }
+                    if page_bytes > 0 {
+                        self.release_quota(page_bytes).await;
+                    }
+                    match page.next_continuation_token {
+                        Some(next) => token = Some(next),
+                        None => break,
+                    }
+                }
+                // Final prefix sweep (idempotent; catches any stragglers).
+                let extra = self
                     .tenant_store
                     .delete_prefix(&prefix)
                     .await
                     .map_err(|e| map_store_error(&self.backend, e, "delete workspace prefix"))?;
                 self.backend.set_healthy(true);
-                if bytes > 0 {
-                    self.release_quota(bytes).await;
-                }
-                report.deleted_objects = report.deleted_objects.saturating_add(deleted);
-                report.deleted_bytes = report.deleted_bytes.saturating_add(bytes);
+                report.deleted_objects = report.deleted_objects.saturating_add(extra);
             }
             Ok(report)
         })
@@ -2313,6 +2373,7 @@ impl ObjectStorageMaintenance for ObjectTenantMaintenance {
         now: SystemTime,
     ) -> BoxFuture<'_, Result<OrphanSweepReport>> {
         Box::pin(async move {
+            let _guard = self.maintenance_lock.lock().await;
             let mut report = OrphanSweepReport::default();
             for kind in SERVER_OBJECT_KINDS {
                 let prefix = self
@@ -2333,6 +2394,7 @@ impl ObjectStorageMaintenance for ObjectTenantMaintenance {
                         .await
                         .map_err(|e| map_store_error(&self.backend, e, "list objects for sweep"))?;
                     self.backend.set_healthy(true);
+                    let mut page_bytes = 0u64;
                     for meta in page.objects {
                         report.scanned = report.scanned.saturating_add(1);
                         // Fresh objects (< min_age, or clock skew into the future)
@@ -2347,11 +2409,20 @@ impl ObjectStorageMaintenance for ObjectTenantMaintenance {
                         }
                         // Re-check Postgres AFTER listing so any row committed
                         // before or concurrently with the list is observed.
-                        if self
+                        let live = match self
                             .object_store
                             .has_live_object_key(meta.key.as_str())
-                            .await?
+                            .await
                         {
+                            Ok(live) => live,
+                            Err(err) => {
+                                if page_bytes > 0 {
+                                    self.release_quota(page_bytes).await;
+                                }
+                                return Err(err);
+                            }
+                        };
+                        if live {
                             report.skipped_referenced = report.skipped_referenced.saturating_add(1);
                             continue;
                         }
@@ -2361,11 +2432,15 @@ impl ObjectStorageMaintenance for ObjectTenantMaintenance {
                                 report.deleted = report.deleted.saturating_add(1);
                                 report.deleted_bytes =
                                     report.deleted_bytes.saturating_add(meta.size);
+                                page_bytes = page_bytes.saturating_add(meta.size);
                             }
                             Err(ObjectStoreError::NotFound { .. }) => {
                                 self.backend.set_healthy(true);
                             }
                             Err(err) => {
+                                if page_bytes > 0 {
+                                    self.release_quota(page_bytes).await;
+                                }
                                 return Err(map_store_error(
                                     &self.backend,
                                     err,
@@ -2374,14 +2449,14 @@ impl ObjectStorageMaintenance for ObjectTenantMaintenance {
                             }
                         }
                     }
+                    if page_bytes > 0 {
+                        self.release_quota(page_bytes).await;
+                    }
                     match page.next_continuation_token {
                         Some(next) => token = Some(next),
                         None => break,
                     }
                 }
-            }
-            if report.deleted_bytes > 0 {
-                self.release_quota(report.deleted_bytes).await;
             }
             Ok(report)
         })
@@ -2490,8 +2565,10 @@ impl TenantObjectDeletionRunner {
         };
 
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let lease_lost = Arc::new(AtomicBool::new(false));
         let renew_pool = self.pool.clone();
         let renew_lease = lease.clone();
+        let renew_lost = Arc::clone(&lease_lost);
         let renew_every = (ttl / 2).max(Duration::from_millis(50));
         let renew_task = tokio::spawn(async move {
             loop {
@@ -2506,6 +2583,7 @@ impl TenantObjectDeletionRunner {
                         {
                             Ok(true) => {}
                             Ok(false) => {
+                                renew_lost.store(true, Ordering::Release);
                                 tracing::warn!(
                                     tenant = %renew_lease.tenant_id,
                                     "storage.tenant-delete lease lost during renewal"
@@ -2530,6 +2608,10 @@ impl TenantObjectDeletionRunner {
         let mut deleted_total = 0u64;
         let mut result: Result<()> = Ok(());
         for kind in SERVER_OBJECT_KINDS {
+            if lease_lost.load(Ordering::Acquire) {
+                result = Err(Error::Internal("storage.tenant-delete lease lost".into()));
+                break;
+            }
             let prefix = match tenant_store.prefix(kind, &[]) {
                 Ok(p) => p,
                 Err(err) => {

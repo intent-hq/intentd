@@ -301,12 +301,14 @@ async fn seed_workspace_objects(
         .await
         .unwrap();
 
-    // 3. Script output snapshot object + row
+    // 3. Script output snapshot object + row (encoded with `_` -> `__` as
+    // `ObjectScriptOutputArchive::encode_s3_segment` does).
+    let script_ws_seg = ws_id.as_str().replace('_', "__");
     let script_bytes = b"script-output-snapshot-bytes-67890".to_vec();
     let script_key = tenant_store
         .key(
             ObjectKind::ScriptOutput,
-            &[ws_id.as_str(), "scr-1", "run-1", "1.log"],
+            &[&script_ws_seg, "scr-1", "run-1", "1.log"],
         )
         .unwrap();
     tenant_store
@@ -382,8 +384,10 @@ async fn workspace_hard_delete_keyed_job_deletes_prefixes_releases_quota_and_ret
     .unwrap();
 
     let obj_store_a = TenantObjectStore::new(served_a.services().store()).unwrap();
-    let ws_del = WorkspaceId::from_string(format!("ws-del-{}", run_id()));
-    let ws_keep = WorkspaceId::from_string(format!("ws-keep-{}", run_id()));
+    // Use `_` in workspace IDs to verify `ObjectKind::ScriptOutput` segment
+    // encoding (`_` -> `__`) matches `ObjectScriptOutputArchive`.
+    let ws_del = WorkspaceId::from_string(format!("ws_del_{}", run_id()));
+    let ws_keep = WorkspaceId::from_string(format!("ws_keep_{}", run_id()));
 
     let del_bytes =
         seed_workspace_objects(served_a.services(), &tenant_store, &obj_store_a, &ws_del).await;
@@ -507,7 +511,9 @@ async fn workspace_hard_delete_keyed_job_deletes_prefixes_releases_quota_and_ret
     .await
     .expect("Holder B's job runner should complete storage.workspace-delete and remove its row");
 
-    // All three prefixes for ws_del are empty.
+    // All three prefixes for ws_del are empty (script-output uses encoded segment).
+    let ws_del_script_seg = ws_del.as_str().replace('_', "__");
+    let ws_keep_script_seg = ws_keep.as_str().replace('_', "__");
     assert_eq!(
         count_prefix(&tenant_store, ObjectKind::Attachments, &[ws_del.as_str()]).await,
         0
@@ -517,7 +523,12 @@ async fn workspace_hard_delete_keyed_job_deletes_prefixes_releases_quota_and_ret
         0
     );
     assert_eq!(
-        count_prefix(&tenant_store, ObjectKind::ScriptOutput, &[ws_del.as_str()]).await,
+        count_prefix(
+            &tenant_store,
+            ObjectKind::ScriptOutput,
+            &[&ws_del_script_seg]
+        )
+        .await,
         0
     );
 
@@ -531,7 +542,12 @@ async fn workspace_hard_delete_keyed_job_deletes_prefixes_releases_quota_and_ret
         1
     );
     assert_eq!(
-        count_prefix(&tenant_store, ObjectKind::ScriptOutput, &[ws_keep.as_str()]).await,
+        count_prefix(
+            &tenant_store,
+            ObjectKind::ScriptOutput,
+            &[&ws_keep_script_seg]
+        )
+        .await,
         1
     );
     assert!(object_exists(&tenant_store, &app_key).await);

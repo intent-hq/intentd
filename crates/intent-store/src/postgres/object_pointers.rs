@@ -761,8 +761,18 @@ fn app_record_references_bundle_file(
     expected_hash_hex: &str,
     expected_file_sha256: &str,
 ) -> bool {
-    let Ok(parsed) = serde_json::from_str::<AppBundlePointerJson>(record_json) else {
-        return false;
+    let parsed = match serde_json::from_str::<AppBundlePointerJson>(record_json) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            // Fail safe: if an existing `intent_app` row cannot be parsed,
+            // treat the object as referenced so the orphan sweep never deletes
+            // a live app bundle.
+            tracing::warn!(
+                error = %err,
+                "unreadable intent_app record_json during live-object check; treating object as live"
+            );
+            return true;
+        }
     };
     let hash_hex = parsed
         .bundle_hash

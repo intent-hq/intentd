@@ -717,13 +717,16 @@ impl TransferImportExt for Services {
 
         let rehydrated = self.rehydrate_after_import().await;
 
-        // Session retired; staging deleted.
-        self.transfer_state()
+        // Session retired; remove staging dir before releasing the staging
+        // budget lease held by `_session`.
+        let _session = self
+            .transfer_state()
             .imports
             .lock()
             .expect("transfer import registry poisoned")
             .remove(import_id);
         let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+        drop(_session);
 
         let ws = self.store().get_workspace(&workspace_id).await?;
         publish_event(self.feature_event_bus(), workspace_created_event(&ws)).await;
