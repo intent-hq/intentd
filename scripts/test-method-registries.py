@@ -122,6 +122,7 @@ class MethodRegistriesTest(unittest.TestCase):
         code, out = self.run_check("--method", DUMMY)
         self.assertEqual(code, 1, out)
         self.assertRegex(out, r"MISSING payload budget bulk method +" + re.escape(mr.PAYLOAD_BULK))
+        self.assertIn("BULK_METHODS", out)
 
     def test_subscription_channels_and_aliases_are_clean(self):
         for method in ("chat.subscribe", "chat.unsubscribe", "agent.subscribe", "workspace.getBrowserClient"):

@@ -547,7 +547,7 @@ def payload_budget_lint_guard_violations(workflow):
     steps = [s for s in workflow["jobs"]["check-contracts"]["steps"] if s.get("name") == PAYLOAD_BUDGET_LINT_STEP]
     if (len(steps) != 1
             or PAYLOAD_BUDGET_LINT_RUN not in str(steps[0].get("run", "")).splitlines()
-            or steps[0].get("if") or steps[0].get("continue-on-error")):
+            or "if" in steps[0] or steps[0].get("continue-on-error")):
         return [f"check-contracts: {PAYLOAD_BUDGET_LINT_STEP} must run {PAYLOAD_BUDGET_LINT_RUN} unconditionally"]
     return []
 
@@ -1392,6 +1392,7 @@ else:
             "wrong target": lambda s: s.update(run="cargo test -p intent-app --test payload_budget"),
             "optional": lambda s: s.update({"continue-on-error": True}),
             "conditional": lambda s: s.update({"if": "github.event_name == 'push'"}),
+            "disabled": lambda s: s.update({"if": False}),
             "renamed": lambda s: s.update(name="Payload budget check"),
         }
         for label, mutate in mutations.items():
