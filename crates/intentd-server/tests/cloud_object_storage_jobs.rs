@@ -105,7 +105,7 @@ async fn start_minio(
     Some((minio, Arc::new(s3)))
 }
 
-/// ObjectStore wrapper that fails the first `fail_delete_prefixes` calls to
+/// `ObjectStore` wrapper that fails the first `fail_delete_prefixes` calls to
 /// `delete_prefix` with a transient S3 error, then delegates to `inner`.
 struct FaultyDeletePrefixStore {
     inner: Arc<dyn ObjectStore>,
@@ -182,13 +182,14 @@ impl ObjectStore for FaultyDeletePrefixStore {
 }
 
 fn fast_sweep_timing() -> TenantSweepTiming {
-    let mut timing = TenantSweepTiming::default();
-    timing.limits = JobLimits {
-        poll_min: Duration::from_millis(20),
-        poll_max: Duration::from_millis(100),
-        ..JobLimits::default()
-    };
-    timing
+    TenantSweepTiming {
+        limits: JobLimits {
+            poll_min: Duration::from_millis(20),
+            poll_max: Duration::from_millis(100),
+            ..JobLimits::default()
+        },
+        ..TenantSweepTiming::default()
+    }
 }
 
 async fn object_exists(store: &TenantStore, key: &ObjectKey) -> bool {
@@ -265,7 +266,7 @@ async fn seed_workspace_objects(
             stored_path: ".intent/attachments/hello.txt".into(),
             file_name: "hello.txt".into(),
             mime_type: Some("text/plain".into()),
-            size: att_bytes.len() as i64,
+            size: i64::try_from(att_bytes.len()).unwrap(),
             uploaded_at: now.into(),
             object_key: Some(att_key.as_str().to_owned()),
             sha256: Some("a".repeat(64)),
@@ -292,7 +293,7 @@ async fn seed_workspace_objects(
             asset_id: "asset-1".into(),
             mime_type: "image/png".into(),
             original_name: Some("pic.png".into()),
-            size: asset_bytes.len() as i64,
+            size: i64::try_from(asset_bytes.len()).unwrap(),
             sha256: "b".repeat(64),
             object_key: asset_key.as_str().to_owned(),
             created_at: now.into(),
@@ -322,7 +323,7 @@ async fn seed_workspace_objects(
             script_id: "scr-1".into(),
             run_id: "run-1".into(),
             seq: 1,
-            bytes: script_bytes.len() as i64,
+            bytes: i64::try_from(script_bytes.len()).unwrap(),
             object_key: script_key.as_str().to_owned(),
             updated_at: now.into(),
         })
