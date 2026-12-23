@@ -69,10 +69,6 @@ const SERVICES: &[(&str, Kind)] = &[
             "per-process ephemeral upload staging byte budget for this pod's scratch volume (A7 §2.4, §6)",
         ),
     ),
-    (
-        "object_storage_maintenance",
-        Handle,
-    ),
     ("event_subscriptions", Local),
     ("event_bus", Part("EventBus")),
     ("agent_workers", Local),

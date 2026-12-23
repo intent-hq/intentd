@@ -167,6 +167,8 @@ fn the_shared_jobs_are_upkeep_and_orchestration_work() {
             intent_store::HOOK_JOB_KIND,
             intent_svc_runtime::hook_jobs::HOOK_WAKE_OUTBOX_JOB,
             intent_services::cloud_membership_job::CLOUD_MEMBERSHIP_RECONCILE_JOB,
+            intent_services::object_storage_jobs::WORKSPACE_OBJECT_DELETE_JOB,
+            intent_services::object_storage_jobs::OBJECT_ORPHAN_SWEEP_JOB,
         ]
     );
     assert_eq!(

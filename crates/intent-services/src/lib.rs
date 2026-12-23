@@ -764,7 +764,6 @@ pub struct Services {
     /// Optional process-wide upload staging byte budget (A7 §2.4, §6: 8 GiB
     /// default across cloud tenants on one server process).
     upload_staging_budget: Option<Arc<storage_ports::UploadStagingBudget>>,
-    object_storage_maintenance: Option<Arc<dyn storage_ports::ObjectStorageMaintenance>>,
     /// Live subscriptions minted by the deprecated `event.subscribe` /
     /// `agent.subscribe` aliases: each entry carries the subscriber, filter,
     /// batch window, and its running bus delivery task (monorepo#937). This
@@ -2153,7 +2152,6 @@ impl Services {
             assets_root: None,
             chief_cwd_root: None,
             upload_staging_budget: None,
-            object_storage_maintenance: None,
             event_subscriptions: ProcessLocal::new(
                 "event_subscriptions",
                 Arc::new(Mutex::new(HashMap::new())),
@@ -6798,7 +6796,7 @@ impl Services {
         mut self,
         maintenance: Arc<dyn storage_ports::ObjectStorageMaintenance>,
     ) -> Self {
-        self.object_storage_maintenance = Some(maintenance);
+        self.ports.set_object_storage_maintenance(maintenance);
         self
     }
 
@@ -6807,7 +6805,7 @@ impl Services {
     pub fn object_storage_maintenance(
         &self,
     ) -> Option<Arc<dyn storage_ports::ObjectStorageMaintenance>> {
-        self.object_storage_maintenance.clone()
+        self.ports.object_storage_maintenance()
     }
 
     /// Store script output logs under `<data_dir>/script-output` (one file

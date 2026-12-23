@@ -94,6 +94,8 @@ const COVERED_JOB_KINDS: &[&str] = &[
     "completion.group",
     "agent.resume",
     "cloud.membership.reconcile",
+    "storage.workspace-delete",
+    "storage.orphan-sweep",
 ];
 
 #[test]
