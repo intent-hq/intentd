@@ -1341,7 +1341,12 @@ impl PgStore {
         include_attachment_object_columns: bool,
     ) -> Result<TransferColumns> {
         let tables: Vec<&str> = TRANSFER_TABLES.iter().map(|(t, _)| *t).collect();
-        let sql = if include_attachment_object_columns {
+        let object_col_filter = if include_attachment_object_columns {
+            "AND (c.relname = 'attachments' OR a.attname NOT IN ('object_key', 'sha256'))"
+        } else {
+            "AND a.attname NOT IN ('object_key', 'sha256')"
+        };
+        let sql = format!(
             "SELECT c.relname::text, a.attname::text, format_type(a.atttypid, a.atttypmod) \
              FROM pg_catalog.pg_attribute a \
              JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
@@ -1350,20 +1355,10 @@ impl PgStore {
              AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' \
              AND a.attname NOT IN ('tenant_id', 'row_seq', 'claim_epoch', 'claim_token', \
              'claim_expires_at') \
-             AND (c.relname = 'attachments' OR a.attname NOT IN ('object_key', 'sha256')) \
+             {object_col_filter} \
              ORDER BY c.relname, a.attnum"
-        } else {
-            "SELECT c.relname::text, a.attname::text, format_type(a.atttypid, a.atttypmod) \
-             FROM pg_catalog.pg_attribute a \
-             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = current_schema() AND c.relname = ANY($1) \
-             AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' \
-             AND a.attname NOT IN ('tenant_id', 'row_seq', 'claim_epoch', 'claim_token', \
-             'claim_expires_at', 'object_key', 'sha256') \
-             ORDER BY c.relname, a.attnum"
-        };
-        let rows: Vec<(String, String, String)> = sqlx::query_as(sql)
+        );
+        let rows: Vec<(String, String, String)> = sqlx::query_as(&sql)
             .bind(&tables)
             .fetch_all(conn)
             .await
@@ -1618,6 +1613,20 @@ impl PgStore {
                     None
                 };
                 let map = monitor_map.as_ref().unwrap_or(map);
+                if *table == "attachments" {
+                    if let Some(raw_key) = map.get("object_key").filter(|v| !v.is_null()) {
+                        let expected_prefix = format!("tenants/{}/attachments/", self.tenant());
+                        let valid = raw_key
+                            .as_str()
+                            .is_some_and(|k| k.starts_with(&expected_prefix));
+                        if !valid {
+                            return Err(Error::InvalidParams(format!(
+                                "transfer import: attachments.object_key must belong to tenant {}",
+                                self.tenant()
+                            )));
+                        }
+                    }
+                }
                 let mut columns = Vec::with_capacity(map.len());
                 for key in map.keys() {
                     let Some((_, ty)) = schema.iter().find(|(c, _)| c == key) else {

@@ -1824,6 +1824,17 @@ fn transform_rows(
                     }
                 }
             }
+            "attachments" => {
+                for object in &mut objects {
+                    let map = expect_object(&table, object)?;
+                    // Never accept archive-supplied object storage pointers:
+                    // cloud imports stamp freshly uploaded destination keys in
+                    // `materialize_imported_attachments_object`, and local /
+                    // self-hosted imports never store S3 object pointers.
+                    map.remove("object_key");
+                    map.remove("sha256");
+                }
+            }
             "script" => {
                 for object in &mut objects {
                     let map = expect_object(&table, object)?;

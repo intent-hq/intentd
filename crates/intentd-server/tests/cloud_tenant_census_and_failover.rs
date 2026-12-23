@@ -45,6 +45,7 @@ use intent_core::{
 };
 use intent_object_store::{ObjectStore, S3ObjectStore, S3ObjectStoreConfig, StaticCredentials};
 use intent_services::feature_api::feature_ports::{RemoteLaunchPort, RemoteRuntime};
+use intent_services::object_storage_jobs::WORKSPACE_OBJECT_DELETE_JOB;
 use intent_services::retention::TenantSweepTiming;
 use intent_services::storage_ports::AttachmentSource;
 use intent_services::{Services, SubscriptionFilter};
@@ -254,22 +255,22 @@ fn collect_stray_files_outside_tenant_scratch(data_dir: &Path, tenant: &str) -> 
     let mut out = Vec::new();
     let mut stack: Vec<PathBuf> = vec![data_dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir == data_dir => continue,
+            Err(e) => panic!("census read_dir {}: {e}", dir.display()),
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = entry.expect("census read_dir entry");
             let path = entry.path();
-            if path == allowed_scratch
-                || path.starts_with(&allowed_scratch)
-                || path == allowed_process_hooks
-                || path.starts_with(&allowed_process_hooks)
-            {
-                continue;
-            }
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
+            let meta = std::fs::symlink_metadata(&path)
+                .unwrap_or_else(|e| panic!("census symlink_metadata {}: {e}", path.display()));
+            // Check symlink_metadata BEFORE the allowlist skip so a symlink
+            // placed at `scratch` or `node-git-hooks` is never bypassed.
             if meta.file_type().is_dir() {
+                if path == allowed_scratch || path == allowed_process_hooks {
+                    continue;
+                }
                 stack.push(path);
             } else {
                 let rel = path.strip_prefix(data_dir).unwrap_or(&path);
@@ -446,16 +447,19 @@ fn census_walker_flags_any_file_outside_tenant_scratch() {
     // A write inside the tenant dir outside scratch/ must be caught.
     std::fs::create_dir_all(tenant_dir.join("assets")).unwrap();
     std::fs::write(tenant_dir.join("assets/leak.png"), b"leak").unwrap();
+    // A symlink outside scratch/ must also be caught.
+    std::os::unix::fs::symlink("/dev/null", tenant_dir.join("stray-link")).unwrap();
     // A write at the server data_dir root outside tenants/ must also be caught.
     std::fs::write(data_dir.path().join("stray-root.json"), b"{}").unwrap();
 
     let stray = collect_stray_files_outside_tenant_scratch(data_dir.path(), tenant);
     assert_eq!(
         stray.len(),
-        2,
-        "expected both stray writes to be flagged: {stray:?}"
+        3,
+        "expected all stray writes and symlinks to be flagged: {stray:?}"
     );
     assert!(stray.iter().any(|p| p.ends_with("assets/leak.png")));
+    assert!(stray.iter().any(|p| p.ends_with("stray-link")));
     assert!(stray.iter().any(|p| p == "stray-root.json"));
 }
 
@@ -944,17 +948,33 @@ async fn cloud_tenant_disk_census() {
     .expect("11c. workspace_export_finalize");
 
     // Delete the exported workspace (enqueues O8's `storage.workspace-delete`
-    // keyed job) and run the job + O8's `storage.orphan-sweep` maintenance path.
+    // keyed job), wait for the real background job runner to finish deleting
+    // the workspace's S3 objects and clear its job row before re-importing the
+    // same workspace ID (avoiding any race with the re-import), and run O8's
+    // `sweep_orphan_objects`.
     with_caller(owner(), svc.delete_workspace(ws_id.clone()))
         .await
         .expect("12a. delete_workspace (O8 workspace-delete enqueue)");
+    tokio::time::timeout(common::wait(), async {
+        loop {
+            if svc
+                .store()
+                .job_status(WORKSPACE_OBJECT_DELETE_JOB, ws_id.as_str())
+                .await
+                .expect("poll storage.workspace-delete job status")
+                .is_none()
+            {
+                return;
+            }
+            // timing-guard: poll interval waiting for background storage.workspace-delete job
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("12b. O8 storage.workspace-delete job completes");
     let maint = svc
         .object_storage_maintenance()
         .expect("cloud tenant has O8 object_storage_maintenance");
-    let _ = maint
-        .delete_workspace_objects(&ws_id)
-        .await
-        .expect("12b. O8 delete_workspace_objects");
     let _ = maint
         .sweep_orphan_objects(
             Duration::from_secs(24 * 60 * 60),
@@ -962,6 +982,31 @@ async fn cloud_tenant_disk_census() {
         )
         .await
         .expect("12c. O8 sweep_orphan_objects");
+
+    // Defense-in-depth: verify Postgres `transfer_import_rows` rejects a
+    // foreign-tenant `attachments.object_key` at the store boundary.
+    let foreign_err = svc
+        .store()
+        .transfer_import_rows(&[(
+            "attachments".into(),
+            vec![json!({
+                "id": "att-foreign",
+                "workspace_id": ws_id.as_str(),
+                "file_name": "evil.txt",
+                "mime_type": "text/plain",
+                "size": 4,
+                "uploaded_at": intent_core::now_iso(),
+                "stored_path": ".intent/attachments/evil.txt",
+                "object_key": "tenants/other-tenant/attachments/ws/att-foreign",
+                "sha256": "deadbeef",
+            })],
+        )])
+        .await
+        .expect_err("foreign-tenant attachments.object_key must be rejected");
+    assert!(
+        matches!(foreign_err, Error::InvalidParams(_)),
+        "expected InvalidParams for foreign object_key, got {foreign_err:?}"
+    );
 
     // Re-import the exported workspace into the same cloud tenant.
     let import_begun = with_caller(
