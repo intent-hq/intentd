@@ -2069,14 +2069,10 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&(ws_str, script_id.clone(), run_id.clone()));
-            let removed = self
+            let _ = self
                 .object_store
-                .delete_script_output_snapshot(&ws, &script_id, &run_id)
+                .delete_script_output_snapshot_and_release_usage(&ws, &script_id, &run_id)
                 .await?;
-            if let Some(row) = removed {
-                self.release_quota(u64::try_from(row.bytes).unwrap_or(0))
-                    .await;
-            }
             Ok(())
         })
     }
@@ -2105,29 +2101,10 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|(w, s, _), _| w != &ws_str || s != &script_id);
-            let rows = self
+            let _ = self
                 .object_store
-                .list_script_output_snapshots(&ws, Some(&script_id))
+                .delete_script_output_snapshots_for_script_and_release_usage(&ws, &script_id)
                 .await?;
-            let mut freed_bytes: u64 = 0;
-            for row in rows {
-                match self
-                    .object_store
-                    .delete_script_output_snapshot(&ws, &script_id, &row.run_id)
-                    .await
-                {
-                    Ok(Some(deleted)) => {
-                        freed_bytes =
-                            freed_bytes.saturating_add(u64::try_from(deleted.bytes).unwrap_or(0));
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        self.release_quota(freed_bytes).await;
-                        return Err(err);
-                    }
-                }
-            }
-            self.release_quota(freed_bytes).await;
             Ok(())
         })
     }
@@ -2150,15 +2127,10 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|(w, _, _), _| w != &ws_str);
-            let deleted = self
+            let _ = self
                 .object_store
-                .delete_workspace_script_output_snapshots(&ws)
+                .delete_workspace_script_output_snapshots_and_release_usage(&ws)
                 .await?;
-            let freed_bytes: u64 = deleted
-                .iter()
-                .map(|r| u64::try_from(r.bytes).unwrap_or(0))
-                .sum();
-            self.release_quota(freed_bytes).await;
             Ok(())
         })
     }

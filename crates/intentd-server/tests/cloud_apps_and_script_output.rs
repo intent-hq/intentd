@@ -1014,9 +1014,69 @@ async fn cloud_script_output_snapshots_failover_and_retention_on_minio() {
         "failed delete_run must preserve quota charge until S3 delete succeeds"
     );
 
-    // Recovery: once S3 is healthy again, retrying delete_workspace cleans up
-    // S3 objects, Postgres rows, and releases quota.
+    // Recovery: simulate a DB failure on the quota update inside the atomic
+    // delete transaction (via a temporary BEFORE UPDATE trigger scoped to this
+    // tenant), verify the pointer row + quota roll back together, then drop the
+    // trigger and verify retry completes cleanly.
     wrapped_s3.set_fail_delete_prefix(false);
+    let trig_fn = format!("fail_quota_{}", run_id());
+    let trig_name = format!("trg_fail_quota_{}", run_id());
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {trig_fn}() RETURNS trigger AS $$ \
+         BEGIN \
+           IF NEW.tenant_id = '{tenant}' THEN \
+             RAISE EXCEPTION 'simulated quota update failure'; \
+           END IF; \
+           RETURN NEW; \
+         END; \
+         $$ LANGUAGE plpgsql"
+    )))
+    .execute(&pool)
+    .await
+    .expect("create fail_quota function");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER {trig_name} BEFORE UPDATE ON tenant_object_usage \
+         FOR EACH ROW EXECUTE FUNCTION {trig_fn}()"
+    )))
+    .execute(&pool)
+    .await
+    .expect("create fail_quota trigger");
+
+    let quota_err = svc2
+        .script_output_archive()
+        .delete_run(ws2, "s1", "r1")
+        .await
+        .expect_err("delete_run must fail when atomic quota decrement fails");
+    assert!(
+        matches!(quota_err, Error::Internal(_)),
+        "expected Internal DB error on quota trigger failure, got {quota_err:?}"
+    );
+    assert!(
+        obj_store2
+            .get_script_output_snapshot(&ws2_id, "s1", "r1")
+            .await
+            .unwrap()
+            .is_some(),
+        "failed quota update must roll back Postgres pointer deletion atomically"
+    );
+    assert_eq!(
+        obj_store2.get_object_usage().await.unwrap(),
+        ws2_bytes,
+        "failed quota update must preserve quota charge for retry"
+    );
+
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER {trig_name} ON tenant_object_usage"
+    )))
+    .execute(&pool)
+    .await
+    .expect("drop fail_quota trigger");
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP FUNCTION {trig_fn}()")))
+        .execute(&pool)
+        .await
+        .expect("drop fail_quota function");
+
+    // Retry succeeds cleanly and releases both the pointer row and quota.
     svc2.script_output_archive()
         .delete_workspace(ws2)
         .await
