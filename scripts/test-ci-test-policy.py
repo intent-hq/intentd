@@ -190,15 +190,19 @@ CARGO_VALUE_FLAGS = {"-p", "--package", "--test", "--target", "--features", "-F"
                      "--stress-duration", "--message-format-version"}
 # nextest flags that select fewer tests than the named targets hold: an audited
 # step using one could silently run nothing the policy checks, so it is rejected.
-NARROWING_FLAGS = {"-E", "--filterset", "--filter-expr", "--partition", "--run-ignored",
+# `--partition` is audited separately: it is accepted only when a job's matrix
+# covers shards 1..N without excludes or step conditionals.
+NARROWING_FLAGS = {"-E", "--filterset", "--filter-expr", "--run-ignored",
                    "--ignore-default-filter"}
+MATRIX_PARTITION = re.compile(r"^(?:hash|count):GHA_MATRIX_([A-Za-z_]\w*)/([1-9]\d*)$")
 LIBTEST_VALUE_FLAGS = {"--test-threads", "--skip", "--format", "--color", "--logfile", "-Z", "--shuffle-seed"}
 
 
 def cargo_test_selection(words):
     """Parse the words after `cargo test` into the targets and names it selects."""
     selection = {"packages": [], "lib": False, "bins": [], "tests": [], "all": set(),
-                 "workspace": False, "filters": [], "exact": False, "listed": [], "narrowing": []}
+                 "workspace": False, "filters": [], "exact": False, "listed": [],
+                 "narrowing": [], "partitions": []}
     libtest, index = False, 0
     while index < len(words):
         word = words[index]
@@ -217,6 +221,8 @@ def cargo_test_selection(words):
                 selection["packages"].append(value)
             elif not libtest and flag in ("--test", "--bin"):
                 selection[flag[2:] + "s"].append(value)
+            elif not libtest and flag == "--partition":
+                selection["partitions"].append(value)
         elif word.startswith("-"):
             if not libtest and word == "--lib":
                 selection["lib"] = True
@@ -248,7 +254,10 @@ def command_words(text, raw):
 def shell_lines(run):
     """Logical shell lines: continuations and multi-line `name=( ... )` arrays joined."""
     lines = []
-    for raw in re.sub(r"\$\{\{.*?\}\}", "GHA_EXPR", run).replace("\\\n", " ").splitlines():
+    # Preserve `${{ matrix.<var> }}` references so partition checks can verify
+    # that every shard 1..N is covered by the job's matrix.
+    normalized = re.sub(r"\$\{\{\s*matrix\.([A-Za-z_]\w*)\s*\}\}", r"GHA_MATRIX_\1", run)
+    for raw in re.sub(r"\$\{\{.*?\}\}", "GHA_EXPR", normalized).replace("\\\n", " ").splitlines():
         line = raw.strip()
         if lines and lines[-1].count("(") > lines[-1].count(")") and re.match(r"\w+=\(", lines[-1]):
             lines[-1] += "\n" + line
@@ -350,10 +359,32 @@ def step_selections(run):
             if s["filters"] or s["listed"] or s["tests"] or s["bins"]]
 
 
-def selection_violations(selection, crates, root):
+def complete_matrix_partition_error(partition, job=None, step=None):
+    """Return None when `--partition` covers every shard 1..N of `job`'s matrix."""
+    match = MATRIX_PARTITION.fullmatch(partition)
+    if not match:
+        return "narrows its tests with --partition; name the targets or tests instead"
+    var, total = match.group(1), int(match.group(2))
+    matrix = (job or {}).get("strategy", {}).get("matrix") or {}
+    values = matrix.get(var)
+    if (total < 2
+            or not isinstance(values, list)
+            or not all(type(v) is int for v in values)
+            or values != list(range(1, total + 1))
+            or matrix.get("exclude")
+            or (job or {}).get("continue-on-error")
+            or (step is not None and ("if" in step or step.get("continue-on-error")))):
+        return f"narrows its tests with --partition; matrix.{var} must cover shards 1..{total} unconditionally"
+    return None
+
+
+def selection_violations(selection, crates, root, job=None, step=None):
     errors, targets = [], []
     for flag in selection.get("narrowing", []):
         errors.append(f"narrows its tests with {flag}; name the targets or tests instead")
+    for partition in selection.get("partitions", []):
+        if error := complete_matrix_partition_error(partition, job=job, step=step):
+            errors.append(error)
     packages = sorted(crates) if selection["workspace"] else selection["packages"]
     for package in packages:
         crate = crates.get(package)
@@ -408,7 +439,7 @@ def named_test_violations(workflow, root=ROOT):
                 errors.append(f"{label}: {error}")
                 continue
             for selection in selections:
-                errors += [f"{label}: {e}" for e in selection_violations(selection, crates, Path(root))]
+                errors += [f"{label}: {e}" for e in selection_violations(selection, crates, Path(root), job=job, step=step)]
     return list(dict.fromkeys(errors))
 
 
@@ -696,10 +727,150 @@ def postgres_feature_violations(workflow, root=ROOT):
     return errors
 
 
+def gate_event_blocks(gate_run):
+    """Return the `pull_request` and `merge_group` case bodies of CI Gate's Check results."""
+    blocks = {}
+    for event in ("pull_request", "merge_group"):
+        match = re.search(rf"^\s*{event}\)\s*\n(.*?)^\s*;;\s*$", gate_run, re.M | re.S)
+        blocks[event] = match.group(1) if match else ""
+    return blocks
+
+
+def postgres_sharding_violations(workflow):
+    """Enforce store-postgres-backend sharding, INTENT_STORE_REQUIRE_PG=1, and CI Gate coverage.
+
+    store-postgres-backend is sharded across nextest hash partitions so it stays
+    well under its 30-minute merge-queue limit. Every shard must keep
+    INTENT_STORE_REQUIRE_PG=1, cover a complete 1..N matrix without excludes or
+    fail-fast cancellation, and remain required by CI Gate on PRs and merge_group.
+    """
+    errors = []
+    jobs = workflow.get("jobs", {})
+
+    # 1. Every cargo test step in every Postgres test job must arm INTENT_STORE_REQUIRE_PG=1
+    #    and any `--partition` flag must be a complete matrix partition.
+    for job_id in POSTGRES_TEST_JOBS:
+        job = jobs.get(job_id) or {}
+        for step in job.get("steps", []):
+            run = str(step.get("run", ""))
+            env = {**workflow.get("env", {}), **job.get("env", {}), **step.get("env", {})}
+            test_lines = []
+            for line in shell_lines(run):
+                if not re.search(r"\bcargo\b", line):
+                    continue
+                try:
+                    commands = shell_commands(line)
+                except ValueError:
+                    continue
+                for words, _ in commands:
+                    parsed = cargo_command(words)
+                    if not parsed or parsed[0] != "test":
+                        continue
+                    _, cargo_words = parsed
+                    if "--no-run" in cargo_words or ("--" in cargo_words and "--list" in cargo_words[cargo_words.index("--"):]):
+                        continue
+                    test_lines.append((words, cargo_words))
+            if not test_lines:
+                continue
+            policies = [str(env.get("INTENT_STORE_REQUIRE_PG", ""))]
+            if re.search(r"^\s*unset\b[^\n]*\bINTENT_STORE_REQUIRE_PG\b", run, re.M):
+                policies.append("")
+            for words, cargo_words in test_lines:
+                cmd_env = dict(env)
+                for word in words:
+                    if not CARGO_PREFIX.fullmatch(word):
+                        break
+                    if "=" in word:
+                        key, value = word.split("=", 1)
+                        cmd_env[key] = value
+                policies.append(str(cmd_env.get("INTENT_STORE_REQUIRE_PG", "")))
+                selection = cargo_test_selection(cargo_words)
+                for partition in selection["partitions"]:
+                    if err := complete_matrix_partition_error(partition, job=job, step=step):
+                        errors.append(f"{job_id}: {step.get('name')}: {err}")
+            if any(value != "1" for value in policies):
+                errors.append(f"{job_id}: {step.get('name')} must arm INTENT_STORE_REQUIRE_PG=1")
+
+    # 2. store-postgres-backend must use a complete fail-fast=false shard matrix
+    #    covering 1..N (N >= 2) with hash partitioning on Postgres backend tests
+    #    and complete coverage of Postgres unit tests.
+    backend = jobs.get("store-postgres-backend") or {}
+    strategy = backend.get("strategy") or {}
+    matrix = strategy.get("matrix") or {}
+    shards = matrix.get("shard")
+    valid_shards = (
+        isinstance(shards, list)
+        and len(shards) >= 2
+        and all(type(v) is int for v in shards)
+        and shards == list(range(1, len(shards) + 1))
+        and not matrix.get("exclude")
+    )
+    if strategy.get("fail-fast") is not False:
+        errors.append("store-postgres-backend must set strategy.fail-fast: false")
+    if not valid_shards:
+        errors.append("store-postgres-backend must define strategy.matrix.shard as 1..N (N >= 2) without exclude")
+    if backend.get("continue-on-error"):
+        errors.append("store-postgres-backend must not set continue-on-error")
+
+    expected_partition = f"hash:GHA_MATRIX_shard/{len(shards)}" if valid_shards else None
+    backend_steps = [s for s in backend.get("steps", []) if s.get("name") == "Postgres backend tests"]
+    if len(backend_steps) != 1:
+        errors.append("store-postgres-backend must define exactly one 'Postgres backend tests' step")
+    else:
+        step = backend_steps[0]
+        if "if" in step or step.get("continue-on-error"):
+            errors.append("store-postgres-backend: Postgres backend tests must run unconditionally in every shard")
+        selections = shell_selections(str(step.get("run", "")))
+        partitions = [p for s in selections for p in s["partitions"]]
+        if expected_partition is not None and partitions != [expected_partition]:
+            errors.append(
+                f"store-postgres-backend: Postgres backend tests must partition with --partition hash:${{{{ matrix.shard }}}}/{len(shards)}"
+            )
+
+    unit_steps = [s for s in backend.get("steps", []) if s.get("name") == "Postgres unit tests"]
+    if len(unit_steps) != 1:
+        errors.append("store-postgres-backend must define exactly one 'Postgres unit tests' step")
+    else:
+        step = unit_steps[0]
+        if step.get("continue-on-error"):
+            errors.append("store-postgres-backend: Postgres unit tests must remain required")
+        unit_partitions = [p for s in shell_selections(str(step.get("run", ""))) for p in s["partitions"]]
+        if "if" in step:
+            cond = str(step["if"]).strip()
+            if cond.startswith("${{") and cond.endswith("}}"):
+                cond = cond[3:-2].strip()
+            shard_match = re.fullmatch(r"matrix\.shard\s*==\s*([1-9]\d*)", cond)
+            if not shard_match or not valid_shards or int(shard_match.group(1)) not in shards:
+                errors.append("store-postgres-backend: Postgres unit tests `if` must select a shard in matrix.shard")
+            if unit_partitions:
+                errors.append("store-postgres-backend: Postgres unit tests must not combine a shard `if` with --partition")
+
+    # 3. CI Gate must require store-postgres-backend (and therefore every shard)
+    #    on both pull_request and merge_group.
+    gate = jobs.get("gate") or {}
+    gate_needs = gate.get("needs") or []
+    if "store-postgres-backend" not in gate_needs:
+        errors.append("CI Gate must require store-postgres-backend")
+    check_steps = [s for s in gate.get("steps", []) if s.get("name") == "Check results"]
+    if len(check_steps) != 1:
+        errors.append("CI Gate must define its 'Check results' step")
+    else:
+        blocks = gate_event_blocks(str(check_steps[0].get("run", "")))
+        pr_pat = r'(?:^|\n)\s*(?:"\$slow"|require)\s+store-postgres-backend\s+"\$\{\{\s*needs\.store-postgres-backend\.result\s*\}\}"\s*(?:\n|$)'
+        mg_pat = r'(?:^|\n)\s*require\s+store-postgres-backend\s+"\$\{\{\s*needs\.store-postgres-backend\.result\s*\}\}"\s*(?:\n|$)'
+        if not re.search(pr_pat, blocks["pull_request"]):
+            errors.append("CI Gate pull_request must require store-postgres-backend")
+        if not re.search(mg_pat, blocks["merge_group"]):
+            errors.append("CI Gate merge_group must require store-postgres-backend")
+
+    return list(dict.fromkeys(errors))
+
+
 def violations(workflow, policy):
     errors = (coverage_budget_violations(workflow) + profile_pool_violations(workflow)
               + thread_sizing_violations(workflow) + named_test_violations(workflow)
-              + installer_guard_violations(workflow) + postgres_feature_violations(workflow))
+              + installer_guard_violations(workflow) + postgres_feature_violations(workflow)
+              + postgres_sharding_violations(workflow))
     found = set()
     for name, job, step in test_steps(workflow):
         found.add(name)
@@ -1634,6 +1805,113 @@ class PostgresFeatureTests(unittest.TestCase):
                 workflow = copy.deepcopy(self.workflow)
                 workflow["jobs"]["gate"]["needs"].remove(job_id)
                 self.assertEqual(postgres_feature_violations(workflow), [f"CI Gate must require {job_id}"])
+
+
+class PostgresShardingTests(unittest.TestCase):
+    """store-postgres-backend sharding, INTENT_STORE_REQUIRE_PG=1, and CI Gate coverage."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+
+    def test_live_workflow_satisfies_postgres_sharding_policy(self):
+        self.assertEqual(postgres_sharding_violations(self.workflow), [])
+        self.assertEqual(violations(self.workflow, "1"), [])
+
+    def test_incomplete_or_mismatched_matrix_partition_is_rejected(self):
+        cases = (
+            ("missing shard", lambda j: j["strategy"]["matrix"].update(shard=[1, 2])),
+            ("extra shard", lambda j: j["strategy"]["matrix"].update(shard=[1, 2, 3, 4])),
+            ("duplicate shard", lambda j: j["strategy"]["matrix"].update(shard=[1, 2, 2])),
+            ("zero-based shard", lambda j: j["strategy"]["matrix"].update(shard=[0, 1, 2])),
+            ("single shard", lambda j: (
+                j["strategy"]["matrix"].update(shard=[1]),
+                next(s for s in j["steps"] if s.get("name") == "Postgres backend tests").update(
+                    run="cargo nextest run -p intent-store --features postgres --partition hash:${{ matrix.shard }}/1 --test postgres_backend"
+                ),
+            )),
+            ("matrix exclude", lambda j: j["strategy"]["matrix"].update(exclude=[{"shard": 3}])),
+            ("fail-fast true", lambda j: j["strategy"].update({"fail-fast": True})),
+            ("job continue-on-error", lambda j: j.update({"continue-on-error": True})),
+            ("conditional backend step", lambda j: next(
+                s for s in j["steps"] if s.get("name") == "Postgres backend tests"
+            ).update({"if": "${{ matrix.shard == 1 }}"})),
+            ("unpartitioned backend step", lambda j: next(
+                s for s in j["steps"] if s.get("name") == "Postgres backend tests"
+            ).update(run="cargo nextest run -p intent-store --features postgres --test postgres_backend")),
+            ("unit step invalid shard", lambda j: next(
+                s for s in j["steps"] if s.get("name") == "Postgres unit tests"
+            ).update({"if": "${{ matrix.shard == 4 }}"})),
+            ("unit step shard-if plus partition", lambda j: next(
+                s for s in j["steps"] if s.get("name") == "Postgres unit tests"
+            ).update(run="cargo nextest run -p intent-store --features postgres --partition hash:${{ matrix.shard }}/3 --lib -E 'test(/^postgres::/)'")),
+        )
+        for label, mutate in cases:
+            with self.subTest(case=label):
+                workflow = copy.deepcopy(self.workflow)
+                mutate(workflow["jobs"]["store-postgres-backend"])
+                self.assertTrue(postgres_sharding_violations(workflow), label)
+                self.assertTrue(violations(workflow, "1"), label)
+
+    def test_missing_or_disabled_require_pg_is_rejected_on_every_postgres_job(self):
+        for job_id in POSTGRES_TEST_JOBS:
+            for mutation in ("missing", "zero", "step-override", "unset", "inline-prefix"):
+                with self.subTest(job=job_id, mutation=mutation):
+                    workflow = copy.deepcopy(self.workflow)
+                    job = workflow["jobs"][job_id]
+                    first_test = next(
+                        s for s in job["steps"] if "cargo nextest run" in str(s.get("run", ""))
+                    )
+                    if mutation == "missing":
+                        job["env"].pop("INTENT_STORE_REQUIRE_PG", None)
+                    elif mutation == "zero":
+                        job["env"]["INTENT_STORE_REQUIRE_PG"] = "0"
+                    elif mutation == "step-override":
+                        first_test.setdefault("env", {})["INTENT_STORE_REQUIRE_PG"] = "0"
+                    elif mutation == "unset":
+                        first_test["run"] = "unset INTENT_STORE_REQUIRE_PG\n" + first_test["run"]
+                    else:
+                        first_test["run"] = "INTENT_STORE_REQUIRE_PG=0 " + first_test["run"]
+                    self.assertTrue(
+                        any("INTENT_STORE_REQUIRE_PG=1" in e for e in postgres_sharding_violations(workflow)),
+                        postgres_sharding_violations(workflow),
+                    )
+                    self.assertTrue(violations(workflow, "1"))
+
+    def test_gate_must_require_store_postgres_backend_on_pr_and_merge_group(self):
+        for mutation in ("remove-need", "optional-pr", "optional-merge-group"):
+            with self.subTest(mutation=mutation):
+                workflow = copy.deepcopy(self.workflow)
+                gate = workflow["jobs"]["gate"]
+                step = next(s for s in gate["steps"] if s.get("name") == "Check results")
+                if mutation == "remove-need":
+                    gate["needs"].remove("store-postgres-backend")
+                elif mutation == "optional-pr":
+                    step["run"] = step["run"].replace(
+                        '"$slow" store-postgres-backend', 'optional store-postgres-backend', 1
+                    )
+                else:
+                    step["run"] = step["run"].replace(
+                        'require store-postgres-backend', 'optional store-postgres-backend', 1
+                    )
+                self.assertTrue(postgres_sharding_violations(workflow))
+                self.assertTrue(violations(workflow, "1"))
+
+        # Execute CI Gate's real shell script to verify any failing/cancelled/skipped
+        # store-postgres-backend result (i.e. any shard failing) fails CI Gate.
+        gate = self.workflow["jobs"]["gate"]
+        script = next(s for s in gate["steps"] if s.get("name") == "Check results")["run"]
+        for event in ("pull_request", "merge_group"):
+            for result in ("failure", "cancelled", "skipped"):
+                with self.subTest(event=event, result=result):
+                    rendered = script.replace("${{ github.event_name }}", event)
+                    rendered = rendered.replace("${{ needs.release-fast-path.outputs.fast_path }}", "false")
+                    rendered = rendered.replace("${{ needs.store-postgres-backend.result }}", result)
+                    rendered = re.sub(r"\$\{\{\s*needs\.[^}]+\.result\s*\}\}", "success", rendered)
+                    rendered = re.sub(r"\$\{\{.*?\}\}", "false", rendered)
+                    proc = subprocess.run(["bash", "-e", "-c", rendered], capture_output=True, text=True, timeout=5)
+                    self.assertNotEqual(proc.returncode, 0, f"{event} accepted {result}")
+                    self.assertIn("store-postgres-backend", proc.stdout + proc.stderr)
 
 
 class TunnelArtifactTests(unittest.TestCase):

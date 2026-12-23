@@ -3261,15 +3261,20 @@ jobs:
   # (.config/nextest.toml: 2 x 60s for postgres_backend, the default 2 x 90s
   # for the other steps; the single retry can double either), instead of
   # holding the whole job as plain `cargo test` once did.
-  # Healthy runs take about 19-29 minutes (four sequential compiles plus the
-  # backend suite), so a 30-minute limit left no room for a loaded runner: on
-  # intentd#3912 every step ran slightly slow and the job was cancelled about
-  # a minute into the orchestrator tests with nothing failing. 45 keeps that
-  # headroom and stays under the merge queue's 60-minute check response
-  # timeout (coverage-e2e 45, coverage-all 55).
+  # Unsplit, the 550+ intent-store Postgres backend tests took 16-27 minutes in
+  # merge_group runs and hit the 30-minute limit on slow runners (e.g. runs
+  # 51079215779 and 51079220772 on intentd#4678 / #4676). Sharding into 3
+  # parallel nextest hash partitions (reusing coverage-all's matrix pattern)
+  # keeps each shard well under 15 minutes; CI Gate requires the matrix job so
+  # every shard must succeed.
   store-postgres-backend:
     if: ${{ !cancelled() && needs.route.result == 'success' && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true')) }}
     needs: [route, release-fast-path]
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    name: store-postgres-backend (${{ matrix.shard }}/3)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
@@ -3332,12 +3337,15 @@ jobs:
       # embedded_migrations: its Postgres migrator case builds only with the
       # feature (stale embedded set after a migration rename, intentd#3861).
       - name: Postgres backend tests
-        run: cargo nextest run -p intent-store --features postgres --test postgres_backend --test postgres_backend_lint --test postgres_tenant_schema_lint --test embedded_migrations
+        run: cargo nextest run -p intent-store --features postgres --partition "hash:${{ matrix.shard }}/3" --test postgres_backend --test postgres_backend_lint --test postgres_tenant_schema_lint --test embedded_migrations
       # The src/postgres unit tests (migration statement rules, schema gate
       # helpers) build only with the feature, so no other job runs them.
+      # They run in under a second, so only shard 1 builds the lib test target.
       - name: Postgres unit tests
+        if: ${{ matrix.shard == 1 }}
         run: cargo nextest run -p intent-store --features postgres --lib -E 'test(/^postgres::/)'
       - name: Save prebuilt Cargo dependencies
+        if: ${{ matrix.shard == 1 }}
         shell: bash
         env:
           INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
