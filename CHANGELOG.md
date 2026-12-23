@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.539] - 2026-12-22
+
+### 🚀 Features
+
+- *(storage)* Add S3 object implementations for attachments, note assets, publish, and transfer (A7-O6) ([#4690](https://github.com/intent-hq/intentd/pull/4690))
+
+
 ## [0.11.538] - 2026-12-22
 
 ### 🚀 Features
