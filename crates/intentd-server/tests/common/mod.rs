@@ -309,6 +309,43 @@ fn with_database(url: &str, name: &str) -> String {
     }
 }
 
+#[cfg(feature = "postgres")]
+pub fn with_pg_param(url: &str, key: &str, value: &str) -> String {
+    if url.contains('?') {
+        format!("{url}&{key}={value}")
+    } else {
+        format!("{url}?{key}={value}")
+    }
+}
+
+/// Drop an isolated database created by [`fresh_isolated_db`] after closing
+/// `pool`. Safe to call at the end of a long-running test so repeated runs do
+/// not accumulate scratch databases.
+#[cfg(feature = "postgres")]
+pub async fn drop_isolated_db(db_url: &str, pool: intent_store::postgres::PgPool) {
+    pool.close().await;
+    let Ok(base) = std::env::var("INTENT_STORE_TEST_PG_URL") else {
+        return;
+    };
+    let head = db_url.split_once('?').map_or(db_url, |(h, _)| h);
+    let Some((_, name)) = head.rsplit_once('/') else {
+        return;
+    };
+    if !name.starts_with("intent_store_test_")
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return;
+    }
+    if let Ok(admin) = intent_store::postgres::connect(&base, 1).await {
+        let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+        )))
+        .execute(&admin)
+        .await;
+        admin.close().await;
+    }
+}
+
 /// Create an isolated migrated Postgres database so `tenant_placement` rows
 /// driven by real `intentd-server` child processes never collide with other
 /// tests sharing the cluster.
@@ -494,6 +531,80 @@ impl MockCloudAccounts {
                         ("200 OK", revocations_body.as_str())
                     } else if path == members_path {
                         ("200 OK", members_body.as_str())
+                    } else {
+                        ("404 Not Found", r#"{"error":"not found"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        Self {
+            base_url: format!("http://127.0.0.1:{port}"),
+            signer,
+            task,
+        }
+    }
+
+    /// Start the mock accounts HTTP server on a free loopback port, listing
+    /// `admin_user` as an `Admin` member of any requested tenant
+    /// (`/internal/v1/tenants/{tid}/members`). Used by multi-tenant load tests.
+    pub async fn start_any_tenant(admin_user: String) -> Self {
+        let signer = intent_cloud_auth::Es256Signer::generate("k1").expect("generate ES256 signer");
+        let jwks_body = serde_json::to_string(&intent_cloud_auth::Jwks {
+            keys: vec![signer.public_jwk()],
+        })
+        .expect("serialize JWKS");
+        let revocations_body = r#"{"revocations":[]}"#.to_owned();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock accounts listener");
+        let port = listener.local_addr().expect("mock accounts addr").port();
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let jwks_body = jwks_body.clone();
+                let revocations_body = revocations_body.clone();
+                let admin_user = admin_user.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let owned_body: String;
+                    let (status, body) = if path == "/internal/v1/jwks" {
+                        ("200 OK", jwks_body.as_str())
+                    } else if path.starts_with("/internal/v1/revocations") {
+                        ("200 OK", revocations_body.as_str())
+                    } else if let Some(tid) = path
+                        .strip_prefix("/internal/v1/tenants/")
+                        .and_then(|rest| rest.strip_suffix("/members"))
+                        .filter(|tid| !tid.is_empty() && !tid.contains('/'))
+                    {
+                        owned_body = serde_json::to_string(&json!({
+                            "tenant": { "id": tid, "generation": 1 },
+                            "members": [{ "user": admin_user, "role": intent_core::HostMemberRole::Admin }],
+                        }))
+                        .expect("serialize members");
+                        ("200 OK", owned_body.as_str())
                     } else {
                         ("404 Not Found", r#"{"error":"not found"}"#)
                     };
