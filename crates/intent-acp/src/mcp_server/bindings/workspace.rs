@@ -429,6 +429,13 @@ pub(crate) async fn try_auto_approve_workspace_create(
     }
 }
 
+pub(crate) fn caller_can_auto_approve_proposals(lite: &intent_core::AgentLite) -> bool {
+    lite.auto_approve_proposed_workspaces
+        && !lite.metadata.is_background
+        && lite.parent_agent_id.is_none()
+        && lite.metadata.created_by_agent_id.is_none()
+}
+
 fn build_workspace_create_from_proposal(proposal: &Value) -> Result<WorkspaceCreate, String> {
     let mut params = proposal
         .get("payload")
@@ -680,7 +687,7 @@ async fn propose_sibling(
     }
     let mut extra_fields = serde_json::Map::new();
     if let (Some(caller), Some(lite)) = (caller_agent_id, caller_lite.as_ref()) {
-        if lite.auto_approve_proposed_workspaces {
+        if caller_can_auto_approve_proposals(lite) {
             match build_workspace_create_from_proposal(&proposal) {
                 Ok(input) => {
                     extra_fields = try_auto_approve_workspace_create(

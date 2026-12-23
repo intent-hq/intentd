@@ -15864,6 +15864,10 @@ mod workspace_apply_proposal_tests {
         agent_get_fails: Mutex<bool>,
         /// Whether `agent_get` returns `auto_approve_proposed_workspaces = true`.
         auto_approve_proposed_workspaces: Mutex<bool>,
+        /// Whether `agent_get` marks the caller as a background agent.
+        caller_is_background: Mutex<bool>,
+        /// Parent agent id returned on `agent_get` (marks caller as a delegated sub-agent).
+        caller_parent_agent_id: Mutex<Option<String>>,
         /// `(workspace_id, agent_id, proposal_id, created_workspace_id)` recorded via
         /// `agent_record_auto_approved_proposal`.
         auto_approved_records: Mutex<Vec<(String, String, String, String)>>,
@@ -16029,10 +16033,20 @@ mod workspace_apply_proposal_tests {
                     "lookup is workspace-scoped: {ws_str:?}"
                 );
                 let auto_approve = *self.auto_approve_proposed_workspaces.lock().unwrap();
+                let is_background = *self.caller_is_background.lock().unwrap();
+                let parent_agent_id = self
+                    .caller_parent_agent_id
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .map(AgentId::from);
                 let mut lite = caller_lite(pending, resolutions);
                 lite.node_id = node_id;
                 lite.placement = placement;
                 lite.auto_approve_proposed_workspaces = auto_approve;
+                lite.parent_agent_id = parent_agent_id.clone();
+                lite.metadata.is_background = is_background;
+                lite.metadata.created_by_agent_id = parent_agent_id;
                 Ok(lite)
             })
         }
@@ -17251,6 +17265,132 @@ mod workspace_apply_proposal_tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].0, "__chief__");
         assert_eq!(records[0].3, "ws-new");
+    }
+
+    #[tokio::test]
+    async fn background_and_delegated_callers_never_auto_approve_proposals() {
+        // Background agent calling proposeSibling stays pending even if preference is set.
+        let bg_api = Arc::new(FakeApi::default());
+        *bg_api.auto_approve_proposed_workspaces.lock().unwrap() = true;
+        *bg_api.caller_is_background.lock().unwrap() = true;
+        let bg_srv = server(bg_api.clone());
+        let resp = call(
+            &bg_srv,
+            r#"return await ws.workspace.proposeSibling({
+                title: "Background sibling",
+                initialPrompt: "Should stay pending.",
+                repository: "octo/other-repo",
+            });"#,
+        )
+        .await;
+        let out = tool_json(&resp);
+        assert_eq!(out["ok"], true);
+        assert!(out.get("autoApproved").is_none());
+        assert!(out["proposal"].get("autoApproved").is_none());
+        assert!(bg_api.create_calls.lock().unwrap().is_empty());
+        assert!(bg_api.auto_approved_records.lock().unwrap().is_empty());
+
+        // Background Assistant caller calling ws.app.workspaces.create stays pending.
+        let bg_chief_srv =
+            WorkspaceMcpServer::new(bg_api.clone(), WorkspaceId::from_string("__chief__"))
+                .with_caller_agent_id(Some(AgentId::from(CALLER)));
+        let resp = call(
+            &bg_chief_srv,
+            r#"return await ws.app.workspaces.create({
+                title: "Background assistant",
+                repository: "octo/app",
+                initialPrompt: "Should stay pending.",
+            });"#,
+        )
+        .await;
+        let out = tool_json(&resp);
+        assert_eq!(out["ok"], true);
+        assert!(out.get("autoApproved").is_none());
+        assert!(bg_api.create_calls.lock().unwrap().is_empty());
+
+        // Delegated Assistant sub-agent calling ws.app.workspaces.create stays pending.
+        let sub_api = Arc::new(FakeApi::default());
+        *sub_api.auto_approve_proposed_workspaces.lock().unwrap() = true;
+        *sub_api.caller_parent_agent_id.lock().unwrap() = Some("agent-parent".to_string());
+        let sub_chief_srv =
+            WorkspaceMcpServer::new(sub_api.clone(), WorkspaceId::from_string("__chief__"))
+                .with_caller_agent_id(Some(AgentId::from(CALLER)));
+        let resp = call(
+            &sub_chief_srv,
+            r#"return await ws.app.workspaces.create({
+                title: "Sub-agent assistant",
+                repository: "octo/app",
+                initialPrompt: "Should stay pending.",
+            });"#,
+        )
+        .await;
+        let out = tool_json(&resp);
+        assert_eq!(out["ok"], true);
+        assert!(out.get("autoApproved").is_none());
+        assert!(sub_api.create_calls.lock().unwrap().is_empty());
+        assert!(sub_api.auto_approved_records.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn assistant_workspace_create_auto_approve_preserves_params_and_branch_precedence() {
+        let api = Arc::new(FakeApi::default());
+        *api.auto_approve_proposed_workspaces.lock().unwrap() = true;
+        let srv = WorkspaceMcpServer::new(api.clone(), WorkspaceId::from_string("__chief__"))
+            .with_caller_agent_id(Some(AgentId::from(CALLER)));
+        let resp = call(
+            &srv,
+            r#"return await ws.app.workspaces.create({
+                title: "Full params",
+                statusMessage: "Bootstrapping workspace",
+                repository: "octo/app",
+                branch: "release/1.0",
+                baseRef: "main",
+                skipIsolation: true,
+                tags: ["ops", "auto"],
+                setupScript: "echo ready",
+                defaultModel: "claude-opus",
+                parentWorkspaceId: "ws-parent",
+                pullSourceBranch: true,
+                origin: "caller-supplied-origin",
+                initialPrompt: "Run audit.",
+            });"#,
+        )
+        .await;
+        let out = tool_json(&resp);
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["autoApproved"], true);
+
+        let creates = api.create_calls.lock().unwrap().clone();
+        assert_eq!(creates.len(), 1);
+        let (input, _) = &creates[0];
+        assert_eq!(input.title.as_deref(), Some("Full params"));
+        assert_eq!(
+            input.status_message.as_deref(),
+            Some("Bootstrapping workspace")
+        );
+        assert_eq!(
+            input.base_ref.as_deref(),
+            Some("release/1.0"),
+            "branch takes precedence over baseRef matching normalize_workspace_create_fields"
+        );
+        assert!(
+            input.branch.is_none(),
+            "base-branch alias must not force the new worktree branch name"
+        );
+        assert_eq!(input.skip_isolation, Some(true));
+        assert_eq!(
+            input.tags.as_deref(),
+            Some(&["ops".to_string(), "auto".to_string()][..])
+        );
+        assert_eq!(input.setup_script.as_deref(), Some("echo ready"));
+        assert_eq!(input.default_model.as_deref(), Some("claude-opus"));
+        assert_eq!(input.parent_workspace_id.as_deref(), Some("ws-parent"));
+        assert_eq!(input.pull_source_branch, Some(true));
+        assert!(matches!(
+            &input.origin,
+            Some(WorkspaceCreateOrigin::Proposal { agent_id, source_workspace_id, .. })
+                if agent_id.as_str() == CALLER && source_workspace_id.as_str() == "__chief__"
+        ));
     }
 
     #[tokio::test]

@@ -932,15 +932,23 @@ async fn lookup_known_repo_local_path(
 
 fn build_assistant_workspace_create(
     raw_params: &serde_json::Map<String, Value>,
+    payload_params: &serde_json::Map<String, Value>,
     fields: &WorkspaceCreateFields,
     resolved_default_branch: Option<&str>,
 ) -> Result<intent_core::WorkspaceCreate, String> {
-    let mut create_params = serde_json::Map::new();
+    let mut create_params = payload_params.clone();
+    create_params.remove("origin");
     if let Some(title) = string_value(raw_params, "title") {
         create_params.insert("title".to_string(), json!(title));
     }
+    if let Some(status_message) = string_value(raw_params, "statusMessage") {
+        create_params.insert("statusMessage".to_string(), json!(status_message));
+    }
     let is_github_pick = fields.github_url.is_some() && fields.clone_path.is_none();
-    if !is_github_pick {
+    if is_github_pick {
+        create_params.remove("repositoryPath");
+        create_params.remove("clonePath");
+    } else {
         if let Some(path) = &fields.repo_path {
             create_params.insert("repositoryPath".to_string(), json!(path));
         }
@@ -956,30 +964,19 @@ fn build_assistant_workspace_create(
     }
     if let Some(base_ref) = resolved_default_branch
         .map(str::to_string)
-        .or_else(|| string_value(raw_params, "baseRef"))
         .or_else(|| string_value(raw_params, "branch"))
+        .or_else(|| string_value(raw_params, "baseRef"))
     {
         create_params.insert("baseRef".to_string(), json!(base_ref));
     }
+    create_params.remove("branch");
     if fields.is_new_repo {
         create_params.insert("isNewRepo".to_string(), json!(true));
     }
     if let Some(scope) = &fields.scope {
         create_params.insert("scope".to_string(), json!(scope));
     }
-    if let Some(plain_folder) = raw_params.get("plainFolder").and_then(Value::as_bool) {
-        create_params.insert("plainFolder".to_string(), json!(plain_folder));
-    }
-    if let Some(owner) = string_value(raw_params, "repositoryOwner") {
-        create_params.insert("repositoryOwner".to_string(), json!(owner));
-    }
-    if let Some(name) = string_value(raw_params, "repositoryName") {
-        create_params.insert("repositoryName".to_string(), json!(name));
-    }
-    if let Some(remote) = string_value(raw_params, "remote") {
-        create_params.insert("remote".to_string(), json!(remote));
-    }
-    let mut initial_agent = raw_params
+    let mut initial_agent = create_params
         .get("initialAgent")
         .and_then(Value::as_object)
         .cloned()
@@ -1182,12 +1179,21 @@ async fn create(
             .agent_get(caller.clone(), Some(workspace_id.clone()))
             .await
             .ok()
-            .is_some_and(|lite| lite.auto_approve_proposed_workspaces);
+            .is_some_and(|lite| {
+                crate::mcp_server::bindings::workspace::caller_can_auto_approve_proposals(&lite)
+            });
         if auto_approve {
             let idempotency_key = string_value(&raw_params_snapshot, "idempotencyKey")
                 .unwrap_or_else(|| format!("workspace-create-{}", uuid::Uuid::new_v4()));
+            let normalized_payload = proposal
+                .get("payload")
+                .and_then(|p| p.get("params"))
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
             match build_assistant_workspace_create(
                 &raw_params_snapshot,
+                &normalized_payload,
                 &fields,
                 resolved_default_branch.as_deref(),
             ) {
