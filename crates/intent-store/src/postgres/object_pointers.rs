@@ -687,32 +687,6 @@ impl PgStore {
         tx.commit().await.map_err(db)
     }
 
-    async fn reconcile_object_usage(&self, live_app_bytes: u64) -> Result<u64> {
-        let mut tx = self.begin_write().await?;
-        let _ = lock_object_usage_row(&mut tx, self.tenant()).await?;
-        let pointer_bytes: i64 = sqlx::query_scalar(
-            "SELECT \
-               COALESCE((SELECT SUM(size)::bigint FROM attachments WHERE tenant_id = $1 AND object_key IS NOT NULL), 0) + \
-               COALESCE((SELECT SUM(size)::bigint FROM note_assets WHERE tenant_id = $1), 0) + \
-               COALESCE((SELECT SUM(bytes)::bigint FROM script_output_snapshot WHERE tenant_id = $1), 0)",
-        )
-        .bind(self.tenant())
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db)?;
-        let total = non_negative_u64(pointer_bytes, "reconciled pointer bytes")?
-            .saturating_add(live_app_bytes);
-        let total_i64 = checked_i64(total, "tenant_object_usage.bytes")?;
-        sqlx::query("UPDATE tenant_object_usage SET bytes = $2 WHERE tenant_id = $1")
-            .bind(self.tenant())
-            .bind(total_i64)
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
-        tx.commit().await.map_err(db)?;
-        Ok(total)
-    }
-
     async fn has_live_object_key(&self, object_key: &str) -> Result<bool> {
         let mut tx = self.begin_read_snapshot().await?;
         let exists: bool = sqlx::query_scalar(
@@ -1122,21 +1096,6 @@ impl TenantObjectStore {
     /// budget; `Error::Internal` on database error.
     pub async fn set_object_usage(&self, bytes: u64) -> Result<()> {
         self.store.set_object_usage(bytes).await
-    }
-
-    /// Authoritatively reconcile `tenant_object_usage.bytes` from live pointer
-    /// rows (`attachments` with `object_key IS NOT NULL`, `note_assets`,
-    /// `script_output_snapshot`) plus `live_app_bytes` inside one fenced write
-    /// transaction holding the usage row lock `FOR UPDATE`.
-    ///
-    /// Repairs any quota stranded by a partial cleanup failure, cancellation,
-    /// or failed quota-release database write after objects were deleted.
-    ///
-    /// # Errors
-    /// `Error::NotOwner` when this process lost the tenant; `Error::StoreBusy`
-    /// past the writer wait budget; `Error::Internal` on database error.
-    pub async fn reconcile_object_usage(&self, live_app_bytes: u64) -> Result<u64> {
-        self.store.reconcile_object_usage(live_app_bytes).await
     }
 
     /// Whether `object_key` is currently referenced by any `attachments`,

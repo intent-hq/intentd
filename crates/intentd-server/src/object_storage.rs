@@ -17,6 +17,8 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "postgres")]
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(feature = "postgres")]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -280,6 +282,101 @@ impl AppBundleLru {
     }
 }
 
+/// Per-tenant in-process quota accounting tracker shared across all four
+/// object-backed storage ports and [`ObjectTenantMaintenance`] on the tenant's
+/// owner process.
+///
+/// Tracks:
+/// - `in_flight_bytes`: bytes currently reserved in Postgres whose S3 `put` or
+///   `delete` + quota release has not yet completed.
+/// - `released_bytes`: monotonic cumulative bytes released via Postgres by
+///   this process.
+/// - `in_flight_unknown_deletes`: count of prefix deletes whose freed byte
+///   count is only known after Postgres deletes the pointer rows (script output
+///   run/script/workspace deletes).
+///
+/// This lets [`ObjectTenantMaintenance::sweep_orphan_objects`] compute a
+/// reservation-safe delta for quota stranded by earlier crashes or DB errors
+/// without ever erasing an in-flight upload's reservation or double-releasing
+/// a concurrent delete.
+#[cfg(feature = "postgres")]
+#[derive(Debug, Default)]
+struct TenantUsageTracker {
+    in_flight_bytes: AtomicU64,
+    released_bytes: AtomicU64,
+    in_flight_unknown_deletes: AtomicUsize,
+}
+
+#[cfg(feature = "postgres")]
+impl TenantUsageTracker {
+    fn begin_in_flight(self: &Arc<Self>, bytes: u64) -> InFlightQuotaGuard {
+        if bytes > 0 {
+            self.in_flight_bytes.fetch_add(bytes, Ordering::SeqCst);
+        }
+        InFlightQuotaGuard {
+            tracker: Arc::clone(self),
+            bytes,
+        }
+    }
+
+    fn begin_unknown_delete(self: &Arc<Self>) -> InFlightUnknownDeleteGuard {
+        self.in_flight_unknown_deletes
+            .fetch_add(1, Ordering::SeqCst);
+        InFlightUnknownDeleteGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    fn record_release(&self, bytes: u64) {
+        if bytes > 0 {
+            self.released_bytes.fetch_add(bytes, Ordering::SeqCst);
+        }
+    }
+
+    fn in_flight_bytes(&self) -> u64 {
+        self.in_flight_bytes.load(Ordering::SeqCst)
+    }
+
+    fn released_bytes(&self) -> u64 {
+        self.released_bytes.load(Ordering::SeqCst)
+    }
+
+    fn has_in_flight_unknown_deletes(&self) -> bool {
+        self.in_flight_unknown_deletes.load(Ordering::SeqCst) > 0
+    }
+}
+
+#[cfg(feature = "postgres")]
+struct InFlightQuotaGuard {
+    tracker: Arc<TenantUsageTracker>,
+    bytes: u64,
+}
+
+#[cfg(feature = "postgres")]
+impl Drop for InFlightQuotaGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.tracker
+                .in_flight_bytes
+                .fetch_sub(self.bytes, Ordering::SeqCst);
+        }
+    }
+}
+
+#[cfg(feature = "postgres")]
+struct InFlightUnknownDeleteGuard {
+    tracker: Arc<TenantUsageTracker>,
+}
+
+#[cfg(feature = "postgres")]
+impl Drop for InFlightUnknownDeleteGuard {
+    fn drop(&mut self) {
+        self.tracker
+            .in_flight_unknown_deletes
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Process-wide object storage backend shared by all cloud tenants on one
 /// `intentd-server` instance.
 pub struct ObjectStorageBackend {
@@ -295,6 +392,8 @@ pub struct ObjectStorageBackend {
         expect(dead_code, reason = "used by ObjectAppBundles under postgres feature")
     )]
     app_bundle_lru: AppBundleLru,
+    #[cfg(feature = "postgres")]
+    tenant_trackers: Mutex<HashMap<String, Arc<TenantUsageTracker>>>,
     healthy: AtomicBool,
 }
 
@@ -321,8 +420,22 @@ impl ObjectStorageBackend {
                 APP_BUNDLE_LRU_MAX_ENTRIES,
                 APP_BUNDLE_LRU_MAX_ENTRY_BYTES,
             ),
+            #[cfg(feature = "postgres")]
+            tenant_trackers: Mutex::new(HashMap::new()),
             healthy: AtomicBool::new(true),
         }
+    }
+
+    #[cfg(feature = "postgres")]
+    fn tenant_tracker(&self, tenant: &str) -> Arc<TenantUsageTracker> {
+        let mut map = self
+            .tenant_trackers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            map.entry(tenant.to_owned())
+                .or_insert_with(|| Arc::new(TenantUsageTracker::default())),
+        )
     }
 
     /// Initialize an S3-backed [`ObjectStorageBackend`] from [`ObjectStorageConfig`].
@@ -388,6 +501,7 @@ impl ObjectStorageBackend {
             tenant_store,
             store,
             object_store,
+            tracker: self.tenant_tracker(tenant),
         }))
     }
 
@@ -408,6 +522,7 @@ impl ObjectStorageBackend {
             backend: Arc::clone(self),
             tenant_store,
             object_store,
+            tracker: self.tenant_tracker(tenant),
         }))
     }
 
@@ -428,6 +543,7 @@ impl ObjectStorageBackend {
             backend: Arc::clone(self),
             tenant_store,
             object_store,
+            tracker: self.tenant_tracker(tenant),
         }))
     }
 
@@ -450,6 +566,7 @@ impl ObjectStorageBackend {
             backend: Arc::clone(self),
             tenant_store,
             object_store,
+            tracker: self.tenant_tracker(tenant),
             live_dir: scratch_dir.join("script-output"),
             run_seqs: Mutex::new(HashMap::new()),
         }))
@@ -475,6 +592,7 @@ impl ObjectStorageBackend {
             backend: Arc::clone(self),
             tenant_store,
             object_store,
+            tracker: self.tenant_tracker(tenant),
             maintenance_lock: tokio::sync::Mutex::new(()),
         }))
     }
@@ -746,17 +864,19 @@ pub struct ObjectAttachmentBlobs {
     tenant_store: TenantStore,
     store: intent_store::Store,
     object_store: TenantObjectStore,
+    tracker: Arc<TenantUsageTracker>,
 }
 
 #[cfg(feature = "postgres")]
 impl ObjectAttachmentBlobs {
-    async fn reserve_quota(&self, bytes: u64) -> Result<()> {
+    async fn reserve_quota(&self, bytes: u64) -> Result<InFlightQuotaGuard> {
+        let guard = self.tracker.begin_in_flight(bytes);
         match self
             .object_store
             .try_reserve_object_usage(bytes, self.backend.quota_bytes)
             .await?
         {
-            ObjectQuotaOutcome::Admitted { .. } => Ok(()),
+            ObjectQuotaOutcome::Admitted { .. } => Ok(guard),
             ObjectQuotaOutcome::Exceeded {
                 used_bytes,
                 quota_bytes,
@@ -765,6 +885,15 @@ impl ObjectAttachmentBlobs {
                 current: used_bytes,
                 max: quota_bytes,
             }),
+        }
+    }
+
+    async fn release_quota_best_effort(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        if self.object_store.release_object_usage(bytes).await.is_ok() {
+            self.tracker.record_release(bytes);
         }
     }
 
@@ -820,7 +949,7 @@ impl ObjectAttachmentBlobs {
             .tenant_store
             .key(ObjectKind::Attachments, &[&workspace_id.0, attachment_id])
             .map_err(|e| map_store_error(&self.backend, e, "build attachment key"))?;
-        self.reserve_quota(size).await?;
+        let _in_flight = self.reserve_quota(size).await?;
         let opts = if idempotent_if_none_match {
             PutOptions::default().if_none_match_any()
         } else {
@@ -850,7 +979,7 @@ impl ObjectAttachmentBlobs {
                 // Retried home placement: the object already landed on an
                 // earlier attempt. Release the duplicate quota reservation and
                 // verify the stored length matches before treating as success.
-                let _ = self.object_store.release_object_usage(size).await;
+                self.release_quota_best_effort(size).await;
                 let meta =
                     self.tenant_store.head(&key).await.map_err(|e| {
                         map_store_error(&self.backend, e, "head existing attachment")
@@ -866,7 +995,7 @@ impl ObjectAttachmentBlobs {
                 Ok((key.as_str().to_owned(), sha256, meta.size, false))
             }
             Err(err) => {
-                let _ = self.object_store.release_object_usage(size).await;
+                self.release_quota_best_effort(size).await;
                 Err(map_store_error(&self.backend, err, "put attachment"))
             }
         }
@@ -963,6 +1092,7 @@ impl AttachmentBlobs for ObjectAttachmentBlobs {
         let key_str = object_key.map(str::to_owned);
         Box::pin(async move {
             if let Some(raw) = key_str {
+                let _in_flight = self.tracker.begin_in_flight(size);
                 let prefix = format!(
                     "tenants/{}/attachments/",
                     self.tenant_store.tenant().as_str()
@@ -973,7 +1103,7 @@ impl AttachmentBlobs for ObjectAttachmentBlobs {
                         let _ = self.tenant_store.delete(&key).await;
                     }
                 }
-                let _ = self.object_store.release_object_usage(size).await;
+                self.release_quota_best_effort(size).await;
             }
         })
     }
@@ -1105,6 +1235,7 @@ impl AttachmentBlobs for ObjectAttachmentBlobs {
     fn rollback_imported<'a>(&'a self, object_key: &'a str, size: u64) -> BoxFuture<'a, ()> {
         let key_str = object_key.to_owned();
         Box::pin(async move {
+            let _in_flight = self.tracker.begin_in_flight(size);
             let prefix = format!(
                 "tenants/{}/attachments/",
                 self.tenant_store.tenant().as_str()
@@ -1115,7 +1246,7 @@ impl AttachmentBlobs for ObjectAttachmentBlobs {
                     let _ = self.tenant_store.delete(&key).await;
                 }
             }
-            let _ = self.object_store.release_object_usage(size).await;
+            self.release_quota_best_effort(size).await;
         })
     }
 }
@@ -1126,17 +1257,19 @@ pub struct ObjectAssetBlobs {
     backend: Arc<ObjectStorageBackend>,
     tenant_store: TenantStore,
     object_store: TenantObjectStore,
+    tracker: Arc<TenantUsageTracker>,
 }
 
 #[cfg(feature = "postgres")]
 impl ObjectAssetBlobs {
-    async fn reserve_quota(&self, bytes: u64) -> Result<()> {
+    async fn reserve_quota(&self, bytes: u64) -> Result<InFlightQuotaGuard> {
+        let guard = self.tracker.begin_in_flight(bytes);
         match self
             .object_store
             .try_reserve_object_usage(bytes, self.backend.quota_bytes)
             .await?
         {
-            ObjectQuotaOutcome::Admitted { .. } => Ok(()),
+            ObjectQuotaOutcome::Admitted { .. } => Ok(guard),
             ObjectQuotaOutcome::Exceeded {
                 used_bytes,
                 quota_bytes,
@@ -1145,6 +1278,15 @@ impl ObjectAssetBlobs {
                 current: used_bytes,
                 max: quota_bytes,
             }),
+        }
+    }
+
+    async fn release_quota_best_effort(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        if self.object_store.release_object_usage(bytes).await.is_ok() {
+            self.tracker.record_release(bytes);
         }
     }
 
@@ -1162,7 +1304,7 @@ impl ObjectAssetBlobs {
         let size = bytes.len() as u64;
         let size_i64 = i64::try_from(size)
             .map_err(|_| Error::InvalidParams("asset size exceeds i64::MAX".to_owned()))?;
-        self.reserve_quota(size).await?;
+        let _in_flight = self.reserve_quota(size).await?;
 
         let (stem, ext) = split_stem_ext(asset_id);
         let max_attempts: u32 = if allow_collision_suffix { 64 } else { 1 };
@@ -1178,7 +1320,7 @@ impl ObjectAssetBlobs {
             {
                 Ok(k) => k,
                 Err(e) => {
-                    let _ = self.object_store.release_object_usage(size).await;
+                    self.release_quota_best_effort(size).await;
                     return Err(map_store_error(&self.backend, e, "build asset key"));
                 }
             };
@@ -1201,7 +1343,7 @@ impl ObjectAssetBlobs {
                     // treat an already-present imported asset as idempotent.
                     self.backend.set_healthy(true);
                     if !allow_collision_suffix {
-                        let _ = self.object_store.release_object_usage(size).await;
+                        self.release_quota_best_effort(size).await;
                         return Ok(SavedAssetBlob {
                             path: format!("workspace-asset://{}/{}", workspace_id.0, candidate),
                             asset_id: candidate,
@@ -1210,7 +1352,7 @@ impl ObjectAssetBlobs {
                     continue;
                 }
                 Err(err) => {
-                    let _ = self.object_store.release_object_usage(size).await;
+                    self.release_quota_best_effort(size).await;
                     return Err(map_store_error(&self.backend, err, "put note asset"));
                 }
             };
@@ -1234,7 +1376,7 @@ impl ObjectAssetBlobs {
                 Ok(false) => {
                     let _ = self.tenant_store.delete(&key).await;
                     if !allow_collision_suffix {
-                        let _ = self.object_store.release_object_usage(size).await;
+                        self.release_quota_best_effort(size).await;
                         return Ok(SavedAssetBlob {
                             path: format!("workspace-asset://{}/{}", workspace_id.0, candidate),
                             asset_id: candidate,
@@ -1243,12 +1385,12 @@ impl ObjectAssetBlobs {
                 }
                 Err(err) => {
                     let _ = self.tenant_store.delete(&key).await;
-                    let _ = self.object_store.release_object_usage(size).await;
+                    self.release_quota_best_effort(size).await;
                     return Err(err);
                 }
             }
         }
-        let _ = self.object_store.release_object_usage(size).await;
+        self.release_quota_best_effort(size).await;
         Err(Error::Internal(format!(
             "failed to allocate unique note asset id for {asset_id}"
         )))
@@ -1417,16 +1559,15 @@ impl AssetBlobs for ObjectAssetBlobs {
         let id = asset_id.to_owned();
         Box::pin(async move {
             if let Ok(Some(removed)) = self.object_store.delete_note_asset(&ws, &id).await {
+                let bytes = u64::try_from(removed.size).unwrap_or(0);
+                let _in_flight = self.tracker.begin_in_flight(bytes);
                 if let Ok(key) = self
                     .tenant_store
                     .key(ObjectKind::NoteAssets, &[&ws.0, &removed.asset_id])
                 {
                     let _ = self.tenant_store.delete(&key).await;
                 }
-                let _ = self
-                    .object_store
-                    .release_object_usage(u64::try_from(removed.size).unwrap_or(0))
-                    .await;
+                self.release_quota_best_effort(bytes).await;
             }
         })
     }
@@ -1580,17 +1721,19 @@ pub struct ObjectAppBundles {
     backend: Arc<ObjectStorageBackend>,
     tenant_store: TenantStore,
     object_store: TenantObjectStore,
+    tracker: Arc<TenantUsageTracker>,
 }
 
 #[cfg(feature = "postgres")]
 impl ObjectAppBundles {
-    async fn reserve_quota(&self, bytes: u64) -> Result<()> {
+    async fn reserve_quota(&self, bytes: u64) -> Result<InFlightQuotaGuard> {
+        let guard = self.tracker.begin_in_flight(bytes);
         match self
             .object_store
             .try_reserve_object_usage(bytes, self.backend.quota_bytes)
             .await?
         {
-            ObjectQuotaOutcome::Admitted { .. } => Ok(()),
+            ObjectQuotaOutcome::Admitted { .. } => Ok(guard),
             ObjectQuotaOutcome::Exceeded {
                 used_bytes,
                 quota_bytes,
@@ -1607,8 +1750,11 @@ impl ObjectAppBundles {
             return;
         }
         let delta = -i64::try_from(bytes).unwrap_or(i64::MAX);
-        if let Err(err) = self.object_store.adjust_object_usage(delta, None).await {
-            tracing::warn!(bytes, error = %err, "failed to release app bundle quota");
+        match self.object_store.adjust_object_usage(delta, None).await {
+            Ok(_) => self.tracker.record_release(bytes),
+            Err(err) => {
+                tracing::warn!(bytes, error = %err, "failed to release app bundle quota");
+            }
         }
     }
 
@@ -1621,6 +1767,7 @@ impl ObjectAppBundles {
                 0
             }
         };
+        let _in_flight = self.tracker.begin_in_flight(bytes);
         match self.tenant_store.delete_prefix(prefix).await {
             Ok(_) => {
                 self.backend.set_healthy(true);
@@ -1665,8 +1812,8 @@ impl AppBundles for ObjectAppBundles {
                     .tenant_store
                     .key(ObjectKind::Apps, &[&app_id, &hash_hex, &sha])
                     .map_err(|e| map_store_error(&self.backend, e, "build app bundle key"))?;
-                match self.reserve_quota(size).await {
-                    Ok(()) => {}
+                let _in_flight = match self.reserve_quota(size).await {
+                    Ok(guard) => guard,
                     Err(Error::StorageQuota { .. })
                         if self.tenant_store.head(&key).await.is_ok() =>
                     {
@@ -1677,12 +1824,13 @@ impl AppBundles for ObjectAppBundles {
                     }
                     Err(err) => {
                         for (prev_key, prev_size) in uploaded {
+                            let _del = self.tracker.begin_in_flight(prev_size);
                             let _ = self.tenant_store.delete(&prev_key).await;
                             self.release_quota(prev_size).await;
                         }
                         return Err(err);
                     }
-                }
+                };
                 let put_res = self
                     .tenant_store
                     .put(
@@ -1708,6 +1856,7 @@ impl AppBundles for ObjectAppBundles {
                     Err(err) => {
                         self.release_quota(size).await;
                         for (prev_key, prev_size) in uploaded {
+                            let _del = self.tracker.begin_in_flight(prev_size);
                             let _ = self.tenant_store.delete(&prev_key).await;
                             self.release_quota(prev_size).await;
                         }
@@ -1857,19 +2006,21 @@ pub struct ObjectScriptOutputArchive {
     backend: Arc<ObjectStorageBackend>,
     tenant_store: TenantStore,
     object_store: TenantObjectStore,
+    tracker: Arc<TenantUsageTracker>,
     live_dir: PathBuf,
     run_seqs: Mutex<HashMap<(String, String, String), i64>>,
 }
 
 #[cfg(feature = "postgres")]
 impl ObjectScriptOutputArchive {
-    async fn reserve_quota(&self, bytes: u64) -> Result<()> {
+    async fn reserve_quota(&self, bytes: u64) -> Result<InFlightQuotaGuard> {
+        let guard = self.tracker.begin_in_flight(bytes);
         match self
             .object_store
             .try_reserve_object_usage(bytes, self.backend.quota_bytes)
             .await?
         {
-            ObjectQuotaOutcome::Admitted { .. } => Ok(()),
+            ObjectQuotaOutcome::Admitted { .. } => Ok(guard),
             ObjectQuotaOutcome::Exceeded {
                 used_bytes,
                 quota_bytes,
@@ -1886,8 +2037,11 @@ impl ObjectScriptOutputArchive {
             return;
         }
         let delta = -i64::try_from(bytes).unwrap_or(i64::MAX);
-        if let Err(err) = self.object_store.adjust_object_usage(delta, None).await {
-            tracing::warn!(bytes, error = %err, "failed to release script output snapshot quota");
+        match self.object_store.adjust_object_usage(delta, None).await {
+            Ok(_) => self.tracker.record_release(bytes),
+            Err(err) => {
+                tracing::warn!(bytes, error = %err, "failed to release script output snapshot quota");
+            }
         }
     }
 
@@ -1967,7 +2121,7 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
                 )
                 .map_err(|e| map_store_error(&self.backend, e, "build script output key"))?;
 
-            self.reserve_quota(byte_count).await?;
+            let _in_flight = self.reserve_quota(byte_count).await?;
             if let Err(err) = self
                 .tenant_store
                 .put(&key, PutBody::from_bytes(bytes), PutOptions::default())
@@ -1994,10 +2148,11 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
             match self.object_store.move_script_output_snapshot(&record).await {
                 Ok(SnapshotPointerMove::Inserted) => Ok(()),
                 Ok(SnapshotPointerMove::Moved { previous }) => {
+                    let prev_bytes = u64::try_from(previous.bytes).unwrap_or(0);
+                    let _del = self.tracker.begin_in_flight(prev_bytes);
                     self.delete_snapshot_object(&ws_str, &script_id, &run_id, previous.seq)
                         .await;
-                    self.release_quota(u64::try_from(previous.bytes).unwrap_or(0))
-                        .await;
+                    self.release_quota(prev_bytes).await;
                     Ok(())
                 }
                 Ok(SnapshotPointerMove::Stale { .. }) => {
@@ -2083,6 +2238,7 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
                 .tenant_store
                 .prefix(ObjectKind::ScriptOutput, &[&ws_seg, &script_seg, &run_seg])
                 .map_err(|e| map_store_error(&self.backend, e, "build script output prefix"))?;
+            let _unknown_del = self.tracker.begin_unknown_delete();
             // Delete S3 objects first: if object storage fails transiently,
             // the Postgres pointer row stays intact so retries and retention
             // sweeps can recover both the objects and their quota charge.
@@ -2095,10 +2251,14 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&(ws_str, script_id.clone(), run_id.clone()));
-            let _ = self
+            if let Some(removed) = self
                 .object_store
                 .delete_script_output_snapshot_and_release_usage(&ws, &script_id, &run_id)
-                .await?;
+                .await?
+            {
+                self.tracker
+                    .record_release(u64::try_from(removed.bytes).unwrap_or(0));
+            }
             Ok(())
         })
     }
@@ -2118,6 +2278,7 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
                 .tenant_store
                 .prefix(ObjectKind::ScriptOutput, &[&ws_seg, &script_seg])
                 .map_err(|e| map_store_error(&self.backend, e, "build script output prefix"))?;
+            let _unknown_del = self.tracker.begin_unknown_delete();
             self.tenant_store
                 .delete_prefix(&prefix)
                 .await
@@ -2127,10 +2288,15 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|(w, s, _), _| w != &ws_str || s != &script_id);
-            let _ = self
+            let removed = self
                 .object_store
                 .delete_script_output_snapshots_for_script_and_release_usage(&ws, &script_id)
                 .await?;
+            let freed: u64 = removed
+                .iter()
+                .map(|r| u64::try_from(r.bytes).unwrap_or(0))
+                .sum();
+            self.tracker.record_release(freed);
             Ok(())
         })
     }
@@ -2144,6 +2310,7 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
                 .tenant_store
                 .prefix(ObjectKind::ScriptOutput, &[&ws_seg])
                 .map_err(|e| map_store_error(&self.backend, e, "build script output prefix"))?;
+            let _unknown_del = self.tracker.begin_unknown_delete();
             self.tenant_store
                 .delete_prefix(&prefix)
                 .await
@@ -2153,10 +2320,15 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|(w, _, _), _| w != &ws_str);
-            let _ = self
+            let removed = self
                 .object_store
                 .delete_workspace_script_output_snapshots_and_release_usage(&ws)
                 .await?;
+            let freed: u64 = removed
+                .iter()
+                .map(|r| u64::try_from(r.bytes).unwrap_or(0))
+                .sum();
+            self.tracker.record_release(freed);
             Ok(())
         })
     }
@@ -2257,6 +2429,7 @@ pub struct ObjectTenantMaintenance {
     backend: Arc<ObjectStorageBackend>,
     tenant_store: TenantStore,
     object_store: TenantObjectStore,
+    tracker: Arc<TenantUsageTracker>,
     /// Serializes `delete_workspace_objects` and `sweep_orphan_objects` on this
     /// tenant's owner process so they never double-release quota for the same
     /// deleted object.
@@ -2270,6 +2443,7 @@ impl ObjectTenantMaintenance {
             return Ok(());
         }
         self.object_store.release_object_usage(bytes).await?;
+        self.tracker.record_release(bytes);
         Ok(())
     }
 
@@ -2379,8 +2553,20 @@ impl ObjectStorageMaintenance for ObjectTenantMaintenance {
     ) -> BoxFuture<'_, Result<OrphanSweepReport>> {
         Box::pin(async move {
             let _guard = self.maintenance_lock.lock().await;
+            // Snapshot release counter -> Postgres usage -> in-flight bytes in
+            // this exact order BEFORE scanning S3. Any reservation included in
+            // `usage_before` is either:
+            //   (a) already on S3 when scanned (`surviving_bytes` or `deleted_bytes`),
+            //   (b) still in flight at `in_flight_before` or `in_flight_after`, or
+            //   (c) released concurrently (`released_after - released_before`).
+            // Reservations made AFTER `usage_before` are never subtracted.
+            let released_before = self.tracker.released_bytes();
+            let usage_before = self.object_store.get_object_usage().await?;
+            let in_flight_before = self.tracker.in_flight_bytes();
+
             let mut report = OrphanSweepReport::default();
-            let mut live_app_bytes = 0u64;
+            let mut surviving_bytes = 0u64;
+            let mut sweep_own_releases = 0u64;
             for kind in SERVER_OBJECT_KINDS {
                 let prefix = self
                     .tenant_store
@@ -2411,15 +2597,7 @@ impl ObjectStorageMaintenance for ObjectTenantMaintenance {
                             .is_ok_and(|age| age >= min_age);
                         if !is_old {
                             report.skipped_fresh = report.skipped_fresh.saturating_add(1);
-                            if kind == ObjectKind::Apps
-                                && self
-                                    .object_store
-                                    .has_live_object_key(meta.key.as_str())
-                                    .await
-                                    .unwrap_or(true)
-                            {
-                                live_app_bytes = live_app_bytes.saturating_add(meta.size);
-                            }
+                            surviving_bytes = surviving_bytes.saturating_add(meta.size);
                             continue;
                         }
                         // Re-check Postgres AFTER listing so any row committed
@@ -2439,9 +2617,7 @@ impl ObjectStorageMaintenance for ObjectTenantMaintenance {
                         };
                         if live {
                             report.skipped_referenced = report.skipped_referenced.saturating_add(1);
-                            if kind == ObjectKind::Apps {
-                                live_app_bytes = live_app_bytes.saturating_add(meta.size);
-                            }
+                            surviving_bytes = surviving_bytes.saturating_add(meta.size);
                             continue;
                         }
                         match self.tenant_store.delete(&meta.key).await {
@@ -2469,6 +2645,7 @@ impl ObjectStorageMaintenance for ObjectTenantMaintenance {
                     }
                     if page_bytes > 0 {
                         self.release_quota(page_bytes).await?;
+                        sweep_own_releases = sweep_own_releases.saturating_add(page_bytes);
                     }
                     match page.next_continuation_token {
                         Some(next) => token = Some(next),
@@ -2476,12 +2653,29 @@ impl ObjectStorageMaintenance for ObjectTenantMaintenance {
                     }
                 }
             }
-            // Authoritatively reconcile `tenant_object_usage` from live pointer
-            // rows plus live app bundle objects so quota stranded by an earlier
-            // partial failure, cancellation, or DB release error is always recovered.
-            self.object_store
-                .reconcile_object_usage(live_app_bytes)
-                .await?;
+
+            // Reservation-safe stranded-quota reconciliation: release only the
+            // positive delta of `usage_before` that cannot be accounted for by
+            // surviving S3 objects (all 4 kinds, fresh or referenced), orphans
+            // deleted in this sweep, in-flight reservations/deletes, or
+            // concurrent releases.
+            let unknown_deletes_active = self.tracker.has_in_flight_unknown_deletes();
+            let in_flight_after = self.tracker.in_flight_bytes();
+            let released_after = self.tracker.released_bytes();
+            if !unknown_deletes_active {
+                let concurrent_releases = released_after
+                    .saturating_sub(released_before)
+                    .saturating_sub(sweep_own_releases);
+                let accounted = surviving_bytes
+                    .saturating_add(report.deleted_bytes)
+                    .saturating_add(in_flight_before)
+                    .saturating_add(in_flight_after)
+                    .saturating_add(concurrent_releases);
+                let stranded = usage_before.saturating_sub(accounted);
+                if stranded > 0 {
+                    self.release_quota(stranded).await?;
+                }
+            }
             Ok(report)
         })
     }

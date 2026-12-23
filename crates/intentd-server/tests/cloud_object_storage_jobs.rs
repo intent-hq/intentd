@@ -34,6 +34,7 @@ use intent_object_store::{
     ObjectStore, ObjectStoreError, PresignedUrl, PutBody, PutOptions, PutResult, S3ObjectStore,
     S3ObjectStoreConfig, StaticCredentials, TenantId as ObjTenantId, TenantStore,
 };
+use intent_services::feature_api::AppBundleFile;
 use intent_services::jobs::{JobHandler as _, JobLimits};
 use intent_services::object_storage_jobs::{
     ObjectOrphanSweepJob, DEFAULT_ORPHAN_MIN_AGE, WORKSPACE_OBJECT_DELETE_JOB,
@@ -1109,4 +1110,366 @@ async fn quota_and_staging_budget_enforce_limits_and_self_hosted_stays_unchanged
         "self-hosted tenant must not enqueue storage.workspace-delete"
     );
     self_hosted.drain(None).await;
+}
+
+/// `ObjectStore` wrapper that pauses `put()` calls whose key contains
+/// `pause_substring` on a bounded [`intentd_test_support::PausePoint`] so tests
+/// can run `sweep_orphan_objects` while an upload has already reserved quota in
+/// Postgres and is in flight to S3.
+struct PausingPutStore {
+    inner: Arc<dyn ObjectStore>,
+    pause_substring: String,
+    pause: Arc<intentd_test_support::PausePoint>,
+}
+
+#[async_trait]
+impl ObjectStore for PausingPutStore {
+    async fn put(
+        &self,
+        key: &ObjectKey,
+        body: PutBody,
+        opts: PutOptions,
+    ) -> intent_object_store::Result<PutResult> {
+        if key.as_str().contains(&self.pause_substring) {
+            self.pause.pause().await;
+        }
+        self.inner.put(key, body, opts).await
+    }
+
+    async fn get(
+        &self,
+        key: &ObjectKey,
+        range: Option<ByteRange>,
+    ) -> intent_object_store::Result<GetResponse> {
+        self.inner.get(key, range).await
+    }
+
+    async fn head(&self, key: &ObjectKey) -> intent_object_store::Result<ObjectMeta> {
+        self.inner.head(key).await
+    }
+
+    async fn delete(&self, key: &ObjectKey) -> intent_object_store::Result<()> {
+        self.inner.delete(key).await
+    }
+
+    async fn delete_prefix(&self, prefix: &KeyPrefix) -> intent_object_store::Result<u64> {
+        self.inner.delete_prefix(prefix).await
+    }
+
+    async fn list(
+        &self,
+        prefix: &KeyPrefix,
+        opts: ListOptions,
+    ) -> intent_object_store::Result<ListPage> {
+        self.inner.list(prefix, opts).await
+    }
+
+    async fn presign_get(
+        &self,
+        key: &ObjectKey,
+        ttl: Duration,
+    ) -> intent_object_store::Result<PresignedUrl> {
+        self.inner.presign_get(key, ttl).await
+    }
+}
+
+/// `ObjectStore` wrapper that fails the `fail_on_call`th (1-based) `delete()`
+/// call with a transient S3 error, then delegates all other calls to `inner`.
+struct FailNthDeleteStore {
+    inner: Arc<dyn ObjectStore>,
+    calls: AtomicUsize,
+    fail_on_call: usize,
+}
+
+#[async_trait]
+impl ObjectStore for FailNthDeleteStore {
+    async fn put(
+        &self,
+        key: &ObjectKey,
+        body: PutBody,
+        opts: PutOptions,
+    ) -> intent_object_store::Result<PutResult> {
+        self.inner.put(key, body, opts).await
+    }
+
+    async fn get(
+        &self,
+        key: &ObjectKey,
+        range: Option<ByteRange>,
+    ) -> intent_object_store::Result<GetResponse> {
+        self.inner.get(key, range).await
+    }
+
+    async fn head(&self, key: &ObjectKey) -> intent_object_store::Result<ObjectMeta> {
+        self.inner.head(key).await
+    }
+
+    async fn delete(&self, key: &ObjectKey) -> intent_object_store::Result<()> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == self.fail_on_call {
+            return Err(ObjectStoreError::Unavailable(format!(
+                "injected mid-page delete failure #{n} for {key}"
+            )));
+        }
+        self.inner.delete(key).await
+    }
+
+    async fn delete_prefix(&self, prefix: &KeyPrefix) -> intent_object_store::Result<u64> {
+        self.inner.delete_prefix(prefix).await
+    }
+
+    async fn list(
+        &self,
+        prefix: &KeyPrefix,
+        opts: ListOptions,
+    ) -> intent_object_store::Result<ListPage> {
+        self.inner.list(prefix, opts).await
+    }
+
+    async fn presign_get(
+        &self,
+        key: &ObjectKey,
+        ttl: Duration,
+    ) -> intent_object_store::Result<PresignedUrl> {
+        self.inner.presign_get(key, ttl).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn orphan_sweep_preserves_concurrent_in_flight_upload_reservation() {
+    let Some(url) = pg_url() else { return };
+    let Some((_minio, s3)) = start_minio(&format!("a7-o8-conc-{}", run_id())).await else {
+        return;
+    };
+    let pool = pg::connect(&url, 16).await.expect("connect pg");
+    pg::migrate(&pool).await.expect("migrate pg");
+
+    let tenant = format!("t-o8-conc-{}", run_id());
+    let tmp = tempfile::tempdir().unwrap();
+
+    let pause = intentd_test_support::PausePoint::new("inflight-asset-put");
+    let pausing: Arc<dyn ObjectStore> = Arc::new(PausingPutStore {
+        inner: s3.clone(),
+        pause_substring: "inflight-asset".to_owned(),
+        pause: Arc::clone(&pause),
+    });
+    let backend = Arc::new(ObjectStorageBackend::new(
+        pausing,
+        DEFAULT_QUOTA_BYTES,
+        DEFAULT_STAGING_BUDGET_BYTES,
+    ));
+
+    let served = serve_tenant_with_kind_and_deps(
+        pool.clone(),
+        &tenant,
+        tmp.path(),
+        "server-conc",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::Cloud,
+        None,
+        Some(backend),
+    )
+    .await
+    .unwrap();
+
+    let tenant_store = TenantStore::new(s3.clone(), ObjTenantId::new(&tenant).unwrap());
+    let obj_store = TenantObjectStore::new(served.services().store()).unwrap();
+    let ws = WorkspaceId::from_string("ws-conc");
+    let live_ws_bytes =
+        seed_workspace_objects(served.services(), &tenant_store, &obj_store, &ws).await;
+
+    // Also upload a fresh app bundle whose `intent_app` row is not committed yet
+    // (simulating an app install between S3 upload and DB commit).
+    let app_payload = vec![0x55u8; 256];
+    served
+        .services()
+        .app_bundles()
+        .write_bundle(
+            "inflight-app",
+            &format!("sha256:{}", "a".repeat(64)),
+            vec![AppBundleFile {
+                path: "index.html".into(),
+                bytes: app_payload.clone(),
+            }],
+        )
+        .await
+        .unwrap();
+
+    // Start an asset upload that reserves quota in Postgres, then pauses right
+    // before S3 `put` completes.
+    let asset_blobs = served.services().asset_blobs();
+    let upload_payload = vec![0x77u8; 512];
+    let upload_ws = ws.clone();
+    let mut upload_task = tokio::spawn({
+        let payload = upload_payload.clone();
+        async move {
+            asset_blobs
+                .save(
+                    &upload_ws,
+                    "inflight-asset.bin",
+                    payload,
+                    Some("inflight-asset.bin".into()),
+                    "application/octet-stream".into(),
+                    intent_core::now_iso(),
+                )
+                .await
+        }
+    });
+
+    // Wait until the upload has reserved quota and entered `put`.
+    pause.reached(&mut upload_task).await;
+
+    let expected_during = live_ws_bytes + app_payload.len() as u64 + upload_payload.len() as u64;
+    assert_eq!(
+        obj_store.get_object_usage().await.unwrap(),
+        expected_during,
+        "usage must include the in-flight upload reservation before sweep"
+    );
+
+    // Run orphan sweep while the upload is paused mid-flight (even with a
+    // future `now` so all pre-existing objects look old; the fresh app bundle
+    // is still on S3 and the in-flight asset is tracked by TenantUsageTracker).
+    let maintenance = served
+        .services()
+        .object_storage_maintenance()
+        .expect("cloud tenant has maintenance port");
+    maintenance
+        .sweep_orphan_objects(DEFAULT_ORPHAN_MIN_AGE, SystemTime::now())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        obj_store.get_object_usage().await.unwrap(),
+        expected_during,
+        "orphan sweep must NEVER erase an in-flight upload reservation or fresh app bundle"
+    );
+
+    // Release the upload barrier and confirm final usage stays exact.
+    pause.release();
+    let saved = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        upload_task,
+    )
+    .await
+    .expect("upload task should finish")
+    .expect("upload task should not panic")
+    .expect("upload should succeed");
+    assert_eq!(saved.asset_id, "inflight-asset.bin");
+    assert_eq!(
+        obj_store.get_object_usage().await.unwrap(),
+        expected_during,
+        "final usage must still match live + app + uploaded asset bytes"
+    );
+
+    served.drain(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn orphan_sweep_partial_mid_page_failure_releases_progress_and_recovers_on_retry() {
+    let Some(url) = pg_url() else { return };
+    let Some((_minio, s3)) = start_minio(&format!("a7-o8-midpage-{}", run_id())).await else {
+        return;
+    };
+    let pool = pg::connect(&url, 16).await.expect("connect pg");
+    pg::migrate(&pool).await.expect("migrate pg");
+
+    let tenant = format!("t-o8-midpage-{}", run_id());
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Fail the 2nd object deletion mid-page, then allow all subsequent deletes.
+    let faulty: Arc<dyn ObjectStore> = Arc::new(FailNthDeleteStore {
+        inner: s3.clone(),
+        calls: AtomicUsize::new(0),
+        fail_on_call: 2,
+    });
+    let backend = Arc::new(ObjectStorageBackend::new(
+        faulty,
+        DEFAULT_QUOTA_BYTES,
+        DEFAULT_STAGING_BUDGET_BYTES,
+    ));
+
+    let served = serve_tenant_with_kind_and_deps(
+        pool.clone(),
+        &tenant,
+        tmp.path(),
+        "server-midpage",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::Cloud,
+        None,
+        Some(backend),
+    )
+    .await
+    .unwrap();
+
+    let tenant_store = TenantStore::new(s3.clone(), ObjTenantId::new(&tenant).unwrap());
+    let obj_store = TenantObjectStore::new(served.services().store()).unwrap();
+    let ws = WorkspaceId::from_string("ws-midpage");
+    let live_ws_bytes =
+        seed_workspace_objects(served.services(), &tenant_store, &obj_store, &ws).await;
+
+    // Seed 3 unreferenced orphan attachments of equal size (300 B each).
+    let orphan_size = 300u64;
+    for idx in 1..=3 {
+        let key = tenant_store
+            .key(
+                ObjectKind::Attachments,
+                &["ws-midpage", &format!("orphan-{idx}")],
+            )
+            .unwrap();
+        tenant_store
+            .put(
+                &key,
+                PutBody::from_bytes(vec![0xABu8; orphan_size as usize]),
+                PutOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    obj_store
+        .try_reserve_object_usage(orphan_size * 3, DEFAULT_QUOTA_BYTES)
+        .await
+        .unwrap();
+
+    let maintenance = served
+        .services()
+        .object_storage_maintenance()
+        .expect("cloud tenant has maintenance port");
+    let future_now = SystemTime::now() + Duration::from_secs(25 * 3_600);
+
+    // First sweep fails on the 2nd orphan delete, but must already release the
+    // 1st orphan's quota so progress is never stranded.
+    let err = maintenance
+        .sweep_orphan_objects(DEFAULT_ORPHAN_MIN_AGE, future_now)
+        .await
+        .expect_err("2nd orphan delete should fail");
+    assert!(
+        matches!(err, Error::StorageUnavailable(_)),
+        "expected StorageUnavailable on mid-page delete failure, got {err:?}"
+    );
+    assert_eq!(
+        obj_store.get_object_usage().await.unwrap(),
+        live_ws_bytes + orphan_size * 2,
+        "1st deleted orphan's quota must be released even when 2nd delete fails mid-page"
+    );
+
+    // Retry sweep deletes the remaining 2 orphans and restores exact live usage.
+    let retry_report = maintenance
+        .sweep_orphan_objects(DEFAULT_ORPHAN_MIN_AGE, future_now)
+        .await
+        .unwrap();
+    assert_eq!(retry_report.deleted, 2);
+    assert_eq!(retry_report.deleted_bytes, orphan_size * 2);
+    assert_eq!(
+        obj_store.get_object_usage().await.unwrap(),
+        live_ws_bytes,
+        "retry sweep must release remaining orphan quota and match exact live bytes"
+    );
+
+    served.drain(None).await;
 }
