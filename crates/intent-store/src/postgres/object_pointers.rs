@@ -401,7 +401,7 @@ impl PgStore {
         let rows = sqlx::query(
             "SELECT workspace_id, script_id, run_id, seq, bytes, object_key, updated_at \
              FROM script_output_snapshot \
-             WHERE tenant_id = $1 AND updated_at < $2 \
+             WHERE tenant_id = $1 AND updated_at COLLATE \"C\" < $2 \
              ORDER BY workspace_id COLLATE \"C\", script_id COLLATE \"C\", run_id COLLATE \"C\"",
         )
         .bind(self.tenant())

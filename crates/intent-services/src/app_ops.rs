@@ -1226,10 +1226,20 @@ impl Services {
                 bytes: f.bytes,
             })
             .collect();
+        let is_new_hash = existing
+            .as_ref()
+            .is_none_or(|old| old.bundle_hash != record.bundle_hash);
         self.app_bundles()
             .write_bundle(&record.id, &record.bundle_hash, bundle_files)
             .await?;
-        self.save_app(&record).await?;
+        if let Err(err) = self.save_app(&record).await {
+            if is_new_hash {
+                self.app_bundles()
+                    .delete_bundle(&record.id, &record.bundle_hash)
+                    .await;
+            }
+            return Err(err);
+        }
         if replaced {
             self.apps
                 .sessions()

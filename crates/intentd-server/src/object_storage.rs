@@ -1639,12 +1639,23 @@ impl AppBundles for ObjectAppBundles {
                     .tenant_store
                     .key(ObjectKind::Apps, &[&app_id, &hash_hex, &sha])
                     .map_err(|e| map_store_error(&self.backend, e, "build app bundle key"))?;
-                if let Err(err) = self.reserve_quota(size).await {
-                    for (prev_key, prev_size) in uploaded {
-                        let _ = self.tenant_store.delete(&prev_key).await;
-                        self.release_quota(prev_size).await;
+                match self.reserve_quota(size).await {
+                    Ok(()) => {}
+                    Err(Error::StorageQuota { .. })
+                        if self.tenant_store.head(&key).await.is_ok() =>
+                    {
+                        // Same-hash replace near quota: immutable object is
+                        // already stored, so 0 net bytes are added.
+                        self.backend.set_healthy(true);
+                        continue;
                     }
-                    return Err(err);
+                    Err(err) => {
+                        for (prev_key, prev_size) in uploaded {
+                            let _ = self.tenant_store.delete(&prev_key).await;
+                            self.release_quota(prev_size).await;
+                        }
+                        return Err(err);
+                    }
                 }
                 let put_res = self
                     .tenant_store
@@ -1755,14 +1766,15 @@ impl AppBundles for ObjectAppBundles {
 // ScriptOutputArchive (A7 §3.4)
 // ---------------------------------------------------------------------------
 
-/// Format a [`SystemTime`] as an RFC3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`)
-/// for lexicographical comparison against `script_output_snapshot.updated_at`.
+/// Format a [`SystemTime`] as an RFC3339 UTC timestamp with 9-digit
+/// fractional seconds (`YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`), matching
+/// `intent_core::now_iso()` for exact lexicographical comparison against
+/// `script_output_snapshot.updated_at`.
 #[cfg(feature = "postgres")]
 fn format_utc_rfc3339(time: SystemTime) -> String {
-    let secs = time
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let dur = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = dur.as_secs();
+    let nanos = dur.subsec_nanos();
     let days = (secs / 86_400).cast_signed();
     let sod = secs % 86_400;
     let hour = sod / 3600;
@@ -1779,7 +1791,34 @@ fn format_utc_rfc3339(time: SystemTime) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(m <= 2);
-    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{nanos:09}Z")
+}
+
+/// Encode an arbitrary identifier (e.g. user-supplied `script_id` containing
+/// `:`, `/`, whitespace, leading `.`, or non-ASCII) into an injective,
+/// `intent-object-store` `validate_segment`-safe ASCII segment (`[A-Za-z0-9_-]`,
+/// <= 255 bytes).
+#[cfg(feature = "postgres")]
+fn encode_s3_segment(raw: &str) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' {
+            out.push(char::from(b));
+        } else if b == b'_' {
+            out.push_str("__");
+        } else {
+            let _ = write!(out, "_{b:02x}");
+        }
+    }
+    if out.is_empty() || out.len() > 255 {
+        let digest = hex_sha256(sha2::Sha256::digest(raw.as_bytes()).into());
+        format!("h_{digest}")
+    } else {
+        out
+    }
 }
 
 /// S3 + Postgres [`ScriptOutputArchive`] implementation for cloud tenants (A7 §3.4).
@@ -1827,11 +1866,14 @@ impl ObjectScriptOutputArchive {
     }
 
     async fn delete_snapshot_object(&self, ws: &str, script_id: &str, run_id: &str, seq: i64) {
+        let ws_seg = encode_s3_segment(ws);
+        let script_seg = encode_s3_segment(script_id);
+        let run_seg = encode_s3_segment(run_id);
         let seg = format!("{seq}.log");
-        match self
-            .tenant_store
-            .key(ObjectKind::ScriptOutput, &[ws, script_id, run_id, &seg])
-        {
+        match self.tenant_store.key(
+            ObjectKind::ScriptOutput,
+            &[&ws_seg, &script_seg, &run_seg, &seg],
+        ) {
             Ok(key) => {
                 if let Err(err) = self.tenant_store.delete(&key).await {
                     tracing::warn!(key = %key, error = %err, "failed to delete superseded script output snapshot");
@@ -1887,12 +1929,15 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
             let byte_count = bytes.len() as u64;
             let row_bytes = i64::try_from(byte_count)
                 .map_err(|_| Error::InvalidParams("script output snapshot too large".into()))?;
+            let ws_seg = encode_s3_segment(&ws_str);
+            let script_seg = encode_s3_segment(&script_id);
+            let run_seg = encode_s3_segment(&run_id);
             let seg = format!("{next_seq}.log");
             let key = self
                 .tenant_store
                 .key(
                     ObjectKind::ScriptOutput,
-                    &[&ws_str, &script_id, &run_id, &seg],
+                    &[&ws_seg, &script_seg, &run_seg, &seg],
                 )
                 .map_err(|e| map_store_error(&self.backend, e, "build script output key"))?;
 
@@ -1961,12 +2006,15 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
             else {
                 return Ok(None);
             };
+            let ws_seg = encode_s3_segment(&ws_str);
+            let script_seg = encode_s3_segment(&script_id);
+            let run_seg = encode_s3_segment(&run_id);
             let seg = format!("{}.log", row.seq);
             let key = self
                 .tenant_store
                 .key(
                     ObjectKind::ScriptOutput,
-                    &[&ws_str, &script_id, &run_id, &seg],
+                    &[&ws_seg, &script_seg, &run_seg, &seg],
                 )
                 .map_err(|e| map_store_error(&self.backend, e, "build script output key"))?;
             match self.tenant_store.get(&key, None).await {
@@ -2002,23 +2050,29 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
         let script_id = script_id.to_owned();
         let run_id = run_id.to_owned();
         Box::pin(async move {
-            self.run_seqs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&(ws_str.clone(), script_id.clone(), run_id.clone()));
-            let removed = self
-                .object_store
-                .delete_script_output_snapshot(&ws, &script_id, &run_id)
-                .await?;
+            let ws_seg = encode_s3_segment(&ws_str);
+            let script_seg = encode_s3_segment(&script_id);
+            let run_seg = encode_s3_segment(&run_id);
             let prefix = self
                 .tenant_store
-                .prefix(ObjectKind::ScriptOutput, &[&ws_str, &script_id, &run_id])
+                .prefix(ObjectKind::ScriptOutput, &[&ws_seg, &script_seg, &run_seg])
                 .map_err(|e| map_store_error(&self.backend, e, "build script output prefix"))?;
+            // Delete S3 objects first: if object storage fails transiently,
+            // the Postgres pointer row stays intact so retries and retention
+            // sweeps can recover both the objects and their quota charge.
             self.tenant_store
                 .delete_prefix(&prefix)
                 .await
                 .map_err(|e| map_store_error(&self.backend, e, "delete script output run"))?;
             self.backend.set_healthy(true);
+            self.run_seqs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(ws_str, script_id.clone(), run_id.clone()));
+            let removed = self
+                .object_store
+                .delete_script_output_snapshot(&ws, &script_id, &run_id)
+                .await?;
             if let Some(row) = removed {
                 self.release_quota(u64::try_from(row.bytes).unwrap_or(0))
                     .await;
@@ -2036,6 +2090,17 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
         let ws_str = workspace_id.to_owned();
         let script_id = script_id.to_owned();
         Box::pin(async move {
+            let ws_seg = encode_s3_segment(&ws_str);
+            let script_seg = encode_s3_segment(&script_id);
+            let prefix = self
+                .tenant_store
+                .prefix(ObjectKind::ScriptOutput, &[&ws_seg, &script_seg])
+                .map_err(|e| map_store_error(&self.backend, e, "build script output prefix"))?;
+            self.tenant_store
+                .delete_prefix(&prefix)
+                .await
+                .map_err(|e| map_store_error(&self.backend, e, "delete script output script"))?;
+            self.backend.set_healthy(true);
             self.run_seqs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2046,24 +2111,22 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
                 .await?;
             let mut freed_bytes: u64 = 0;
             for row in rows {
-                if let Some(deleted) = self
+                match self
                     .object_store
                     .delete_script_output_snapshot(&ws, &script_id, &row.run_id)
-                    .await?
+                    .await
                 {
-                    freed_bytes =
-                        freed_bytes.saturating_add(u64::try_from(deleted.bytes).unwrap_or(0));
+                    Ok(Some(deleted)) => {
+                        freed_bytes =
+                            freed_bytes.saturating_add(u64::try_from(deleted.bytes).unwrap_or(0));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.release_quota(freed_bytes).await;
+                        return Err(err);
+                    }
                 }
             }
-            let prefix = self
-                .tenant_store
-                .prefix(ObjectKind::ScriptOutput, &[&ws_str, &script_id])
-                .map_err(|e| map_store_error(&self.backend, e, "build script output prefix"))?;
-            self.tenant_store
-                .delete_prefix(&prefix)
-                .await
-                .map_err(|e| map_store_error(&self.backend, e, "delete script output script"))?;
-            self.backend.set_healthy(true);
             self.release_quota(freed_bytes).await;
             Ok(())
         })
@@ -2073,6 +2136,16 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
         let ws = WorkspaceId::from_string(workspace_id.to_owned());
         let ws_str = workspace_id.to_owned();
         Box::pin(async move {
+            let ws_seg = encode_s3_segment(&ws_str);
+            let prefix = self
+                .tenant_store
+                .prefix(ObjectKind::ScriptOutput, &[&ws_seg])
+                .map_err(|e| map_store_error(&self.backend, e, "build script output prefix"))?;
+            self.tenant_store
+                .delete_prefix(&prefix)
+                .await
+                .map_err(|e| map_store_error(&self.backend, e, "delete script output workspace"))?;
+            self.backend.set_healthy(true);
             self.run_seqs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2085,15 +2158,6 @@ impl ScriptOutputArchive for ObjectScriptOutputArchive {
                 .iter()
                 .map(|r| u64::try_from(r.bytes).unwrap_or(0))
                 .sum();
-            let prefix = self
-                .tenant_store
-                .prefix(ObjectKind::ScriptOutput, &[&ws_str])
-                .map_err(|e| map_store_error(&self.backend, e, "build script output prefix"))?;
-            self.tenant_store
-                .delete_prefix(&prefix)
-                .await
-                .map_err(|e| map_store_error(&self.backend, e, "delete script output workspace"))?;
-            self.backend.set_healthy(true);
             self.release_quota(freed_bytes).await;
             Ok(())
         })

@@ -3698,7 +3698,12 @@ impl ScriptManager {
                             }
                         }
                     }
-                    Err(RecvError::Lagged(_)) => {self.monitor_gap(ws,script_id,pty_id).await;},
+                    Err(RecvError::Lagged(_)) => {
+                        self.monitor_gap(ws,script_id,pty_id).await;
+                        if snapshot_run_id.is_some() {
+                            bytes_since_snapshot = bytes_since_snapshot.max(1);
+                        }
+                    },
                     Err(RecvError::Closed) => break Instant::now(),
                 },
             }

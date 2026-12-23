@@ -1322,3 +1322,34 @@ fn cursor_reads_are_atomic_with_appends_and_compaction() {
     writer.join().unwrap();
     assert_cursor_slice(&cursor(&store, 10_000), &stream);
 }
+
+#[test]
+fn snapshot_tail_and_cursor_tail_match_on_disk_store_including_line_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ScriptOutputStore::new(dir.path(), 1024 * 1024);
+    let payload = b"line-one\nline-two\nline-three\nline-four\n";
+    {
+        let mut w = store.open_writer("ws", "s", "r");
+        w.append(payload);
+    }
+    for max_lines in [1, 2, 3, 10] {
+        let on_disk = store.tail("ws", "s", "r", max_lines).unwrap().unwrap();
+        let from_mem = tail_from_bytes(payload, max_lines);
+        assert_eq!(from_mem, on_disk, "tail parity for max_lines={max_lines}");
+    }
+    // Exercise both mid-line and exact line-boundary `max_bytes` cuts
+    // (`"line-three\nline-four\n"` is 21 bytes, landing right after `"line-two\n"`).
+    for max_bytes in [5u64, 10, 21, 22, 100] {
+        for max_lines in [1, 2, 10] {
+            let on_disk = store
+                .cursor_tail("ws", "s", "r", max_lines, max_bytes)
+                .unwrap()
+                .unwrap();
+            let from_mem = cursor_tail_from_bytes(payload, max_lines, max_bytes);
+            assert_eq!(
+                from_mem, on_disk,
+                "cursor_tail parity for max_lines={max_lines}, max_bytes={max_bytes}"
+            );
+        }
+    }
+}

@@ -1030,9 +1030,11 @@ pub(crate) fn cursor_tail_from_bytes(bytes: &[u8], max_lines: usize, max_bytes: 
     let max_len = usize::try_from(max_bytes).unwrap_or(usize::MAX);
     let slice = if len - cut > max_len {
         let mut start = len - max_len;
-        if let Some(pos) = bytes[start..].iter().position(|&b| b == b'\n') {
-            if start + pos + 1 < len {
-                start += pos + 1;
+        if start > 0 && bytes[start - 1] != b'\n' {
+            if let Some(pos) = bytes[start..].iter().position(|&b| b == b'\n') {
+                if start + pos + 1 < len {
+                    start += pos + 1;
+                }
             }
         }
         &bytes[start..]

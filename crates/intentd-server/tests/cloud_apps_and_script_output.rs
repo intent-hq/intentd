@@ -10,7 +10,7 @@
 mod lease_timing;
 
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,8 +22,8 @@ use intent_core::{
 };
 use intent_object_store::{
     ByteRange, GetResponse, KeyPrefix, ListOptions, ListPage, ObjectKey, ObjectKind, ObjectMeta,
-    ObjectStore, PresignedUrl, PutBody, PutOptions, PutResult, S3ObjectStore, S3ObjectStoreConfig,
-    StaticCredentials, TenantId as ObjTenantId, TenantStore,
+    ObjectStore, ObjectStoreError, PresignedUrl, PutBody, PutOptions, PutResult, S3ObjectStore,
+    S3ObjectStoreConfig, StaticCredentials, TenantId as ObjTenantId, TenantStore,
 };
 use intent_services::retention::TenantSweepTiming;
 use intent_store::postgres::{self as pg, SecretKeyring, TenantObjectStore};
@@ -208,10 +208,11 @@ async fn upload_app_package(svc: &intent_services::Services, zip_bytes: &[u8]) -
 }
 
 /// Counting wrapper around an [`ObjectStore`] so tests can prove LRU cache hits
-/// do not issue additional S3 GETs.
+/// do not issue additional S3 GETs and inject transient `delete_prefix` outages.
 struct CountingObjectStore {
     inner: Arc<dyn ObjectStore>,
     gets: AtomicUsize,
+    fail_delete_prefix: AtomicBool,
 }
 
 impl CountingObjectStore {
@@ -219,11 +220,16 @@ impl CountingObjectStore {
         Arc::new(Self {
             inner,
             gets: AtomicUsize::new(0),
+            fail_delete_prefix: AtomicBool::new(false),
         })
     }
 
     fn get_count(&self) -> usize {
         self.gets.load(Ordering::Acquire)
+    }
+
+    fn set_fail_delete_prefix(&self, fail: bool) {
+        self.fail_delete_prefix.store(fail, Ordering::Release);
     }
 }
 
@@ -264,6 +270,11 @@ impl ObjectStore for CountingObjectStore {
     }
 
     async fn delete_prefix(&self, prefix: &KeyPrefix) -> intent_object_store::Result<u64> {
+        if self.fail_delete_prefix.load(Ordering::Acquire) {
+            return Err(ObjectStoreError::Unavailable(
+                "simulated transient delete_prefix outage".into(),
+            ));
+        }
         self.inner.delete_prefix(prefix).await
     }
 
@@ -420,7 +431,10 @@ async fn cloud_app_bundles_install_read_lru_replace_uninstall_on_minio() {
         "expected CloudManaged, got {path_err:?}"
     );
 
-    // Install v1 bundle via package upload, including a path with spaces/non-ASCII.
+    // Verify duplicate identical files in a bundle are deduplicated in S3 and
+    // quota, and same-hash replace keeps the active bundle intact without
+    // double-charging quota.
+    let dup_body = b"duplicated-bundle-payload";
     let manifest_v1 = app_manifest("demo-cloud-app", "1.0.0");
     let index_v1 = b"<h1>v1</h1>";
     let asset_v1 = b"spaced asset content v1";
@@ -428,8 +442,28 @@ async fn cloud_app_bundles_install_read_lru_replace_uninstall_on_minio() {
         ("intent-app.json", &manifest_v1),
         ("index.html", index_v1),
         ("assets/hello world.txt", asset_v1),
+        ("assets/copy-a.txt", dup_body),
+        ("assets/copy-b.txt", dup_body),
     ]);
     let upload_v1 = upload_app_package(&svc, &zip_v1).await;
+    // dryRun validates and returns without writing S3 objects or quota.
+    let dry = with_caller(
+        owner(),
+        svc.app_call(
+            "app.install".into(),
+            params(&json!({ "uploadId": upload_v1, "dryRun": true })),
+        ),
+    )
+    .await
+    .expect("dryRun install");
+    assert_eq!(dry["dryRun"], true);
+    let obj_store_check = TenantObjectStore::new(svc.store()).unwrap();
+    assert_eq!(
+        obj_store_check.get_object_usage().await.unwrap(),
+        0,
+        "dryRun must not write S3 objects or charge quota"
+    );
+
     let installed_v1 = with_caller(
         owner(),
         svc.app_call(
@@ -449,7 +483,7 @@ async fn cloud_app_bundles_install_read_lru_replace_uninstall_on_minio() {
         "wire App JSON must not expose internal bundleFiles map"
     );
 
-    // Verify S3 objects exist at apps/<app>/<hash_hex>/<file_sha256>.
+    // Verify S3 objects exist at apps/<app>/<hash_hex>/<file_sha256> (5 files, 4 unique hashes).
     let tenant_store = TenantStore::new(
         Arc::clone(&s3) as Arc<dyn ObjectStore>,
         ObjTenantId::new(&tenant).unwrap(),
@@ -461,7 +495,34 @@ async fn cloud_app_bundles_install_read_lru_replace_uninstall_on_minio() {
         .list(&prefix_v1, ListOptions::default())
         .await
         .unwrap();
-    assert_eq!(page_v1.objects.len(), 3, "expected 3 bundle objects in S3");
+    assert_eq!(
+        page_v1.objects.len(),
+        4,
+        "expected 4 deduplicated bundle objects in S3 for 5 files"
+    );
+    let expected_v1_bytes =
+        (manifest_v1.len() + index_v1.len() + asset_v1.len() + dup_body.len()) as u64;
+    assert_eq!(
+        obj_store_check.get_object_usage().await.unwrap(),
+        expected_v1_bytes
+    );
+
+    // Same-hash replace is idempotent and does not double-charge quota.
+    let upload_v1_again = upload_app_package(&svc, &zip_v1).await;
+    with_caller(
+        owner(),
+        svc.app_call(
+            "app.install".into(),
+            params(&json!({ "uploadId": upload_v1_again, "replace": true })),
+        ),
+    )
+    .await
+    .expect("same-hash replace on cloud");
+    assert_eq!(
+        obj_store_check.get_object_usage().await.unwrap(),
+        expected_v1_bytes,
+        "same-hash replace must not double-charge quota"
+    );
 
     // Read bundle files including the spaced filename; verify LRU serves repeat read without another S3 GET.
     let gets_before = counting.get_count();
@@ -601,8 +662,9 @@ async fn cloud_script_output_snapshots_failover_and_retention_on_minio() {
     pg::migrate(&pool).await.expect("migrate pg");
 
     let s3 = Arc::new(minio_s3(&minio, format!("intent-a7-o7-scripts-{}", run_id())).await);
+    let wrapped_s3 = CountingObjectStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>);
     let backend = Arc::new(ObjectStorageBackend::new(
-        Arc::clone(&s3) as Arc<dyn ObjectStore>,
+        Arc::clone(&wrapped_s3) as Arc<dyn ObjectStore>,
         DEFAULT_QUOTA_BYTES,
         DEFAULT_STAGING_BUDGET_BYTES,
     ));
@@ -705,11 +767,18 @@ async fn cloud_script_output_snapshots_failover_and_retention_on_minio() {
         Arc::clone(&s3) as Arc<dyn ObjectStore>,
         ObjTenantId::new(&tenant).unwrap(),
     );
+    // Derive the encoded run prefix from the committed pointer's object_key.
+    let run_prefix_segments: Vec<&str> = ptr
+        .object_key
+        .strip_prefix(&format!("tenants/{tenant}/script-output/"))
+        .expect("object_key starts with tenant script-output prefix")
+        .rsplit_once('/')
+        .expect("object_key ends with /<seq>.log")
+        .0
+        .split('/')
+        .collect();
     let run_prefix = tenant_store
-        .prefix(
-            ObjectKind::ScriptOutput,
-            &[ws.as_str(), &script_id, &run_id_val],
-        )
+        .prefix(ObjectKind::ScriptOutput, &run_prefix_segments)
         .unwrap();
     let objs = tenant_store
         .list(&run_prefix, ListOptions::default())
@@ -751,7 +820,7 @@ async fn cloud_script_output_snapshots_failover_and_retention_on_minio() {
     // Holder 2 on a fresh directory with NO local log file.
     let dir2 = tempfile::tempdir().unwrap();
     let served2 = serve_tenant_with_kind_and_deps(
-        pool,
+        pool.clone(),
         &tenant,
         dir2.path(),
         "inst-o7-holder-2",
@@ -812,40 +881,49 @@ async fn cloud_script_output_snapshots_failover_and_retention_on_minio() {
         "0 max_age disables expiry"
     );
 
-    // Insert an old snapshot row + object and sweep with 1-hour retention.
+    // Insert an old snapshot row + object via a colon-containing script_id
+    // (proving special-character script IDs encode safely) and verify
+    // `sweep_expired` skips live runs and deletes non-live expired runs.
+    let special_script = "build:web";
     let old_run = format!("run-old-{}", run_id());
     let old_bytes = b"expired-log-bytes".to_vec();
-    let old_key = tenant_store
-        .key(
-            ObjectKind::ScriptOutput,
-            &[ws.as_str(), &script_id, &old_run, "1.log"],
-        )
-        .unwrap();
-    tenant_store
-        .put(
-            &old_key,
-            PutBody::from_bytes(old_bytes.clone()),
-            PutOptions::default(),
-        )
+    svc2.script_output_archive()
+        .put_snapshot(ws.as_str(), special_script, &old_run, old_bytes.clone())
         .await
-        .unwrap();
+        .expect("put snapshot with colon script_id");
     let obj_store2 = TenantObjectStore::new(svc2.store()).unwrap();
-    obj_store2
-        .try_reserve_object_usage(old_bytes.len() as u64, DEFAULT_QUOTA_BYTES)
+    let old_row = obj_store2
+        .get_script_output_snapshot(&ws, special_script, &old_run)
         .await
-        .unwrap();
-    obj_store2
-        .move_script_output_snapshot(&intent_store::postgres::ScriptOutputSnapshotRecord {
-            workspace_id: ws.clone(),
-            script_id: script_id.clone(),
-            run_id: old_run.clone(),
-            seq: 1,
-            bytes: i64::try_from(old_bytes.len()).unwrap(),
-            object_key: old_key.as_str().to_owned(),
-            updated_at: "2020-01-01T00:00:00Z".to_owned(),
-        })
-        .await
-        .unwrap();
+        .unwrap()
+        .expect("special script_id snapshot row");
+    // Backdate updated_at directly to simulate an expired snapshot.
+    sqlx::query(
+        "UPDATE script_output_snapshot SET updated_at = $1 \
+         WHERE tenant_id = $2 AND workspace_id = $3 AND script_id = $4 AND run_id = $5",
+    )
+    .bind("2020-01-01T00:00:00.000000000Z")
+    .bind(&tenant)
+    .bind(ws.as_str())
+    .bind(special_script)
+    .bind(&old_run)
+    .execute(&pool)
+    .await
+    .expect("backdate expired snapshot");
+
+    let old_run_for_live = old_run.clone();
+    let (deleted_live, skipped_live, failed_live) = svc2
+        .script_output_archive()
+        .sweep_expired(
+            Duration::from_secs(3600),
+            Box::new(move |_, _, r| r == old_run_for_live),
+        )
+        .await;
+    assert_eq!(
+        (deleted_live, skipped_live, failed_live),
+        (0, 1, 0),
+        "sweep_expired must skip live runs"
+    );
 
     let (deleted, skipped, failed) = svc2
         .script_output_archive()
@@ -854,12 +932,21 @@ async fn cloud_script_output_snapshots_failover_and_retention_on_minio() {
     assert_eq!((deleted, skipped, failed), (1, 0, 0));
     assert!(
         obj_store2
-            .get_script_output_snapshot(&ws, &script_id, &old_run)
+            .get_script_output_snapshot(&ws, special_script, &old_run)
             .await
             .unwrap()
             .is_none(),
         "expired snapshot pointer row must be deleted"
     );
+    let old_key_segments: Vec<&str> = old_row
+        .object_key
+        .strip_prefix(&format!("tenants/{tenant}/script-output/"))
+        .unwrap()
+        .split('/')
+        .collect();
+    let old_key = tenant_store
+        .key(ObjectKind::ScriptOutput, &old_key_segments)
+        .unwrap();
     assert!(
         tenant_store.head(&old_key).await.is_err(),
         "expired snapshot S3 object must be deleted"
@@ -890,6 +977,62 @@ async fn cloud_script_output_snapshots_failover_and_retention_on_minio() {
         obj_store2.get_object_usage().await.unwrap(),
         0,
         "script.remove must release snapshot quota"
+    );
+
+    // Transient S3 delete_prefix failure must keep the Postgres pointer row and
+    // quota intact so a subsequent retry recovers both objects and quota.
+    let ws2 = "ws-delete-check";
+    svc2.script_output_archive()
+        .put_snapshot(ws2, "s1", "r1", b"ws2-snapshot-bytes".to_vec())
+        .await
+        .expect("put ws2 snapshot");
+    let ws2_id = WorkspaceId::from_string(ws2.to_owned());
+    let ws2_bytes = b"ws2-snapshot-bytes".len() as u64;
+    assert_eq!(obj_store2.get_object_usage().await.unwrap(), ws2_bytes);
+
+    wrapped_s3.set_fail_delete_prefix(true);
+    let del_err = svc2
+        .script_output_archive()
+        .delete_run(ws2, "s1", "r1")
+        .await
+        .expect_err("delete_run must fail when S3 delete_prefix fails");
+    assert!(
+        matches!(del_err, Error::StorageUnavailable(_)),
+        "expected StorageUnavailable, got {del_err:?}"
+    );
+    assert!(
+        obj_store2
+            .get_script_output_snapshot(&ws2_id, "s1", "r1")
+            .await
+            .unwrap()
+            .is_some(),
+        "failed delete_run must preserve Postgres pointer row for retry"
+    );
+    assert_eq!(
+        obj_store2.get_object_usage().await.unwrap(),
+        ws2_bytes,
+        "failed delete_run must preserve quota charge until S3 delete succeeds"
+    );
+
+    // Recovery: once S3 is healthy again, retrying delete_workspace cleans up
+    // S3 objects, Postgres rows, and releases quota.
+    wrapped_s3.set_fail_delete_prefix(false);
+    svc2.script_output_archive()
+        .delete_workspace(ws2)
+        .await
+        .expect("delete_workspace recovery");
+    assert!(
+        obj_store2
+            .get_script_output_snapshot(&ws2_id, "s1", "r1")
+            .await
+            .unwrap()
+            .is_none(),
+        "delete_workspace recovery must remove Postgres pointer row"
+    );
+    assert_eq!(
+        obj_store2.get_object_usage().await.unwrap(),
+        0,
+        "delete_workspace recovery must release snapshot quota"
     );
 
     served2.drain(None).await;
