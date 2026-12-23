@@ -14,7 +14,7 @@ use crate::session::{self, MappedToolCall, MappedUpdate, McpIdentity};
 fn map(frame: Value) -> MappedToolCall {
     let update: SessionUpdate = serde_json::from_value(frame).expect("valid ACP frame");
     match session::map_session_update(&update) {
-        Some(MappedUpdate::ToolCall(call)) => call,
+        Some(MappedUpdate::ToolCall(call)) => *call,
         _ => panic!("tool call expected"),
     }
 }

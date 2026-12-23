@@ -1162,6 +1162,287 @@ async fn chief_agent_ws_app_proposal_attached_on_auggie_shaped_tool_call() {
     manager.shutdown().await;
 }
 
+/// Regression for opencode Code Mode `execute`: opencode routes
+/// `workspace-mcp.workspace_api` through an outer `execute` tool call whose
+/// `rawInput` has only `{ code }` (no `summary`), whose completed
+/// `tool_call_update` places the script output text in ACP `content`, and whose
+/// `rawOutput` holds only `{ metadata: { toolCalls: [...], truncated } }`.
+/// Verifies both:
+/// 1. Single nested call with stamped nonce in ACP `content` (nonce path).
+/// 2. Two nested calls inside one `execute` with non-envelope/truncated output
+///    (no nonce anywhere — `rawOutput.metadata.toolCalls` fallback preserves
+///    call order).
+/// In both turns, `agent:tool:call` carries `registeredAttachments` +
+/// `proposalBlockIds`, the standalone resource blocks persist, and
+/// `pendingProposals` is populated in session metadata.
+#[intent_test_macros::daemon_test]
+async fn chief_agent_ws_app_proposal_attached_on_opencode_execute_shape() {
+    let Some(script) = gate() else { return };
+
+    let db_dir = common::test_tempdir("intentd-e2e-ws-app-opencode-");
+    let db = db_dir.path().join("intentd.db");
+    let store = Store::open(&db).await.expect("open store");
+    let bus = EventBus::new(store.clone());
+    let ws_root = common::hermetic_workspaces_root();
+    let services = Services::new_isolated(store.clone())
+        .with_workspaces_root(ws_root.path().to_path_buf())
+        .with_settings_registry(common::registry_with_default_provider(ws_root.path()))
+        .with_event_bus(bus.clone());
+
+    let chief_ws = WorkspaceId(CHIEF_WORKSPACE_ID.to_string());
+    let agent_val = services
+        .agent_create(
+            chief_ws.clone(),
+            Some("Chief OpenCode Execute E2E".into()),
+            None,
+            None,
+            None,
+            None,
+            intent_core::AgentCreateExtra::default(),
+        )
+        .await
+        .expect("create chief agent");
+    let agent_id = AgentId::from(agent_val["agent"]["id"].as_str().unwrap());
+
+    let script_static: &'static str = Box::leak(script.into_boxed_str());
+    let base_args: &'static [&'static str] = Box::leak(vec![script_static].into_boxed_slice());
+    let provider = ProviderConfig {
+        command: "node",
+        base_args,
+        supports_authenticate: true,
+        supports_mcp_config: true,
+        mcp_config_flag: Some("--mcp-config"),
+        ..*intent_providers::find_provider("mock").unwrap()
+    };
+
+    let js_single = r#"
+        return await ws.app.proposal.show({
+            kind: "settings-change",
+            payload: { key: "opencode.single", value: "v1" },
+            preview: { title: "OpenCode Single Proposal", description: "From ACP content nonce" }
+        });
+    "#;
+    let js_first = r#"
+        const res = await ws.app.proposal.show({
+            kind: "settings-change",
+            payload: { key: "opencode.multi.1", value: "first" },
+            preview: { title: "OpenCode Multi First", description: "First nested call" }
+        });
+        return { ok: res.ok };
+    "#;
+    let js_second = r#"
+        const res = await ws.app.proposal.show({
+            kind: "settings-change",
+            payload: { key: "opencode.multi.2", value: "second" },
+            preview: { title: "OpenCode Multi Second", description: "Second nested call" }
+        });
+        return { ok: res.ok };
+    "#;
+
+    let behavior = json!({
+        "rules": [
+            {
+                "ifPromptContains": "single",
+                "toolCall": {
+                    "name": "workspace_api",
+                    "arguments": { "code": js_single, "summary": "Show single proposal" }
+                },
+                "response": "single proposal shown",
+                "emitToolBlocks": true,
+                "opencodeExecuteShape": true
+            },
+            {
+                "ifPromptContains": "multi",
+                "toolCalls": [
+                    {
+                        "name": "workspace_api",
+                        "arguments": { "code": js_first, "summary": "Show first proposal" }
+                    },
+                    {
+                        "name": "workspace_api",
+                        "arguments": { "code": js_second, "summary": "Show second proposal" }
+                    }
+                ],
+                "response": "multi proposals shown",
+                "emitToolBlocks": true,
+                "opencodeExecuteShape": true,
+                "garbleToolOutput": true
+            }
+        ],
+        "response": "fallback"
+    })
+    .to_string();
+
+    let mut extra_env = BTreeMap::new();
+    extra_env.insert("MOCK_AGENT_BEHAVIOR".to_string(), behavior);
+    let cwd_dir = common::test_tempdir("itd-agent-cwd-");
+    let cwd = cwd_dir.path().to_path_buf();
+    let mut opts = SpawnOptions::new(&provider);
+    opts.cwd = Some(&cwd);
+    opts.extra_env = extra_env;
+
+    let sink: Arc<dyn EventSink> = Arc::new(BusEventSink::new(bus.clone()));
+    let manager = AgentManager::new(services.clone(), sink, 8)
+        .with_mcp_bridge_exe(env!("CARGO_BIN_EXE_intentd"));
+
+    let mut tool_events = bus.subscribe(SubscriptionFilter {
+        event_types: vec!["agent:tool:call".to_string()],
+        ..Default::default()
+    });
+
+    manager
+        .create_agent(
+            agent_id.clone(),
+            chief_ws.clone(),
+            "Chief OpenCode Execute E2E",
+            "interactive",
+            cwd.clone(),
+            &opts,
+        )
+        .await
+        .expect("create_agent");
+    let acp_session = manager
+        .start_session(&agent_id, cwd.clone(), &provider)
+        .await
+        .expect("start_session");
+
+    // Turn 1: single execute with nonce in ACP content and metadata-only rawOutput.
+    let single_block: intent_acp::session::ContentBlock =
+        serde_json::from_value(json!({ "type": "text", "text": "single" })).unwrap();
+    let stop = manager
+        .run_turn(&agent_id, &chief_ws, &acp_session, vec![single_block], None)
+        .await
+        .expect("run_turn single");
+    assert_eq!(serde_json::to_value(stop).unwrap(), json!("end_turn"));
+
+    let deadline = tokio::time::Instant::now()
+        + intentd_test_support::test_timeout(std::time::Duration::from_secs(10));
+    let mut completed_single = None;
+    while completed_single.is_none() {
+        let batch = tokio::time::timeout_at(deadline, tool_events.recv())
+            .await
+            .expect("timed out waiting for single completed agent:tool:call")
+            .expect("event bus closed");
+        completed_single = batch
+            .into_iter()
+            .find(|ev| ev.data["status"] == "completed" && ev.data["agentId"] == agent_id.0);
+    }
+    let completed_single = completed_single.unwrap();
+    assert_eq!(completed_single.data["toolName"], "execute");
+    assert_eq!(
+        completed_single.data["registeredAttachments"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "single execute must carry 1 registeredAttachment: {}",
+        serde_json::to_string_pretty(&completed_single.data).unwrap()
+    );
+    assert_eq!(
+        completed_single.data["proposalBlockIds"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    // Turn 2: two nested workspace_api calls inside one execute with garbled
+    // content (no nonce) -> metadata.toolCalls fallback attaches both in order.
+    let multi_block: intent_acp::session::ContentBlock =
+        serde_json::from_value(json!({ "type": "text", "text": "multi" })).unwrap();
+    let stop = manager
+        .run_turn(&agent_id, &chief_ws, &acp_session, vec![multi_block], None)
+        .await
+        .expect("run_turn multi");
+    assert_eq!(serde_json::to_value(stop).unwrap(), json!("end_turn"));
+
+    let deadline = tokio::time::Instant::now()
+        + intentd_test_support::test_timeout(std::time::Duration::from_secs(10));
+    let mut completed_multi = None;
+    while completed_multi.is_none() {
+        let batch = tokio::time::timeout_at(deadline, tool_events.recv())
+            .await
+            .expect("timed out waiting for multi completed agent:tool:call")
+            .expect("event bus closed");
+        completed_multi = batch
+            .into_iter()
+            .find(|ev| ev.data["status"] == "completed" && ev.data["agentId"] == agent_id.0);
+    }
+    let completed_multi = completed_multi.unwrap();
+    let multi_registered = completed_multi.data["registeredAttachments"]
+        .as_array()
+        .expect("multi execute must carry registeredAttachments");
+    assert_eq!(multi_registered.len(), 2);
+    assert_eq!(
+        multi_registered[0]["resource"]["name"],
+        "OpenCode Multi First"
+    );
+    assert_eq!(
+        multi_registered[1]["resource"]["name"],
+        "OpenCode Multi Second"
+    );
+
+    // Verify persisted standalone proposal blocks in conversation.
+    let conversation = services
+        .agent_get_conversation(
+            agent_id.clone(),
+            None,
+            Some(chief_ws.clone()),
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("read conversation");
+    let proposal_names: Vec<&str> = conversation["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .filter_map(|msg| msg["contentBlocks"].as_array())
+        .flatten()
+        .filter(|b| {
+            b["type"] == "resource"
+                && b["resource"]["mimeType"] == "application/vnd.intent.proposal+json"
+        })
+        .filter_map(|b| b["resource"]["name"].as_str())
+        .collect();
+    assert_eq!(
+        proposal_names,
+        vec![
+            "OpenCode Single Proposal",
+            "OpenCode Multi First",
+            "OpenCode Multi Second",
+        ],
+        "persisted standalone proposal blocks in call order: {}",
+        serde_json::to_string_pretty(&conversation).unwrap()
+    );
+
+    // Verify pendingProposals metadata is populated for all three proposals.
+    let agent_info = services
+        .agent_get(agent_id.clone(), Some(chief_ws.clone()))
+        .await
+        .expect("agent_get");
+    let agent_json = serde_json::to_value(&agent_info).expect("serialize agent");
+    let pending_ids: Vec<&str> = agent_json["metadata"]["pendingProposals"]
+        .as_array()
+        .expect("pendingProposals array")
+        .iter()
+        .filter_map(|p| p["proposalId"].as_str())
+        .collect();
+    assert_eq!(
+        pending_ids,
+        vec![
+            "OpenCode Single Proposal",
+            "OpenCode Multi First",
+            "OpenCode Multi Second",
+        ],
+        "pendingProposals metadata: {}",
+        serde_json::to_string_pretty(&agent_json).unwrap()
+    );
+
+    manager.shutdown().await;
+}
+
 /// Gap 3 (P3): Non-chief workspace agent calls ws.app.* and receives the
 /// gating error through the MCP tool result.
 #[intent_test_macros::daemon_test]

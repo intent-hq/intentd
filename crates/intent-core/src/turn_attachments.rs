@@ -190,30 +190,10 @@ impl TurnAttachmentRegistry {
     }
 
     /// Claim the `AtToolResult` attachments for a completed tool call — the
-    /// full registration batch, in registration order.
+    /// full registration batch(es), in registration order.
     ///
-    /// Precise path: the serialized `echoed_output` contains a batch member's
-    /// nonce (the dispatch layer stamped it into the model-facing output, so
-    /// any non-garbled echo carries it). Fallback path: when no nonce matches
-    /// and the call is the daemon's own `workspace_api` tool — EITHER
-    /// `tool_name` contains `workspace_api` OR `unidentified_input` carries
-    /// the `workspace_api` schema ([`is_workspace_api_input`]) — the oldest
-    /// batch with an `AtToolResult` entry is claimed FIFO — a garbled echo
-    /// cannot defeat the attach, and only the tool that registers through
-    /// this registry can trigger the blind claim.
-    ///
-    /// `unidentified_input` is the call's input ONLY when the frame carried
-    /// no authoritative tool identifier — no MCP `server`/`tool` metadata, no
-    /// `mcp.<server>.<tool>` / `mcp__<server>__<tool>` title — so the recorded
-    /// name is whatever the mapper made of a prose title (auggie titles the
-    /// call with its model-authored `summary`; intent-hq/intent#4491). The
-    /// caller passes `None` for an authoritatively named call: the shape
-    /// gate is a second line of defense for the identifier-less frame (should
-    /// a title rule ever pre-empt the mapper's shape rule again), not a way
-    /// around the authoritative-name ordering — a foreign tool whose
-    /// arguments happen to be `{ code, summary }` keeps its own name, and
-    /// the registry cannot tell that from the (unwrapped) input alone. Empty
-    /// when nothing is pending (the caller falls back to echo parsing).
+    /// Thin wrapper around [`Self::claim_at_tool_result_with_content`] with no
+    /// separate ACP `content` text.
     ///
     /// # Panics
     ///
@@ -225,28 +205,98 @@ impl TurnAttachmentRegistry {
         tool_name: &str,
         unidentified_input: Option<&Value>,
     ) -> Vec<TurnAttachment> {
+        self.claim_at_tool_result_with_content(
+            agent_id,
+            echoed_output,
+            None,
+            tool_name,
+            unidentified_input,
+        )
+    }
+
+    /// Claim the `AtToolResult` attachments for a completed tool call,
+    /// inspecting both `echoed_output` (`rawOutput`) and optional
+    /// `echoed_content` (text extracted from ACP `tool_call_update.content`).
+    ///
+    /// Precise path: every claimable batch with a member whose nonce appears
+    /// in `echoed_output` or `echoed_content` is claimed in registration
+    /// order. Collecting all matching batches handles wrapper tools such as
+    /// opencode Code Mode (`execute`) invoking `workspace_api` multiple times
+    /// inside one outer call.
+    ///
+    /// Fallback path (when no nonce matched):
+    /// - If the call is the daemon's own `workspace_api` tool — EITHER
+    ///   `tool_name` contains `workspace_api` OR `unidentified_input` carries
+    ///   the `workspace_api` schema ([`is_workspace_api_input`]) — the oldest
+    ///   batch with an `AtToolResult` entry is claimed FIFO.
+    /// - Otherwise, if `echoed_output` carries opencode's
+    ///   `metadata.toolCalls` array listing `N` terminal `workspace_api` calls
+    ///   (`completed` / `error` / `failed`), up to `N` oldest `AtToolResult`
+    ///   batches are claimed in registration order.
+    ///
+    /// `unidentified_input` is the call's input ONLY when the frame carried
+    /// no authoritative tool identifier — no MCP `server`/`tool` metadata, no
+    /// `mcp.<server>.<tool>` / `mcp__<server>__<tool>` title — so the recorded
+    /// name is whatever the mapper made of a prose title (auggie titles the
+    /// call with its model-authored `summary`; intent-hq/intent#4491).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned (a prior panic while holding the lock).
+    pub fn claim_at_tool_result_with_content(
+        &self,
+        agent_id: &AgentId,
+        echoed_output: Option<&Value>,
+        echoed_content: Option<&str>,
+        tool_name: &str,
+        unidentified_input: Option<&Value>,
+    ) -> Vec<TurnAttachment> {
         let mut inner = self.inner.lock().unwrap();
         let Some(entries) = inner.get_mut(agent_id) else {
             return Vec::new();
         };
         evict_expired(entries);
         let echo = echoed_output.map(Value::to_string).unwrap_or_default();
+        let content = echoed_content.unwrap_or_default();
         let is_claimable = |e: &Entry| e.attachment.policy == AttachmentPolicy::AtToolResult;
-        let by_nonce = entries
-            .iter()
-            .find(|e| is_claimable(e) && !echo.is_empty() && echo.contains(&e.attachment.id))
-            .map(|e| e.batch);
-        let is_workspace_api = tool_name.contains("workspace_api")
-            || unidentified_input.is_some_and(is_workspace_api_input);
-        let batch = by_nonce.or_else(|| {
-            is_workspace_api.then(|| entries.iter().find(|e| is_claimable(e)).map(|e| e.batch))?
-        });
-        let Some(batch) = batch else {
+
+        let mut matched_batches: Vec<u64> = Vec::new();
+        if !echo.is_empty() || !content.is_empty() {
+            for e in entries.iter().filter(|e| is_claimable(e)) {
+                let hits = (!echo.is_empty() && echo.contains(&e.attachment.id))
+                    || (!content.is_empty() && content.contains(&e.attachment.id));
+                if hits && !matched_batches.contains(&e.batch) {
+                    matched_batches.push(e.batch);
+                }
+            }
+        }
+
+        if matched_batches.is_empty() {
+            let is_workspace_api = tool_name.contains("workspace_api")
+                || unidentified_input.is_some_and(is_workspace_api_input);
+            let fallback_limit = if is_workspace_api {
+                1
+            } else {
+                echoed_output.map_or(0, nested_workspace_api_call_count)
+            };
+            if fallback_limit > 0 {
+                for e in entries.iter().filter(|e| is_claimable(e)) {
+                    if !matched_batches.contains(&e.batch) {
+                        matched_batches.push(e.batch);
+                        if matched_batches.len() == fallback_limit {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if matched_batches.is_empty() {
             return Vec::new();
-        };
+        }
         let mut claimed = Vec::new();
         entries.retain(|e| {
-            if e.batch == batch && is_claimable(e) {
+            if is_claimable(e) && matched_batches.contains(&e.batch) {
                 claimed.push(e.attachment.clone());
                 false
             } else {
@@ -337,6 +387,52 @@ impl TurnAttachmentRegistry {
 
 fn evict_expired(entries: &mut Vec<Entry>) {
     entries.retain(|e| e.registered_at.elapsed() < TTL);
+}
+
+/// Count terminal nested `workspace_api` calls reported in an opencode Code
+/// Mode `execute` `rawOutput`:
+/// `{ "metadata": { "toolCalls": [{ "tool": "workspace-mcp.workspace_api", "status": "completed", ... }] } }`.
+fn nested_workspace_api_call_count(output: &Value) -> usize {
+    let Some(tool_calls) = output
+        .get("metadata")
+        .and_then(|m| m.get("toolCalls"))
+        .and_then(Value::as_array)
+    else {
+        return 0;
+    };
+    tool_calls
+        .iter()
+        .filter(|call| {
+            let tool_matches = call
+                .get("tool")
+                .and_then(Value::as_str)
+                .is_some_and(is_workspace_api_tool_name);
+            let terminal = call
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| matches!(s, "completed" | "error" | "failed"));
+            tool_matches && terminal
+        })
+        .count()
+}
+
+/// Whether a tool identifier names the daemon's own `workspace_api` tool
+/// (bare or namespaced under `workspace-mcp` / `workspace_mcp`, with or
+/// without an `mcp` prefix). Foreign servers return `false`.
+fn is_workspace_api_tool_name(name: &str) -> bool {
+    let bare = name
+        .strip_prefix("mcp.")
+        .or_else(|| name.strip_prefix("mcp__"))
+        .or_else(|| name.strip_prefix("mcp_"))
+        .unwrap_or(name);
+    matches!(
+        bare,
+        "workspace_api"
+            | "workspace-mcp.workspace_api"
+            | "workspace_mcp.workspace_api"
+            | "workspace-mcp_workspace_api"
+            | "workspace-mcp__workspace_api"
+    )
 }
 
 #[cfg(test)]
@@ -644,5 +740,120 @@ mod tests {
         );
         assert_eq!(item["resource"]["uri"], "intent-proposal://test/tar-x");
         assert!(item["resource"]["text"].is_string());
+    }
+
+    #[test]
+    fn claim_matches_multiple_nonces_in_acp_content_in_registration_order() {
+        let reg = TurnAttachmentRegistry::new();
+        let a = agent();
+        reg.register(
+            &a,
+            attachment("tar-111111111111", AttachmentPolicy::AtToolResult),
+        );
+        reg.register(
+            &a,
+            attachment("tar-222222222222", AttachmentPolicy::AtToolResult),
+        );
+        reg.register(
+            &a,
+            attachment("tar-333333333333", AttachmentPolicy::AtToolResult),
+        );
+        // OpenCode execute metadata-only rawOutput, while ACP content carries
+        // nonces for batch 3 and batch 1 (even in reversed order).
+        let raw_output = json!({
+            "metadata": {
+                "toolCalls": [
+                    { "tool": "workspace-mcp.workspace_api", "status": "completed" },
+                    { "tool": "workspace-mcp.workspace_api", "status": "completed" },
+                    { "tool": "workspace-mcp.workspace_api", "status": "completed" }
+                ],
+                "truncated": false
+            }
+        });
+        let content = "second=tar-333333333333 first=tar-111111111111";
+        let claimed = reg.claim_at_tool_result_with_content(
+            &a,
+            Some(&raw_output),
+            Some(content),
+            "execute",
+            None,
+        );
+        // Nonce match beats FIFO and returns matched batches in registration
+        // order without stealing the unmatched middle batch (batch 2).
+        assert_eq!(ids(&claimed), vec!["tar-111111111111", "tar-333333333333"]);
+        let remaining = reg.claim_at_tool_result(&a, None, "workspace_api", None);
+        assert_eq!(ids(&remaining), vec!["tar-222222222222"]);
+    }
+
+    #[test]
+    fn claim_falls_back_to_nested_opencode_metadata_tool_calls_preserving_order() {
+        let reg = TurnAttachmentRegistry::new();
+        let a = agent();
+        reg.register(
+            &a,
+            attachment("tar-aaaaaaaaaaaa", AttachmentPolicy::AtToolResult),
+        );
+        reg.register(
+            &a,
+            attachment("tar-bbbbbbbbbbbb", AttachmentPolicy::AtToolResult),
+        );
+        reg.register(
+            &a,
+            attachment("tar-cccccccccccc", AttachmentPolicy::AtToolResult),
+        );
+
+        // No nonce in content or rawOutput; metadata lists 2 terminal
+        // workspace_api calls (completed + error) plus 1 unrelated call.
+        let raw_output = json!({
+            "metadata": {
+                "toolCalls": [
+                    { "tool": "bash", "status": "completed" },
+                    { "tool": "workspace-mcp.workspace_api", "status": "completed" },
+                    { "tool": "workspace-mcp.workspace_api", "status": "error" }
+                ],
+                "truncated": true
+            }
+        });
+        let claimed = reg.claim_at_tool_result_with_content(
+            &a,
+            Some(&raw_output),
+            Some("summarized output"),
+            "execute",
+            None,
+        );
+        assert_eq!(ids(&claimed), vec!["tar-aaaaaaaaaaaa", "tar-bbbbbbbbbbbb"]);
+        // Third batch remains untouched for a later call.
+        let rest = reg.claim_at_tool_result(&a, None, "workspace_api", None);
+        assert_eq!(ids(&rest), vec!["tar-cccccccccccc"]);
+    }
+
+    #[test]
+    fn claim_ignores_foreign_and_non_terminal_nested_metadata_tool_calls() {
+        let reg = TurnAttachmentRegistry::new();
+        let a = agent();
+        reg.register(
+            &a,
+            attachment("tar-dddddddddddd", AttachmentPolicy::AtToolResult),
+        );
+
+        let raw_output = json!({
+            "metadata": {
+                "toolCalls": [
+                    { "tool": "other-mcp.workspace_api", "status": "completed" },
+                    { "tool": "workspace-mcp.other_tool", "status": "completed" },
+                    { "tool": "workspace-mcp.workspace_api", "status": "pending" },
+                    { "tool": "workspace-mcp.workspace_api", "status": "running" }
+                ],
+                "truncated": false
+            }
+        });
+        assert!(reg
+            .claim_at_tool_result_with_content(&a, Some(&raw_output), Some("ok"), "execute", None)
+            .is_empty());
+        // Batch is still pending.
+        assert_eq!(
+            ids(&reg.claim_at_tool_result(&a, None, "workspace_api", None)),
+            vec!["tar-dddddddddddd"]
+        );
     }
 }

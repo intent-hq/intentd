@@ -2927,6 +2927,278 @@ async fn sparse_input_workspace_api_call_claims_on_the_update_that_supplies_inpu
     );
 }
 
+/// Regression for opencode Code Mode `execute`:
+/// - `tool_call` is `title: "execute"` with `rawInput: { code }` (no `summary`)
+/// - `tool_call_update` places output text (including `tar-...` nonce) in ACP
+///   `content` and puts only `{ metadata: { toolCalls: [...] } }` in `rawOutput`
+/// Covers:
+/// 1. Nonce in ACP `content` on the terminal update.
+/// 2. Streamed ACP `content` on an earlier `in_progress` update followed by a
+///    content-less terminal update.
+/// 3. Multiple nested `workspace-mcp.workspace_api` calls with no nonce in
+///    `content` (fallback claims all in call order).
+/// 4. Negative control: foreign nested tool in `metadata.toolCalls` never claims.
+#[tokio::test]
+async fn opencode_execute_shape_claims_registered_attachments_from_content_and_metadata() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+
+    // 1. Nonce in ACP content on completed update + metadata-only rawOutput.
+    {
+        let mut transcript = super::Transcript::new("oc1".to_string());
+        services.turn_attachments().register(
+            &agent_id,
+            test_attachment(
+                "tar-oc1111111111",
+                intent_core::AttachmentPolicy::AtToolResult,
+            ),
+        );
+        services
+            .route_notification(
+                &tool_call_notification(&json!({
+                    "sessionUpdate": "tool_call", "toolCallId": "exec-1", "title": "execute",
+                    "kind": "execute", "status": "in_progress",
+                    "rawInput": { "code": "return await workspace_mcp.workspace_api({ code: '...', summary: 'Create' })" }
+                })),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+        services
+            .route_notification(
+                &tool_call_notification(&json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": "exec-1",
+                    "status": "completed",
+                    "content": [{
+                        "type": "content",
+                        "content": { "type": "text", "text": "{\"ok\":true,\"attachmentId\":\"tar-oc1111111111\"}" }
+                    }],
+                    "rawOutput": {
+                        "metadata": {
+                            "toolCalls": [{
+                                "tool": "workspace-mcp.workspace_api",
+                                "status": "completed",
+                                "input": { "code": "...", "summary": "Create" }
+                            }],
+                            "truncated": false
+                        }
+                    }
+                })),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+        let blocks = transcript.into_blocks();
+        assert_eq!(
+            blocks.len(),
+            3,
+            "tool_use + tool_result + attached resource"
+        );
+        assert_eq!(blocks[0]["name"], "execute");
+        assert!(blocks[2]["resource"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("tar-oc1111111111"));
+        assert!(services
+            .turn_attachments()
+            .finish_turn(&agent_id)
+            .is_empty());
+    }
+
+    // 2. Content delivered on an earlier in_progress update, omitted on completed.
+    {
+        let mut transcript = super::Transcript::new("oc2".to_string());
+        services.turn_attachments().register(
+            &agent_id,
+            test_attachment(
+                "tar-oc2222222222",
+                intent_core::AttachmentPolicy::AtToolResult,
+            ),
+        );
+        services
+            .route_notification(
+                &tool_call_notification(&json!({
+                    "sessionUpdate": "tool_call", "toolCallId": "exec-2", "title": "execute",
+                    "kind": "execute", "status": "in_progress",
+                    "rawInput": { "code": "run()" }
+                })),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+        services
+            .route_notification(
+                &tool_call_notification(&json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": "exec-2",
+                    "status": "in_progress",
+                    "content": [{
+                        "type": "content",
+                        "content": { "type": "text", "text": "streamed tar-oc2222222222" }
+                    }]
+                })),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+        services
+            .route_notification(
+                &tool_call_notification(&json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": "exec-2",
+                    "status": "completed",
+                    "rawOutput": { "metadata": { "toolCalls": [], "truncated": false } }
+                })),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+        let blocks = transcript.into_blocks();
+        assert_eq!(
+            blocks.len(),
+            3,
+            "earlier content_text carries nonce to completion"
+        );
+        assert!(blocks[2]["resource"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("tar-oc2222222222"));
+        assert!(services
+            .turn_attachments()
+            .finish_turn(&agent_id)
+            .is_empty());
+    }
+
+    // 3. Multiple nested workspace_api calls with no nonce in content -> fallback
+    // attaches both batches in call order.
+    {
+        let mut transcript = super::Transcript::new("oc3".to_string());
+        services.turn_attachments().register(
+            &agent_id,
+            test_attachment(
+                "tar-oc3333333331",
+                intent_core::AttachmentPolicy::AtToolResult,
+            ),
+        );
+        services.turn_attachments().register(
+            &agent_id,
+            test_attachment(
+                "tar-oc3333333332",
+                intent_core::AttachmentPolicy::AtToolResult,
+            ),
+        );
+        services
+            .route_notification(
+                &tool_call_notification(&json!({
+                    "sessionUpdate": "tool_call", "toolCallId": "exec-3", "title": "execute",
+                    "kind": "execute", "status": "in_progress",
+                    "rawInput": { "code": "runBoth()" }
+                })),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+        services
+            .route_notification(
+                &tool_call_notification(&json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": "exec-3",
+                    "status": "completed",
+                    "content": [{
+                        "type": "content",
+                        "content": { "type": "text", "text": "done (summarized)" }
+                    }],
+                    "rawOutput": {
+                        "metadata": {
+                            "toolCalls": [
+                                { "tool": "workspace-mcp.workspace_api", "status": "completed", "input": { "code": "a", "summary": "A" } },
+                                { "tool": "workspace-mcp.workspace_api", "status": "completed", "input": { "code": "b", "summary": "B" } }
+                            ],
+                            "truncated": true
+                        }
+                    }
+                })),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+        let blocks = transcript.into_blocks();
+        assert_eq!(blocks.len(), 4, "tool_use + tool_result + two resources");
+        assert!(blocks[2]["resource"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("tar-oc3333333331"));
+        assert!(blocks[3]["resource"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("tar-oc3333333332"));
+        assert!(services
+            .turn_attachments()
+            .finish_turn(&agent_id)
+            .is_empty());
+    }
+
+    // 4. Negative control: foreign nested tool in metadata.toolCalls must not claim.
+    {
+        let mut transcript = super::Transcript::new("oc4".to_string());
+        services.turn_attachments().register(
+            &agent_id,
+            test_attachment(
+                "tar-oc4444444444",
+                intent_core::AttachmentPolicy::AtToolResult,
+            ),
+        );
+        services
+            .route_notification(
+                &tool_call_notification(&json!({
+                    "sessionUpdate": "tool_call", "toolCallId": "exec-4", "title": "execute",
+                    "kind": "execute", "status": "in_progress",
+                    "rawInput": { "code": "other()" }
+                })),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+        services
+            .route_notification(
+                &tool_call_notification(&json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": "exec-4",
+                    "status": "completed",
+                    "content": [{ "type": "content", "content": { "type": "text", "text": "ok" } }],
+                    "rawOutput": {
+                        "metadata": {
+                            "toolCalls": [
+                                { "tool": "other-mcp.workspace_api", "status": "completed", "input": { "code": "x", "summary": "x" } }
+                            ],
+                            "truncated": false
+                        }
+                    }
+                })),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+        let blocks = transcript.into_blocks();
+        assert_eq!(
+            blocks.len(),
+            2,
+            "foreign nested tool must not attach pending batch"
+        );
+        assert_eq!(
+            services
+                .turn_attachments()
+                .claim_at_tool_result(&agent_id, None, "workspace_api", None)
+                .len(),
+            1
+        );
+    }
+}
+
 /// §7.1 `AtTurnEnd` policy: attachments registered with the turn-end policy
 /// are appended as trailing resource blocks when the turn finalizes, and
 /// unclaimed `AtToolResult` leftovers are dropped (not attached, not leaked

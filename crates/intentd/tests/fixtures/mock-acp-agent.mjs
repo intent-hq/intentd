@@ -1245,67 +1245,129 @@ async function handlePrompt(id, params) {
 
   // Emit tool blocks if emitToolBlocks is enabled (opt-in for transcript persistence testing)
   if (active.emitToolBlocks && toolResults.length > 0) {
-    for (const { toolCall, result, earlyToolCallId } of toolResults) {
-      if (earlyToolCallId) continue;
-      // Emit tool_call notification (creates tool_use block in transcript)
-      const toolCallId = `tc_${Math.random().toString(36).slice(2, 11)}`;
-      const rawInput = toolCall.arguments || {};
-      // With auggieToolCallShape, emulate auggie's `tool_call` frame for an
-      // MCP tool: the title is the model-authored `summary` (prose — never the
-      // tool name), there is no `name` field, and `kind` is `other`. Only
-      // `rawInput` ({ code, summary }) identifies the tool
-      // (intent-hq/intent#4491 regression class).
-      const toolCallFrame = active.auggieToolCallShape
-        ? {
-            title: typeof rawInput.summary === 'string' ? rawInput.summary : toolCall.name,
-            kind: 'other',
-          }
-        : { title: toolCall.name, name: toolCall.name, kind: 'mcp' };
-      note('session/update', {
-        sessionId: SESSION_ID,
-        update: {
-          sessionUpdate: 'tool_call',
-          toolCallId,
-          ...toolCallFrame,
-          status: 'in_progress',
-          rawInput,
-        },
-      });
-
-      // Emit tool_call_update with output (creates tool_result block in transcript).
-      // The MCP result has { content: [...], isError?: boolean }. Each content item
-      // can be text, image, or resource. The daemon will store the full array.
-      //
-      // With collapseToolOutput, emulate providers (e.g. auggie) that flatten
-      // the MCP content items into `{ output: "<first text item's text>" }`,
-      // dropping resource items entirely — the shape behind the proposal-lift
-      // fallback (intent-hq/monorepo#511 regression class).
-      //
-      // With garbleToolOutput, emulate the worst-case provider echo: the
-      // collapsed text is truncated and corrupted so neither the resource
-      // item nor a parseable {ok, proposal} payload survives — only the
-      // turn-attachment registry (deterministic attach) can recover it.
-      // With omitToolOutput, emit a valid status-only terminal update: trusted
-      // registered attachments must survive even without a tool_result block.
-      if (result && result.content && Array.isArray(result.content)) {
-        let rawOutput = result.content;
-        if (active.collapseToolOutput || active.garbleToolOutput) {
-          const firstText = result.content.find((c) => c && c.type === 'text');
-          rawOutput = { output: firstText ? firstText.text : '' };
-        }
-        if (active.garbleToolOutput) {
-          const text = String(rawOutput.output || '');
-          rawOutput = { output: `[tool ran] ${text.slice(0, 40)}…(truncated by provider)` };
-        }
+    // With opencodeExecuteShape, emulate OpenCode Code Mode's outer `execute`
+    // wrapper: all nested MCP calls run inside ONE `execute` tool call whose
+    // `rawInput` carries only `{ code }` (no `summary`), whose completed
+    // `tool_call_update` puts the script output text in ACP `content`, and
+    // whose `rawOutput` carries only `{ metadata: { toolCalls: [...], truncated } }`.
+    if (active.opencodeExecuteShape) {
+      const pending = toolResults.filter((entry) => !entry.earlyToolCallId);
+      if (pending.length > 0) {
+        const toolCallId = `tc_${Math.random().toString(36).slice(2, 11)}`;
+        const executeCode = pending
+          .map(({ toolCall }) => `await workspace_mcp.${toolCall.name}(${JSON.stringify(toolCall.arguments || {})});`)
+          .join('\n');
+        note('session/update', {
+          sessionId: SESSION_ID,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId,
+            title: 'execute',
+            kind: 'execute',
+            status: 'in_progress',
+            rawInput: { code: executeCode },
+          },
+        });
+        const outputs = pending.map(({ result }) => {
+          const firstText = Array.isArray(result?.content)
+            ? result.content.find((c) => c && c.type === 'text')
+            : null;
+          return firstText ? String(firstText.text) : '';
+        });
+        const contentText = active.garbleToolOutput
+          ? '[execute] summarized output without nonce'
+          : outputs.join('\n');
+        const nestedCalls = pending.map(({ toolCall, result }) => ({
+          tool: `workspace-mcp.${toolCall.name}`,
+          status: result?.isError ? 'error' : 'completed',
+          input: toolCall.arguments || {},
+        }));
+        const anyError = pending.some(({ result }) => Boolean(result?.isError));
         note('session/update', {
           sessionId: SESSION_ID,
           update: {
             sessionUpdate: 'tool_call_update',
             toolCallId,
-            status: result.isError ? 'failed' : 'completed',
-            ...(active.omitToolOutput ? {} : { rawOutput }),
+            status: anyError ? 'failed' : 'completed',
+            ...(active.omitExecuteContent
+              ? {}
+              : {
+                  content: [
+                    { type: 'content', content: { type: 'text', text: contentText } },
+                  ],
+                }),
+            rawOutput: {
+              metadata: {
+                toolCalls: nestedCalls,
+                truncated: Boolean(active.garbleToolOutput),
+              },
+            },
           },
         });
+      }
+    } else {
+      for (const { toolCall, result, earlyToolCallId } of toolResults) {
+        if (earlyToolCallId) continue;
+        // Emit tool_call notification (creates tool_use block in transcript)
+        const toolCallId = `tc_${Math.random().toString(36).slice(2, 11)}`;
+        const rawInput = toolCall.arguments || {};
+        // With auggieToolCallShape, emulate auggie's `tool_call` frame for an
+        // MCP tool: the title is the model-authored `summary` (prose — never the
+        // tool name), there is no `name` field, and `kind` is `other`. Only
+        // `rawInput` ({ code, summary }) identifies the tool
+        // (intent-hq/intent#4491 regression class).
+        const toolCallFrame = active.auggieToolCallShape
+          ? {
+              title: typeof rawInput.summary === 'string' ? rawInput.summary : toolCall.name,
+              kind: 'other',
+            }
+          : { title: toolCall.name, name: toolCall.name, kind: 'mcp' };
+        note('session/update', {
+          sessionId: SESSION_ID,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId,
+            ...toolCallFrame,
+            status: 'in_progress',
+            rawInput,
+          },
+        });
+
+        // Emit tool_call_update with output (creates tool_result block in transcript).
+        // The MCP result has { content: [...], isError?: boolean }. Each content item
+        // can be text, image, or resource. The daemon will store the full array.
+        //
+        // With collapseToolOutput, emulate providers (e.g. auggie) that flatten
+        // the MCP content items into `{ output: "<first text item's text>" }`,
+        // dropping resource items entirely — the shape behind the proposal-lift
+        // fallback (intent-hq/monorepo#511 regression class).
+        //
+        // With garbleToolOutput, emulate the worst-case provider echo: the
+        // collapsed text is truncated and corrupted so neither the resource
+        // item nor a parseable {ok, proposal} payload survives — only the
+        // turn-attachment registry (deterministic attach) can recover it.
+        // With omitToolOutput, emit a valid status-only terminal update: trusted
+        // registered attachments must survive even without a tool_result block.
+        if (result && result.content && Array.isArray(result.content)) {
+          let rawOutput = result.content;
+          if (active.collapseToolOutput || active.garbleToolOutput) {
+            const firstText = result.content.find((c) => c && c.type === 'text');
+            rawOutput = { output: firstText ? firstText.text : '' };
+          }
+          if (active.garbleToolOutput) {
+            const text = String(rawOutput.output || '');
+            rawOutput = { output: `[tool ran] ${text.slice(0, 40)}…(truncated by provider)` };
+          }
+          note('session/update', {
+            sessionId: SESSION_ID,
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId,
+              status: result.isError ? 'failed' : 'completed',
+              ...(active.omitToolOutput ? {} : { rawOutput }),
+            },
+          });
+        }
       }
     }
   }

@@ -37,9 +37,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_client_protocol::schema::v1::{
-    CancelNotification, LoadSessionRequest, NewSessionRequest, PromptRequest, PromptResponse,
-    ResumeSessionRequest, ResumeSessionResponse, SessionId, SessionNotification, ToolCall,
-    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
+    CancelNotification, EmbeddedResourceResource, LoadSessionRequest, NewSessionRequest,
+    PromptRequest, PromptResponse, ResumeSessionRequest, ResumeSessionResponse, SessionId,
+    SessionNotification, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use serde_json::Value;
 
@@ -639,7 +639,7 @@ pub enum MappedUpdate {
         thought: bool,
     },
     /// `tool_call` / `tool_call_update` → `agent:tool:call`.
-    ToolCall(MappedToolCall),
+    ToolCall(Box<MappedToolCall>),
     /// `usage_update` → no canonical `WorkspaceEvent`. The context-window
     /// occupancy (`used`/`size`) is recorded latest-wins per live session
     /// (never folded into token tallies), and the cumulative per-ACP-session
@@ -755,6 +755,13 @@ pub struct MappedToolCall {
     pub input: Value,
     /// Raw tool output (`data.output`); omitted when `None`.
     pub output: Option<Value>,
+    /// Text extracted from ACP `content` items (`ToolCallContent::Content`
+    /// text and text-resource blocks) on this update; `None` when the update
+    /// carried no `content`. ACP content replaces earlier content, so a
+    /// `content` array with no text items (e.g. a diff-only update) yields
+    /// `Some("")`. Providers such as opencode Code Mode (`execute`) deliver
+    /// script output here while placing only call metadata in `rawOutput`.
+    pub content_text: Option<String>,
     /// `data.status`: one of started|completed|error.
     pub status: &'static str,
     /// PROTOCOL §5.5b: a backgrounded-marker update that supplied no explicit
@@ -814,6 +821,34 @@ fn edit_lines(content: &[ToolCallContent]) -> EditLines {
     sum
 }
 
+/// Extract text payloads from `ToolCallContent::Content` items (text blocks
+/// and embedded text resources), joined with `\n`. Diff and terminal items
+/// contribute nothing.
+fn content_text(content: &[ToolCallContent]) -> String {
+    let mut out = String::new();
+    for item in content {
+        let ToolCallContent::Content(wrapped) = item else {
+            continue;
+        };
+        let piece = match &wrapped.content {
+            ContentBlock::Text(text) => text.text.as_str(),
+            ContentBlock::Resource(embedded) => match &embedded.resource {
+                EmbeddedResourceResource::TextResourceContents(text) => text.text.as_str(),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if piece.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(piece);
+    }
+    out
+}
+
 /// Map a `session/update` to a [`MappedUpdate`], or `None` when the variant has
 /// no canonical `WorkspaceEvent` and nothing else to accumulate
 /// (plan/mode/commands/…) (§6.6). `usage_update` always maps: `used`/`size`
@@ -838,11 +873,11 @@ pub(crate) fn map_session_update(update: &SessionUpdate) -> Option<MappedUpdate>
             })
         }
         SessionUpdate::ToolCall(tool_call) => {
-            Some(MappedUpdate::ToolCall(map_tool_call(tool_call)))
+            Some(MappedUpdate::ToolCall(Box::new(map_tool_call(tool_call))))
         }
-        SessionUpdate::ToolCallUpdate(update) => {
-            Some(MappedUpdate::ToolCall(map_tool_call_update(update)))
-        }
+        SessionUpdate::ToolCallUpdate(update) => Some(MappedUpdate::ToolCall(Box::new(
+            map_tool_call_update(update),
+        ))),
         SessionUpdate::Notice(notice) => Some(MappedUpdate::Notice(notice.clone())),
         SessionUpdate::UsageUpdate(usage) => Some(MappedUpdate::Usage(MappedUsage {
             used: usage.used,
@@ -1167,6 +1202,7 @@ fn map_tool_call(tool_call: &ToolCall) -> MappedToolCall {
         tool_kind: tool_kind_word(tool_call.kind, &tool_name),
         input,
         output: tool_call.raw_output.clone(),
+        content_text: (!tool_call.content.is_empty()).then(|| content_text(&tool_call.content)),
         status: tool_status_word(tool_call.status),
         keeps_status: false,
         edit_lines: (!tool_call.content.is_empty()).then(|| edit_lines(&tool_call.content)),
@@ -1195,6 +1231,7 @@ fn map_tool_call_update(update: &ToolCallUpdate) -> MappedToolCall {
         tool_call_id: update.tool_call_id.0.to_string(),
         input,
         output: fields.raw_output.clone(),
+        content_text: fields.content.as_deref().map(content_text),
         edit_lines: fields.content.as_deref().map(edit_lines),
         tool_name,
         name_authoritative,

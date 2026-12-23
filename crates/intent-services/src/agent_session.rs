@@ -654,6 +654,8 @@ mod transcript {
         terminal_tool_calls: HashSet<String>,
         /// Latest `diff` line counts per `toolCallId` (§5.36 `linesAdded`).
         edit_lines: HashMap<String, session::EditLines>,
+        /// Latest ACP `content` text per `toolCallId` for nonce claim matching.
+        tool_content_text: HashMap<String, String>,
         /// `toolCallId`s whose first terminal status was `completed`: only
         /// their edits count as lines written.
         succeeded_tool_calls: HashSet<String>,
@@ -747,6 +749,7 @@ mod transcript {
                 provider_output_seen: false,
                 terminal_tool_calls: HashSet::new(),
                 edit_lines: HashMap::new(),
+                tool_content_text: HashMap::new(),
                 succeeded_tool_calls: HashSet::new(),
                 tool_tally: ToolTallyCell::default(),
                 prestaged: BTreeSet::new(),
@@ -1280,6 +1283,14 @@ mod transcript {
             if let Some(lines) = tc.edit_lines {
                 self.edit_lines.insert(tc.tool_call_id.clone(), lines);
             }
+            if let Some(text) = &tc.content_text {
+                if text.is_empty() {
+                    self.tool_content_text.remove(&tc.tool_call_id);
+                } else {
+                    self.tool_content_text
+                        .insert(tc.tool_call_id.clone(), text.clone());
+                }
+            }
             if (completed || tc.edit_lines.is_some())
                 && self.succeeded_tool_calls.contains(&tc.tool_call_id)
             {
@@ -1429,6 +1440,21 @@ mod transcript {
             }
             let &i = self.tool_use_index.get(&tc.tool_call_id)?;
             self.blocks[i].get("input").filter(|v| !v.is_null())
+        }
+
+        /// Effective ACP `content` text for `tc`: this update's own text when
+        /// it carried a `content` array (ACP content replaces earlier content),
+        /// otherwise the latest text recorded on an earlier update for this
+        /// `toolCallId`. Returns `None` when absent or empty.
+        pub(super) fn content_text_for<'a>(&'a self, tc: &'a MappedToolCall) -> Option<&'a str> {
+            match tc.content_text.as_deref() {
+                Some(text) => (!text.is_empty()).then_some(text),
+                None => self
+                    .tool_content_text
+                    .get(&tc.tool_call_id)
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty()),
+            }
         }
 
         /// Raw block extraction — private to `mod transcript` so live turns must
@@ -9236,8 +9262,15 @@ impl Services {
                         .unwrap_or(&tc.tool_name)
                         .to_string();
                     let input = transcript.unidentified_input_for(&tc);
+                    let content_text = transcript.content_text_for(&tc);
                     self.turn_attachments
-                        .claim_at_tool_result(agent_id, tc.output.as_ref(), &name, input)
+                        .claim_at_tool_result_with_content(
+                            agent_id,
+                            tc.output.as_ref(),
+                            content_text,
+                            &name,
+                            input,
+                        )
                         .iter()
                         .map(intent_core::TurnAttachment::resource_item)
                         .collect()
