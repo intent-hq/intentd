@@ -310,7 +310,7 @@ mod tests {
                 params: json!({ "sessionId": "s", "update": update }),
             };
             match crate::session::map_notification(&note) {
-                Some(crate::session::MappedUpdate::ToolCall(tc)) => tc,
+                Some(crate::session::MappedUpdate::ToolCall(tc)) => *tc,
                 other => panic!("expected a tool call, got {other:?}"),
             }
         };

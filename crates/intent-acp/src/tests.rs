@@ -2041,6 +2041,53 @@ mod session_tests {
     }
 
     #[test]
+    fn maps_tool_call_content_text_from_text_and_resource_blocks() {
+        let text_of = |frame: serde_json::Value| {
+            let update: SessionUpdate = serde_json::from_value(frame).unwrap();
+            let Some(MappedUpdate::ToolCall(tc)) = session::map_session_update(&update) else {
+                panic!("expected tool call");
+            };
+            tc.content_text
+        };
+        assert_eq!(
+            text_of(json!({
+                "sessionUpdate": "tool_call", "toolCallId": "e", "title": "execute",
+                "kind": "execute", "status": "in_progress",
+                "content": [{ "type": "content", "content": { "type": "text", "text": "hello tar-123456789abc" } }],
+            })),
+            Some("hello tar-123456789abc".to_string())
+        );
+        assert_eq!(
+            text_of(json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "e", "status": "completed",
+                "content": [
+                    { "type": "content", "content": { "type": "text", "text": "line 1" } },
+                    { "type": "diff", "path": "/w/a.rs", "oldText": "a", "newText": "b" },
+                    { "type": "content", "content": {
+                        "type": "resource",
+                        "resource": { "uri": "intent-proposal://test/1", "mimeType": "application/json", "text": "{\"attachmentId\":\"tar-aabbccddeeff\"}" }
+                    }},
+                ],
+            })),
+            Some("line 1\n{\"attachmentId\":\"tar-aabbccddeeff\"}".to_string())
+        );
+        assert_eq!(
+            text_of(json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "e", "status": "completed",
+                "content": [{ "type": "diff", "path": "/w/a.rs", "oldText": "a", "newText": "b" }],
+            })),
+            Some(String::new()),
+            "diff-only content yields Some(\"\") so it replaces earlier content"
+        );
+        assert_eq!(
+            text_of(
+                json!({ "sessionUpdate": "tool_call_update", "toolCallId": "e", "status": "completed" })
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn maps_tool_call_update_completed_and_error() {
         let done = ToolCallUpdate::new(
             "t1",
@@ -17421,6 +17468,7 @@ mod cursor_tool_mapping {
             tool_kind: "other",
             input: json!({"code":"1","summary":"s"}),
             output: None,
+            content_text: None,
             status: "started",
             keeps_status: false,
             edit_lines: None,

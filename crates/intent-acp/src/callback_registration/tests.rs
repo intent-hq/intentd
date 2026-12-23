@@ -260,7 +260,7 @@ fn tool(
     else {
         panic!("no mapped call")
     };
-    call
+    *call
 }
 
 #[tokio::test]
