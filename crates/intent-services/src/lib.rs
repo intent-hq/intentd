@@ -25610,7 +25610,7 @@ impl WorkspaceApi for Services {
                                 .github_url
                                 .as_deref()
                                 .is_some_and(|p| !p.trim().is_empty());
-                        if !has_fs_root {
+                        if !has_fs_root && !services.attachment_blobs().is_object_backed() {
                             return Err(Error::InvalidParams(
                                 "workspace.create: attachments require a workspace with a repository or folder"
                                     .to_string(),
@@ -27540,15 +27540,19 @@ impl WorkspaceApi for Services {
                     // Write the legacy `<root>/<id>/.workspace/workspace.json`
                     // file so renderer paths (FE `FileSystemWorkspaceRepository`)
                     // find their per-workspace metadata without ENOENT spam.
+                    // Skipped for cloud tenants, which keep no durable files on
+                    // the server pod outside `scratch/` (A7-O10 disk census).
                     // Best-effort — a failure warns and continues.
-                    if let Err(e) =
-                        write_workspace_metadata_file(&workspaces_root_pathbuf, &ws)
-                    {
-                        tracing::warn!(
-                            workspace = %ws.id.as_str(),
-                            error = %e,
-                            "workspace.create: failed to write .workspace/workspace.json"
-                        );
+                    if !services.tenant_kind().is_cloud() {
+                        if let Err(e) =
+                            write_workspace_metadata_file(&workspaces_root_pathbuf, &ws)
+                        {
+                            tracing::warn!(
+                                workspace = %ws.id.as_str(),
+                                error = %e,
+                                "workspace.create: failed to write .workspace/workspace.json"
+                            );
+                        }
                     }
                     // Record branch provenance for the delete-cleanup guard:
                     // only an auto-generated branch is ever deleted alongside

@@ -1335,7 +1335,11 @@ impl PgStore {
     /// onto leases still has on `completion_watch` and `delegation_group`,
     /// and an agent queue drain's `claim_token` / `claim_expires_at`) are
     /// not exported: an imported row is unclaimed.
-    async fn transfer_columns(&self, conn: &mut PgConnection) -> Result<TransferColumns> {
+    async fn transfer_columns(
+        &self,
+        conn: &mut PgConnection,
+        include_attachment_object_columns: bool,
+    ) -> Result<TransferColumns> {
         let tables: Vec<&str> = TRANSFER_TABLES.iter().map(|(t, _)| *t).collect();
         let rows: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT c.relname::text, a.attname::text, format_type(a.atttypid, a.atttypmod) \
@@ -1345,10 +1349,13 @@ impl PgStore {
              WHERE n.nspname = current_schema() AND c.relname = ANY($1) \
              AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' \
              AND a.attname NOT IN ('tenant_id', 'row_seq', 'claim_epoch', 'claim_token', \
-             'claim_expires_at', 'object_key', 'sha256') \
+             'claim_expires_at') \
+             AND (($2 AND c.relname = 'attachments') \
+                  OR a.attname NOT IN ('object_key', 'sha256')) \
              ORDER BY c.relname, a.attnum",
         )
         .bind(&tables)
+        .bind(include_attachment_object_columns)
         .fetch_all(conn)
         .await
         .map_err(|e| Error::Internal(format!("transfer table columns failed: {e}")))?;
@@ -1365,7 +1372,7 @@ impl PgStore {
     ) -> Result<Vec<TransferTableStat>> {
         // One snapshot: the column read and the aggregate see one commit.
         let mut tx = self.begin_read_snapshot().await?;
-        let columns = self.transfer_columns(&mut tx).await?;
+        let columns = self.transfer_columns(&mut tx, false).await?;
         super::read_seam::probe::between(self.tenant(), "transfer_table_stats").await;
         let sql = transfer_predicates()?
             .enumerate()
@@ -1432,7 +1439,7 @@ impl PgStore {
         Vec<(String, Vec<serde_json::Value>)>,
     )> {
         let mut tx = self.begin_read_snapshot().await?;
-        let columns = self.transfer_columns(&mut tx).await?;
+        let columns = self.transfer_columns(&mut tx, false).await?;
         let mut out = Vec::new();
         for (table, predicate) in transfer_predicates()? {
             if only.is_some_and(|only| !only.contains(&table)) {
@@ -1530,7 +1537,7 @@ impl PgStore {
             .collect();
 
         let mut tx = self.begin_write().await?;
-        let schemas = self.transfer_columns(&mut tx).await?;
+        let schemas = self.transfer_columns(&mut tx, true).await?;
         let existing_workspaces: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM workspace WHERE tenant_id = $1 \
              UNION SELECT id FROM deleted_workspace_id WHERE tenant_id = $1",
@@ -1602,6 +1609,20 @@ impl PgStore {
                     None
                 };
                 let map = monitor_map.as_ref().unwrap_or(map);
+                if *table == "attachments" {
+                    if let Some(raw_key) = map.get("object_key").filter(|v| !v.is_null()) {
+                        let expected_prefix = format!("tenants/{}/attachments/", self.tenant());
+                        let valid = raw_key
+                            .as_str()
+                            .is_some_and(|k| k.starts_with(&expected_prefix));
+                        if !valid {
+                            return Err(Error::InvalidParams(format!(
+                                "transfer import: attachments.object_key must belong to tenant {}",
+                                self.tenant()
+                            )));
+                        }
+                    }
+                }
                 let mut columns = Vec::with_capacity(map.len());
                 for key in map.keys() {
                     let Some((_, ty)) = schema.iter().find(|(c, _)| c == key) else {
