@@ -693,6 +693,19 @@ async fn state_writers(store: &Store, tenant: &str) {
     assert!(not_found(
         &store.set_agent_permission_policy(&w, &missing, None).await
     ));
+    assert!(store
+        .set_agent_auto_approve_proposed_workspaces(&w, &a, true)
+        .await
+        .unwrap());
+    assert!(!store
+        .set_agent_auto_approve_proposed_workspaces(&w, &a, true)
+        .await
+        .unwrap());
+    assert!(not_found(
+        &store
+            .set_agent_auto_approve_proposed_workspaces(&w, &missing, true)
+            .await
+    ));
     // Conversation goal and its attribution: one compare-and-set write,
     // read back on both projections, then cleared together.
     let goal = format!("goal-{tenant}");

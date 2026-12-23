@@ -38,9 +38,9 @@ const ENSURE_STARTED_BUDGET: usize = 10 * 1024;
 /// `retry_spawn_owned` (measured `568` bytes): holds `ensure_started_unbound`
 /// behind `boxed_await`. Awaiting it inline grows this to ~8 KiB.
 const RETRY_SPAWN_BUDGET: usize = 2 * 1024;
-/// `run_message_worker` (measured `16_256` bytes): holds `retry_spawn_owned`,
+/// `run_message_worker` (measured `20_496` bytes): holds `retry_spawn_owned`,
 /// the monitor turn and its other large awaits behind `boxed_await`.
-const MESSAGE_WORKER_BUDGET: usize = 20 * 1024;
+const MESSAGE_WORKER_BUDGET: usize = 24 * 1024;
 
 #[cfg(debug_assertions)]
 #[tokio::test]

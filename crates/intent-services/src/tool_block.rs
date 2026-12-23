@@ -431,15 +431,39 @@ pub(crate) fn proposal_in(blocks: &[Value], proposal_id: &str) -> Option<Value> 
     serde_json::from_str(block.get("resource")?.get("text")?.as_str()?).ok()
 }
 
+fn proposal_block_is_auto_approved(block: &Value) -> bool {
+    if block.get("type").and_then(Value::as_str) != Some("resource") {
+        return false;
+    }
+    let Some(resource) = block.get("resource") else {
+        return false;
+    };
+    if resource.get("mimeType").and_then(Value::as_str) != Some(PROPOSAL_RESOURCE_MIME) {
+        return false;
+    }
+    let Some(text) = resource.get("text").and_then(Value::as_str) else {
+        return false;
+    };
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|proposal| proposal.get("autoApproved").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
 /// Proposal ids carried by a message's content blocks, in block order,
 /// deduped within the slice (a later duplicate wins its position — last
-/// occurrence order). Backs the turn-end pending-proposals recording: both
+/// occurrence order). Auto-approved proposals (`autoApproved: true`) are
+/// skipped so turn-end persistence never records or reopens them as pending.
+/// Backs the turn-end pending-proposals recording: both
 /// the registry/array path and the wrapped-echo path in `record_tool` land
 /// as lifted proposal-resource blocks in the persisted array, so one scan
 /// covers both.
 pub(crate) fn proposal_ids_in(blocks: &[Value]) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     for block in blocks {
+        if proposal_block_is_auto_approved(block) {
+            continue;
+        }
         if let Some(id) = proposal_block_id(block) {
             ids.retain(|existing| existing != &id);
             ids.push(id);
@@ -1207,6 +1231,22 @@ mod tests {
         ];
         assert_eq!(proposal_ids_in(&blocks), vec!["tc-b", "tc-a"]);
         assert!(proposal_ids_in(&[json!({ "type": "text", "text": "none" })]).is_empty());
+    }
+
+    #[test]
+    fn proposal_ids_in_skips_auto_approved_proposals() {
+        let mut pending = valid_proposal();
+        pending["applyToolCallId"] = json!("tc-pending");
+        let mut approved = valid_proposal();
+        approved["applyToolCallId"] = json!("tc-approved");
+        approved["autoApproved"] = json!(true);
+        let blocks = vec![proposal_block(&approved), proposal_block(&pending)];
+        assert_eq!(proposal_ids_in(&blocks), vec!["tc-pending"]);
+        assert_eq!(
+            proposal_block_id(&blocks[0]).as_deref(),
+            Some("tc-approved"),
+            "proposal_block_id still resolves auto-approved blocks by id"
+        );
     }
 
     #[test]

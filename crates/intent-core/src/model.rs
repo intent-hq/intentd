@@ -4232,6 +4232,7 @@ pub const AGENT_LIST_ROW_KEYS: &[&str] = &[
     "pinned",
     "permissionPolicy",
     "effectivePermissionPolicy",
+    "autoApproveProposedWorkspaces",
     "goal",
     "goalSetBy",
     "harnessVersion",
@@ -5012,6 +5013,15 @@ pub struct AgentSession {
     /// writes never revert it. Applied when the agent's process next starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_policy: Option<String>,
+    /// Per-session preference to automatically approve future `workspace-create`
+    /// proposals using workspace and daemon defaults (PROTOCOL §5.5). Toggled
+    /// through `agent.update { autoApproveProposedWorkspaces }`. The session
+    /// wire form serves it only when `true` (absent means `false`), while
+    /// `AgentLite.autoApproveProposedWorkspaces` is always present. A user
+    /// preference like [`Self::pinned`]: toggling it never advances
+    /// `updated_at`, and ordinary full-row session writes never revert it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_approve_proposed_workspaces: bool,
     /// User-set conversation goal (PROTOCOL §5.5 "Conversation goal"):
     /// 1–[`crate::conversation_goal::MAX_CHARS`] characters, `None` when
     /// unset (and then omitted from the wire form). Written only by the
@@ -5101,6 +5111,7 @@ impl Default for AgentSession {
             notifications_muted: false,
             pinned: false,
             permission_policy: None,
+            auto_approve_proposed_workspaces: false,
             goal: None,
             goal_set_by: None,
             harness_version: CURRENT_HARNESS_VERSION.to_string(),
@@ -5712,6 +5723,12 @@ pub struct AgentLite {
     /// `remoteAgents.permission`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_permission_policy: Option<String>,
+    /// Per-session preference to automatically approve future `workspace-create`
+    /// proposals; mirrors [`AgentSession::auto_approve_proposed_workspaces`].
+    /// Always emitted (like `pinned`), so its presence tells clients the daemon
+    /// accepts `agent.update { autoApproveProposedWorkspaces }`.
+    #[serde(default)]
+    pub auto_approve_proposed_workspaces: bool,
     /// User-set conversation goal; mirrors [`AgentSession::goal`]. Omitted
     /// when unset: support is advertised by `conversationGoal: 1`, not by
     /// this key's presence (PROTOCOL §5.5 "Conversation goal").
@@ -5880,6 +5897,7 @@ impl AgentLite {
             pinned: session.pinned,
             permission_policy: session.permission_policy,
             effective_permission_policy: None,
+            auto_approve_proposed_workspaces: session.auto_approve_proposed_workspaces,
             goal: session.goal,
             goal_set_by: session.goal_set_by,
             harness_version: session.harness_version,

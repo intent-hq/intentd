@@ -202,6 +202,7 @@ fn stub_agent(id: &str, ws: &WorkspaceId) -> AgentLite {
         pinned: false,
         effective_permission_policy: None,
         permission_policy: None,
+        auto_approve_proposed_workspaces: false,
         goal: None,
         goal_set_by: None,
         metadata: AgentMetadata {

@@ -3016,6 +3016,25 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// Record an auto-approved `workspace-create` proposal directly as
+    /// `"applied"` with its created workspace link, emitting `agent:updated`
+    /// without delivering a user-applied system notice (the calling agent is
+    /// mid-turn and receives the created workspace in its tool result).
+    fn agent_record_auto_approved_proposal(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        proposal_id: String,
+        created_workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<()>> {
+        let _ = (workspace_id, agent_id, proposal_id, created_workspace_id);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_record_auto_approved_proposal not implemented".to_string(),
+            ))
+        })
+    }
+
     /// `agent.resolveRpcProposal`: the owner approves (`decision:
     /// "approve"`, the daemon runs the held calls in order) or rejects
     /// (`"reject"`, nothing runs) an Assistant `rpc-call` proposal, then
