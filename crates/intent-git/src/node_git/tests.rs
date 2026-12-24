@@ -1073,6 +1073,51 @@ fn try_config(dir: &Path, key: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+fn config_all(dir: &Path, scope_args: &[&str], key: &str) -> Vec<String> {
+    let output = StdCommand::new("git")
+        .arg("-C")
+        .arg(dir)
+        .arg("config")
+        .args(scope_args)
+        .args(["--get-all", key])
+        .output()
+        .unwrap();
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn common_config(dir: &Path) -> String {
+    Path::new(&git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ))
+    .join("config")
+    .to_string_lossy()
+    .into_owned()
+}
+
+fn commit_empty(dir: &Path, message: &str) {
+    git(
+        dir,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            message,
+        ],
+    );
+}
+
 /// The forge branch and `origin` belong to one checkout of the shared
 /// cache, keep the agent's uncommitted work, survive a relaunch (also one
 /// stopped mid-rebase), go with a launch without `forge`, and the branch
@@ -1150,10 +1195,12 @@ async fn a_forge_checkout_gets_its_own_branch_and_origin() {
     assert_eq!(git(&a, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
     std::fs::remove_dir_all(&rebase).unwrap();
 
-    // A launch without forge: no origin.
+    // A launch without forge: no origin or branch tracking.
     fixture.cache.clear_forge(&a, "intent/a").await;
     assert_eq!(try_config(&a, "remote.origin.url"), None);
     assert_eq!(try_config(&a, "push.default"), None);
+    assert_eq!(try_config(&a, "branch.intent/a.remote"), None);
+    assert_eq!(try_config(&a, "branch.intent/a.merge"), None);
 
     // The branch goes with the checkout.
     fixture.cache.remove("repo-1", &a).await.unwrap();
@@ -1268,6 +1315,274 @@ async fn a_home_forge_moves_only_a_fresh_detached_checkout_to_the_home_branch() 
     assert_eq!(git(&home, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
     assert_eq!(try_ref(&home, "refs/heads/intent/home/h"), None);
     std::fs::remove_dir_all(&rebase).unwrap();
+}
+
+/// Branch upstream tracking lives in the local repository config while
+/// `origin` and `push.default` stay worktree-scoped: setting upstream via
+/// Git (`branch --set-upstream-to` or `push -u`) before or after forge
+/// setup, or repeating `set_forge`, leaves one upstream entry and keeps
+/// plain `git push` working without leaking `origin` to sibling checkouts.
+#[tokio::test]
+async fn forge_upstream_survives_git_tracking_before_and_after_setup() {
+    let fixture = Fixture::new();
+    let remote_a = fixture.node.path().join("forge-a.git");
+    let remote_b = fixture.node.path().join("forge-b.git");
+    for bare in [&remote_a, &remote_b] {
+        std::fs::create_dir_all(bare).unwrap();
+        git(bare, &["init", "--quiet", "--bare"]);
+    }
+    let url_a = remote_a.to_str().unwrap().to_owned();
+    let url_b = remote_b.to_str().unwrap().to_owned();
+
+    let a = fixture.checkout("a").await;
+    let b = fixture.checkout("b").await;
+    let common = common_config(&a);
+
+    fixture
+        .cache
+        .set_forge(&a, "intent/a", &url_a, "main")
+        .await
+        .unwrap();
+
+    // `origin` and `push.default` stay worktree-scoped; branch tracking is local.
+    assert_eq!(
+        config_all(&a, &["--worktree"], "remote.origin.url"),
+        vec![url_a.clone()]
+    );
+    assert_eq!(
+        config_all(&a, &["--worktree"], "remote.origin.fetch"),
+        vec!["+refs/heads/*:refs/remotes/origin/*".to_owned()]
+    );
+    assert_eq!(
+        config_all(&a, &["--worktree"], "push.default"),
+        vec!["upstream".to_owned()]
+    );
+    assert!(config_all(&a, &["--file", &common], "remote.origin.url").is_empty());
+    assert!(config_all(&a, &["--file", &common], "remote.origin.fetch").is_empty());
+    assert!(config_all(&a, &["--file", &common], "push.default").is_empty());
+    assert_eq!(
+        config_all(&a, &["--file", &common], "branch.intent/a.remote"),
+        vec!["origin".to_owned()]
+    );
+    assert_eq!(
+        config_all(&a, &["--file", &common], "branch.intent/a.merge"),
+        vec!["refs/heads/main".to_owned()]
+    );
+    assert!(config_all(&a, &["--worktree"], "branch.intent/a.remote").is_empty());
+    assert!(config_all(&a, &["--worktree"], "branch.intent/a.merge").is_empty());
+    assert_eq!(try_config(&b, "remote.origin.url"), None);
+    assert_eq!(try_config(&b, "remote.origin.fetch"), None);
+    assert_eq!(try_config(&b, "push.default"), None);
+
+    // Initial plain `git push` lands on `main`.
+    commit_empty(&a, "initial push");
+    git(&a, &["push", "--quiet"]);
+    assert_eq!(
+        git(&remote_a, &["log", "-1", "--format=%s", "main"]),
+        "initial push"
+    );
+
+    // Git setting upstream AFTER `set_forge` updates the same config entry.
+    git(&a, &["fetch", "--quiet", "origin"]);
+    git(&a, &["branch", "--set-upstream-to=origin/main"]);
+    assert_eq!(
+        config_all(&a, &[], "branch.intent/a.remote"),
+        vec!["origin".to_owned()]
+    );
+    assert_eq!(
+        config_all(&a, &[], "branch.intent/a.merge"),
+        vec!["refs/heads/main".to_owned()]
+    );
+    assert!(config_all(&a, &["--worktree"], "branch.intent/a.merge").is_empty());
+    commit_empty(&a, "after set-upstream-to");
+    git(&a, &["push", "--quiet"]);
+    assert_eq!(
+        git(&remote_a, &["log", "-1", "--format=%s", "main"]),
+        "after set-upstream-to"
+    );
+
+    // `git push -u` and repeated `set_forge` relaunches keep a single upstream.
+    commit_empty(&a, "via push -u");
+    git(
+        &a,
+        &["push", "--quiet", "-u", "origin", "HEAD:refs/heads/main"],
+    );
+    for _ in 0..2 {
+        fixture
+            .cache
+            .set_forge(&a, "intent/a", &url_a, "main")
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        config_all(&a, &[], "branch.intent/a.remote"),
+        vec!["origin".to_owned()]
+    );
+    assert_eq!(
+        config_all(&a, &[], "branch.intent/a.merge"),
+        vec!["refs/heads/main".to_owned()]
+    );
+    commit_empty(&a, "after relaunch");
+    git(&a, &["push", "--quiet"]);
+    assert_eq!(
+        git(&remote_a, &["log", "-1", "--format=%s", "main"]),
+        "after relaunch"
+    );
+
+    // Upstream tracking set via Git BEFORE `set_forge` is replaced cleanly,
+    // and sibling `b` stays isolated on its own remote URL.
+    git(&b, &["switch", "--quiet", "-c", "intent/b"]);
+    git(
+        &b,
+        &["config", "--local", "branch.intent/b.remote", "origin"],
+    );
+    git(
+        &b,
+        &[
+            "config",
+            "--local",
+            "branch.intent/b.merge",
+            "refs/heads/stale",
+        ],
+    );
+    fixture
+        .cache
+        .set_forge(&b, "intent/b", &url_b, "feature")
+        .await
+        .unwrap();
+    assert_eq!(
+        config_all(&b, &[], "branch.intent/b.remote"),
+        vec!["origin".to_owned()]
+    );
+    assert_eq!(
+        config_all(&b, &[], "branch.intent/b.merge"),
+        vec!["refs/heads/feature".to_owned()]
+    );
+    assert!(config_all(&b, &["--worktree"], "branch.intent/b.merge").is_empty());
+    commit_empty(&b, "sibling feature push");
+    git(&b, &["push", "--quiet"]);
+    assert_eq!(
+        git(&remote_b, &["log", "-1", "--format=%s", "feature"]),
+        "sibling feature push"
+    );
+    assert_eq!(try_ref(&remote_a, "refs/heads/feature"), None);
+}
+
+/// Existing checkouts that already have worktree-scoped `branch.<local>`
+/// entries self-heal on relaunch (`set_forge` and `set_home_forge`), and
+/// `delete_branch` drops the branch's local tracking section from the cache.
+#[tokio::test]
+async fn forge_config_self_heals_legacy_worktree_upstream_and_home_relaunch() {
+    let fixture = Fixture::new();
+    let remote = fixture.node.path().join("forge-home.git");
+    std::fs::create_dir_all(&remote).unwrap();
+    git(&remote, &["init", "--quiet", "--bare"]);
+    let url = remote.to_str().unwrap().to_owned();
+
+    let home = fixture.checkout("home").await;
+    let other = fixture.checkout("other").await;
+
+    assert!(fixture
+        .cache
+        .set_home_forge(&home, "intent/home/h", &url, "feat")
+        .await
+        .unwrap());
+    commit_empty(&home, "home initial");
+    git(&home, &["push", "--quiet"]);
+
+    // Reproduce a pre-fix checkout where `branch.<local>.{remote,merge}` exist
+    // in both `config` and `config.worktree`, breaking plain `git push`.
+    git(
+        &home,
+        &[
+            "config",
+            "--worktree",
+            "--replace-all",
+            "branch.intent/home/h.remote",
+            "origin",
+        ],
+    );
+    git(
+        &home,
+        &[
+            "config",
+            "--worktree",
+            "--replace-all",
+            "branch.intent/home/h.merge",
+            "refs/heads/feat",
+        ],
+    );
+    assert_eq!(
+        config_all(&home, &[], "branch.intent/home/h.merge").len(),
+        2
+    );
+    let broken_push = StdCommand::new("git")
+        .arg("-C")
+        .arg(&home)
+        .arg("push")
+        .output()
+        .unwrap();
+    assert!(!broken_push.status.success());
+    let stderr = String::from_utf8_lossy(&broken_push.stderr);
+    assert!(stderr.contains("multiple upstream"), "stderr: {stderr}");
+
+    // Relaunching `set_home_forge` removes the worktree-scoped copy and heals push.
+    assert!(fixture
+        .cache
+        .set_home_forge(&home, "intent/home/h", &url, "feat")
+        .await
+        .unwrap());
+    assert!(config_all(&home, &["--worktree"], "branch.intent/home/h.remote").is_empty());
+    assert!(config_all(&home, &["--worktree"], "branch.intent/home/h.merge").is_empty());
+    assert_eq!(
+        config_all(&home, &[], "branch.intent/home/h.remote"),
+        vec!["origin".to_owned()]
+    );
+    assert_eq!(
+        config_all(&home, &[], "branch.intent/home/h.merge"),
+        vec!["refs/heads/feat".to_owned()]
+    );
+    assert_eq!(try_config(&other, "remote.origin.url"), None);
+    assert_eq!(try_config(&other, "push.default"), None);
+    commit_empty(&home, "after self-heal");
+    git(&home, &["push", "--quiet"]);
+    assert_eq!(
+        git(&remote, &["log", "-1", "--format=%s", "feat"]),
+        "after self-heal"
+    );
+
+    // Git tracking updates (`branch --set-upstream-to` and `push -u`) followed
+    // by repeated `set_home_forge` calls leave a single upstream and allow push.
+    git(&home, &["fetch", "--quiet", "origin"]);
+    git(&home, &["branch", "--set-upstream-to=origin/feat"]);
+    commit_empty(&home, "home push -u");
+    git(
+        &home,
+        &["push", "--quiet", "-u", "origin", "HEAD:refs/heads/feat"],
+    );
+    assert!(fixture
+        .cache
+        .set_home_forge(&home, "intent/home/h", &url, "feat")
+        .await
+        .unwrap());
+    assert_eq!(
+        config_all(&home, &[], "branch.intent/home/h.merge"),
+        vec!["refs/heads/feat".to_owned()]
+    );
+    commit_empty(&home, "home final push");
+    git(&home, &["push", "--quiet"]);
+    assert_eq!(
+        git(&remote, &["log", "-1", "--format=%s", "feat"]),
+        "home final push"
+    );
+
+    // Removing the home worktree and deleting its branch clears the cache's
+    // local `branch.<local>` tracking section.
+    fixture.cache.remove("repo-1", &home).await.unwrap();
+    fixture.cache.delete_branch("intent/home/h").await;
+    assert_eq!(try_ref(&other, "refs/heads/intent/home/h"), None);
+    assert_eq!(try_config(&other, "branch.intent/home/h.remote"), None);
+    assert_eq!(try_config(&other, "branch.intent/home/h.merge"), None);
 }
 
 /// The hook takes only refs under the receiving session's own prefix: a
