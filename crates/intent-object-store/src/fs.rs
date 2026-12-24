@@ -128,7 +128,7 @@ impl FileStamp {
         }
         #[cfg(not(unix))]
         {
-            let (mtime_sec, mtime_nsec) = meta
+            let (modified_sec, modified_nanos) = meta
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -142,10 +142,10 @@ impl FileStamp {
                 dev: 0,
                 ino: 0,
                 size: meta.len(),
-                mtime_sec,
-                mtime_nsec,
-                ctime_sec: mtime_sec,
-                ctime_nsec: mtime_nsec,
+                mtime_sec: modified_sec,
+                mtime_nsec: modified_nanos,
+                ctime_sec: modified_sec,
+                ctime_nsec: modified_nanos,
             }
         }
     }
@@ -210,6 +210,13 @@ async fn acquire_lock(path: PathBuf, exclusive: bool) -> Result<FileLockGuard> {
         .map_err(ObjectStoreError::Io)
 }
 
+#[cfg_attr(
+    not(unix),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "unix implementation returns fsync I/O errors"
+    )
+)]
 fn sync_parent_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -427,21 +434,57 @@ impl ObjectStore for FsObjectStore {
                 }
             }
             out.sync_all().await?;
-            // Keep the temp descriptor open across publish so we can fstat the
-            // exact published inode after link/rename without a path re-stat.
+            // On Unix, keep the temp descriptor open across publish so we can
+            // fstat the exact published inode after link/rename without a path
+            // re-stat. On non-Unix (Windows), close before rename/hard_link to
+            // avoid ERROR_SHARING_VIOLATION.
+            #[cfg(unix)]
             let std_tmp = out.into_std().await;
-
+            #[cfg(not(unix))]
+            drop(out);
             let sha256: [u8; 32] = hasher.finalize().into();
-            let etag = format_etag(&sha256);
-            let key_str = key.as_str().to_owned();
-            let tmp_path_blocking = tmp_path.clone();
-            let dest_blocking = dest.clone();
-            let parent_blocking = parent.clone();
-            let condition = opts.condition.clone();
+            #[cfg(unix)]
+            let res = (std_tmp, total, sha256);
+            #[cfg(not(unix))]
+            let res = (total, sha256);
+            Ok::<_, ObjectStoreError>(res)
+        }
+        .await;
 
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let _dir_lock = acquire_lock_sync(&parent_blocking.join(DIR_LOCK_NAME), true)?;
+        #[cfg(unix)]
+        let (std_tmp, total, sha256) = match write_result {
+            Ok(parts) => parts,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                drop(tenant_lock);
+                return Err(err);
+            }
+        };
+        #[cfg(not(unix))]
+        let (total, sha256) = match write_result {
+            Ok(parts) => parts,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                drop(tenant_lock);
+                return Err(err);
+            }
+        };
 
+        let etag = format_etag(&sha256);
+        let key_str = key.as_str().to_owned();
+        let tmp_path_blocking = tmp_path.clone();
+        let dest_blocking = dest.clone();
+        let parent_blocking = parent.clone();
+        let condition = opts.condition.clone();
+
+        // Move `tenant_lock` into the blocking publish closure so dropping the
+        // async future cannot release `.tenant-lock` while the blocking publish
+        // or parent-dir fsync is still running.
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let _tenant_lock = tenant_lock;
+            let _dir_lock = acquire_lock_sync(&parent_blocking.join(DIR_LOCK_NAME), true)?;
+
+            let publish_result = (|| -> Result<()> {
                 match condition {
                     PutCondition::None => {
                         if let Some(meta_dest) = meta_path_for(&dest_blocking) {
@@ -500,33 +543,37 @@ impl ObjectStore for FsObjectStore {
                     }
                 }
 
-                // fstat the still-open temp descriptor after link/rename so
-                // (dev, ino, size, mtime, ctime) reflect the published inode.
-                let published_stamp = FileStamp::from_metadata(&std_tmp.metadata()?);
-                drop(std_tmp);
+                // On Unix, fstat the still-open temp descriptor after
+                // link/rename so (dev, ino, size, mtime, ctime) reflect the
+                // published inode. On non-Unix, the handle was closed prior to
+                // publish, so stat the published destination under `.dir-lock`.
+                #[cfg(unix)]
+                let published_stamp = {
+                    let stamp = FileStamp::from_metadata(&std_tmp.metadata()?);
+                    drop(std_tmp);
+                    stamp
+                };
+                #[cfg(not(unix))]
+                let published_stamp = FileStamp::from_metadata(&std::fs::metadata(&dest_blocking)?);
 
                 write_sidecar_sync(&parent_blocking, &dest_blocking, published_stamp, &sha256)?;
                 sync_parent_dir(&parent_blocking)?;
                 Ok(())
-            })
-            .await
-            .map_err(|err| {
-                ObjectStoreError::Backend(format!("put publish task failed: {err}"))
-            })??;
+            })();
 
-            Ok::<_, ObjectStoreError>(PutResult {
-                bytes: total,
-                sha256,
-                etag,
-            })
-        }
-        .await;
+            if publish_result.is_err() {
+                let _ = std::fs::remove_file(&tmp_path_blocking);
+            }
+            publish_result
+        })
+        .await
+        .map_err(|err| ObjectStoreError::Backend(format!("put publish task failed: {err}")))??;
 
-        if write_result.is_err() {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-        }
-        drop(tenant_lock);
-        write_result
+        Ok(PutResult {
+            bytes: total,
+            sha256,
+            etag,
+        })
     }
 
     async fn get(&self, key: &ObjectKey, range: Option<ByteRange>) -> Result<GetResponse> {
@@ -710,6 +757,7 @@ impl ObjectStore for FsObjectStore {
         }
         let tenant_lock = acquire_lock(tenant_dir.join(TENANT_LOCK_NAME), false).await?;
         tokio::task::spawn_blocking(move || -> Result<()> {
+            let _tenant_lock = tenant_lock;
             let Some(parent) = path.parent() else {
                 return Ok(());
             };
@@ -730,7 +778,6 @@ impl ObjectStore for FsObjectStore {
         })
         .await
         .map_err(|err| ObjectStoreError::Backend(format!("delete task failed: {err}")))??;
-        drop(tenant_lock);
         Ok(())
     }
 
@@ -742,7 +789,8 @@ impl ObjectStore for FsObjectStore {
             return Ok(0);
         }
         let tenant_lock = acquire_lock(tenant_dir.join(TENANT_LOCK_NAME), true).await?;
-        let deleted = tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
+        tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
+            let _tenant_lock = tenant_lock;
             if !dir.exists() {
                 return Ok(0);
             }
@@ -750,9 +798,7 @@ impl ObjectStore for FsObjectStore {
         })
         .await
         .map_err(|err| ObjectStoreError::Backend(format!("delete_prefix task failed: {err}")))?
-        .map_err(ObjectStoreError::Io)?;
-        drop(tenant_lock);
-        Ok(deleted)
+        .map_err(ObjectStoreError::Io)
     }
 
     async fn presign_get(&self, _key: &ObjectKey, _expires_in: Duration) -> Result<PresignedUrl> {

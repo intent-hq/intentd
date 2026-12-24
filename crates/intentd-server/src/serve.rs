@@ -504,13 +504,14 @@ fn uses_local_mirror(
 
 /// Preflight guard for `TenantKind::SelfHosted` tenants opening in object mode:
 /// refuse to open if legacy on-disk repositories exist (`workspace.repo_id IS NULL`
-/// with a non-empty `repository_path`, or a non-empty `<tenant_dir>/workspaces`
-/// directory) so existing data is never silently orphaned before migration.
+/// with a non-empty `repository_path` or `worktree_path`, or a non-empty
+/// `<tenant_dir>/workspaces` directory) so existing data is never silently
+/// orphaned before migration.
 async fn check_legacy_repos_preflight(store: &Store, dir: &Path, tenant: &str) -> Result<()> {
     let mut findings = Vec::new();
     let workspaces_dir = dir.join("workspaces");
-    if let Ok(mut entries) = std::fs::read_dir(&workspaces_dir) {
-        if entries.next().is_some() {
+    if let Ok(mut entries) = tokio::fs::read_dir(&workspaces_dir).await {
+        if entries.next_entry().await.ok().flatten().is_some() {
             findings.push(format!("non-empty {}", workspaces_dir.display()));
         }
     }
@@ -520,20 +521,19 @@ async fn check_legacy_repos_preflight(store: &Store, dir: &Path, tenant: &str) -
             include_retired: true,
         })
         .await?;
+    let has_non_empty = |opt: Option<&str>| opt.map(str::trim).is_some_and(|p| !p.is_empty());
     let unmigrated_rows = workspaces
         .iter()
         .filter(|ws| {
-            ws.repo_id.is_none()
-                && ws
-                    .repository_path
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|p| !p.is_empty())
+            ws.status != intent_core::WorkspaceStatus::Deleted
+                && ws.repo_id.is_none()
+                && (has_non_empty(ws.repository_path.as_deref())
+                    || has_non_empty(ws.worktree_path.as_deref()))
         })
         .count();
     if unmigrated_rows > 0 {
         findings.push(format!(
-            "{unmigrated_rows} workspace row(s) with repo_id IS NULL and repository_path set"
+            "{unmigrated_rows} workspace row(s) with repo_id IS NULL and local repo/worktree path set"
         ));
     }
     if findings.is_empty() {
@@ -1244,6 +1244,9 @@ pub struct ServedReplica {
     /// first by [`ServedReplica::shutdown`].
     #[cfg(unix)]
     listeners: Arc<std::sync::Mutex<Vec<crate::listen::ListenersStop>>>,
+    /// Repository transport injected when the replica opened, preserved if
+    /// [`ServedReplica::try_claim`] promotes this replica to owner.
+    repos_transport: Option<Arc<dyn crate::repos::ReposTransport>>,
 }
 
 impl Drop for ServedReplica {
@@ -1416,7 +1419,7 @@ pub async fn serve_replica_with_kind_and_repos_transport(
         tenant,
         0,
         Some(pool_for_repos),
-        repos_transport,
+        repos_transport.clone(),
         crate::object_storage::object_storage(),
     )?;
     let settings_follower = SettingsFollowerSlot(Arc::new(tokio::sync::Mutex::new(Some(
@@ -1451,6 +1454,7 @@ pub async fn serve_replica_with_kind_and_repos_transport(
         watcher,
         #[cfg(unix)]
         listeners: Arc::default(),
+        repos_transport,
     })
 }
 
@@ -1707,7 +1711,9 @@ impl ServedReplica {
             orchestrator,
             ClaimMode::Reclaim,
             self.services.tenant_kind(),
-            default_repos_transport(self.services.tenant_kind()),
+            self.repos_transport
+                .clone()
+                .or_else(|| default_repos_transport(self.services.tenant_kind())),
             crate::object_storage::object_storage(),
         )
         .await

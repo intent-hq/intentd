@@ -52,6 +52,7 @@ pub struct RepoLease {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlacedTenant {
     pub tenant_id: String,
+    pub kind: String,
     pub status: String,
 }
 

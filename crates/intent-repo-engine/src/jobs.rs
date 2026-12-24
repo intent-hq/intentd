@@ -83,6 +83,11 @@ pub struct MaintenanceConfig {
     /// Additional statically configured tenants (e.g. `INTENTD_POSTGRES_TENANTS`
     /// or `DEFAULT_TENANT`) to union with `tenant_placement` during discovery.
     pub static_tenants: Vec<TenantId>,
+    /// When true, skip `tenant_placement` rows with `kind == "cloud"` so
+    /// in-process `intentd-server` maintenance never touches cloud tenants
+    /// (which are maintained exclusively by `intentd-repos` under its scoped
+    /// STS credentials).
+    pub exclude_cloud_tenants: bool,
 }
 
 impl Default for MaintenanceConfig {
@@ -102,6 +107,7 @@ impl Default for MaintenanceConfig {
             unused_repo_interval: DEFAULT_UNUSED_REPO_INTERVAL,
             quota_upkeep_interval: DEFAULT_QUOTA_UPKEEP_INTERVAL,
             static_tenants: Vec::new(),
+            exclude_cloud_tenants: false,
         }
     }
 }
@@ -242,6 +248,7 @@ impl<R: RefStore + 'static> MaintenanceRunner<R> {
     /// Propagates store errors.
     pub async fn discover_tenants(&self) -> crate::Result<(Vec<TenantId>, Vec<TenantId>)> {
         let placed = self.engine.ref_store().list_placed_tenants().await?;
+        let mut excluded_cloud = HashSet::new();
         let mut seen_active = HashSet::new();
         let mut seen_deleted = HashSet::new();
         let mut active = Vec::new();
@@ -250,6 +257,10 @@ impl<R: RefStore + 'static> MaintenanceRunner<R> {
             let Ok(tid) = TenantId::from_postgres_tenant(&p.tenant_id) else {
                 continue;
             };
+            if self.config.exclude_cloud_tenants && p.kind == "cloud" {
+                excluded_cloud.insert(tid.raw_id().to_owned());
+                continue;
+            }
             if p.status == "deleted" {
                 if seen_deleted.insert(tid.raw_id().to_owned()) {
                     deleted.push(tid);
@@ -259,7 +270,10 @@ impl<R: RefStore + 'static> MaintenanceRunner<R> {
             }
         }
         for tid in &self.config.static_tenants {
-            if !seen_deleted.contains(tid.raw_id()) && seen_active.insert(tid.raw_id().to_owned()) {
+            if !excluded_cloud.contains(tid.raw_id())
+                && !seen_deleted.contains(tid.raw_id())
+                && seen_active.insert(tid.raw_id().to_owned())
+            {
                 active.push(tid.clone());
             }
         }
@@ -671,5 +685,80 @@ impl<R: RefStore + 'static> MaintenanceRunner<R> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::EngineConfig;
+    use crate::ref_store::{InMemoryRefStore, PlacedTenant};
+    use intent_object_store::FsObjectStore;
+
+    #[tokio::test]
+    async fn discover_tenants_excludes_cloud_tenants_when_configured() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let refs = Arc::new(InMemoryRefStore::new());
+        refs.set_placed_tenants(vec![
+            PlacedTenant {
+                tenant_id: "cloud-active".to_owned(),
+                kind: "cloud".to_owned(),
+                status: "active".to_owned(),
+            },
+            PlacedTenant {
+                tenant_id: "cloud-deleted".to_owned(),
+                kind: "cloud".to_owned(),
+                status: "deleted".to_owned(),
+            },
+            PlacedTenant {
+                tenant_id: "static-placed".to_owned(),
+                kind: "static".to_owned(),
+                status: "active".to_owned(),
+            },
+            PlacedTenant {
+                tenant_id: "static-deleted".to_owned(),
+                kind: "static".to_owned(),
+                status: "deleted".to_owned(),
+            },
+        ]);
+        let engine = Arc::new(
+            RepoEngine::new(
+                refs,
+                EngineConfig::new(dir.path().join("cache"), dir.path().join("pre-receive")),
+            )
+            .expect("engine"),
+        );
+        let obj: Arc<dyn ObjectStore> = Arc::new(FsObjectStore::new(dir.path().join("objects")));
+
+        let in_process = MaintenanceRunner::new(
+            Arc::clone(&engine),
+            Arc::clone(&obj),
+            Arc::new(NoopMaintenanceMetrics),
+            MaintenanceConfig {
+                static_tenants: vec![
+                    TenantId::from_postgres_tenant("static-only").unwrap(),
+                    TenantId::from_postgres_tenant("cloud-active").unwrap(),
+                ],
+                exclude_cloud_tenants: true,
+                ..MaintenanceConfig::default()
+            },
+        );
+        let (active, deleted) = in_process.discover_tenants().await.expect("discover");
+        let active_ids: Vec<&str> = active.iter().map(TenantId::raw_id).collect();
+        let deleted_ids: Vec<&str> = deleted.iter().map(TenantId::raw_id).collect();
+        assert_eq!(active_ids, vec!["static-placed", "static-only"]);
+        assert_eq!(deleted_ids, vec!["static-deleted"]);
+
+        let repos_svc = MaintenanceRunner::new(
+            engine,
+            obj,
+            Arc::new(NoopMaintenanceMetrics),
+            MaintenanceConfig::default(),
+        );
+        let (all_active, all_deleted) = repos_svc.discover_tenants().await.expect("discover all");
+        let all_active_ids: Vec<&str> = all_active.iter().map(TenantId::raw_id).collect();
+        let all_deleted_ids: Vec<&str> = all_deleted.iter().map(TenantId::raw_id).collect();
+        assert_eq!(all_active_ids, vec!["cloud-active", "static-placed"]);
+        assert_eq!(all_deleted_ids, vec!["cloud-deleted", "static-deleted"]);
     }
 }

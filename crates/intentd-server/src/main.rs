@@ -546,42 +546,47 @@ async fn serve(
         intentd_server::object_storage::install_object_storage(Arc::new(backend))?;
     }
 
-    // In-process repository engine for self-hosted orchestrators when
-    // `INTENTD_REPOS_URL` is unset and storage mode is `object`. Multi-replica
-    // modes (`PLACEMENT=dynamic`, `REPLICA=1`, `FORWARDING=1`) never fall back
-    // silently to pod-local `<data_dir>/objects`.
+    // In-process repository engine for single-host self-hosted orchestrators
+    // (dev, CI, single-server) when `INTENTD_REPOS_URL` is unset and storage
+    // mode is `object`. Multi-replica / container / EKS modes (`PLACEMENT=dynamic`,
+    // `REPLICA=1`, `FORWARDING=1`) always use the repository service
+    // (`INTENTD_REPOS_URL`) so distroless server images never require `git` on
+    // PATH and never fall back to pod-local `<data_dir>/objects`. A bare
+    // distroless container without `git` and without an explicit
+    // `INTENTD_OBJECTS_FS_DIR` also skips in-process init so `/health` and
+    // `/ready` boot cleanly while repository operations fail closed via
+    // `UnconfiguredOrchestratorRepositoryHost`.
     let mut _repos_maintenance: Option<ReposMaintenanceGuard> = None;
     if storage_mode == intentd_server::object_storage::OrchestratorStorageMode::Object
         && intentd_server::repos::repos_client().is_none()
     {
         let multi_replica = dynamic || replica || forwarding;
-        let in_process_store: Option<Arc<dyn intent_object_store::ObjectStore>> =
-            if let Some(backend) = intentd_server::object_storage::object_storage() {
-                Some(backend.object_store())
-            } else if let Some(root) = object_fs_dir {
-                Some(Arc::new(intent_object_store::FsObjectStore::new(root)))
-            } else if !multi_replica {
-                Some(Arc::new(intent_object_store::FsObjectStore::new(
-                    data_dir.join("objects"),
-                )))
-            } else {
-                tracing::warn!(
-                    "multi-replica mode without INTENTD_REPOS_URL, INTENTD_OBJECTS_S3_BUCKET, \
-                     or INTENTD_OBJECTS_FS_DIR: skipping pod-local <data_dir>/objects; \
-                     repository operations on self-hosted tenants will fail closed until a \
-                     shared backend or INTENTD_ORCHESTRATOR_STORAGE_MODE=legacy is configured"
-                );
-                None
-            };
-        if let Some(store) = in_process_store {
-            let mut cfg =
-                intentd_server::repos::InProcessReposConfig::from_env(&data_dir, |name| {
-                    std::env::var(name).ok()
-                })?;
-            if std::env::var_os("INTENTD_REPOS_ALLOW_FILE_URLS_FOR_TESTS").is_some_and(|v| v == "1")
-            {
-                cfg.allow_file_urls_for_tests = true;
-            }
+        let explicit_fs = object_fs_dir.is_some();
+        if multi_replica {
+            tracing::info!(
+                "multi-replica mode without INTENTD_REPOS_URL: in-process repository engine \
+                 is disabled; configure INTENTD_REPOS_URL for shared repository storage"
+            );
+        } else if !explicit_fs && !intentd_server::repos::InProcessReposTransport::git_available() {
+            tracing::warn!(
+                "git not found on PATH and INTENTD_REPOS_URL is unset: in-process repository \
+                 engine is disabled; repository operations on self-hosted tenants will fail \
+                 closed until INTENTD_REPOS_URL is configured"
+            );
+        } else {
+            let store: Arc<dyn intent_object_store::ObjectStore> =
+                if let Some(backend) = intentd_server::object_storage::object_storage() {
+                    backend.object_store()
+                } else if let Some(root) = object_fs_dir {
+                    Arc::new(intent_object_store::FsObjectStore::new(root))
+                } else {
+                    Arc::new(intent_object_store::FsObjectStore::new(
+                        data_dir.join("objects"),
+                    ))
+                };
+            let cfg = intentd_server::repos::InProcessReposConfig::from_env(&data_dir, |name| {
+                std::env::var(name).ok()
+            })?;
             let transport = Arc::new(intentd_server::repos::InProcessReposTransport::new(
                 pool.clone(),
                 store,

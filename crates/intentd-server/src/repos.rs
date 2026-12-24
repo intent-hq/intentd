@@ -2156,6 +2156,13 @@ mod in_process {
             })
         }
 
+        /// Returns true when `git` is runnable on `PATH` for the in-process
+        /// repository engine (false in distroless container images).
+        #[must_use]
+        pub fn git_available() -> bool {
+            verify_git_on_path().is_ok()
+        }
+
         /// Borrow the underlying [`RepoEngine`] (e.g. for maintenance or tests).
         #[must_use]
         pub fn engine(&self) -> &Arc<RepoEngine<PostgresRefStore>> {
@@ -2181,6 +2188,7 @@ mod in_process {
             let cfg = MaintenanceConfig {
                 holder_id,
                 static_tenants: static_ids,
+                exclude_cloud_tenants: true,
                 ..MaintenanceConfig::default()
             };
             let runner = Arc::new(MaintenanceRunner::new(
@@ -2688,3 +2696,33 @@ mod in_process {
 
 #[cfg(feature = "postgres")]
 pub use in_process::{InProcessReposConfig, InProcessReposTransport};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[tokio::test]
+    async fn unconfigured_orchestrator_repository_host_fails_closed() {
+        let host = UnconfiguredOrchestratorRepositoryHost;
+        assert!(!host.holds_local_mirror());
+        assert_eq!(
+            host.create_home_push_sink().expect("home sink"),
+            PathBuf::from(node_git::CLOUD_SINK_PATH)
+        );
+        let err = host
+            .read_git_config(Path::new("/cloud/repo"))
+            .await
+            .expect_err("read_git_config must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(REPOS_URL_ENV)
+                && msg.contains(crate::object_storage::ORCHESTRATOR_STORAGE_MODE_ENV),
+            "error should name repos URL and legacy override: {msg}"
+        );
+        assert!(host.remote_url(Path::new("/cloud/repo"), "origin").is_err());
+        assert!(host
+            .delete_workspace_refs(Path::new("/cloud/repo"), "ws-1")
+            .is_err());
+    }
+}

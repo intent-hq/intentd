@@ -58,6 +58,7 @@ pub struct RepoLease {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlacedTenant {
     pub tenant_id: String,
+    pub kind: String,
     pub status: String,
 }
 
@@ -1505,14 +1506,18 @@ impl RepositoryStore {
     /// # Errors
     /// `Error::StoreBusy` / `Error::Internal` on DB failure.
     pub async fn list_placed_tenants(&self) -> Result<Vec<PlacedTenant>> {
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT tenant, status FROM tenant_placement ORDER BY tenant ASC")
+        let rows: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT tenant, kind, status FROM tenant_placement ORDER BY tenant ASC")
                 .fetch_all(&self.pool)
                 .await
                 .map_err(|e| self.pool_err(e))?;
         Ok(rows
             .into_iter()
-            .map(|(tenant_id, status)| PlacedTenant { tenant_id, status })
+            .map(|(tenant_id, kind, status)| PlacedTenant {
+                tenant_id,
+                kind,
+                status,
+            })
             .collect())
     }
 

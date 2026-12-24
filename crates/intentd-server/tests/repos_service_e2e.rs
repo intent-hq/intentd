@@ -462,6 +462,7 @@ impl RefStore for PgRefStore {
             .into_iter()
             .map(|p| PlacedTenant {
                 tenant_id: p.tenant_id,
+                kind: p.kind,
                 status: p.status,
             })
             .collect())
@@ -2792,7 +2793,6 @@ async fn self_hosted_orchestrator_failover_sigkill_creates_and_merges_pr_with_ze
             intentd_server::object_storage::FS_DIR_ENV,
             &shared_objects_dir,
         )
-        .env("INTENTD_REPOS_ALLOW_FILE_URLS_FOR_TESTS", "1")
         .env("RUST_LOG", "info")
         .env("NO_COLOR", "1")
         .env(
