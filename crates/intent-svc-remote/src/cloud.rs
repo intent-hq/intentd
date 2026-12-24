@@ -83,6 +83,9 @@ pub(crate) struct CloudState {
     starts: Mutex<HashMap<String, Start>>,
     /// Woken at each change of a cloud home's state or machine.
     pub(crate) home_changed: tokio::sync::Notify,
+    /// Woken whenever a cloud machine provider entry is saved so a backed-off
+    /// idle supervisor checks immediately.
+    pub(crate) supervisor_wake: tokio::sync::Notify,
     /// `configure` and `remove` take turns.
     settings: tokio::sync::Mutex<()>,
     /// Paused machines: dialed only on a demand, which resumes them.

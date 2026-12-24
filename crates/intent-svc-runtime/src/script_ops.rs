@@ -229,6 +229,12 @@ pub(crate) fn workspace_command_running(
 #[derive(Clone, Default)]
 pub(crate) struct ScriptLocks {
     pub(crate) monitor_maintenance: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) monitor_maintenance_wake: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    pub(crate) monitor_maintenance_timing:
+        Arc<Mutex<Option<(std::time::Duration, std::time::Duration)>>>,
+    #[cfg(test)]
+    pub(crate) monitor_maintenance_passes: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) monitor_lane: Arc<AsyncMutex<()>>,
     pub(crate) monitor_workers: Arc<Mutex<HashMap<intent_core::AgentId, String>>>,
     pub(crate) monitor_completions: Arc<Mutex<HashSet<(intent_core::AgentId, String)>>>,
@@ -3045,7 +3051,7 @@ impl ScriptManager {
             let (stopped, wakes) = runs.shutdown_all(LOST_AT_DAEMON_STOP_ERROR).await;
             machine_stopped = stopped;
             for wake in wakes {
-                if let Err(error) = self
+                match self
                     .store
                     .insert_script_notification_job(
                         &wake.workspace_id,
@@ -3059,14 +3065,20 @@ impl ScriptManager {
                     )
                     .await
                 {
-                    tracing::warn!(
-                        workspace = %wake.workspace_id,
-                        agent = %wake.agent_id,
-                        script = %wake.script_id,
-                        monitor = %wake.monitor_id,
-                        %error,
-                        "shutdown stop-all: failed to persist machine-run monitor wake"
-                    );
+                    Ok(true) => {
+                        self.locks.monitor_maintenance_wake.notify_one();
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            workspace = %wake.workspace_id,
+                            agent = %wake.agent_id,
+                            script = %wake.script_id,
+                            monitor = %wake.monitor_id,
+                            %error,
+                            "shutdown stop-all: failed to persist machine-run monitor wake"
+                        );
+                    }
                 }
             }
         }

@@ -730,6 +730,25 @@ impl PgStore {
     }
 
     pub async fn delete_ephemeral_events_before(&self, cutoff: &str) -> Result<u64> {
+        // Fast-path empty tenants or tenants with no events before `cutoff` in
+        // one fenced write transaction instead of opening 14 sequential empty
+        // write transactions across every ephemeral prefix (4) and event type (10).
+        {
+            let mut tx = self.begin_write().await?;
+            let any: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM event WHERE tenant_id = $1 \
+                 AND timestamp COLLATE \"C\" < $2)",
+            )
+            .bind(self.tenant())
+            .bind(cutoff)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| Error::Internal(format!("event retention sweep failed: {e}")))?;
+            tx.commit().await.map_err(db)?;
+            if !any {
+                return Ok(0);
+            }
+        }
         let mut removed = 0;
         for prefix in EPHEMERAL_TYPE_PREFIXES {
             let upper = prefix_upper_bound(prefix).expect("ascii retention prefix");

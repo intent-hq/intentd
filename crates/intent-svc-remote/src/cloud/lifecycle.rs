@@ -1040,7 +1040,13 @@ impl Drop for RunningFlag {
     }
 }
 
-/// The supervisor's work: one-time startup steps, then a check every tick.
+/// Maximum idle multiplier over `clock.tick()` when a tenant has no active or
+/// retired cloud machine provider entries (30 s * 10 = 5 min in production,
+/// still scaled by `clock.tick()` in tests).
+const IDLE_TICK_MAX_MULTIPLIER: u32 = 10;
+
+/// The supervisor's work: one-time startup steps, then a check every tick
+/// (backed off when no cloud providers exist and woken immediately on save).
 async fn supervise(svc: &Services) {
     if let Err(error) = config::migrate(svc).await {
         tracing::warn!(%error, "cloud machines: could not migrate the saved E2B provider");
@@ -1049,31 +1055,46 @@ async fn supervise(svc: &Services) {
         super::home::reset_after_restart(svc).await;
     }
     let mut last_reap: Option<Instant> = None;
+    let mut idle_mult: u32 = 1;
     loop {
         let clock = Clock::current();
-        tokio::time::sleep(clock.tick()).await;
         let Ok(feature) = super::feature(svc) else {
             return;
         };
-        if let Err(error) = tick(svc, feature, clock, &mut last_reap).await {
-            tracing::debug!(%error, "cloud machines: lifecycle check failed");
+        let sleep_for = clock.tick().saturating_mul(idle_mult);
+        tokio::select! {
+            () = feature.cloud.supervisor_wake.notified() => {
+                idle_mult = 1;
+            }
+            () = tokio::time::sleep(sleep_for) => {}
+        }
+        match tick(svc, feature, clock, &mut last_reap).await {
+            Ok(true) => {
+                idle_mult = 1;
+            }
+            Ok(false) => {
+                idle_mult = idle_mult.saturating_mul(2).min(IDLE_TICK_MAX_MULTIPLIER);
+            }
+            Err(error) => {
+                tracing::debug!(%error, "cloud machines: lifecycle check failed");
+            }
         }
     }
 }
 
 /// One check of every cloud machine, and the reaper when due, per E2B
 /// entry with that entry's key. A machine whose entry is gone is left to
-/// the entry's removal.
+/// the entry's removal. Returns `true` if any active or retired provider entry
+/// exists.
 async fn tick(
     svc: &Services,
     feature: &RemoteFeature,
     clock: Clock,
     last_reap: &mut Option<Instant>,
-) -> Result<()> {
-    let entries = config::load_all(svc).await?;
-    let retired = config::load_retired(svc).await?;
+) -> Result<bool> {
+    let (entries, retired) = config::load_all_and_retired(svc).await?;
     if entries.is_empty() && retired.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let rows = svc.store().list_cloud_machines().await?;
     let reap_due = last_reap.is_none_or(|at| at.elapsed() >= clock.minutes(REAP_MINUTES));
@@ -1115,7 +1136,7 @@ async fn tick(
             .cloud
             .keep_orphans(listed.iter().map(String::as_str));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Decide for one machine: renew, pause when idle, pause and resume before

@@ -30,8 +30,13 @@ use crate::settings_registry::{SettingsChanged, SettingsRegistry};
 use crate::Services;
 
 /// How often the orchestrator re-reads a tenant's settings revision when no
-/// `settings:changed` wakes it first: the fallback.
+/// networked event fabric is active and no `settings:changed` wakes it first.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Fallback poll interval when the tenant's event bus is backed by a networked
+/// fabric (NATS), which already pushes `settings:changed` and `Delivery::Lagged`
+/// across processes immediately.
+pub const NETWORKED_FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 /// What one [`poll_once`] did.
 #[derive(Debug)]

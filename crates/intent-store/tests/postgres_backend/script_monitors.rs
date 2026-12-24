@@ -762,3 +762,55 @@ parity_test!(
         }
     }
 );
+
+parity_test!(
+    script_monitor_maintenance_needed_tracks_all_three_tables_and_isolates_tenants,
+    |store, tenant| {
+        // Empty tenant needs no maintenance even if decoy holds rows in every table.
+        assert!(!store.script_monitor_maintenance_needed().await.unwrap());
+        seed(&store, tenant).await;
+        assert!(!store.script_monitor_maintenance_needed().await.unwrap());
+
+        // 1. Active script_monitor triggers maintenance.
+        let m1 = monitor("m1", tenant);
+        store.insert_script_monitor(&m1).await.unwrap();
+        assert!(store.script_monitor_maintenance_needed().await.unwrap());
+
+        // 2. Settling into script_notification_job keeps maintenance needed.
+        assert!(store
+            .settle_script_monitor(&settled(&m1, "completed"))
+            .await
+            .unwrap());
+        assert!(store.script_monitor_maintenance_needed().await.unwrap());
+
+        // 3. Admitting into agent_queue_admission keeps maintenance needed
+        //    (pending -> accepted -> completed until cleaned up).
+        let row = AgentQueueRow {
+            id: "script-monitor:m1".into(),
+            agent_id: aid("agent-a"),
+            position: 0,
+            payload: json!({"id": "script-monitor:m1", "content": "wake"}),
+            created_at: SETTLED.into(),
+            turn_id: "t1".into(),
+        };
+        assert!(store.admit_script_notification(&row).await.unwrap());
+        assert!(store.script_monitor_maintenance_needed().await.unwrap());
+        assert!(store
+            .accept_script_notification(&aid("agent-a"), "m1")
+            .await
+            .unwrap());
+        assert!(store.script_monitor_maintenance_needed().await.unwrap());
+
+        // 4. Completing cleans up completed rows -> back to idle (false).
+        store
+            .complete_script_notification(&aid("agent-a"), "m1")
+            .await
+            .unwrap();
+        assert!(!store.script_monitor_maintenance_needed().await.unwrap());
+
+        if tenant == "decoy" {
+            let dm = monitor("m1", tenant);
+            store.insert_script_monitor(&dm).await.unwrap();
+        }
+    }
+);

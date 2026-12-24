@@ -939,10 +939,38 @@ mod entries {
             vec![("retired-e2b-0123456789ab".to_owned(), "e2b".to_owned())],
             "remove leaves the reaper's key alone"
         );
+        let (active_both, retired_both) = config::load_all_and_retired(svc).await.unwrap();
+        assert!(active_both.is_empty());
+        assert_eq!(
+            retired_both
+                .into_iter()
+                .map(|(row, from, _)| (row, from))
+                .collect::<Vec<_>>(),
+            vec![("retired-e2b-0123456789ab".to_owned(), "e2b".to_owned())],
+            "combined load_all_and_retired matches load_all + load_retired"
+        );
         assert!(config::saved_key(svc, "retired-e2b-0123456789ab")
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn saving_cloud_provider_signals_supervisor_wake() {
+        let backend = Backend::new().await;
+        let feature = backend.services.remote_feature().unwrap();
+        let notified = feature.cloud.supervisor_wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        config::save(&backend.services, "e2b", &ProviderConfig::new("E2B"))
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(1)),
+            notified,
+        )
+        .await
+        .expect("config::save must wake the backed-off cloud supervisor");
     }
 
     #[test]
