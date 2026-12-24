@@ -595,9 +595,13 @@ impl Services {
         // workspace is re-homed after this, so check (writing nothing) that
         // a home can be chosen now, as `workspace.create` does: no machine
         // fails `no-agent-machine`, and a daemon without homes refuses.
-        if self.tenant_kind().is_cloud() && self.choose_workspace_home(false, None).await?.is_none()
+        if (self.tenant_kind().is_cloud() || !self.repository_host().holds_local_mirror())
+            && self.choose_workspace_home(false, None).await?.is_none()
         {
             self.require_head_execution("reviving a retired checkout")?;
+            return Err(Error::InvalidParams(
+                "reviving a retired checkout requires a connected machine or sandbox home".into(),
+            ));
         }
         // Same ownership proof as retire: revive detaches whatever sits at
         // the persisted path, so that path must be daemon-owned.

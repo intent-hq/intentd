@@ -404,7 +404,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         .await?;
         self.cache()
             .install_local_pack(
-                tenant.tenant().as_str(),
+                tenant.tenant().key_segment(),
                 repo_id,
                 &new_pack.pack_sha,
                 &new_pack.pack_path,
@@ -536,7 +536,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         .await?;
         self.cache()
             .install_local_pack(
-                tenant.tenant().as_str(),
+                tenant.tenant().key_segment(),
                 repo_id,
                 &new_pack.pack_sha,
                 &new_pack.pack_path,
@@ -702,7 +702,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
                 .await?
             {
                 self.cache()
-                    .evict(tenant.tenant().as_str(), &repo.repo_id)
+                    .evict(tenant.tenant().key_segment(), &repo.repo_id)
                     .await;
                 deleted += 1;
             }
@@ -725,7 +725,9 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             .ref_store()
             .delete_tenant_repositories(tenant.tenant())
             .await?;
-        self.cache().evict_tenant(tenant.tenant().as_str()).await;
+        self.cache()
+            .evict_tenant(tenant.tenant().key_segment())
+            .await;
         Ok(TenantDeletionReport {
             rows_deleted,
             objects_deleted,

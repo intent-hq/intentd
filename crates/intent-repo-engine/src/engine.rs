@@ -243,7 +243,7 @@ async fn upload_and_cache_packs(
         .await?;
         cache
             .install_local_pack(
-                tenant.tenant().as_str(),
+                tenant.tenant().key_segment(),
                 repo_id,
                 &pack.pack_sha,
                 &pack.pack_path,
@@ -1286,7 +1286,7 @@ async fn handle_pre_receive<R: RefStore>(
             for pack in &collected_packs {
                 let _ = cache
                     .install_local_pack(
-                        tenant.tenant().as_str(),
+                        tenant.tenant().key_segment(),
                         repo_id,
                         &pack.pack_sha,
                         &pack.pack_path,

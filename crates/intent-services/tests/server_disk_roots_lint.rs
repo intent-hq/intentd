@@ -142,6 +142,13 @@ const SITES: &[(&str, CloudClass)] = &[
         CloudClass::Repos("A3d: bare repository cache replaced by intentd-repos for cloud tenants"),
     ),
     (
+        "crates/intent-object-store/src/fs.rs",
+        CloudClass::Process(
+            "local filesystem ObjectStore backend for single-host self-hosted orchestrators, dev, \
+             CI, and RWX volumes; cloud tenants use S3ObjectStore only",
+        ),
+    ),
+    (
         "crates/intent-providers/src/args.rs",
         CloudClass::NotOnServer(&[NO_LOCAL_PROVIDER_SPAWN]),
     ),
@@ -288,6 +295,20 @@ const SITES: &[(&str, CloudClass)] = &[
     (
         "crates/intentd-server/src/listen.rs",
         CloudClass::Process("process-level UDS/WSS listener socket and cert files"),
+    ),
+    (
+        "crates/intentd-server/src/main.rs",
+        CloudClass::Process(
+            "process-level startup wiring for self-hosted orchestrator local FsObjectStore default \
+             and in-process RepoEngine cache; cloud tenants use S3 and intentd-repos only",
+        ),
+    ),
+    (
+        "crates/intentd-server/src/repos.rs",
+        CloudClass::Repos(
+            "shared ReposTransport and in-process RepoEngine pack cache for self-hosted \
+             orchestrators; cloud tenants use intentd-repos",
+        ),
     ),
     ("crates/intentd-server/src/serve.rs", CloudClass::Scratch),
 ];

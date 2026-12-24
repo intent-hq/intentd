@@ -1,15 +1,20 @@
-//! HTTP/2 mTLS client for `intentd-repos` and the cloud [`RepositoryHost`]
-//! implementation (A3d-R7a).
+//! Repository service client and shared [`RepositoryHost`] adapter (A3d-R7a,
+//! Pilot PR 1).
 //!
-//! Selected for `TenantKind::Cloud` tenants when [`REPOS_URL_ENV`]
-//! (`INTENTD_REPOS_URL`) and the server's internal mTLS cert env vars are set.
-//! When unset, cloud tenants receive [`UnconfiguredCloudRepositoryHost`]
-//! (fail closed with `cloud-managed`, no local disk fallback).
+//! One [`ReposServiceHost`] serves both `TenantKind::Cloud` and
+//! `TenantKind::SelfHosted` over a [`ReposTransport`] trait with two
+//! implementations:
+//! - [`ReposServiceClient`] — HTTP/2 mTLS client for the dedicated
+//!   `intentd-repos` service (`INTENTD_REPOS_URL`, mandatory for cloud tenants
+//!   and container/EKS deployments).
+//! - [`InProcessReposTransport`] — in-process `RepoEngine<PostgresRefStore>`
+//!   over the shared `ObjectStore` (single-server orchestrators, dev, and CI).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt as _, Full, StreamBody};
@@ -55,6 +60,159 @@ pub fn install_repos_client(client: Arc<ReposServiceClient>) -> std::result::Res
 #[must_use]
 pub fn repos_client() -> Option<Arc<ReposServiceClient>> {
     REPOS_CLIENT.get().cloned()
+}
+
+/// Process-wide in-process repository engine transport (single-server / dev / CI).
+#[cfg(feature = "postgres")]
+static IN_PROCESS_REPOS: OnceLock<Arc<InProcessReposTransport>> = OnceLock::new();
+
+/// Install the process-wide [`InProcessReposTransport`].
+///
+/// # Errors
+/// When an in-process transport is already installed.
+#[cfg(feature = "postgres")]
+pub fn install_in_process_repos(
+    transport: Arc<InProcessReposTransport>,
+) -> std::result::Result<(), String> {
+    IN_PROCESS_REPOS
+        .set(transport)
+        .map_err(|_| "an in-process repository transport is already installed".to_owned())
+}
+
+/// The installed [`InProcessReposTransport`], if configured.
+#[cfg(feature = "postgres")]
+#[must_use]
+pub fn in_process_repos() -> Option<Arc<InProcessReposTransport>> {
+    IN_PROCESS_REPOS.get().cloned()
+}
+
+/// Returns `true` when this binary was invoked via the `pre-receive` hook
+/// symlink (`argv[0]` basename is `"pre-receive"` or `"intent-repo-pre-receive"`
+/// and `INTENT_REPO_PRE_RECEIVE_ENDPOINT` is present in the environment).
+#[cfg(feature = "postgres")]
+#[must_use]
+pub fn is_pre_receive_invocation() -> bool {
+    let argv0 = std::env::args_os().next();
+    let basename = argv0
+        .as_deref()
+        .and_then(|p| Path::new(p).file_name())
+        .and_then(|s| s.to_str());
+    matches!(basename, Some("pre-receive" | "intent-repo-pre-receive"))
+        && std::env::var_os(intent_repo_engine::pre_receive::ENDPOINT_ENV).is_some()
+}
+
+/// Allowed forge hostnames for in-process `RepoEngine` (comma-separated,
+/// defaults to `"github.com"`).
+pub const ALLOWED_FORGE_HOSTS_ENV: &str = "INTENTD_REPOS_ALLOWED_FORGE_HOSTS";
+/// Local pack cache directory for in-process `RepoEngine`.
+pub const IN_PROCESS_CACHE_DIR_ENV: &str = "INTENTD_REPOS_CACHE_DIR";
+/// Local pack cache disk budget in bytes for in-process `RepoEngine` (default 10 GiB).
+pub const IN_PROCESS_CACHE_BUDGET_BYTES_ENV: &str = "INTENTD_REPOS_CACHE_BUDGET_BYTES";
+
+/// One ref entry returned by [`ReposTransport::list_refs_raw`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransportRefEntry {
+    pub name: String,
+    pub target: String,
+}
+
+/// Precondition on one ref inside [`ReposTransport::update_refs_raw`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportRefExpectation {
+    Absent,
+    Exact(String),
+    Any,
+}
+
+/// One ref update inside [`ReposTransport::update_refs_raw`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransportRefUpdate {
+    pub name: String,
+    pub expected: TransportRefExpectation,
+    pub new_target: Option<String>,
+}
+
+/// Typed error returned by [`ReposTransport::update_refs_raw`] so
+/// [`ServiceRefRepository`] maps conflicts and lease fencing to `git2::ErrorCode`.
+#[derive(Debug)]
+pub enum TransportRefError {
+    Conflict {
+        message: String,
+        actual_is_none: bool,
+    },
+    Fenced(String),
+    Other(String),
+}
+
+/// Shared transport backing [`ReposServiceHost`] for both remote HTTP/2 mTLS
+/// (`ReposServiceClient`) and in-process `RepoEngine` (`InProcessReposTransport`).
+#[async_trait]
+pub trait ReposTransport: Send + Sync {
+    async fn ensure(
+        &self,
+        tenant: &str,
+        tenant_lease_epoch: i64,
+        req: &CloudEnsureRequest,
+    ) -> Result<CloudEnsureResponse>;
+
+    async fn fetch(
+        &self,
+        tenant: &str,
+        repo_id: &str,
+        tenant_lease_epoch: i64,
+        refspecs: Vec<String>,
+        force: bool,
+        token: Option<&str>,
+    ) -> Result<()>;
+
+    async fn list_refs_raw(
+        &self,
+        tenant: &str,
+        repo_id: &str,
+        prefix: Option<&str>,
+    ) -> Result<Vec<TransportRefEntry>>;
+
+    async fn update_refs_raw(
+        &self,
+        tenant: &str,
+        repo_id: &str,
+        tenant_lease_epoch: i64,
+        updates: Vec<TransportRefUpdate>,
+    ) -> std::result::Result<(), TransportRefError>;
+
+    async fn delete_refs_by_prefix(
+        &self,
+        tenant: &str,
+        repo_id: &str,
+        tenant_lease_epoch: i64,
+        prefix: &str,
+    ) -> Result<u64>;
+
+    async fn push_to_forge(
+        &self,
+        tenant: &str,
+        repo_id: &str,
+        branch: &str,
+        from_ref_or_commit: &str,
+        expected_remote_head: ExpectedRemoteHeadWire,
+        token: Option<&str>,
+    ) -> Result<String>;
+
+    async fn open_upload_pack(
+        &self,
+        tenant: &str,
+        repo_id: &str,
+        visible_prefixes: Vec<String>,
+        visible_refs: Vec<String>,
+    ) -> Result<GitServiceStream>;
+
+    async fn open_receive_pack(
+        &self,
+        tenant: &str,
+        repo_id: &str,
+        tenant_lease_epoch: i64,
+        policy: &ReceiveRefPolicy,
+    ) -> Result<GitServiceStream>;
 }
 
 /// Read [`REPOS_URL_ENV`] and the server's internal mTLS cert env vars
@@ -770,20 +928,159 @@ fn parse_error_response(status: StatusCode, bytes: &[u8]) -> ReposApiError {
     }
 }
 
-/// [`RepositoryHost`] backed by the central `intentd-repos` service for one
-/// cloud tenant at its current `tenant_lease_epoch`.
+#[async_trait]
+impl ReposTransport for ReposServiceClient {
+    async fn ensure(
+        &self,
+        tenant: &str,
+        tenant_lease_epoch: i64,
+        req: &CloudEnsureRequest,
+    ) -> Result<CloudEnsureResponse> {
+        Self::ensure(self, tenant, tenant_lease_epoch, req).await
+    }
+
+    async fn fetch(
+        &self,
+        tenant: &str,
+        repo_id: &str,
+        tenant_lease_epoch: i64,
+        refspecs: Vec<String>,
+        force: bool,
+        token: Option<&str>,
+    ) -> Result<()> {
+        Self::fetch(
+            self,
+            tenant,
+            repo_id,
+            tenant_lease_epoch,
+            refspecs,
+            force,
+            token,
+        )
+        .await
+    }
+
+    async fn list_refs_raw(
+        &self,
+        tenant: &str,
+        repo_id: &str,
+        prefix: Option<&str>,
+    ) -> Result<Vec<TransportRefEntry>> {
+        let refs = Self::list_refs_raw(self, tenant, repo_id, prefix)
+            .await
+            .map_err(ReposApiError::into_core_error)?;
+        Ok(refs
+            .into_iter()
+            .map(|r| TransportRefEntry {
+                name: r.name,
+                target: r.target,
+            })
+            .collect())
+    }
+
+    async fn update_refs_raw(
+        &self,
+        tenant: &str,
+        repo_id: &str,
+        tenant_lease_epoch: i64,
+        updates: Vec<TransportRefUpdate>,
+    ) -> std::result::Result<(), TransportRefError> {
+        let wire: Vec<RefUpdateWire> = updates
+            .into_iter()
+            .map(|u| RefUpdateWire {
+                name: u.name,
+                expected: match u.expected {
+                    TransportRefExpectation::Absent => RefExpectationWire::Absent,
+                    TransportRefExpectation::Exact(v) => RefExpectationWire::Exact(v),
+                    TransportRefExpectation::Any => RefExpectationWire::Any,
+                },
+                new_target: u.new_target,
+            })
+            .collect();
+        Self::update_refs_raw(self, tenant, repo_id, tenant_lease_epoch, wire)
+            .await
+            .map_err(|err| match err.code.as_str() {
+                "ref-conflict" => TransportRefError::Conflict {
+                    actual_is_none: err
+                        .data
+                        .get("actual")
+                        .is_none_or(serde_json::Value::is_null),
+                    message: err.message,
+                },
+                "fenced" => TransportRefError::Fenced(err.message),
+                _ => TransportRefError::Other(err.message),
+            })
+    }
+
+    async fn delete_refs_by_prefix(
+        &self,
+        tenant: &str,
+        repo_id: &str,
+        tenant_lease_epoch: i64,
+        prefix: &str,
+    ) -> Result<u64> {
+        Self::delete_refs_by_prefix(self, tenant, repo_id, tenant_lease_epoch, prefix).await
+    }
+
+    async fn push_to_forge(
+        &self,
+        tenant: &str,
+        repo_id: &str,
+        branch: &str,
+        from_ref_or_commit: &str,
+        expected_remote_head: ExpectedRemoteHeadWire,
+        token: Option<&str>,
+    ) -> Result<String> {
+        Self::push_to_forge(
+            self,
+            tenant,
+            repo_id,
+            branch,
+            from_ref_or_commit,
+            expected_remote_head,
+            token,
+        )
+        .await
+    }
+
+    async fn open_upload_pack(
+        &self,
+        tenant: &str,
+        repo_id: &str,
+        visible_prefixes: Vec<String>,
+        visible_refs: Vec<String>,
+    ) -> Result<GitServiceStream> {
+        Self::open_upload_pack(self, tenant, repo_id, visible_prefixes, visible_refs).await
+    }
+
+    async fn open_receive_pack(
+        &self,
+        tenant: &str,
+        repo_id: &str,
+        tenant_lease_epoch: i64,
+        policy: &ReceiveRefPolicy,
+    ) -> Result<GitServiceStream> {
+        Self::open_receive_pack(self, tenant, repo_id, tenant_lease_epoch, policy).await
+    }
+}
+
+/// [`RepositoryHost`] backed by a [`ReposTransport`] (`intentd-repos` HTTP/2
+/// mTLS or in-process `RepoEngine`) for one tenant at its current
+/// `tenant_lease_epoch`.
 pub struct ReposServiceHost {
-    client: Arc<ReposServiceClient>,
+    transport: Arc<dyn ReposTransport>,
     tenant: String,
     lease_epoch: i64,
     runtime: tokio::runtime::Handle,
     remote_urls: Arc<Mutex<HashMap<String, String>>>,
+    is_cloud: bool,
     #[cfg(feature = "postgres")]
     pg_pool: Option<intent_store::postgres::PgPool>,
 }
 
 impl ReposServiceHost {
-    /// Construct a service-backed [`RepositoryHost`] for `tenant` at `lease_epoch`.
+    /// Construct a service-backed [`RepositoryHost`] over an HTTP/2 mTLS
+    /// [`ReposServiceClient`] for `tenant` at `lease_epoch`.
     #[must_use]
     pub fn new(
         client: Arc<ReposServiceClient>,
@@ -791,15 +1088,37 @@ impl ReposServiceHost {
         lease_epoch: i64,
         runtime: tokio::runtime::Handle,
     ) -> Self {
+        Self::from_transport(client, tenant, lease_epoch, runtime)
+    }
+
+    /// Construct a [`RepositoryHost`] over any [`ReposTransport`] (HTTP/2 mTLS
+    /// or in-process `RepoEngine`).
+    #[must_use]
+    pub fn from_transport(
+        transport: Arc<dyn ReposTransport>,
+        tenant: impl Into<String>,
+        lease_epoch: i64,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
         Self {
-            client,
+            transport,
             tenant: tenant.into(),
             lease_epoch,
             runtime,
             remote_urls: Arc::new(Mutex::new(HashMap::new())),
+            is_cloud: true,
             #[cfg(feature = "postgres")]
             pg_pool: None,
         }
+    }
+
+    /// Set whether this host serves a `TenantKind::Cloud` tenant (controls
+    /// whether local-disk refusals return `Error::CloudManaged` vs
+    /// `Error::InvalidParams`).
+    #[must_use]
+    pub fn with_is_cloud(mut self, is_cloud: bool) -> Self {
+        self.is_cloud = is_cloud;
+        self
     }
 
     /// Attach the tenant's Postgres pool so `remote_url` can fall back to the
@@ -811,12 +1130,14 @@ impl ReposServiceHost {
         self
     }
 
-    fn require_repo_id(path: &Path) -> Result<&str> {
+    fn require_repo_id<'a>(&self, path: &'a Path) -> Result<&'a str> {
         node_git::parse_cloud_repo_id(path).ok_or_else(|| {
-            Error::CloudManaged(format!(
-                "expected cloud repository id path, got {}",
-                path.display()
-            ))
+            let msg = format!("expected repository id path, got {}", path.display());
+            if self.is_cloud {
+                Error::CloudManaged(msg)
+            } else {
+                Error::InvalidParams(msg)
+            }
         })
     }
 
@@ -835,7 +1156,7 @@ impl ReposServiceHost {
         if remote_name != "origin" {
             return Ok(None);
         }
-        let repo_id = Self::require_repo_id(repo_path)?;
+        let repo_id = self.require_repo_id(repo_path)?;
         let cached = self
             .remote_urls
             .lock()
@@ -860,15 +1181,21 @@ impl ReposServiceHost {
         Ok(None)
     }
 
-    fn local_disk_refused(op: &str) -> Error {
-        Error::CloudManaged(format!(
-            "{op} is not available on a cloud tenant using the central repository service"
-        ))
+    fn local_disk_refused(&self, op: &str) -> Error {
+        if self.is_cloud {
+            Error::CloudManaged(format!(
+                "{op} is not available on a cloud tenant using the central repository service"
+            ))
+        } else {
+            Error::InvalidParams(format!(
+                "{op} is not available when orchestrator object storage is enabled"
+            ))
+        }
     }
 }
 
 struct ServiceGitStorage {
-    client: Arc<ReposServiceClient>,
+    transport: Arc<dyn ReposTransport>,
     tenant: String,
     lease_epoch: i64,
     runtime: tokio::runtime::Handle,
@@ -880,11 +1207,11 @@ impl GitStorage for ServiceGitStorage {
             git2::Error::new(
                 git2::ErrorCode::NotFound,
                 git2::ErrorClass::Repository,
-                format!("not a cloud repository path: {}", repository.display()),
+                format!("not a managed repository path: {}", repository.display()),
             )
         })?;
         Ok(Box::new(ServiceRefRepository {
-            client: Arc::clone(&self.client),
+            transport: Arc::clone(&self.transport),
             tenant: self.tenant.clone(),
             repo_id: repo_id.to_owned(),
             lease_epoch: self.lease_epoch,
@@ -894,7 +1221,7 @@ impl GitStorage for ServiceGitStorage {
 }
 
 struct ServiceRefRepository {
-    client: Arc<ReposServiceClient>,
+    transport: Arc<dyn ReposTransport>,
     tenant: String,
     repo_id: String,
     lease_epoch: i64,
@@ -903,18 +1230,22 @@ struct ServiceRefRepository {
 
 impl ServiceRefRepository {
     fn find_ref_raw(&self, name: &str) -> std::result::Result<String, git2::Error> {
-        let client = Arc::clone(&self.client);
+        let transport = Arc::clone(&self.transport);
         let tenant = self.tenant.clone();
         let repo_id = self.repo_id.clone();
         let prefix = name.to_owned();
         let refs = self
             .runtime
-            .block_on(async move { client.list_refs_raw(&tenant, &repo_id, Some(&prefix)).await })
+            .block_on(async move {
+                transport
+                    .list_refs_raw(&tenant, &repo_id, Some(&prefix))
+                    .await
+            })
             .map_err(|e| {
                 git2::Error::new(
                     git2::ErrorCode::GenericError,
                     git2::ErrorClass::Reference,
-                    format!("list refs failed: {}", e.message),
+                    format!("list refs failed: {e}"),
                 )
             })?;
         refs.into_iter()
@@ -989,52 +1320,47 @@ impl RefRepository for ServiceRefRepository {
         _reason: &str,
     ) -> std::result::Result<(), git2::Error> {
         let expected = match expect {
-            RefExpect::Any => RefExpectationWire::Any,
-            RefExpect::Absent => RefExpectationWire::Absent,
-            RefExpect::Is(oid) => RefExpectationWire::Exact(oid.to_string()),
+            RefExpect::Any => TransportRefExpectation::Any,
+            RefExpect::Absent => TransportRefExpectation::Absent,
+            RefExpect::Is(oid) => TransportRefExpectation::Exact(oid.to_string()),
         };
-        let update = RefUpdateWire {
+        let update = TransportRefUpdate {
             name: name.to_owned(),
             expected,
             new_target: new.map(|o| o.to_string()),
         };
-        let client = Arc::clone(&self.client);
+        let transport = Arc::clone(&self.transport);
         let tenant = self.tenant.clone();
         let repo_id = self.repo_id.clone();
         let epoch = self.lease_epoch;
         let res = self.runtime.block_on(async move {
-            client
+            transport
                 .update_refs_raw(&tenant, &repo_id, epoch, vec![update])
                 .await
         });
         match res {
             Ok(()) => Ok(()),
-            Err(err) if err.code == "ref-conflict" => {
-                let actual_is_none = err
-                    .data
-                    .get("actual")
-                    .is_none_or(serde_json::Value::is_null);
+            Err(TransportRefError::Conflict {
+                message,
+                actual_is_none,
+            }) => {
                 let code = match expect {
                     RefExpect::Absent => git2::ErrorCode::Exists,
                     RefExpect::Is(_) if actual_is_none => git2::ErrorCode::NotFound,
                     RefExpect::Is(_) => git2::ErrorCode::Modified,
                     RefExpect::Any => git2::ErrorCode::NotFound,
                 };
-                Err(git2::Error::new(
-                    code,
-                    git2::ErrorClass::Reference,
-                    err.message,
-                ))
+                Err(git2::Error::new(code, git2::ErrorClass::Reference, message))
             }
-            Err(err) if err.code == "fenced" => Err(git2::Error::new(
+            Err(TransportRefError::Fenced(message)) => Err(git2::Error::new(
                 git2::ErrorCode::Locked,
                 git2::ErrorClass::Reference,
-                format!("fenced: {}", err.message),
+                format!("fenced: {message}"),
             )),
-            Err(err) => Err(git2::Error::new(
+            Err(TransportRefError::Other(message)) => Err(git2::Error::new(
                 git2::ErrorCode::GenericError,
                 git2::ErrorClass::Reference,
-                err.message,
+                message,
             )),
         }
     }
@@ -1055,7 +1381,7 @@ impl RepositoryHost for ReposServiceHost {
 
     fn git_storage(&self) -> Arc<dyn GitStorage> {
         Arc::new(ServiceGitStorage {
-            client: Arc::clone(&self.client),
+            transport: Arc::clone(&self.transport),
             tenant: self.tenant.clone(),
             lease_epoch: self.lease_epoch,
             runtime: self.runtime.clone(),
@@ -1068,7 +1394,7 @@ impl RepositoryHost for ReposServiceHost {
     ) -> BoxFuture<'a, Result<Option<CloudEnsureResponse>>> {
         Box::pin(async move {
             let res = self
-                .client
+                .transport
                 .ensure(&self.tenant, self.lease_epoch, req)
                 .await?;
             self.remote_urls
@@ -1089,7 +1415,8 @@ impl RepositoryHost for ReposServiceHost {
         _progress: Option<CacheEnsureProgress>,
         _follow_redirects: bool,
     ) -> BoxFuture<'a, Result<PathBuf>> {
-        Box::pin(async { Err(Self::local_disk_refused("ensure_cached_repo")) })
+        let err = self.local_disk_refused("ensure_cached_repo");
+        Box::pin(async move { Err(err) })
     }
 
     fn provision_worktree(
@@ -1101,7 +1428,7 @@ impl RepositoryHost for ReposServiceHost {
         _base_ref: Option<&str>,
         _remote: &str,
     ) -> Result<String> {
-        Err(Self::local_disk_refused("provision_worktree"))
+        Err(self.local_disk_refused("provision_worktree"))
     }
 
     fn provision_cow_checkout(
@@ -1112,7 +1439,7 @@ impl RepositoryHost for ReposServiceHost {
         _base_ref: Option<&str>,
         _remote: &str,
     ) -> Result<String> {
-        Err(Self::local_disk_refused("provision_cow_checkout"))
+        Err(self.local_disk_refused("provision_cow_checkout"))
     }
 
     fn provision_direct_checkout(
@@ -1124,7 +1451,7 @@ impl RepositoryHost for ReposServiceHost {
         _base_ref: Option<&str>,
         _submodule_progress: Option<ProgressChunkFn>,
     ) -> Result<String> {
-        Err(Self::local_disk_refused("provision_direct_checkout"))
+        Err(self.local_disk_refused("provision_direct_checkout"))
     }
 
     fn provision_standalone_direct_checkout(
@@ -1135,9 +1462,7 @@ impl RepositoryHost for ReposServiceHost {
         _base_ref: Option<&str>,
         _remote: &str,
     ) -> Result<String> {
-        Err(Self::local_disk_refused(
-            "provision_standalone_direct_checkout",
-        ))
+        Err(self.local_disk_refused("provision_standalone_direct_checkout"))
     }
 
     fn upload_pack_session(
@@ -1145,7 +1470,7 @@ impl RepositoryHost for ReposServiceHost {
         _repository: &Path,
         _remote: &AgentRemote,
     ) -> Result<tokio::process::Command> {
-        Err(Self::local_disk_refused("upload_pack_session"))
+        Err(self.local_disk_refused("upload_pack_session"))
     }
 
     fn receive_pack_session(
@@ -1154,7 +1479,7 @@ impl RepositoryHost for ReposServiceHost {
         _remote: &AgentRemote,
         _policy: &ReceiveRefPolicy,
     ) -> Result<tokio::process::Command> {
-        Err(Self::local_disk_refused("receive_pack_session"))
+        Err(self.local_disk_refused("receive_pack_session"))
     }
 
     fn forge_upload_pack_session(&self, repository: &Path) -> tokio::process::Command {
@@ -1167,7 +1492,7 @@ impl RepositoryHost for ReposServiceHost {
         remote: &'a AgentRemote,
     ) -> BoxFuture<'a, Result<GitServiceSession>> {
         Box::pin(async move {
-            let repo_id = Self::require_repo_id(repository)?;
+            let repo_id = self.require_repo_id(repository)?;
             let mut visible_prefixes = vec![remote.ref_prefix()];
             // A home reads every agent's work of its workspace (matching
             // `intent_git::node_git::scope_args`).
@@ -1175,7 +1500,7 @@ impl RepositoryHost for ReposServiceHost {
                 visible_prefixes.push(format!("refs/intent/ws/{}/agents/", remote.workspace_id()));
             }
             let stream = self
-                .client
+                .transport
                 .open_upload_pack(&self.tenant, repo_id, visible_prefixes, Vec::new())
                 .await?;
             Ok(GitServiceSession::Stream(stream))
@@ -1194,9 +1519,9 @@ impl RepositoryHost for ReposServiceHost {
                     node_git::discard_receive_pack_session(),
                 ));
             }
-            let repo_id = Self::require_repo_id(repository)?;
+            let repo_id = self.require_repo_id(repository)?;
             let stream = self
-                .client
+                .transport
                 .open_receive_pack(&self.tenant, repo_id, self.lease_epoch, policy)
                 .await?;
             Ok(GitServiceSession::Stream(stream))
@@ -1208,14 +1533,14 @@ impl RepositoryHost for ReposServiceHost {
         repository: &'a Path,
     ) -> BoxFuture<'a, Result<GitServiceSession>> {
         Box::pin(async move {
-            let repo_id = Self::require_repo_id(repository)?;
+            let repo_id = self.require_repo_id(repository)?;
             let visible_prefixes = vec![
                 "refs/remotes/origin/".to_owned(),
                 "refs/tags/".to_owned(),
                 "refs/heads/".to_owned(),
             ];
             let stream = self
-                .client
+                .transport
                 .open_upload_pack(&self.tenant, repo_id, visible_prefixes, Vec::new())
                 .await?;
             Ok(GitServiceSession::Stream(stream))
@@ -1229,11 +1554,11 @@ impl RepositoryHost for ReposServiceHost {
         token: Option<&'a str>,
     ) -> BoxFuture<'a, bool> {
         Box::pin(async move {
-            let Ok(repo_id) = Self::require_repo_id(repository) else {
+            let Ok(repo_id) = self.require_repo_id(repository) else {
                 return false;
             };
             match self
-                .client
+                .transport
                 .fetch(
                     &self.tenant,
                     repo_id,
@@ -1246,7 +1571,7 @@ impl RepositoryHost for ReposServiceHost {
             {
                 Ok(()) => true,
                 Err(err) => {
-                    tracing::warn!(%err, repo_id, "cloud forge fetch failed");
+                    tracing::warn!(%err, repo_id, "repository forge fetch failed");
                     false
                 }
             }
@@ -1255,12 +1580,12 @@ impl RepositoryHost for ReposServiceHost {
 
     fn forge_has_refs<'a>(&'a self, repository: &'a Path) -> BoxFuture<'a, bool> {
         Box::pin(async move {
-            let Ok(repo_id) = Self::require_repo_id(repository) else {
+            let Ok(repo_id) = self.require_repo_id(repository) else {
                 return false;
             };
             for prefix in ["refs/remotes/origin/", "refs/heads/"] {
                 if let Ok(refs) = self
-                    .client
+                    .transport
                     .list_refs_raw(&self.tenant, repo_id, Some(prefix))
                     .await
                 {
@@ -1274,7 +1599,7 @@ impl RepositoryHost for ReposServiceHost {
     }
 
     fn follow_mirror(&self, _checkout: &Path, _head: git2::Oid) -> Result<()> {
-        // Cloud tenants keep no local mirror worktree on the server.
+        // Object-backed tenants keep no local mirror worktree on the server.
         Ok(())
     }
 
@@ -1286,7 +1611,7 @@ impl RepositoryHost for ReposServiceHost {
         _force: bool,
         _token: Option<&str>,
     ) -> Result<PushOutcome> {
-        Err(Self::local_disk_refused("push_to_forge"))
+        Err(self.local_disk_refused("push_to_forge"))
     }
 
     fn push_refspec_to_forge(
@@ -1300,11 +1625,11 @@ impl RepositoryHost for ReposServiceHost {
     ) -> Result<String> {
         if remote != "origin" {
             return Err(Error::InvalidParams(format!(
-                "cloud repository service only supports remote 'origin', got {remote:?}"
+                "repository service only supports remote 'origin', got {remote:?}"
             )));
         }
-        let repo_id = Self::require_repo_id(worktree)?.to_owned();
-        let client = Arc::clone(&self.client);
+        let repo_id = self.require_repo_id(worktree)?.to_owned();
+        let transport = Arc::clone(&self.transport);
         let tenant = self.tenant.clone();
         let epoch = self.lease_epoch;
         let local_ref = local_ref.to_owned();
@@ -1315,7 +1640,7 @@ impl RepositoryHost for ReposServiceHost {
                 // Force push uses `--force-with-lease` against the current remote
                 // head: refresh origin refs first so the lease matches the live
                 // remote branch tip (or Absent if the branch does not exist).
-                client
+                transport
                     .fetch(
                         &tenant,
                         &repo_id,
@@ -1326,10 +1651,9 @@ impl RepositoryHost for ReposServiceHost {
                     )
                     .await?;
                 let remote_ref = format!("refs/remotes/origin/{remote_branch}");
-                let refs = client
+                let refs = transport
                     .list_refs_raw(&tenant, &repo_id, Some(&remote_ref))
-                    .await
-                    .map_err(ReposApiError::into_core_error)?;
+                    .await?;
                 match refs.into_iter().find(|r| r.name == remote_ref) {
                     Some(entry) => ExpectedRemoteHeadWire::Exact(entry.target),
                     None => ExpectedRemoteHeadWire::Absent,
@@ -1337,7 +1661,7 @@ impl RepositoryHost for ReposServiceHost {
             } else {
                 ExpectedRemoteHeadWire::Any
             };
-            client
+            transport
                 .push_to_forge(
                     &tenant,
                     &repo_id,
@@ -1371,7 +1695,7 @@ impl RepositoryHost for ReposServiceHost {
         if remote_name != "origin" {
             return Ok(None);
         }
-        let repo_id = Self::require_repo_id(repo_path)?;
+        let repo_id = self.require_repo_id(repo_path)?;
         let cached = self
             .remote_urls
             .lock()
@@ -1401,7 +1725,7 @@ impl RepositoryHost for ReposServiceHost {
     }
 
     fn remove_lock_file(&self, _worktree: &Path) -> Result<bool> {
-        // Cloud tenants have no server checkout or index.lock.
+        // Object-backed tenants have no server checkout or index.lock.
         Ok(false)
     }
 
@@ -1417,14 +1741,14 @@ impl RepositoryHost for ReposServiceHost {
                 "invalid workspace_id for ref deletion: {workspace_id:?}"
             )));
         }
-        let repo_id = Self::require_repo_id(repository)?;
+        let repo_id = self.require_repo_id(repository)?;
         let prefix = format!("refs/intent/ws/{workspace_id}/");
-        let client = Arc::clone(&self.client);
+        let transport = Arc::clone(&self.transport);
         let tenant = self.tenant.clone();
         let repo_id_owned = repo_id.to_owned();
         let epoch = self.lease_epoch;
         let deleted = self.runtime.block_on(async move {
-            client
+            transport
                 .delete_refs_by_prefix(&tenant, &repo_id_owned, epoch, &prefix)
                 .await
         })?;
@@ -1435,3 +1759,932 @@ impl RepositoryHost for ReposServiceHost {
         Ok(PathBuf::from(node_git::CLOUD_SINK_PATH))
     }
 }
+
+/// Fail-closed [`RepositoryHost`] installed for `TenantKind::SelfHosted`
+/// tenants in object mode when multi-replica mode has neither
+/// `INTENTD_REPOS_URL` nor a shared object store (`INTENTD_OBJECTS_S3_BUCKET`
+/// or `INTENTD_OBJECTS_FS_DIR`) configured. Refuses every repository operation
+/// instead of falling back to pod-local `<data_dir>/objects` or
+/// `<tenant_dir>/workspaces`.
+#[derive(Debug, Default)]
+pub struct UnconfiguredOrchestratorRepositoryHost;
+
+impl UnconfiguredOrchestratorRepositoryHost {
+    fn refused(op: &str) -> Error {
+        Error::InvalidParams(format!(
+            "{op}: multi-replica orchestrator object storage is not configured; \
+             set INTENTD_REPOS_URL, INTENTD_OBJECTS_S3_BUCKET, or INTENTD_OBJECTS_FS_DIR \
+             (or set INTENTD_ORCHESTRATOR_STORAGE_MODE=legacy)"
+        ))
+    }
+}
+
+struct UnconfiguredOrchestratorGitStorage;
+
+impl GitStorage for UnconfiguredOrchestratorGitStorage {
+    fn open(&self, _repository: &Path) -> std::result::Result<Box<dyn RefRepository>, git2::Error> {
+        Err(git2::Error::new(
+            git2::ErrorCode::GenericError,
+            git2::ErrorClass::Repository,
+            "multi-replica orchestrator object storage is not configured",
+        ))
+    }
+}
+
+impl RepositoryHost for UnconfiguredOrchestratorRepositoryHost {
+    fn holds_local_mirror(&self) -> bool {
+        false
+    }
+
+    fn git_storage(&self) -> Arc<dyn GitStorage> {
+        Arc::new(UnconfiguredOrchestratorGitStorage)
+    }
+
+    fn ensure_cloud_repository<'a>(
+        &'a self,
+        _req: &'a CloudEnsureRequest,
+    ) -> BoxFuture<'a, Result<Option<CloudEnsureResponse>>> {
+        Box::pin(async { Err(Self::refused("ensure_cloud_repository")) })
+    }
+
+    fn ensure_cached_repo<'a>(
+        &'a self,
+        _cache_root: &'a Path,
+        _url: &'a str,
+        _owner: &'a str,
+        _name: &'a str,
+        _token: Option<&'a str>,
+        _progress: Option<CacheEnsureProgress>,
+        _follow_redirects: bool,
+    ) -> BoxFuture<'a, Result<PathBuf>> {
+        Box::pin(async { Err(Self::refused("ensure_cached_repo")) })
+    }
+
+    fn provision_worktree(
+        &self,
+        _repo_path: &Path,
+        _worktree_name: &str,
+        _worktree_path: &Path,
+        _branch: &str,
+        _base_ref: Option<&str>,
+        _remote: &str,
+    ) -> Result<String> {
+        Err(Self::refused("provision_worktree"))
+    }
+
+    fn provision_cow_checkout(
+        &self,
+        _source_repo: &Path,
+        _checkout_path: &Path,
+        _branch: &str,
+        _base_ref: Option<&str>,
+        _remote: &str,
+    ) -> Result<String> {
+        Err(Self::refused("provision_cow_checkout"))
+    }
+
+    fn provision_direct_checkout(
+        &self,
+        _cache_path: &Path,
+        _checkout_path: &Path,
+        _origin_url: &str,
+        _branch: &str,
+        _base_ref: Option<&str>,
+        _submodule_progress: Option<ProgressChunkFn>,
+    ) -> Result<String> {
+        Err(Self::refused("provision_direct_checkout"))
+    }
+
+    fn provision_standalone_direct_checkout(
+        &self,
+        _source_repo: &Path,
+        _checkout_path: &Path,
+        _branch: &str,
+        _base_ref: Option<&str>,
+        _remote: &str,
+    ) -> Result<String> {
+        Err(Self::refused("provision_standalone_direct_checkout"))
+    }
+
+    fn upload_pack_session(
+        &self,
+        _repository: &Path,
+        _remote: &AgentRemote,
+    ) -> Result<tokio::process::Command> {
+        Err(Self::refused("upload_pack_session"))
+    }
+
+    fn receive_pack_session(
+        &self,
+        _repository: &Path,
+        _remote: &AgentRemote,
+        _policy: &ReceiveRefPolicy,
+    ) -> Result<tokio::process::Command> {
+        Err(Self::refused("receive_pack_session"))
+    }
+
+    fn forge_upload_pack_session(&self, repository: &Path) -> tokio::process::Command {
+        node_git::forge::upload_pack_command(repository)
+    }
+
+    fn open_upload_pack_session<'a>(
+        &'a self,
+        _repository: &'a Path,
+        _remote: &'a AgentRemote,
+    ) -> BoxFuture<'a, Result<GitServiceSession>> {
+        Box::pin(async { Err(Self::refused("open_upload_pack_session")) })
+    }
+
+    fn open_receive_pack_session<'a>(
+        &'a self,
+        _repository: &'a Path,
+        _remote: &'a AgentRemote,
+        _policy: &'a ReceiveRefPolicy,
+    ) -> BoxFuture<'a, Result<GitServiceSession>> {
+        Box::pin(async { Err(Self::refused("open_receive_pack_session")) })
+    }
+
+    fn open_forge_upload_pack_session<'a>(
+        &'a self,
+        _repository: &'a Path,
+    ) -> BoxFuture<'a, Result<GitServiceSession>> {
+        Box::pin(async { Err(Self::refused("open_forge_upload_pack_session")) })
+    }
+
+    fn forge_fetch<'a>(
+        &'a self,
+        _repository: &'a Path,
+        _url: &'a str,
+        _token: Option<&'a str>,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+
+    fn forge_has_refs<'a>(&'a self, _repository: &'a Path) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+
+    fn follow_mirror(&self, _checkout: &Path, _head: git2::Oid) -> Result<()> {
+        Ok(())
+    }
+
+    fn push_to_forge(
+        &self,
+        _worktree: &Path,
+        _remote: &str,
+        _branch: &str,
+        _force: bool,
+        _token: Option<&str>,
+    ) -> Result<PushOutcome> {
+        Err(Self::refused("push_to_forge"))
+    }
+
+    fn push_refspec_to_forge(
+        &self,
+        _worktree: &Path,
+        _remote: &str,
+        _local_ref: &str,
+        _remote_branch: &str,
+        _force: bool,
+        _token: Option<&str>,
+    ) -> Result<String> {
+        Err(Self::refused("push_refspec_to_forge"))
+    }
+
+    fn read_git_config<'a>(&'a self, _worktree: &'a Path) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async { Err(Self::refused("read_git_config")) })
+    }
+
+    fn remote_url(&self, _repo_path: &Path, _remote_name: &str) -> Result<Option<String>> {
+        Err(Self::refused("remote_url"))
+    }
+
+    fn remove_lock_file(&self, _worktree: &Path) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn delete_workspace_refs(&self, _repository: &Path, _workspace_id: &str) -> Result<usize> {
+        Err(Self::refused("delete_workspace_refs"))
+    }
+
+    fn create_home_push_sink(&self) -> Result<PathBuf> {
+        Ok(PathBuf::from(node_git::CLOUD_SINK_PATH))
+    }
+}
+
+#[cfg(feature = "postgres")]
+mod in_process {
+    use std::collections::HashMap;
+    use std::net::IpAddr;
+    use std::path::PathBuf;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+    use std::time::{Duration, Instant};
+
+    use async_trait::async_trait;
+    use intent_core::{BoxFuture, Error, Result};
+    use intent_git::node_git::{GitServiceStream, ReceiveRefPolicy, MAX_RECEIVE_BYTES};
+    use intent_object_store::{ObjectStore, TenantId, TenantStore};
+    use intent_repo_engine::jobs::{MaintenanceConfig, MaintenanceRunner, NoopMaintenanceMetrics};
+    use intent_repo_engine::{
+        EngineConfig, EngineError, EnsureRequest, ExpectedRemoteHead, FetchRequest,
+        PostgresRefStore, PushToForgeRequest, ReceivePackRequest, RefExpectation, RefStore,
+        RefUpdate, RefUpdateOutcome, RepoEngine, UploadPackRequest,
+    };
+    use intent_services::repository_host::{CloudEnsureRequest, CloudEnsureResponse};
+    use intent_store::postgres::{PgPool, RepositoryStore};
+    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+    use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+    use zeroize::Zeroizing;
+
+    use super::{
+        ExpectedRemoteHeadWire, ReposTransport, TransportRefEntry, TransportRefError,
+        TransportRefExpectation, TransportRefUpdate, ALLOWED_FORGE_HOSTS_ENV,
+        IN_PROCESS_CACHE_BUDGET_BYTES_ENV, IN_PROCESS_CACHE_DIR_ENV,
+    };
+
+    const DEFAULT_CACHE_BUDGET_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+    const DEFAULT_MAX_REPO_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+    const DEFAULT_MAX_CONCURRENT_PER_TENANT: usize = 4;
+    const DEFAULT_BUSY_WAIT: Duration = Duration::from_secs(30);
+
+    /// Configuration for [`InProcessReposTransport`].
+    #[derive(Debug, Clone)]
+    pub struct InProcessReposConfig {
+        pub cache_root: PathBuf,
+        pub cache_budget_bytes: u64,
+        /// Path to the `pre-receive` hook executable (defaults to `std::env::current_exe()`).
+        pub pre_receive_bin: Option<PathBuf>,
+        pub max_repo_bytes: u64,
+        pub max_concurrent_per_tenant: usize,
+        pub busy_wait: Duration,
+        pub allowed_forge_hosts: Vec<String>,
+        /// Allow `file://` URLs in offline tests. Must remain `false` in production.
+        pub allow_file_urls_for_tests: bool,
+    }
+
+    impl InProcessReposConfig {
+        /// Build a config from the environment with cache under `<data_dir>/repos-cache`.
+        ///
+        /// # Errors
+        /// When `INTENTD_REPOS_CACHE_BUDGET_BYTES` is not a valid integer.
+        pub fn from_env(
+            data_dir: &std::path::Path,
+            get: impl Fn(&str) -> Option<String>,
+        ) -> std::result::Result<Self, String> {
+            let non_empty = |k: &str| {
+                get(k)
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            };
+            let cache_root = non_empty(IN_PROCESS_CACHE_DIR_ENV)
+                .map_or_else(|| data_dir.join("repos-cache"), PathBuf::from);
+            let cache_budget_bytes = match non_empty(IN_PROCESS_CACHE_BUDGET_BYTES_ENV) {
+                Some(raw) => raw.parse::<u64>().map_err(|e| {
+                    format!("{IN_PROCESS_CACHE_BUDGET_BYTES_ENV}={raw:?}: invalid integer: {e}")
+                })?,
+                None => DEFAULT_CACHE_BUDGET_BYTES,
+            };
+            let allowed_forge_hosts = match non_empty(ALLOWED_FORGE_HOSTS_ENV) {
+                Some(raw) => raw
+                    .split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                None => vec!["github.com".to_owned()],
+            };
+            Ok(Self {
+                cache_root,
+                cache_budget_bytes,
+                pre_receive_bin: None,
+                max_repo_bytes: DEFAULT_MAX_REPO_BYTES,
+                max_concurrent_per_tenant: DEFAULT_MAX_CONCURRENT_PER_TENANT,
+                busy_wait: DEFAULT_BUSY_WAIT,
+                allowed_forge_hosts,
+                allow_file_urls_for_tests: false,
+            })
+        }
+    }
+
+    struct SplitDuplex {
+        reader: DuplexStream,
+        writer: DuplexStream,
+    }
+
+    impl AsyncRead for SplitDuplex {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.reader).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for SplitDuplex {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.writer).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.writer).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.writer).poll_shutdown(cx)
+        }
+    }
+
+    /// In-process [`ReposTransport`] running [`RepoEngine<PostgresRefStore>`]
+    /// against the shared [`ObjectStore`] (for single-server orchestrators,
+    /// dev, and CI; containers and EKS use `intentd-repos` via `INTENTD_REPOS_URL`).
+    pub struct InProcessReposTransport {
+        engine: Arc<RepoEngine<PostgresRefStore>>,
+        object_store: Arc<dyn ObjectStore>,
+        max_repo_bytes: u64,
+        max_concurrent_per_tenant: usize,
+        busy_wait: Duration,
+        allowed_forge_hosts: Vec<String>,
+        allow_file_urls_for_tests: bool,
+        tenant_semaphores: Mutex<HashMap<String, Arc<Semaphore>>>,
+    }
+
+    impl InProcessReposTransport {
+        /// Create an in-process repository transport.
+        ///
+        /// Eagerly verifies that `git` is installed on `PATH` and fails fast
+        /// with an actionable message naming `INTENTD_REPOS_URL` if missing.
+        ///
+        /// # Errors
+        /// When `git` is not available on `PATH`, `current_exe()` cannot be
+        /// resolved, or [`RepoEngine::new`] fails.
+        pub fn new(
+            pool: PgPool,
+            object_store: Arc<dyn ObjectStore>,
+            config: InProcessReposConfig,
+        ) -> std::result::Result<Self, String> {
+            verify_git_on_path()?;
+            let pre_receive_bin = match config.pre_receive_bin {
+                Some(path) => path,
+                None => std::env::current_exe().map_err(|e| {
+                    format!("resolve current_exe for in-process pre-receive hook: {e}")
+                })?,
+            };
+            let ref_store = Arc::new(PostgresRefStore::new(RepositoryStore::new(pool)));
+            let mut engine_cfg = EngineConfig::new(config.cache_root, pre_receive_bin);
+            engine_cfg.cache_budget_bytes = config.cache_budget_bytes;
+            engine_cfg.allow_file_protocol_for_tests = config.allow_file_urls_for_tests;
+            let engine = RepoEngine::new(ref_store, engine_cfg)
+                .map_err(|e| format!("initialize in-process repository engine: {e}"))?;
+            Ok(Self {
+                engine: Arc::new(engine),
+                object_store,
+                max_repo_bytes: config.max_repo_bytes,
+                max_concurrent_per_tenant: config.max_concurrent_per_tenant.max(1),
+                busy_wait: config.busy_wait,
+                allowed_forge_hosts: config.allowed_forge_hosts,
+                allow_file_urls_for_tests: config.allow_file_urls_for_tests,
+                tenant_semaphores: Mutex::new(HashMap::new()),
+            })
+        }
+
+        /// Borrow the underlying [`RepoEngine`] (e.g. for maintenance or tests).
+        #[must_use]
+        pub fn engine(&self) -> &Arc<RepoEngine<PostgresRefStore>> {
+            &self.engine
+        }
+
+        /// Spawn the shared lease-guarded [`MaintenanceRunner`] covering
+        /// `tenant_placement` rows unioned with `static_tenants` (zero
+        /// cross-shard scans).
+        #[must_use]
+        pub fn spawn_maintenance(
+            &self,
+            static_tenants: &[String],
+            holder_id: String,
+        ) -> (
+            tokio::sync::oneshot::Sender<()>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let static_ids: Vec<TenantId> = static_tenants
+                .iter()
+                .filter_map(|raw| TenantId::from_postgres_tenant(raw).ok())
+                .collect();
+            let cfg = MaintenanceConfig {
+                holder_id,
+                static_tenants: static_ids,
+                ..MaintenanceConfig::default()
+            };
+            let runner = Arc::new(MaintenanceRunner::new(
+                Arc::clone(&self.engine),
+                Arc::clone(&self.object_store),
+                Arc::new(NoopMaintenanceMetrics),
+                cfg,
+            ));
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let handle = tokio::spawn(async move {
+                runner
+                    .serve(async move {
+                        let _ = stop_rx.await;
+                    })
+                    .await;
+            });
+            (stop_tx, handle)
+        }
+
+        fn tenant_id(raw: &str) -> Result<TenantId> {
+            TenantId::from_postgres_tenant(raw)
+                .map_err(|e| Error::InvalidParams(format!("invalid tenant id: {e}")))
+        }
+
+        fn tenant_store(&self, tenant: &TenantId) -> TenantStore {
+            TenantStore::new(Arc::clone(&self.object_store), tenant.clone())
+        }
+
+        async fn acquire_slot(&self, tenant: &str) -> Result<OwnedSemaphorePermit> {
+            let sem =
+                {
+                    let mut map = self
+                        .tenant_semaphores
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if map.len() > 256 {
+                        let cap = self.max_concurrent_per_tenant;
+                        map.retain(|_, s| Arc::strong_count(s) > 1 || s.available_permits() < cap);
+                    }
+                    Arc::clone(map.entry(tenant.to_owned()).or_insert_with(|| {
+                        Arc::new(Semaphore::new(self.max_concurrent_per_tenant))
+                    }))
+                };
+            let started = Instant::now();
+            match tokio::time::timeout(self.busy_wait, sem.acquire_owned()).await {
+                Ok(Ok(permit)) => Ok(permit),
+                Ok(Err(_)) => Err(Error::Internal("tenant semaphore closed".into())),
+                Err(_) => Err(Error::Internal(format!(
+                    "repository-busy: tenant reached concurrency limit {} after {}ms",
+                    self.max_concurrent_per_tenant,
+                    started.elapsed().as_millis()
+                ))),
+            }
+        }
+    }
+
+    fn verify_git_on_path() -> std::result::Result<(), String> {
+        let out = intent_git::git_command()
+            .arg("--version")
+            .output()
+            .map_err(|e| {
+                format!(
+                    "in-process repository engine requires `git` on PATH \
+                     (for containers and EKS, set INTENTD_REPOS_URL to use the dedicated \
+                     intentd-repos service instead): {e}"
+                )
+            })?;
+        if !out.status.success() {
+            return Err(format!(
+                "in-process repository engine: `git --version` failed with status {}",
+                out.status
+            ));
+        }
+        Ok(())
+    }
+
+    fn is_disallowed_ip(ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_multicast()
+                    || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+            }
+            IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| is_disallowed_ip(IpAddr::V4(v4)))
+            }
+        }
+    }
+
+    fn validate_clone_url_for_orchestrator(raw: &str, allowed_hosts: &[String]) -> Result<()> {
+        let url = url::Url::parse(raw)
+            .map_err(|e| Error::InvalidParams(format!("invalid clone URL: {e}")))?;
+        if url.scheme() != "https" {
+            return Err(Error::InvalidParams(format!(
+                "clone URL scheme '{}' is not allowed; only https is permitted",
+                url.scheme()
+            )));
+        }
+        if url.port().is_some_and(|p| p != 443) {
+            return Err(Error::InvalidParams(
+                "non-standard port is not allowed in clone URL".into(),
+            ));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(Error::InvalidParams(
+                "clone URL must not embed credentials".into(),
+            ));
+        }
+        let host = url
+            .host_str()
+            .ok_or_else(|| Error::InvalidParams("clone URL has no host".into()))?;
+        let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+        if host_lower == "localhost" || host_lower.ends_with(".localhost") {
+            return Err(Error::InvalidParams("loopback host is not allowed".into()));
+        }
+        if let Ok(ip) = host_lower
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+        {
+            if is_disallowed_ip(ip) {
+                return Err(Error::InvalidParams(
+                    "private, loopback, or link-local IP is not allowed".into(),
+                ));
+            }
+        }
+        if !allowed_hosts
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&host_lower))
+        {
+            return Err(Error::InvalidParams(format!(
+                "clone host '{host_lower}' is not in INTENTD_REPOS_ALLOWED_FORGE_HOSTS"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_receive_policy_prefix(prefix: &str) -> Result<()> {
+        if !prefix.starts_with("refs/intent/ws/")
+            || !prefix.ends_with('/')
+            || prefix.contains("..")
+            || prefix.bytes().any(|b| b.is_ascii_control() || b == b' ')
+        {
+            return Err(Error::InvalidParams(format!(
+                "invalid receive policy prefix: {prefix:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn map_engine_err(err: EngineError) -> Error {
+        match err {
+            EngineError::NotFound(m) => Error::NotFound(m),
+            EngineError::Fenced(m) => Error::Internal(format!("fenced: {m}")),
+            EngineError::RefConflict(c) => {
+                Error::Internal(format!("ref-conflict: conflict on {}", c.name))
+            }
+            EngineError::InvalidInput(m) => Error::InvalidParams(m),
+            EngineError::PolicyRefused { ref_name, reason } => {
+                Error::InvalidParams(format!("ref policy refused {ref_name}: {reason}"))
+            }
+            EngineError::QuotaExceeded { kind, current } => Error::Internal(format!(
+                "repository-quota: {kind:?} limit reached ({current})"
+            )),
+            EngineError::CloneTimeout(d) => {
+                Error::Internal(format!("repository-clone-timeout: timed out after {d:?}"))
+            }
+            EngineError::ForgeTimeout(d) => {
+                Error::Internal(format!("repository-timeout: timed out after {d:?}"))
+            }
+            EngineError::ObjectStore(e) => Error::Internal(format!("repository-unavailable: {e}")),
+            other => Error::Internal(other.to_string()),
+        }
+    }
+
+    #[async_trait]
+    impl ReposTransport for InProcessReposTransport {
+        async fn ensure(
+            &self,
+            tenant: &str,
+            tenant_lease_epoch: i64,
+            req: &CloudEnsureRequest,
+        ) -> Result<CloudEnsureResponse> {
+            let tid = Self::tenant_id(tenant)?;
+            if let Some(size) = req.reported_size_bytes {
+                if size > self.max_repo_bytes {
+                    return Err(Error::InvalidParams(format!(
+                        "repository size {size} exceeds limit {}",
+                        self.max_repo_bytes
+                    )));
+                }
+            }
+            if !self.allow_file_urls_for_tests {
+                validate_clone_url_for_orchestrator(&req.remote_url, &self.allowed_forge_hosts)?;
+            }
+            let _slot = self.acquire_slot(tid.raw_id()).await?;
+            let store = self.tenant_store(&tid);
+            let token = req.token.as_deref().map(|t| Zeroizing::new(t.to_owned()));
+            let engine_req = EnsureRequest {
+                provider: req.provider.clone(),
+                host: req.host.clone(),
+                owner: req.owner.clone(),
+                name: req.name.clone(),
+                hub_key: req.hub_key.clone(),
+                remote_url: req.remote_url.clone(),
+                tenant_lease_epoch,
+            };
+            let res = self
+                .engine
+                .ensure(&store, engine_req, token)
+                .await
+                .map_err(map_engine_err)?;
+            Ok(CloudEnsureResponse {
+                repo_id: res.repo_id,
+                default_branch: res.default_branch,
+                bytes: res.bytes,
+                created: res.created,
+            })
+        }
+
+        async fn fetch(
+            &self,
+            tenant: &str,
+            repo_id: &str,
+            tenant_lease_epoch: i64,
+            refspecs: Vec<String>,
+            force: bool,
+            token: Option<&str>,
+        ) -> Result<()> {
+            let tid = Self::tenant_id(tenant)?;
+            let _slot = self.acquire_slot(tid.raw_id()).await?;
+            let repo = self
+                .engine
+                .ref_store()
+                .get_repository(&tid, repo_id)
+                .await
+                .map_err(map_engine_err)?
+                .ok_or_else(|| Error::NotFound(format!("repository {repo_id} not found")))?;
+            let store = self.tenant_store(&tid);
+            let engine_req = FetchRequest {
+                repo_id: repo_id.to_owned(),
+                remote_url: repo.remote_url,
+                refspecs,
+                tenant_lease_epoch,
+                force,
+            };
+            self.engine
+                .fetch(
+                    &store,
+                    engine_req,
+                    token.map(|t| Zeroizing::new(t.to_owned())),
+                )
+                .await
+                .map_err(map_engine_err)?;
+            Ok(())
+        }
+
+        async fn list_refs_raw(
+            &self,
+            tenant: &str,
+            repo_id: &str,
+            prefix: Option<&str>,
+        ) -> Result<Vec<TransportRefEntry>> {
+            let tid = Self::tenant_id(tenant)?;
+            let found = self
+                .engine
+                .ref_store()
+                .get_repository(&tid, repo_id)
+                .await
+                .map_err(map_engine_err)?;
+            if found.is_none() {
+                return Err(Error::NotFound(format!("repository {repo_id} not found")));
+            }
+            let refs = self
+                .engine
+                .ref_store()
+                .list_refs_by_prefix(&tid, repo_id, prefix.unwrap_or(""))
+                .await
+                .map_err(map_engine_err)?;
+            Ok(refs
+                .into_iter()
+                .map(|r| TransportRefEntry {
+                    name: r.name,
+                    target: r.target,
+                })
+                .collect())
+        }
+
+        async fn update_refs_raw(
+            &self,
+            tenant: &str,
+            repo_id: &str,
+            tenant_lease_epoch: i64,
+            updates: Vec<TransportRefUpdate>,
+        ) -> std::result::Result<(), TransportRefError> {
+            let tid =
+                Self::tenant_id(tenant).map_err(|e| TransportRefError::Other(e.to_string()))?;
+            let engine_updates: Vec<RefUpdate> = updates
+                .into_iter()
+                .map(|u| RefUpdate {
+                    name: u.name,
+                    expected: match u.expected {
+                        TransportRefExpectation::Absent => RefExpectation::Absent,
+                        TransportRefExpectation::Exact(v) => RefExpectation::Exact(v),
+                        TransportRefExpectation::Any => RefExpectation::Any,
+                    },
+                    new_target: u.new_target,
+                })
+                .collect();
+            match self
+                .engine
+                .ref_store()
+                .update_refs(&tid, repo_id, tenant_lease_epoch, &engine_updates)
+                .await
+            {
+                Ok(RefUpdateOutcome::Applied) => Ok(()),
+                Ok(RefUpdateOutcome::Conflict(c)) => Err(TransportRefError::Conflict {
+                    actual_is_none: c.actual.is_none(),
+                    message: format!("ref conflict on {}", c.name),
+                }),
+                Err(EngineError::Fenced(m)) => Err(TransportRefError::Fenced(m)),
+                Err(e) => Err(TransportRefError::Other(e.to_string())),
+            }
+        }
+
+        async fn delete_refs_by_prefix(
+            &self,
+            tenant: &str,
+            repo_id: &str,
+            tenant_lease_epoch: i64,
+            prefix: &str,
+        ) -> Result<u64> {
+            let tid = Self::tenant_id(tenant)?;
+            self.engine
+                .ref_store()
+                .delete_refs_by_prefix(&tid, repo_id, prefix, Some(tenant_lease_epoch))
+                .await
+                .map_err(map_engine_err)
+        }
+
+        async fn push_to_forge(
+            &self,
+            tenant: &str,
+            repo_id: &str,
+            branch: &str,
+            from_ref_or_commit: &str,
+            expected_remote_head: ExpectedRemoteHeadWire,
+            token: Option<&str>,
+        ) -> Result<String> {
+            let tid = Self::tenant_id(tenant)?;
+            let _slot = self.acquire_slot(tid.raw_id()).await?;
+            let repo = self
+                .engine
+                .ref_store()
+                .get_repository(&tid, repo_id)
+                .await
+                .map_err(map_engine_err)?
+                .ok_or_else(|| Error::NotFound(format!("repository {repo_id} not found")))?;
+            let store = self.tenant_store(&tid);
+            let engine_req = PushToForgeRequest {
+                repo_id: repo_id.to_owned(),
+                remote_url: repo.remote_url,
+                branch: branch.to_owned(),
+                from_ref_or_commit: from_ref_or_commit.to_owned(),
+                expected_remote_head: match expected_remote_head {
+                    ExpectedRemoteHeadWire::Absent => ExpectedRemoteHead::Absent,
+                    ExpectedRemoteHeadWire::Exact(v) => ExpectedRemoteHead::Exact(v),
+                    ExpectedRemoteHeadWire::Any => ExpectedRemoteHead::Any,
+                },
+            };
+            let res = self
+                .engine
+                .push_to_forge(
+                    &store,
+                    engine_req,
+                    token.map(|t| Zeroizing::new(t.to_owned())),
+                )
+                .await
+                .map_err(map_engine_err)?;
+            Ok(res.commit_oid)
+        }
+
+        async fn open_upload_pack(
+            &self,
+            tenant: &str,
+            repo_id: &str,
+            visible_prefixes: Vec<String>,
+            visible_refs: Vec<String>,
+        ) -> Result<GitServiceStream> {
+            let tid = Self::tenant_id(tenant)?;
+            let found = self
+                .engine
+                .ref_store()
+                .get_repository(&tid, repo_id)
+                .await
+                .map_err(map_engine_err)?;
+            if found.is_none() {
+                return Err(Error::NotFound(format!("repository {repo_id} not found")));
+            }
+            let slot = self.acquire_slot(tid.raw_id()).await?;
+            let store = self.tenant_store(&tid);
+            let engine = Arc::clone(&self.engine);
+            let engine_req = UploadPackRequest {
+                repo_id: repo_id.to_owned(),
+                visible_prefixes,
+                visible_refs,
+            };
+
+            let (stdin_writer, stdin_reader) = tokio::io::duplex(64 * 1024);
+            let (stdout_writer, stdout_reader) = tokio::io::duplex(64 * 1024);
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<bool>();
+            tokio::spawn(async move {
+                let _slot = slot;
+                let stream = SplitDuplex {
+                    reader: stdin_reader,
+                    writer: stdout_writer,
+                };
+                let ok = match engine.upload_pack(&store, engine_req, stream).await {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::warn!(%err, "in-process upload-pack failed");
+                        false
+                    }
+                };
+                let _ = done_tx.send(ok);
+            });
+            let finish: BoxFuture<'static, std::io::Result<bool>> =
+                Box::pin(async move { Ok(done_rx.await.unwrap_or(false)) });
+            Ok(GitServiceStream {
+                stdin: Box::pin(stdin_writer),
+                stdout: Box::pin(stdout_reader),
+                finish,
+            })
+        }
+
+        async fn open_receive_pack(
+            &self,
+            tenant: &str,
+            repo_id: &str,
+            tenant_lease_epoch: i64,
+            policy: &ReceiveRefPolicy,
+        ) -> Result<GitServiceStream> {
+            let tid = Self::tenant_id(tenant)?;
+            validate_receive_policy_prefix(&policy.prefix)?;
+            let found = self
+                .engine
+                .ref_store()
+                .get_repository(&tid, repo_id)
+                .await
+                .map_err(map_engine_err)?;
+            if found.is_none() {
+                return Err(Error::NotFound(format!("repository {repo_id} not found")));
+            }
+            let slot = self.acquire_slot(tid.raw_id()).await?;
+            let store = self.tenant_store(&tid);
+            let engine = Arc::clone(&self.engine);
+            let mut clamped_policy = policy.clone();
+            clamped_policy.max_receive_bytes =
+                clamped_policy.max_receive_bytes.min(MAX_RECEIVE_BYTES);
+            let engine_req = ReceivePackRequest {
+                repo_id: repo_id.to_owned(),
+                tenant_lease_epoch,
+                policy: clamped_policy,
+            };
+
+            let (stdin_writer, stdin_reader) = tokio::io::duplex(64 * 1024);
+            let (stdout_writer, stdout_reader) = tokio::io::duplex(64 * 1024);
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<bool>();
+            tokio::spawn(async move {
+                let _slot = slot;
+                let stream = SplitDuplex {
+                    reader: stdin_reader,
+                    writer: stdout_writer,
+                };
+                let ok = match engine.receive_pack(&store, engine_req, stream).await {
+                    Ok(res) => res.exit_success,
+                    Err(err) => {
+                        tracing::warn!(%err, "in-process receive-pack failed");
+                        false
+                    }
+                };
+                let _ = done_tx.send(ok);
+            });
+            let finish: BoxFuture<'static, std::io::Result<bool>> =
+                Box::pin(async move { Ok(done_rx.await.unwrap_or(false)) });
+            Ok(GitServiceStream {
+                stdin: Box::pin(stdin_writer),
+                stdout: Box::pin(stdout_reader),
+                finish,
+            })
+        }
+    }
+}
+
+#[cfg(feature = "postgres")]
+pub use in_process::{InProcessReposConfig, InProcessReposTransport};

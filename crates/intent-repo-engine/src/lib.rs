@@ -17,6 +17,7 @@ pub mod cache;
 pub mod engine;
 pub mod error;
 pub mod git_exec;
+pub mod jobs;
 pub mod maintenance;
 #[cfg(feature = "postgres")]
 pub mod postgres_store;

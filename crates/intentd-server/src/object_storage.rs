@@ -72,6 +72,78 @@ pub const STS_ENDPOINT_ENV: &str = "INTENTD_OBJECTS_STS_ENDPOINT";
 pub const QUOTA_BYTES_ENV: &str = "INTENTD_OBJECTS_QUOTA_BYTES";
 /// Per-process upload staging byte budget (default 8 GiB).
 pub const STAGING_BUDGET_BYTES_ENV: &str = "INTENTD_OBJECTS_STAGING_BUDGET_BYTES";
+/// Optional local filesystem object store root for self-hosted orchestrators
+/// (never used for `TenantKind::Cloud`).
+pub const FS_DIR_ENV: &str = "INTENTD_OBJECTS_FS_DIR";
+/// Storage mode for self-hosted orchestrator tenants: `"object"` (default) or
+/// `"legacy"` (keep on-disk hub repositories under `<tenant_dir>/workspaces`).
+pub const ORCHESTRATOR_STORAGE_MODE_ENV: &str = "INTENTD_ORCHESTRATOR_STORAGE_MODE";
+
+/// Storage mode selected for `TenantKind::SelfHosted` orchestrator tenants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrchestratorStorageMode {
+    /// Use the shared object store + Postgres metadata path (default).
+    Object,
+    /// Legacy fallback: keep on-disk hub repositories under `<tenant_dir>/workspaces`.
+    Legacy,
+}
+
+impl OrchestratorStorageMode {
+    /// Parse [`ORCHESTRATOR_STORAGE_MODE_ENV`] (`"object"` or unset -> `Object`,
+    /// `"legacy"` -> `Legacy`).
+    ///
+    /// # Errors
+    /// Returns a human-readable error for any unrecognized value.
+    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> std::result::Result<Self, String> {
+        match non_empty(&get, ORCHESTRATOR_STORAGE_MODE_ENV) {
+            None => Ok(Self::Object),
+            Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                "object" => Ok(Self::Object),
+                "legacy" => Ok(Self::Legacy),
+                _ => Err(format!(
+                    "{ORCHESTRATOR_STORAGE_MODE_ENV}={raw:?}: expected \"object\" or \"legacy\""
+                )),
+            },
+        }
+    }
+}
+
+static ORCHESTRATOR_STORAGE_MODE: OnceLock<OrchestratorStorageMode> = OnceLock::new();
+
+/// Install the process-wide orchestrator storage mode (called once at `intentd-server` startup).
+///
+/// # Errors
+/// When a mode is already installed.
+pub fn install_orchestrator_storage_mode(
+    mode: OrchestratorStorageMode,
+) -> std::result::Result<(), String> {
+    ORCHESTRATOR_STORAGE_MODE
+        .set(mode)
+        .map_err(|_| "an orchestrator storage mode is already installed".to_owned())
+}
+
+/// The installed orchestrator storage mode, if `intentd-server` startup set it.
+#[must_use]
+pub fn orchestrator_storage_mode_if_installed() -> Option<OrchestratorStorageMode> {
+    ORCHESTRATOR_STORAGE_MODE.get().copied()
+}
+
+/// Parse [`FS_DIR_ENV`] for self-hosted orchestrators, failing fast if both
+/// [`S3_BUCKET_ENV`] and [`FS_DIR_ENV`] are configured simultaneously.
+///
+/// # Errors
+/// Returns an error if both S3 and filesystem object stores are configured.
+pub fn fs_dir_from_env(
+    get: impl Fn(&str) -> Option<String>,
+) -> std::result::Result<Option<PathBuf>, String> {
+    let fs_dir = non_empty(&get, FS_DIR_ENV).map(PathBuf::from);
+    if fs_dir.is_some() && non_empty(&get, S3_BUCKET_ENV).is_some() {
+        return Err(format!(
+            "cannot set both {S3_BUCKET_ENV} and {FS_DIR_ENV}: choose one object store backend"
+        ));
+    }
+    Ok(fs_dir)
+}
 
 /// Default per-tenant stored byte quota for A7 kinds (20 GiB, A7 design §6).
 pub const DEFAULT_QUOTA_BYTES: u64 = 20 * 1024 * 1024 * 1024;
@@ -133,6 +205,11 @@ impl ObjectStorageConfig {
         let Some(bucket) = non_empty(&get, S3_BUCKET_ENV) else {
             return Ok(None);
         };
+        if non_empty(&get, FS_DIR_ENV).is_some() {
+            return Err(format!(
+                "cannot set both {S3_BUCKET_ENV} and {FS_DIR_ENV}: choose one object store backend"
+            ));
+        }
         let mut s3 = S3ObjectStoreConfig::new(bucket);
         s3.region = non_empty(&get, S3_REGION_ENV);
         s3.endpoint_url = non_empty(&get, S3_ENDPOINT_ENV);
@@ -380,10 +457,6 @@ impl Drop for InFlightUnknownDeleteGuard {
 /// Process-wide object storage backend shared by all cloud tenants on one
 /// `intentd-server` instance.
 pub struct ObjectStorageBackend {
-    #[cfg_attr(
-        not(feature = "postgres"),
-        expect(dead_code, reason = "used by postgres-backed tenant blob ports")
-    )]
     store: Arc<dyn ObjectStore>,
     quota_bytes: u64,
     staging_budget: Arc<UploadStagingBudget>,
@@ -458,6 +531,12 @@ impl ObjectStorageBackend {
         ))
     }
 
+    /// Underlying process-wide [`ObjectStore`] handle.
+    #[must_use]
+    pub fn object_store(&self) -> Arc<dyn ObjectStore> {
+        Arc::clone(&self.store)
+    }
+
     /// Process-wide upload staging byte budget shared across cloud tenants.
     #[must_use]
     pub fn staging_budget(&self) -> Arc<UploadStagingBudget> {
@@ -493,7 +572,7 @@ impl ObjectStorageBackend {
         store: intent_store::Store,
         object_store: TenantObjectStore,
     ) -> Result<Arc<ObjectAttachmentBlobs>> {
-        let tenant_id = ObjTenantId::new(tenant)
+        let tenant_id = ObjTenantId::from_postgres_tenant(tenant)
             .map_err(|e| Error::Internal(format!("invalid object-store tenant id: {e}")))?;
         let tenant_store = TenantStore::new(Arc::clone(&self.store), tenant_id);
         Ok(Arc::new(ObjectAttachmentBlobs {
@@ -515,7 +594,7 @@ impl ObjectStorageBackend {
         tenant: &str,
         object_store: TenantObjectStore,
     ) -> Result<Arc<ObjectAssetBlobs>> {
-        let tenant_id = ObjTenantId::new(tenant)
+        let tenant_id = ObjTenantId::from_postgres_tenant(tenant)
             .map_err(|e| Error::Internal(format!("invalid object-store tenant id: {e}")))?;
         let tenant_store = TenantStore::new(Arc::clone(&self.store), tenant_id);
         Ok(Arc::new(ObjectAssetBlobs {
@@ -536,7 +615,7 @@ impl ObjectStorageBackend {
         tenant: &str,
         object_store: TenantObjectStore,
     ) -> Result<Arc<ObjectAppBundles>> {
-        let tenant_id = ObjTenantId::new(tenant)
+        let tenant_id = ObjTenantId::from_postgres_tenant(tenant)
             .map_err(|e| Error::Internal(format!("invalid object-store tenant id: {e}")))?;
         let tenant_store = TenantStore::new(Arc::clone(&self.store), tenant_id);
         Ok(Arc::new(ObjectAppBundles {
@@ -559,7 +638,7 @@ impl ObjectStorageBackend {
         scratch_dir: &Path,
         object_store: TenantObjectStore,
     ) -> Result<Arc<ObjectScriptOutputArchive>> {
-        let tenant_id = ObjTenantId::new(tenant)
+        let tenant_id = ObjTenantId::from_postgres_tenant(tenant)
             .map_err(|e| Error::Internal(format!("invalid object-store tenant id: {e}")))?;
         let tenant_store = TenantStore::new(Arc::clone(&self.store), tenant_id);
         Ok(Arc::new(ObjectScriptOutputArchive {
@@ -584,7 +663,7 @@ impl ObjectStorageBackend {
         tenant: &str,
         object_store: TenantObjectStore,
     ) -> Result<Arc<dyn ObjectStorageMaintenance>> {
-        let tenant_id = ObjTenantId::new(tenant).map_err(|e| {
+        let tenant_id = ObjTenantId::from_postgres_tenant(tenant).map_err(|e| {
             Error::InvalidParams(format!("invalid tenant id for object store: {e}"))
         })?;
         let tenant_store = TenantStore::new(Arc::clone(&self.store), tenant_id);
@@ -2751,7 +2830,7 @@ impl TenantObjectDeletionRunner {
             if row.kind == intent_store::postgres::PlacementKind::Cloud
                 && row.status == intent_store::postgres::PlacementStatus::Deleted
             {
-                if let Ok(tid) = ObjTenantId::new(row.tenant.as_str()) {
+                if let Ok(tid) = ObjTenantId::from_postgres_tenant(row.tenant.as_str()) {
                     out.push(tid);
                 }
             }
@@ -2767,7 +2846,7 @@ impl TenantObjectDeletionRunner {
     /// # Errors
     /// Propagates lease or object-store errors.
     pub async fn delete_tenant_objects_for(&self, tenant: &ObjTenantId) -> Result<Option<u64>> {
-        let pg_tenant = intent_store::postgres::TenantId::new(tenant.as_str())?;
+        let pg_tenant = intent_store::postgres::TenantId::new(tenant.raw_id())?;
         let ttl = self.config.lease_ttl;
         let Some(lease) = intent_store::postgres::acquire_server_maintenance_lease(
             &self.pool,

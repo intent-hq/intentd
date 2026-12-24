@@ -25635,6 +25635,12 @@ impl WorkspaceApi for Services {
                     // repository or folder is refused before any write.
                     if home.is_none() && orchestrator_create::names_checkout(&input) {
                         services.require_head_execution("a repository workspace")?;
+                        if !services.repository_host().holds_local_mirror() {
+                            return Err(Error::InvalidParams(
+                                "repository workspaces require a connected machine or sandbox home"
+                                    .into(),
+                            ));
+                        }
                     }
                     // The hub clone a cloud tenant's home uses must not reach
                     // the server's own network (unless test-hooks enables
@@ -25650,15 +25656,14 @@ impl WorkspaceApi for Services {
                                 .await?;
                         }
                     }
-                    // Cloud repository service path (A3d §3.1, §11): when a
-                    // cloud tenant runs without a local mirror (either backed
-                    // by `intentd-repos` or fail-closed `UnconfiguredCloudRepositoryHost`),
-                    // refuse local-path creates and register the repository via
-                    // `RepositoryHost::ensure_cloud_repository` instead of
-                    // cloning or provisioning a mirror on the server's disk.
-                    let cloud_repo_service_mode = services.tenant_kind().is_cloud()
-                        && !services.repository_host().holds_local_mirror();
-                    if cloud_repo_service_mode
+                    // Repository service path (A3d §3.1, §11; Pilot PR 1): when
+                    // a tenant runs without a local mirror (backed by
+                    // `intentd-repos`, in-process `RepoEngine`, or fail-closed
+                    // unconfigured host), refuse local-path creates and register
+                    // the repository via `RepositoryHost::ensure_cloud_repository`
+                    // instead of cloning or provisioning a mirror on disk.
+                    let repo_service_mode = !services.repository_host().holds_local_mirror();
+                    if repo_service_mode
                         && orchestrator_create::names_checkout(&input)
                         && input
                             .github_url
@@ -25666,9 +25671,12 @@ impl WorkspaceApi for Services {
                             .map(str::trim)
                             .is_none_or(str::is_empty)
                     {
-                        return Err(Error::CloudManaged(
-                            "cloud repository workspaces require a GitHub repository URL".into(),
-                        ));
+                        let msg = "repository workspaces require a GitHub repository URL".to_owned();
+                        return Err(if services.tenant_kind().is_cloud() {
+                            Error::CloudManaged(msg)
+                        } else {
+                            Error::InvalidParams(msg)
+                        });
                     }
                     if let (Some(home), Some((plan, _, _))) =
                         (home.as_deref(), planned_initial_agent.as_mut())
@@ -25821,7 +25829,7 @@ impl WorkspaceApi for Services {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            if cloud_repo_service_mode {
+                            if repo_service_mode {
                                 let token = boxed_await(|| {
                                     github_git_token_for_url(
                                         services.settings_registry.as_deref(),
@@ -25865,10 +25873,13 @@ impl WorkspaceApi for Services {
                                 })
                                 .await?
                                 .ok_or_else(|| {
-                                    Error::CloudManaged(
-                                        "repository service did not register the cloud repository"
-                                            .into(),
-                                    )
+                                    let msg = "repository service did not register the repository"
+                                        .to_owned();
+                                    if services.tenant_kind().is_cloud() {
+                                        Error::CloudManaged(msg)
+                                    } else {
+                                        Error::InvalidParams(msg)
+                                    }
                                 })?;
                                 if let Some(RepoRef {
                                     owner: gh_owner,
@@ -27540,10 +27551,12 @@ impl WorkspaceApi for Services {
                     // Write the legacy `<root>/<id>/.workspace/workspace.json`
                     // file so renderer paths (FE `FileSystemWorkspaceRepository`)
                     // find their per-workspace metadata without ENOENT spam.
-                    // Skipped for cloud tenants, which keep no durable files on
-                    // the server pod outside `scratch/` (A7-O10 disk census).
-                    // Best-effort — a failure warns and continues.
-                    if !services.tenant_kind().is_cloud() {
+                    // Skipped for cloud tenants and object-backed orchestrator
+                    // tenants, which keep no durable repo files on disk outside
+                    // `scratch/`. Best-effort — a failure warns and continues.
+                    if !services.tenant_kind().is_cloud()
+                        && services.repository_host().holds_local_mirror()
+                    {
                         if let Err(e) =
                             write_workspace_metadata_file(&workspaces_root_pathbuf, &ws)
                         {

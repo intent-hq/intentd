@@ -23,9 +23,16 @@ required-features = ["postgres"]
 [features]
 # Also the NATS event fabric (`INTENTD_NATS_URL`): intent-services' `nats`
 # feature rides this one, so the desktop daemon never links the NATS client.
-postgres = ["intent-store/postgres", "intent-services/nats", "intent-cloud-auth/client"]
+postgres = [
+    "intent-store/postgres",
+    "intent-services/nats",
+    "intent-cloud-auth/client",
+    "dep:intent-repo-engine",
+    "intent-repo-engine/postgres",
+]
 
 [dependencies]
+async-trait = "0.1"
 base64 = { workspace = true }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
@@ -43,6 +50,7 @@ intent-transport = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = "1"
 intent-object-store = { path = "../intent-object-store", version = "0.0.0" }
+intent-repo-engine = { path = "../intent-repo-engine", version = "0.0.0", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.11"

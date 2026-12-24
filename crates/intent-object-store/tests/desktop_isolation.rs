@@ -1,9 +1,14 @@
-//! The desktop `intentd` binary must never link `intent-object-store` or the
-//! AWS SDK crates (`aws-sdk-s3`, `aws-sdk-sts`).
+//! The desktop `intentd` binary must never link `intent-object-store`,
+//! `intent-repo-engine`, or the AWS SDK crates (`aws-sdk-s3`, `aws-sdk-sts`).
 
 use std::process::Command;
 
-const FORBIDDEN: &[&str] = &["intent-object-store", "aws-sdk-s3", "aws-sdk-sts"];
+const FORBIDDEN: &[&str] = &[
+    "intent-object-store",
+    "intent-repo-engine",
+    "aws-sdk-s3",
+    "aws-sdk-sts",
+];
 
 #[test]
 fn desktop_intentd_does_not_link_object_store_or_aws_sdk() {

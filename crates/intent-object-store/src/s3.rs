@@ -847,7 +847,7 @@ impl FixedBody {
 #[async_trait]
 impl ObjectStore for S3ObjectStore {
     async fn put(&self, key: &ObjectKey, body: PutBody, opts: PutOptions) -> Result<PutResult> {
-        let client = self.client_for_tenant(key.tenant().as_str()).await?;
+        let client = self.client_for_tenant(key.tenant().key_segment()).await?;
         let fixed = match body {
             PutBody::Stream(stream) => return self.put_stream(&client, key, stream, &opts).await,
             PutBody::Bytes(b) => FixedBody::Bytes(b),
@@ -877,7 +877,7 @@ impl ObjectStore for S3ObjectStore {
     }
 
     async fn get(&self, key: &ObjectKey, range: Option<ByteRange>) -> Result<GetResponse> {
-        let client = self.client_for_tenant(key.tenant().as_str()).await?;
+        let client = self.client_for_tenant(key.tenant().key_segment()).await?;
         let mut req = client
             .get_object()
             .bucket(&self.bucket)
@@ -933,7 +933,7 @@ impl ObjectStore for S3ObjectStore {
     }
 
     async fn head(&self, key: &ObjectKey) -> Result<ObjectMeta> {
-        let client = self.client_for_tenant(key.tenant().as_str()).await?;
+        let client = self.client_for_tenant(key.tenant().key_segment()).await?;
         let head = client
             .head_object()
             .bucket(&self.bucket)
@@ -970,7 +970,9 @@ impl ObjectStore for S3ObjectStore {
     }
 
     async fn list(&self, prefix: &KeyPrefix, opts: ListOptions) -> Result<ListPage> {
-        let client = self.client_for_tenant(prefix.tenant().as_str()).await?;
+        let client = self
+            .client_for_tenant(prefix.tenant().key_segment())
+            .await?;
         let mut req = client
             .list_objects_v2()
             .bucket(&self.bucket)
@@ -1021,7 +1023,7 @@ impl ObjectStore for S3ObjectStore {
     }
 
     async fn delete(&self, key: &ObjectKey) -> Result<()> {
-        let client = self.client_for_tenant(key.tenant().as_str()).await?;
+        let client = self.client_for_tenant(key.tenant().key_segment()).await?;
         client
             .delete_object()
             .bucket(&self.bucket)
@@ -1033,7 +1035,9 @@ impl ObjectStore for S3ObjectStore {
     }
 
     async fn delete_prefix(&self, prefix: &KeyPrefix) -> Result<u64> {
-        let client = self.client_for_tenant(prefix.tenant().as_str()).await?;
+        let client = self
+            .client_for_tenant(prefix.tenant().key_segment())
+            .await?;
         let mut total_deleted = 0u64;
         let mut continuation_token: Option<String> = None;
 
@@ -1106,7 +1110,7 @@ impl ObjectStore for S3ObjectStore {
 
     async fn presign_get(&self, key: &ObjectKey, expires_in: Duration) -> Result<PresignedUrl> {
         let (client, creds_exp) = self
-            .client_for_presign(key.tenant().as_str(), expires_in)
+            .client_for_presign(key.tenant().key_segment(), expires_in)
             .await?;
         let now = SystemTime::now();
         let effective_duration = match creds_exp {
@@ -1118,7 +1122,7 @@ impl ObjectStore for S3ObjectStore {
         };
         if effective_duration.is_zero() {
             return Err(ObjectStoreError::Sts {
-                tenant: key.tenant().as_str().to_owned(),
+                tenant: key.tenant().key_segment().to_owned(),
                 message: "STS credentials have no remaining lifetime for presign_get".to_owned(),
             });
         }
