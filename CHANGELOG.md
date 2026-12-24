@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.551] - 2026-12-24
+
+### 🐛 Bug Fixes
+
+- *(git)* Store forge branch upstream tracking in local repo config ([#4721](https://github.com/intent-hq/intentd/pull/4721))
+
+### ⚡ Performance
+
+- Replace idle per-tenant DB polling with wake-on-write and backoff ([#4722](https://github.com/intent-hq/intentd/pull/4722))
+
+
 ## [0.11.550] - 2026-12-24
 
 ### 🚀 Features
