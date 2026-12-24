@@ -1667,10 +1667,11 @@ impl Services {
                         }
                     }
                 }
-                self.store
+                let changed = self
+                    .store
                     .desktop_record_end(session_id, reason, None, payload.as_ref())
                     .await?;
-                if payload.is_some() {
+                if changed && payload.is_some() {
                     self.desktop.outbox_wake.notify_one();
                 }
                 self.desktop_event(&live.binding,DESKTOP_SESSION_CHANGED,json!({"workspaceId":live.binding.workspace_id,"agentId":agent,"sessionId":session_id,"computerId":live.binding.computer_id,"computerName":live.binding.computer_name,"status":"ended","reason":reason})).await?;

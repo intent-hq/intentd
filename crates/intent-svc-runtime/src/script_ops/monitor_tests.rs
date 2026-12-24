@@ -1578,8 +1578,9 @@ async fn script_monitor_maintenance_backs_off_when_idle_and_wakes_immediately_on
         .unwrap() = Some((Duration::from_millis(20), Duration::from_secs(60)));
     h.services.start_script_monitor_maintenance();
 
-    // Wait for the loop to run initial empty passes and back off past 300 ms
-    // (20 + 40 + 80 + 160 + 320 = 620 ms -> now sleeping for >= 640 ms).
+    // Wait for the loop to run initial empty passes and enter its longer
+    // backoff sleep (2x -> 4x from 20 ms: 40 + 160 = 200 ms elapsed, then
+    // sleeping 640 ms until ~840 ms).
     // timing-guard: observe exponential backoff over a short bounded test window
     tokio::time::sleep(Duration::from_millis(750)).await;
     let passes_after_backoff = h

@@ -331,6 +331,10 @@ impl EventFabric for SequencedFabric {
         CommitTicket::holding(self.core.commits.begin())
     }
 
+    fn is_networked(&self) -> bool {
+        true
+    }
+
     #[cfg(test)]
     fn undelivered(&self) -> usize {
         EventFabric::undelivered(&self.core.ring)

@@ -392,3 +392,21 @@ async fn the_driver_stops_with_the_fabric() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(weak.upgrade().is_none());
 }
+
+/// Only buses backed by a cross-process fabric report `is_networked() == true`.
+#[tokio::test]
+async fn event_bus_is_networked_reflects_its_fabric() {
+    let dir = crate::test_support::test_tempdir("bus-is-networked");
+    let store = intent_store::Store::open(&dir.path().join("bus.db"))
+        .await
+        .unwrap();
+    let local_bus = crate::EventBus::new(store.clone());
+    assert!(!local_bus.is_networked());
+    local_bus.shutdown().await.unwrap();
+
+    let (tx, _out) = mpsc::channel(8);
+    let seq = SequencedFabric::new(64, tx, true);
+    let networked_bus = crate::EventBus::with_fabric(store, Arc::new(seq));
+    assert!(networked_bus.is_networked());
+    networked_bus.shutdown().await.unwrap();
+}

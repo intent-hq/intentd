@@ -92,6 +92,12 @@ pub(crate) trait EventFabric: Send + Sync + 'static {
         CommitTicket::none()
     }
 
+    /// Whether this fabric forwards events across processes (e.g. NATS)
+    /// rather than delivering only within this process.
+    fn is_networked(&self) -> bool {
+        false
+    }
+
     /// Envelopes not yet read by every live receiver.
     #[cfg(test)]
     fn undelivered(&self) -> usize;
@@ -133,6 +139,10 @@ impl<T: EventFabric + ?Sized> EventFabric for Arc<T> {
 
     fn commit_ticket(&self) -> CommitTicket {
         (**self).commit_ticket()
+    }
+
+    fn is_networked(&self) -> bool {
+        (**self).is_networked()
     }
 
     #[cfg(test)]

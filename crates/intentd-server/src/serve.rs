@@ -968,11 +968,11 @@ fn parse_settings_poll(raw: Option<&str>, default: Duration) -> Duration {
 /// Follow the tenant's settings for other processes' writes until its
 /// fence fires ([`intent_services::settings_store_follower`]).
 fn follow_settings(services: &Services, fence: &TenantFence) -> SettingsFollowerSlot {
+    let networked = services
+        .feature_event_bus()
+        .is_some_and(intent_services::EventBus::is_networked);
     let slot = SettingsFollowerSlot(Arc::new(tokio::sync::Mutex::new(Some(
-        StoreSettingsFollower::start(
-            services.clone(),
-            settings_poll_interval(crate::NATS.get().is_some()),
-        ),
+        StoreSettingsFollower::start(services.clone(), settings_poll_interval(networked)),
     ))));
     let fence = fence.clone();
     let stopper = slot.clone();
@@ -1437,10 +1437,7 @@ pub async fn serve_replica_with_kind_and_repos_transport(
         crate::object_storage::object_storage(),
     )?;
     let settings_follower = SettingsFollowerSlot(Arc::new(tokio::sync::Mutex::new(Some(
-        StoreSettingsFollower::start(
-            services.clone(),
-            settings_poll_interval(crate::NATS.get().is_some()),
-        ),
+        StoreSettingsFollower::start(services.clone(), settings_poll_interval(bus.is_networked())),
     ))));
     let watcher = tokio::spawn(watch_lease(
         store,
