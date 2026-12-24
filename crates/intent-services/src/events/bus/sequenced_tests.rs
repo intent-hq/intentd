@@ -9,6 +9,7 @@ use tokio::sync::{broadcast, mpsc};
 use super::super::fabric::{contract, EventFabric};
 use super::super::sequencer::{
     Outbound, RemoteBody, GAP_GRACE, POLL_INTERVAL, REPAIR_CAP, TAIL_CHECK_INTERVAL,
+    TAIL_CHECK_MAX_INTERVAL,
 };
 use super::testing::{event, FakeLog};
 use super::*;
@@ -409,4 +410,64 @@ async fn event_bus_is_networked_reflects_its_fabric() {
     let networked_bus = crate::EventBus::with_fabric(store, Arc::new(seq));
     assert!(networked_bus.is_networked());
     networked_bus.shutdown().await.unwrap();
+}
+
+/// An idle `SequencedFabric` backs off `max_event_seq` reads instead of
+/// polling every 5 s, yet still recovers a lost remote tail within the
+/// bounded 65 s window (`TAIL_CHECK_MAX_INTERVAL + TAIL_CHECK_INTERVAL`).
+#[tokio::test(start_paused = true)]
+async fn idle_fabric_backs_off_max_event_seq_reads_and_recovers_lost_tail() {
+    let log = Arc::new(FakeLog::default());
+    let (a, _a_out) = fabric(&log).await;
+    let (mut a_rx, ..) = a.receiver();
+    let initial_reads = log.head_reads();
+    assert_eq!(initial_reads, 1, "start() reads the initial head once");
+
+    // 75 s completely idle: fixed 5 s polling would do 15 reads; backed-off
+    // checks run at 5 s, 15 s, 35 s, 75 s (4 reads total) and enter the 60 s cap.
+    tokio::time::sleep(Duration::from_secs(75)).await;
+    settle().await;
+    let idle_reads = log.head_reads() - initial_reads;
+    assert_eq!(
+        idle_reads, 4,
+        "idle fabric must back off max_event_seq reads (5s, 15s, 35s, 75s = 4 reads; got {idle_reads})"
+    );
+
+    // Commit a remote event right after the 75 s check (full 60 s + 5 s worst case).
+    log.commit("lost-tail", 1);
+    tokio::time::sleep(TAIL_CHECK_MAX_INTERVAL + TAIL_CHECK_INTERVAL).await;
+    settle().await;
+    assert_eq!(
+        drain(&mut a_rx),
+        ["lost-tail@log"],
+        "lost tail on a fully backed-off idle fabric is placed within the 65 s bound"
+    );
+}
+
+/// Publishing or receiving an event while the driver is sleeping on a 60 s
+/// idle tail check wakes the driver and pulls the next `max_event_seq` read
+/// in to `TAIL_CHECK_INTERVAL` (5 s).
+#[tokio::test(start_paused = true)]
+async fn activity_on_backed_off_fabric_wakes_driver_and_pulls_tail_check_in() {
+    let log = Arc::new(FakeLog::default());
+    let (a, _a_out) = fabric(&log).await;
+
+    // Reach the 60 s steady-state backoff (checks at 5 s, 15 s, 35 s, 75 s).
+    tokio::time::sleep(Duration::from_secs(75)).await;
+    settle().await;
+    let reads_before = log.head_reads();
+
+    // Sleep 2 s into the 60 s window, then publish a local public event.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    a.publish(transient("wake-me"));
+    settle().await;
+
+    // Driver must wake and run a tail check at +5 s instead of waiting 58 s.
+    tokio::time::sleep(TAIL_CHECK_INTERVAL).await;
+    settle().await;
+    assert_eq!(
+        log.head_reads(),
+        reads_before + 1,
+        "local publish wakes backed-off driver to run tail check after TAIL_CHECK_INTERVAL"
+    );
 }

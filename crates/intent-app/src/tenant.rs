@@ -87,9 +87,9 @@ const BACKGROUND_LOOPS: &[BackgroundLoop] = &[
     // auto-commit-on-idle (`git.auto-commit`, RuntimeHost) run as keyed jobs:
     // see `shared_jobs`. The `agent:idle` PR nudge and auto-commit enqueue
     // run as direct triggers in `Services::agent_completion_triggers`.
-    // Push relay publisher: idle until `push.relayEnabled` is on and a phone
-    // is linked; holds the per-tenant `push-publisher` lease and releases it
-    // on clean shutdown.
+    // Push relay publisher: parked without a lease while `push.relayEnabled`
+    // is off; acquires the per-tenant `push-publisher` lease when enabled and
+    // releases it on disable or clean shutdown.
     BackgroundLoop {
         name: "push_publisher",
         gate: LoopGate::Orchestration,
