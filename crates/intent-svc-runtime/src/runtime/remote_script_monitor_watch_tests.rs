@@ -554,6 +554,62 @@ async fn workspace_scripts_running_tracks_live_command_machine_runs() {
         !ws_service.scripts_running,
         "service-mode machine run must not set Workspace.scriptsRunning"
     );
+
+    // Starting a new command-mode machine run emits workspace:scriptsRunning-changed(true),
+    // while the service run above emitted no scriptsRunning transition.
+    let cmd2 = h
+        .svc
+        .script_create(
+            h.ws.clone(),
+            ScriptCreateParams {
+                name: "Mac build".into(),
+                command: "cargo build".into(),
+                mode: ScriptMode::Command,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("script.create second command");
+    let cmd2_id = cmd2["id"].as_str().expect("cmd2 id").to_owned();
+    let cmd2_def = h
+        .svc
+        .store()
+        .get_script_in_workspace(&h.ws, &cmd2_id)
+        .await
+        .expect("read cmd2")
+        .expect("cmd2 def");
+    runs.start(
+        &RunPlace {
+            workspace_id: h.ws.clone(),
+            script_id: cmd2_id,
+            agent_id: h.remote.clone(),
+        },
+        &cmd2_def,
+        None,
+    )
+    .await
+    .expect("second command machine run starts");
+
+    let mut saw_true = false;
+    while let Ok(Some(batch)) = tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_millis(200)),
+        rx.recv(),
+    )
+    .await
+    {
+        if batch.iter().any(|event| {
+            event.event_type == intent_core::events::WORKSPACE_SCRIPTS_RUNNING_CHANGED
+                && event.workspace_id == h.ws
+                && event.data["scriptsRunning"] == json!(true)
+        }) {
+            saw_true = true;
+            break;
+        }
+    }
+    assert!(
+        saw_true,
+        "starting a live command machine run must emit workspace:scriptsRunning-changed(true)"
+    );
 }
 
 /// intent-hq/intent#10943: graceful shutdown (`shutdown_pty_sessions`) persists
