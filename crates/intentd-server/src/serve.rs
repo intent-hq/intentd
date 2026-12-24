@@ -549,11 +549,25 @@ fn uses_object_backed_storage(
             == Some(crate::object_storage::OrchestratorStorageMode::Object)
 }
 
-async fn dir_is_non_empty(path: &Path) -> bool {
-    let Ok(mut entries) = tokio::fs::read_dir(path).await else {
-        return false;
+async fn dir_is_non_empty(path: &Path) -> Result<bool> {
+    let mut entries = match tokio::fs::read_dir(path).await {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(Error::Internal(format!(
+                "inspect legacy storage directory {}: {err}",
+                path.display()
+            )));
+        }
     };
-    entries.next_entry().await.ok().flatten().is_some()
+    match entries.next_entry().await {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => Ok(false),
+        Err(err) => Err(Error::Internal(format!(
+            "read legacy storage directory {}: {err}",
+            path.display()
+        ))),
+    }
 }
 
 fn app_record_missing_bundle_files(record_json: &str) -> bool {
@@ -578,7 +592,7 @@ async fn check_legacy_storage_preflight(
     let mut findings = Vec::new();
     if check_repos {
         let workspaces_dir = dir.join("workspaces");
-        if dir_is_non_empty(&workspaces_dir).await {
+        if dir_is_non_empty(&workspaces_dir).await? {
             findings.push(format!("non-empty {}", workspaces_dir.display()));
         }
         let workspaces = store
@@ -610,7 +624,7 @@ async fn check_legacy_storage_preflight(
             dir.join("script-output"),
             chief_cwd_root(dir).join(".intent").join("attachments"),
         ] {
-            if dir_is_non_empty(&legacy_dir).await {
+            if dir_is_non_empty(&legacy_dir).await? {
                 findings.push(format!("non-empty {}", legacy_dir.display()));
             }
         }
@@ -1127,7 +1141,9 @@ fn apply_tenant_storage_ports(
                         crate::object_storage::UnconfiguredOrchestratorAppBundles,
                     ))
                     .with_script_output_archive(Arc::new(
-                        crate::object_storage::UnconfiguredCloudScriptOutputArchive::new(scratch),
+                        crate::object_storage::UnconfiguredOrchestratorScriptOutputArchive::new(
+                            scratch,
+                        ),
                     )))
             }
             None => Ok(services

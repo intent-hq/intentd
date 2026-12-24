@@ -909,6 +909,56 @@ async fn self_hosted_legacy_a7_preflight_refuses_unmigrated_rows_and_dirs() {
             "expected non-empty preflight error for {rel}, got: {dir_err}"
         );
     }
+
+    // Case 4: legacy directory inspection error (e.g. non-directory blocking
+    // `read_dir`) fails closed and releases the tenant lease rather than
+    // silently treating the directory as empty.
+    let t_err_dir = format!("t-pf-err-{}", run_id());
+    let err_data_dir = tmp.path().join(format!("d-{t_err_dir}"));
+    let err_assets_path = intentd_server::tenant_dir(&err_data_dir, &t_err_dir).join("assets");
+    std::fs::create_dir_all(err_assets_path.parent().unwrap()).unwrap();
+    std::fs::write(&err_assets_path, b"not-a-directory").unwrap();
+    let inspect_err = serve_tenant_with_kind_and_deps(
+        pool.clone(),
+        &t_err_dir,
+        &err_data_dir,
+        "srv-err-obj",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        None,
+        Some(fs_backend.clone()),
+    )
+    .await
+    .err()
+    .expect("object mode must fail closed when legacy dir inspection fails");
+    assert!(
+        inspect_err
+            .to_string()
+            .contains("inspect legacy storage directory"),
+        "expected directory inspection error, got: {inspect_err}"
+    );
+    // Once the obstructing file is removed, object mode opens immediately —
+    // proving the failed preflight released the tenant lease.
+    std::fs::remove_file(&err_assets_path).unwrap();
+    let recovered_open = serve_tenant_with_kind_and_deps(
+        pool.clone(),
+        &t_err_dir,
+        &err_data_dir,
+        "srv-err-obj-2",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        None,
+        Some(fs_backend),
+    )
+    .await
+    .expect("object mode must open after inspection error clears and lease was released");
+    recovered_open.drain(None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

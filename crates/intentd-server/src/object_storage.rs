@@ -2041,6 +2041,11 @@ pub struct UnconfiguredCloudScriptOutputArchive {
     live_dir: PathBuf,
 }
 
+/// Fail-closed [`ScriptOutputArchive`] for self-hosted orchestrator tenants in
+/// object mode when no shared object backend is configured: live logs stay
+/// inside `<tenant>/scratch/script-output` and archiving is off.
+pub type UnconfiguredOrchestratorScriptOutputArchive = UnconfiguredCloudScriptOutputArchive;
+
 impl UnconfiguredCloudScriptOutputArchive {
     #[must_use]
     pub fn new(scratch_dir: &Path) -> Self {
