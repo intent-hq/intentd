@@ -1069,7 +1069,8 @@ async fn monitor_active_cap_retry_and_failed_registration_leave_no_memory_watch(
     );
     assert_eq!(
         h.services
-            .runtime().script_locks
+            .runtime()
+            .script_locks
             .monitor_windows
             .lock()
             .unwrap()
@@ -1082,7 +1083,8 @@ async fn monitor_active_cap_retry_and_failed_registration_leave_no_memory_watch(
         .unwrap();
     assert!(h
         .services
-        .runtime().script_locks
+        .runtime()
+        .script_locks
         .monitor_windows
         .lock()
         .unwrap()
@@ -1101,7 +1103,8 @@ async fn monitor_active_cap_retry_and_failed_registration_leave_no_memory_watch(
         .is_err());
     assert!(h
         .services
-        .runtime().script_locks
+        .runtime()
+        .script_locks
         .monitor_windows
         .lock()
         .unwrap()
@@ -1377,9 +1380,18 @@ async fn monitor_transfer_round_trip_preserves_deadline_outbox_and_reimport_fenc
             row.state = "expired".into();
             row.reason = Some("ttl-expired".into());
             row.settled_at = Some(now_iso());
-            h.services.store().settle_script_monitor(&row).await.unwrap();
+            h.services
+                .store()
+                .settle_script_monitor(&row)
+                .await
+                .unwrap();
         }
-        let exported = h.services.store().transfer_export_rows(&h.ws).await.unwrap();
+        let exported = h
+            .services
+            .store()
+            .transfer_export_rows(&h.ws)
+            .await
+            .unwrap();
         let tmp = TempDb::new();
         let store = Store::open(&tmp.path).await.unwrap();
         store.transfer_import_rows(&exported).await.unwrap();
@@ -1437,7 +1449,11 @@ async fn monitor_export_defers_delivery_and_queue_drain_until_abort() {
     row.state = "expired".into();
     row.reason = Some("ttl-expired".into());
     row.settled_at = Some(now_iso());
-    h.services.store().settle_script_monitor(&row).await.unwrap();
+    h.services
+        .store()
+        .settle_script_monitor(&row)
+        .await
+        .unwrap();
     h.services
         .feature_transfer_port()
         .park_building_export_for_test("export-test", &h.ws, None, std::env::temp_dir());
@@ -1477,18 +1493,22 @@ async fn script_monitor_maintenance_loop_exits_once_settings_tasks_close() {
     let h = harness().await;
     let running = || {
         h.services
-            .runtime().script_locks
+            .runtime()
+            .script_locks
             .monitor_maintenance
             .load(Ordering::SeqCst)
     };
     h.services.start_script_monitor_maintenance();
     assert!(running(), "maintenance loop started");
     h.services.feature_settings_tasks().close();
-    tokio::time::timeout(intentd_test_support::test_timeout(Duration::from_secs(10)), async {
-        while running() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            while running() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
     .await
     .expect("the maintenance loop exits after settings tasks close");
 }
@@ -1499,14 +1519,25 @@ async fn script_monitor_maintenance_loop_exits_once_settings_tasks_close() {
 async fn script_remove_of_running_script_completes_its_monitor_as_cancelled() {
     let h = harness().await;
     let owner = monitor_owner(&h, "owner").await;
-    let id = create_simple(&h, "removed while running", "read value", ScriptMode::Command).await;
+    let id = create_simple(
+        &h,
+        "removed while running",
+        "read value",
+        ScriptMode::Command,
+    )
+    .await;
     h.services
         .script_start(h.ws.clone(), id.clone())
         .await
         .unwrap();
     let value = h
         .services
-        .script_monitor(h.ws.clone(), owner.clone(), id.clone(), json!({"ttlMs":60000}))
+        .script_monitor(
+            h.ws.clone(),
+            owner.clone(),
+            id.clone(),
+            json!({"ttlMs":60000}),
+        )
         .await
         .unwrap();
     let mid = value["monitor"]["monitorId"].as_str().unwrap().to_owned();
@@ -1530,4 +1561,228 @@ async fn script_remove_of_running_script_completes_its_monitor_as_cancelled() {
         .script_monitor_wake_allowed(&mid)
         .await
         .unwrap());
+}
+
+/// While idle, the maintenance loop backs off exponentially instead of polling
+/// every `min_poll`, and wakes immediately when a new script monitor settles
+/// even while sleeping on a long `max_poll`.
+#[intent_test_macros::daemon_test]
+async fn script_monitor_maintenance_backs_off_when_idle_and_wakes_immediately_on_work() {
+    let h = harness().await;
+    let owner = monitor_owner(&h, "owner").await;
+    *h.services
+        .runtime()
+        .script_locks
+        .monitor_maintenance_timing
+        .lock()
+        .unwrap() = Some((Duration::from_millis(20), Duration::from_secs(60)));
+    h.services.start_script_monitor_maintenance();
+
+    // Wait for the loop to run initial empty passes and enter its longer
+    // backoff sleep (2x -> 4x from 20 ms: 40 + 160 = 200 ms elapsed, then
+    // sleeping 640 ms until ~840 ms).
+    // timing-guard: observe exponential backoff over a short bounded test window
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    let passes_after_backoff = h
+        .services
+        .runtime()
+        .script_locks
+        .monitor_maintenance_passes
+        .load(Ordering::SeqCst);
+    assert!(
+        passes_after_backoff <= 10,
+        "idle loop must back off instead of firing every 20 ms (saw {passes_after_backoff} passes in 750 ms)"
+    );
+
+    // Now create and complete a script monitor while the loop is backed off;
+    // it must wake immediately rather than waiting for the 60 s max_poll.
+    let id = create_simple(
+        &h,
+        "wake while backed off",
+        // timing-guard: keep command alive long enough for script_monitor registration
+        "sleep 0.25 && echo ok",
+        ScriptMode::Command,
+    )
+    .await;
+    h.services
+        .script_start(h.ws.clone(), id.clone())
+        .await
+        .unwrap();
+    let value = h
+        .services
+        .script_monitor(
+            h.ws.clone(),
+            owner.clone(),
+            id.clone(),
+            json!({"ttlMs":60000}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        value["ok"], true,
+        "script_monitor must register while command is running: {value}"
+    );
+    let mid = value["monitor"]["monitorId"].as_str().unwrap().to_owned();
+    let row = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        monitor_row(&h, &mid, "completed"),
+    )
+    .await
+    .expect("backed-off monitor must settle via wake rather than waiting 60 s");
+    assert_eq!(row.state, "completed");
+    assert!(
+        h.services
+            .runtime()
+            .script_locks
+            .monitor_maintenance_passes
+            .load(Ordering::SeqCst)
+            > passes_after_backoff,
+        "writing a monitor must wake the backed-off maintenance loop"
+    );
+    h.services.feature_settings_tasks().close();
+}
+
+/// A direct store write (without calling an in-process wake) is still picked
+/// up by the fallback poll, and racing a wake against a maintenance pass
+/// delivers the notification exactly once.
+#[intent_test_macros::daemon_test]
+async fn script_monitor_maintenance_fallback_catches_external_write_and_delivers_once_under_race() {
+    use intent_services::feature_api::agent_manager::{AgentManager, BusEventSink};
+    let h = harness().await;
+    let bus = h
+        .services
+        .feature_event_bus()
+        .cloned()
+        .unwrap_or_else(|| intent_services::EventBus::new(h.services.store().clone()));
+    let mgr = Arc::new(AgentManager::new(
+        h.services.clone(),
+        Arc::new(BusEventSink::new(bus)),
+        4,
+    ));
+    h.services.attach_agent_manager(&mgr);
+    let owner = monitor_owner(&h, "owner").await;
+    *h.services
+        .runtime()
+        .script_locks
+        .monitor_maintenance_timing
+        .lock()
+        .unwrap() = Some((Duration::from_millis(20), Duration::from_millis(120)));
+    h.services.start_script_monitor_maintenance();
+
+    // Let the loop back off to max_poll (120 ms).
+    // timing-guard: let short test backoff settle before external store write
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // 1. Direct store insert without in-process wake: fallback poll admits it.
+    let ext_mid = "ext-fallback-monitor";
+    let ext_meta = json!({
+        "type": "script_monitor_wake",
+        "monitorId": ext_mid,
+        "workspaceId": h.ws,
+        "agentId": owner,
+        "scriptId": "s-ext",
+        "runId": "run-ext",
+    });
+    assert!(h
+        .services
+        .store()
+        .insert_script_notification_job(
+            &h.ws,
+            &owner,
+            "s-ext",
+            "run-ext",
+            ext_mid,
+            &ext_meta,
+            "external write body",
+            &intent_core::now_iso(),
+        )
+        .await
+        .unwrap());
+
+    let ext_wake = format!("script-monitor:{ext_mid}");
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            while h
+                .services
+                .store()
+                .script_notification_jobs()
+                .await
+                .unwrap()
+                .iter()
+                .any(|job| job.wake_id == ext_wake)
+            {
+                // timing-guard: wait for fallback poll to admit external job
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("fallback poll must admit externally inserted script_notification_job");
+
+    let queued_ext = h
+        .services
+        .store()
+        .load_all_agent_queues()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.id == ext_wake)
+        .count();
+    assert_eq!(queued_ext, 1, "external job queued exactly once");
+
+    // 2. Race concurrent maintenance passes + wake on a second notification job.
+    let race_mid = "race-once-monitor";
+    let race_meta = json!({
+        "type": "script_monitor_wake",
+        "monitorId": race_mid,
+        "workspaceId": h.ws,
+        "agentId": owner,
+        "scriptId": "s-race",
+        "runId": "run-race",
+    });
+    assert!(h
+        .services
+        .store()
+        .insert_script_notification_job(
+            &h.ws,
+            &owner,
+            "s-race",
+            "run-race",
+            race_mid,
+            &race_meta,
+            "raced write body",
+            &intent_core::now_iso(),
+        )
+        .await
+        .unwrap());
+    h.services.wake_script_monitor_maintenance();
+    let _ = tokio::join!(
+        h.services.run_script_monitor_maintenance_pass(),
+        h.services.run_script_monitor_maintenance_pass(),
+    );
+
+    let race_wake = format!("script-monitor:{race_mid}");
+    assert!(!h
+        .services
+        .store()
+        .script_notification_jobs()
+        .await
+        .unwrap()
+        .iter()
+        .any(|job| job.wake_id == race_wake));
+    let queued_race = h
+        .services
+        .store()
+        .load_all_agent_queues()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.id == race_wake)
+        .count();
+    assert_eq!(
+        queued_race, 1,
+        "wake + fallback poll race must queue notification exactly once"
+    );
+    h.services.feature_settings_tasks().close();
 }

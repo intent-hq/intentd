@@ -12,7 +12,9 @@ use intent_core::{Error, Result, TenantKind};
 use intent_services::host_exec_stream::HostExecStreamRegistry;
 use intent_services::replica::ReplicaState;
 use intent_services::retention::TenantSweepTiming;
-use intent_services::settings_store_follower::{StoreSettingsFollower, DEFAULT_POLL_INTERVAL};
+use intent_services::settings_store_follower::{
+    StoreSettingsFollower, DEFAULT_POLL_INTERVAL, NETWORKED_FALLBACK_POLL_INTERVAL,
+};
 use intent_services::{AgentManager, EventBus, Services, SettingsRegistry};
 use intent_store::postgres::{
     LeaseHeld, OpenClaim, PgPool, PostgresOptions, SecretKeyring, TenantId, TenantLeaseKeeper,
@@ -928,27 +930,36 @@ fn install_receive_hooks(data_dir: &Path) -> Result<()> {
 
 /// How often, in milliseconds, a tenant's settings follower polls when no
 /// `settings:changed` wakes it first. Unset, blank, `0` or not a number:
-/// [`DEFAULT_POLL_INTERVAL`]. Tests set a long poll, so a change that
-/// arrives can only have come through the event.
+/// [`NETWORKED_FALLBACK_POLL_INTERVAL`] when NATS is configured, or
+/// [`DEFAULT_POLL_INTERVAL`] otherwise. Tests set a long poll, so a change
+/// that arrives can only have come through the event.
 pub const SETTINGS_POLL_ENV: &str = "INTENTD_SETTINGS_POLL_MS";
 
-/// The settings follower's poll from [`SETTINGS_POLL_ENV`].
-fn settings_poll_interval() -> Duration {
-    parse_settings_poll(std::env::var(SETTINGS_POLL_ENV).ok().as_deref())
+/// The settings follower's poll from [`SETTINGS_POLL_ENV`], falling back to
+/// [`NETWORKED_FALLBACK_POLL_INTERVAL`] when the tenant bus is backed by NATS
+/// (which already pushes `settings:changed` across processes) and
+/// [`DEFAULT_POLL_INTERVAL`] otherwise.
+fn settings_poll_interval(networked: bool) -> Duration {
+    let default = if networked {
+        NETWORKED_FALLBACK_POLL_INTERVAL
+    } else {
+        DEFAULT_POLL_INTERVAL
+    };
+    parse_settings_poll(std::env::var(SETTINGS_POLL_ENV).ok().as_deref(), default)
 }
 
-fn parse_settings_poll(raw: Option<&str>) -> Duration {
+fn parse_settings_poll(raw: Option<&str>, default: Duration) -> Duration {
     match raw.map(str::trim).filter(|raw| !raw.is_empty()) {
-        None => DEFAULT_POLL_INTERVAL,
+        None => default,
         Some(raw) => match raw.parse::<u64>() {
             Ok(ms) if ms > 0 => Duration::from_millis(ms),
             _ => {
                 tracing::warn!(
                     value = raw,
                     "{SETTINGS_POLL_ENV} is not a positive number of milliseconds; \
-                     polling every {DEFAULT_POLL_INTERVAL:?}"
+                     polling every {default:?}"
                 );
-                DEFAULT_POLL_INTERVAL
+                default
             }
         },
     }
@@ -957,8 +968,11 @@ fn parse_settings_poll(raw: Option<&str>) -> Duration {
 /// Follow the tenant's settings for other processes' writes until its
 /// fence fires ([`intent_services::settings_store_follower`]).
 fn follow_settings(services: &Services, fence: &TenantFence) -> SettingsFollowerSlot {
+    let networked = services
+        .feature_event_bus()
+        .is_some_and(intent_services::EventBus::is_networked);
     let slot = SettingsFollowerSlot(Arc::new(tokio::sync::Mutex::new(Some(
-        StoreSettingsFollower::start(services.clone(), settings_poll_interval()),
+        StoreSettingsFollower::start(services.clone(), settings_poll_interval(networked)),
     ))));
     let fence = fence.clone();
     let stopper = slot.clone();
@@ -1423,7 +1437,7 @@ pub async fn serve_replica_with_kind_and_repos_transport(
         crate::object_storage::object_storage(),
     )?;
     let settings_follower = SettingsFollowerSlot(Arc::new(tokio::sync::Mutex::new(Some(
-        StoreSettingsFollower::start(services.clone(), settings_poll_interval()),
+        StoreSettingsFollower::start(services.clone(), settings_poll_interval(bus.is_networked())),
     ))));
     let watcher = tokio::spawn(watch_lease(
         store,
@@ -2207,16 +2221,32 @@ mod tests {
 
     #[test]
     fn the_settings_poll_defaults_unless_set_to_a_positive_millisecond_count() {
-        assert_eq!(parse_settings_poll(None), DEFAULT_POLL_INTERVAL);
+        assert_eq!(
+            parse_settings_poll(None, DEFAULT_POLL_INTERVAL),
+            DEFAULT_POLL_INTERVAL
+        );
+        assert_eq!(
+            parse_settings_poll(None, NETWORKED_FALLBACK_POLL_INTERVAL),
+            NETWORKED_FALLBACK_POLL_INTERVAL
+        );
         for raw in ["", " ", "0", "-5", "2s", "1.5"] {
             assert_eq!(
-                parse_settings_poll(Some(raw)),
+                parse_settings_poll(Some(raw), DEFAULT_POLL_INTERVAL),
                 DEFAULT_POLL_INTERVAL,
+                "{raw:?}"
+            );
+            assert_eq!(
+                parse_settings_poll(Some(raw), NETWORKED_FALLBACK_POLL_INTERVAL),
+                NETWORKED_FALLBACK_POLL_INTERVAL,
                 "{raw:?}"
             );
         }
         assert_eq!(
-            parse_settings_poll(Some(" 3600000 ")),
+            parse_settings_poll(Some(" 3600000 "), DEFAULT_POLL_INTERVAL),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            parse_settings_poll(Some(" 3600000 "), NETWORKED_FALLBACK_POLL_INTERVAL),
             Duration::from_secs(3600)
         );
     }

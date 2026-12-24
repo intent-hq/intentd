@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 const MAX_PUSHED_FRAME_DATA_BYTES: usize = 524_288;
 const MAX_PUSHED_FRAME_JSON_BYTES: usize = 700_000;
 const DEFAULT_STREAM_MAX_AGE_MS: u64 = 500;
+const DESKTOP_OUTBOX_MIN_POLL: Duration = Duration::from_secs(5);
+const DESKTOP_OUTBOX_MAX_POLL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 struct CachedStreamFrame {
@@ -44,6 +46,7 @@ pub struct Runtime {
     assignment_generations: Mutex<HashMap<WorkspaceId, String>>,
     revoked: Mutex<std::collections::HashSet<String>>,
     outbox_gate: tokio::sync::Mutex<()>,
+    outbox_wake: tokio::sync::Notify,
     pub changed: tokio::sync::Notify,
     watchers: Mutex<HashMap<AgentId, String>>,
     gates: Mutex<HashMap<AgentId, Arc<tokio::sync::Mutex<()>>>>,
@@ -1581,6 +1584,7 @@ impl Services {
             )
             .await?
         {
+            self.desktop.outbox_wake.notify_one();
             let mut event = json!({"workspaceId":live.binding.workspace_id,"agentId":live.binding.agent_id,"requestId":request,"outcome":outcome,"state":state});
             if let Some(e) = failure {
                 event["error"] = value(e);
@@ -1663,9 +1667,13 @@ impl Services {
                         }
                     }
                 }
-                self.store
+                let changed = self
+                    .store
                     .desktop_record_end(session_id, reason, None, payload.as_ref())
                     .await?;
+                if changed && payload.is_some() {
+                    self.desktop.outbox_wake.notify_one();
+                }
                 self.desktop_event(&live.binding,DESKTOP_SESSION_CHANGED,json!({"workspaceId":live.binding.workspace_id,"agentId":agent,"sessionId":session_id,"computerId":live.binding.computer_id,"computerName":live.binding.computer_name,"status":"ended","reason":reason})).await?;
                 let mut params = live.binding.params("endControl");
                 params["sessionId"] = session_id.clone().into();
@@ -2171,6 +2179,7 @@ impl Services {
             .desktop_record_end(session, reason, report, Some(&payload))
             .await?;
         if changed {
+            self.desktop.outbox_wake.notify_one();
             if let Some(request) = record["requestId"].as_str() {
                 if let Some(pending) = self.desktop.get(&binding.agent_id).filter(|live| matches!(&live.phase,Phase::Pending { request_id,.. } if request_id==request)) {
                     self.desktop.remove(&binding.agent_id);
@@ -2275,11 +2284,14 @@ impl Services {
             services.desktop_flush_outbox().await;
         });
     }
-    async fn desktop_flush_outbox(&self) {
+    async fn desktop_flush_outbox(&self) -> bool {
         let _guard = self.desktop.outbox_gate.lock().await;
         let Ok(entries) = self.store.desktop_outbox().await else {
-            return;
+            return true;
         };
+        if entries.is_empty() {
+            return false;
+        }
         for (id, workspace, agent, mut payload) in entries {
             match self.store.desktop_wake_exists(&agent, &id).await {
                 Ok(true) => {
@@ -2406,6 +2418,7 @@ impl Services {
                 }
             }
         }
+        true
     }
 }
 impl Services {
@@ -2415,14 +2428,12 @@ impl Services {
     /// Returns the store error if durable restart reconciliation cannot commit.
     pub async fn desktop_recover(&self) -> intent_core::Result<()> {
         self.store.desktop_invalidate_restart().await?;
-        self.desktop_flush_outbox().await;
+        let initial_work = self.desktop_flush_outbox().await;
         let services = self.clone();
         // An orchestrator tenant's store has a fence: the loop ends with the
         // tenant, so it does not keep the stopped tenant's `Services` alive.
         let fence = self.store.tenant_fence();
         intent_core::spawn_daemon(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(5));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let fenced = async {
                 match &fence {
                     Some(fence) => fence.fenced().await,
@@ -2430,10 +2441,20 @@ impl Services {
                 }
             };
             tokio::pin!(fenced);
+            let mut backoff = if initial_work {
+                DESKTOP_OUTBOX_MIN_POLL
+            } else {
+                DESKTOP_OUTBOX_MAX_POLL / 2
+            };
             loop {
                 tokio::select! {
-                    _ = interval.tick() => {}
+                    biased;
+                    () = services.settings_tasks.closed() => break,
                     () = &mut fenced => break,
+                    () = services.desktop.outbox_wake.notified() => {
+                        backoff = DESKTOP_OUTBOX_MIN_POLL;
+                    }
+                    () = tokio::time::sleep(backoff) => {}
                 }
                 if services
                     .draining_shutdown
@@ -2441,7 +2462,12 @@ impl Services {
                 {
                     break;
                 }
-                services.desktop_flush_outbox().await;
+                let had_work = services.desktop_flush_outbox().await;
+                if had_work {
+                    backoff = DESKTOP_OUTBOX_MIN_POLL;
+                } else {
+                    backoff = backoff.saturating_mul(2).min(DESKTOP_OUTBOX_MAX_POLL);
+                }
             }
         });
         Ok(())
@@ -3106,5 +3132,95 @@ fn annotate_wake_reason(payload: &mut Value, reason: &str) {
         if !message.ends_with(&suffix) {
             payload["message"] = format!("{message}{suffix}").into();
         }
+    }
+}
+
+#[cfg(test)]
+mod outbox_wake_tests {
+    use super::*;
+    use intent_core::{AgentSession, AgentStatus, Workspace};
+    use intent_store::Store;
+
+    #[tokio::test]
+    async fn desktop_flush_outbox_reports_empty_and_recover_wakes_on_notify() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("desktop-outbox.db"))
+            .await
+            .unwrap();
+        let services = Services::new_isolated(store.clone());
+
+        assert!(
+            !services.desktop_flush_outbox().await,
+            "empty outbox must report no work so desktop_recover backs off"
+        );
+
+        let ws = WorkspaceId("ws-desktop-wake".into());
+        let agent = AgentId("agent-desktop-wake".into());
+        let now = intent_core::now_iso();
+        store
+            .insert_workspace(&Workspace {
+                id: ws.clone(),
+                title: "Desktop Wake WS".into(),
+                branch: "main".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .insert_agent_session(&AgentSession {
+                id: agent.clone(),
+                workspace_id: ws.clone(),
+                name: "Desktop Wake Agent".into(),
+                status: AgentStatus::Error,
+                created_at: now.clone(),
+                updated_at: now,
+                ..AgentSession::default()
+            })
+            .await
+            .unwrap();
+
+        // Start recovery while empty: loop backs off to 30 s.
+        services.desktop_recover().await.unwrap();
+
+        // Insert an outbox entry and notify; the loop must flush it well
+        // before the 30 s backed-off fallback timer expires.
+        let outbox_key = "desktop.v1/outbox/request:req-wake-1";
+        let outbox_val = json!({
+            "workspaceId": ws.as_str(),
+            "agentId": agent.as_str(),
+            "delivered": false,
+            "payload": {
+                "type": "desktop_control",
+                "requestId": "req-wake-1",
+                "outcome": "denied",
+                "state": { "status": "inactive" },
+                "message": "Desktop control request was denied."
+            }
+        });
+        store
+            .set_setting(outbox_key, &outbox_val.to_string())
+            .await
+            .unwrap();
+        assert_eq!(store.desktop_outbox().await.unwrap().len(), 1);
+        services.desktop.outbox_wake.notify_one();
+
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(2)),
+            async {
+                loop {
+                    if store.desktop_outbox().await.unwrap().is_empty() {
+                        break;
+                    }
+                    // timing-guard: wait for wake-triggered desktop outbox flush
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            },
+        )
+        .await
+        .expect("outbox_wake must wake backed-off desktop_recover loop immediately");
+
+        services.settings_tasks.close();
     }
 }

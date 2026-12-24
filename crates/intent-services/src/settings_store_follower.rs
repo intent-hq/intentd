@@ -30,8 +30,13 @@ use crate::settings_registry::{SettingsChanged, SettingsRegistry};
 use crate::Services;
 
 /// How often the orchestrator re-reads a tenant's settings revision when no
-/// `settings:changed` wakes it first: the fallback.
+/// networked event fabric is active and no `settings:changed` wakes it first.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Fallback poll interval when the tenant's event bus is backed by a networked
+/// fabric (NATS), which already pushes `settings:changed` and `Delivery::Lagged`
+/// across processes immediately.
+pub const NETWORKED_FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 /// What one [`poll_once`] did.
 #[derive(Debug)]
@@ -117,8 +122,9 @@ pub struct StoreSettingsFollower {
 }
 
 impl StoreSettingsFollower {
-    /// Follow `services`' settings: on each `settings:changed` on its bus,
-    /// and every `interval` without one. A file-backed (or
+    /// Follow `services`' settings: once right after subscribing (catching any
+    /// write between initial load and start), then on each `settings:changed`
+    /// on its bus, and every `interval` without one. A file-backed (or
     /// missing) registry has nothing to follow: the task ends at once.
     #[must_use]
     pub fn start(services: Services, interval: Duration) -> Self {
@@ -183,12 +189,20 @@ async fn follow(
     if store_registry(&services).is_none() {
         return;
     }
+    // Poll once right after subscribing so any write committed between
+    // `SettingsRegistry::load_from_store` and `start()` is adopted immediately
+    // rather than waiting up to `interval`.
+    let mut initial_poll = true;
     loop {
-        tokio::select! {
-            biased;
-            _ = stopped.changed() => return,
-            () = tokio::time::sleep(interval) => {}
-            () = next_change(&mut changes) => {}
+        if initial_poll {
+            initial_poll = false;
+        } else {
+            tokio::select! {
+                biased;
+                _ = stopped.changed() => return,
+                () = tokio::time::sleep(interval) => {}
+                () = next_change(&mut changes) => {}
+            }
         }
         if *stopped.borrow() {
             return;

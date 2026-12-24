@@ -8,6 +8,14 @@ use serde_json::{json, Value};
 use crate::runtime::RuntimeStateExt;
 use intent_services::feature_api::feature_ports::{monitor_id, wake_id};
 
+/// Minimum cadence for script-monitor maintenance while work is active or
+/// immediately after a wake (preserves desktop 1 s responsiveness).
+const MONITOR_MAINTENANCE_MIN_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Maximum fallback poll interval while the tenant has no active script
+/// monitors, notification jobs, admission rows, or pending completion retries.
+const MONITOR_MAINTENANCE_MAX_POLL: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Script-monitor delivery, export deferral and maintenance, on [`Services`].
 pub(crate) trait ScriptMonitorExt {
     async fn active_script_monitor_ids(
@@ -27,6 +35,8 @@ pub(crate) trait ScriptMonitorExt {
         metadata: Option<&Value>,
     ) -> bool;
     fn start_script_monitor_maintenance(&self);
+    fn wake_script_monitor_maintenance(&self);
+    async fn run_script_monitor_maintenance_pass(&self) -> bool;
     async fn active_script_monitors_for_agent(&self, agent: &AgentId) -> Vec<Value>;
     async fn annotate_waiting_on_script_monitors(&self, agent: &AgentId, data: &mut Value);
     async fn dispatch_script_monitor(&self, row: &ScriptMonitor);
@@ -128,6 +138,7 @@ impl ScriptMonitorExt for Services {
             .lock()
             .expect("monitor completion retries")
             .insert((agent.clone(), id.to_owned()));
+        self.wake_script_monitor_maintenance();
         self.retry_script_monitor_completion(agent, id).await;
     }
 
@@ -175,8 +186,111 @@ impl ScriptMonitorExt for Services {
             content.to_owned(),
             metadata.cloned(),
         );
+        self.wake_script_monitor_maintenance();
         true
     }
+    fn wake_script_monitor_maintenance(&self) {
+        self.runtime()
+            .script_locks
+            .monitor_maintenance_wake
+            .notify_one();
+    }
+
+    async fn run_script_monitor_maintenance_pass(&self) -> bool {
+        #[cfg(test)]
+        self.runtime()
+            .script_locks
+            .monitor_maintenance_passes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        let completions = self
+            .runtime()
+            .script_locks
+            .monitor_completions
+            .lock()
+            .expect("monitor completion retries")
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut had_work = !completions.is_empty();
+        for (agent, id) in completions {
+            self.retry_script_monitor_completion(&agent, &id).await;
+        }
+        if !had_work {
+            match self.store().script_monitor_maintenance_needed().await {
+                Ok(false) => return false,
+                Ok(true) => {
+                    had_work = true;
+                }
+                Err(error) => {
+                    if self.store().refused_by_own_fence(&error) {
+                        tracing::debug!(%error, "script monitor maintenance probe refused by the fired tenant fence");
+                        return false;
+                    }
+                    tracing::warn!(%error, "script monitor maintenance probe failed; will retry");
+                    return true;
+                }
+            }
+        }
+        if let Err(error) = self.store().cleanup_completed_script_notifications().await {
+            if self.store().refused_by_own_fence(&error) {
+                // The fence fired during this tick; the next one stops.
+                tracing::debug!(%error, "completed notification cleanup refused by the fired tenant fence");
+                return false;
+            }
+            tracing::warn!(%error, "completed notification cleanup will retry");
+            had_work = true;
+        }
+        if let Ok(rows) = self.store().pending_script_monitors().await {
+            if !rows.is_empty() {
+                had_work = true;
+            }
+            for (row, _) in rows {
+                if row.state == "active" {
+                    if let Err(error) = self
+                        .script_manager()
+                        .reconcile_monitor(&row.workspace_id, &row.monitor_id)
+                        .await
+                    {
+                        if self.store().refused_by_own_fence(&error) {
+                            tracing::debug!(%error, monitor=%row.monitor_id, "script monitor reconciliation refused by the fired tenant fence");
+                        } else {
+                            tracing::warn!(%error, monitor=%row.monitor_id, "script monitor reconciliation failed; will retry");
+                        }
+                    }
+                } else {
+                    self.dispatch_script_monitor(&row).await;
+                }
+            }
+        }
+        if let Ok(jobs) = self.store().script_notification_jobs().await {
+            if !jobs.is_empty() {
+                had_work = true;
+            }
+            for job in jobs {
+                if let Err(error) = self.dispatch_script_notification(&job).await {
+                    if self.store().refused_by_own_fence(&error) {
+                        tracing::debug!(%error, wake=%job.wake_id, "script notification refused by the fired tenant fence");
+                    } else {
+                        tracing::warn!(%error, wake=%job.wake_id, "script notification remains pending");
+                    }
+                }
+            }
+        }
+        if let (Some(drainer), Ok(owners)) = (
+            self.feature_agent_wake().queue_drainer(self),
+            self.store().script_notification_delivery_owners().await,
+        ) {
+            if !owners.is_empty() {
+                had_work = true;
+            }
+            for (agent, ws) in owners {
+                Arc::clone(&drainer).try_drain_queue(agent, ws).await;
+            }
+        }
+        had_work
+    }
+
     fn start_script_monitor_maintenance(&self) {
         if self
             .runtime()
@@ -184,18 +298,36 @@ impl ScriptMonitorExt for Services {
             .monitor_maintenance
             .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
+            self.wake_script_monitor_maintenance();
             return;
         }
         let services = self.clone();
+        let wake = Arc::clone(&self.runtime().script_locks.monitor_maintenance_wake);
+        #[cfg(test)]
+        let (min_poll, max_poll) = self
+            .runtime()
+            .script_locks
+            .monitor_maintenance_timing
+            .lock()
+            .expect("monitor maintenance timing")
+            .unwrap_or((MONITOR_MAINTENANCE_MIN_POLL, MONITOR_MAINTENANCE_MAX_POLL));
+        #[cfg(not(test))]
+        let (min_poll, max_poll) = (MONITOR_MAINTENANCE_MIN_POLL, MONITOR_MAINTENANCE_MAX_POLL);
         intent_core::spawn_daemon(async move {
-            let mut sweep = tokio::time::interval(std::time::Duration::from_secs(1));
+            let fence = services.store().tenant_fence();
+            let fenced = async {
+                match &fence {
+                    Some(fence) => fence.fenced().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(fenced);
+            let mut backoff = min_poll.saturating_mul(2).min(max_poll);
             loop {
                 // Shutdown closes the settings task group before the store
                 // closes; stop here so no tick writes to a closing store.
-                tokio::select! {
-                    biased;
-                    () = services.feature_settings_tasks().closed() => break,
-                    _ = sweep.tick() => {}
+                if services.feature_settings_tasks().is_closed() {
+                    break;
                 }
                 // Once this process's tenant fence fired, every write of
                 // the tenant is refused: nothing is left to maintain here.
@@ -206,67 +338,25 @@ impl ScriptMonitorExt for Services {
                 {
                     break;
                 }
-                let completions = services
-                    .runtime()
-                    .script_locks
-                    .monitor_completions
-                    .lock()
-                    .expect("monitor completion retries")
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>();
-                for (agent, id) in completions {
-                    services.retry_script_monitor_completion(&agent, &id).await;
-                }
-                if let Err(error) = services
-                    .store()
-                    .cleanup_completed_script_notifications()
-                    .await
-                {
-                    if services.store().refused_by_own_fence(&error) {
-                        // The fence fired during this tick; the next one stops.
-                        tracing::debug!(%error, "completed notification cleanup refused by the fired tenant fence");
-                    } else {
-                        tracing::warn!(%error, "completed notification cleanup will retry");
+                // Run immediately on tenant open / lease takeover and after
+                // every wake or fallback expiry.
+                let had_work = services.run_script_monitor_maintenance_pass().await;
+                let sleep_for = if had_work {
+                    backoff = min_poll;
+                    min_poll
+                } else {
+                    let current = backoff;
+                    backoff = backoff.saturating_mul(4).min(max_poll);
+                    current
+                };
+                tokio::select! {
+                    biased;
+                    () = services.feature_settings_tasks().closed() => break,
+                    () = &mut fenced => break,
+                    () = wake.notified() => {
+                        backoff = min_poll;
                     }
-                }
-                if let Ok(rows) = services.store().pending_script_monitors().await {
-                    for (row, _) in rows {
-                        if row.state == "active" {
-                            if let Err(error) = services
-                                .script_manager()
-                                .reconcile_monitor(&row.workspace_id, &row.monitor_id)
-                                .await
-                            {
-                                if services.store().refused_by_own_fence(&error) {
-                                    tracing::debug!(%error, monitor=%row.monitor_id, "script monitor reconciliation refused by the fired tenant fence");
-                                } else {
-                                    tracing::warn!(%error, monitor=%row.monitor_id, "script monitor reconciliation failed; will retry");
-                                }
-                            }
-                        } else {
-                            services.dispatch_script_monitor(&row).await;
-                        }
-                    }
-                }
-                if let Ok(jobs) = services.store().script_notification_jobs().await {
-                    for job in jobs {
-                        if let Err(error) = services.dispatch_script_notification(&job).await {
-                            if services.store().refused_by_own_fence(&error) {
-                                tracing::debug!(%error, wake=%job.wake_id, "script notification refused by the fired tenant fence");
-                            } else {
-                                tracing::warn!(%error, wake=%job.wake_id, "script notification remains pending");
-                            }
-                        }
-                    }
-                }
-                if let (Some(drainer), Ok(owners)) = (
-                    services.feature_agent_wake().queue_drainer(&services),
-                    services.store().script_notification_delivery_owners().await,
-                ) {
-                    for (agent, ws) in owners {
-                        Arc::clone(&drainer).try_drain_queue(agent, ws).await;
-                    }
+                    () = tokio::time::sleep(sleep_for) => {}
                 }
             }
             services
@@ -393,6 +483,7 @@ impl ScriptMonitorExt for Services {
         )?;
         // This transaction, not the transcript or best-effort snapshot, transfers ownership.
         self.store().admit_script_notification(&receipt).await?;
+        self.wake_script_monitor_maintenance();
         agents.publish_queue_updated(self, &job.agent_id).await;
         drop(lane);
         drainer
@@ -416,9 +507,14 @@ impl ScriptMonitorExt for Services {
         {
             return Ok(false);
         }
-        self.store()
+        let accepted = self
+            .store()
             .accept_script_notification(agent, monitor_id(metadata).expect("monitor checked"))
-            .await
+            .await?;
+        if accepted {
+            self.wake_script_monitor_maintenance();
+        }
+        Ok(accepted)
     }
 
     async fn script_monitor_delivery_allowed(

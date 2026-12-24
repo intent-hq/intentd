@@ -586,6 +586,7 @@ pub(crate) async fn load_all(svc: &Services) -> Result<Vec<(String, ProviderConf
 
 /// The removed entries whose key is kept only for the reaper: `(row id,
 /// removed entry id, its settings)`.
+#[cfg(test)]
 pub(crate) async fn load_retired(svc: &Services) -> Result<Vec<(String, String, ProviderConfig)>> {
     Ok(load_rows(svc)
         .await?
@@ -597,10 +598,33 @@ pub(crate) async fn load_retired(svc: &Services) -> Result<Vec<(String, String, 
         .collect())
 }
 
+/// Both active and retired cloud machine provider entries in one store read.
+pub(crate) async fn load_all_and_retired(
+    svc: &Services,
+) -> Result<(
+    Vec<(String, ProviderConfig)>,
+    Vec<(String, String, ProviderConfig)>,
+)> {
+    let mut entries = Vec::new();
+    let mut retired = Vec::new();
+    for (id, config) in load_rows(svc).await? {
+        if let Some(from) = config.retired_from.clone() {
+            retired.push((id, from, config));
+        } else {
+            entries.push((id, config));
+        }
+    }
+    Ok((entries, retired))
+}
+
 pub(crate) async fn save(svc: &Services, id: &str, config: &ProviderConfig) -> Result<()> {
     let json = serde_json::to_string(config)
         .map_err(|e| Error::Internal(format!("encode the E2B settings: {e}")))?;
-    svc.store().save_cloud_machine_provider(id, &json).await
+    svc.store().save_cloud_machine_provider(id, &json).await?;
+    if let Ok(feature) = super::feature(svc) {
+        feature.cloud.supervisor_wake.notify_one();
+    }
+    Ok(())
 }
 
 /// Entry `id`'s saved key.

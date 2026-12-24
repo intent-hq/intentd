@@ -153,6 +153,7 @@ impl ScriptManager {
         let _monitor_lane = self.locks.monitor_lane.lock().await;
         if let Err(error) = self.reconcile_script_monitors_locked(ws, id).await {
             tracing::warn!(%error,"monitor reconciliation failed");
+            self.locks.monitor_maintenance_wake.notify_one();
             return;
         }
         let preserve_marker = self.scripts.lock().unwrap().get(&key).is_some_and(|m| {
@@ -188,11 +189,13 @@ impl ScriptManager {
             Ok(false) => return,
             Err(error) => {
                 tracing::warn!(script = %id, %error, "script result persistence failed; leaving active");
+                self.locks.monitor_maintenance_wake.notify_one();
                 return;
             }
         }
         if let Err(error) = self.reconcile_script_monitors_locked(ws, id).await {
             tracing::warn!(%error,"monitor result failed");
+            self.locks.monitor_maintenance_wake.notify_one();
         }
         self.emit_changed_locked(ws, id, "updated").await;
     }

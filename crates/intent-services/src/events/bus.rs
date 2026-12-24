@@ -307,6 +307,13 @@ impl EventBus {
         self.tx.receiver_count()
     }
 
+    /// Whether this bus is backed by a cross-process networked fabric (e.g.
+    /// NATS) rather than an in-process-only broadcast ring.
+    #[must_use]
+    pub fn is_networked(&self) -> bool {
+        self.tx.is_networked()
+    }
+
     /// Broadcast values not yet read by every live subscriber's delivery task.
     #[cfg(test)]
     pub(super) fn undelivered_broadcasts(&self) -> usize {

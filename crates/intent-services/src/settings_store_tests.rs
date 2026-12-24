@@ -535,3 +535,33 @@ async fn without_an_event_the_poll_still_adopts_another_writers_revision() {
     holds_revision(&svc, 1).await;
     follower.shutdown().await;
 }
+
+/// A write committed between `SettingsRegistry::load_from_store` and
+/// `StoreSettingsFollower::start` (before the follower subscribed to the bus)
+/// is adopted immediately by the startup poll without waiting for the long
+/// fallback poll interval.
+#[tokio::test]
+async fn a_write_between_initial_load_and_follower_start_is_adopted_immediately() {
+    let dir = crate::test_support::test_tempdir("settings-follower-startup-race");
+    let doc = MemoryDocument::default();
+    let (svc, bus) = tenant_services(&dir, &doc).await;
+
+    // Another process writes after `load_from_store` and before `start()`
+    // subscribes; no `settings:changed` event is delivered to the follower.
+    let other = registry(&doc);
+    other.apply(&set("git.autoCommit", json!(false))).unwrap();
+
+    let mut follower =
+        StoreSettingsFollower::start(svc.clone(), std::time::Duration::from_secs(3600));
+    holds_revision(&svc, 1).await;
+    assert_eq!(
+        svc.settings_registry().unwrap().get("git.autoCommit"),
+        Some(json!(false))
+    );
+
+    // Subsequent event-driven writes still wake the follower normally.
+    other.apply(&set("git.autoCommit", json!(true))).unwrap();
+    another_process_changed_settings(&bus, 2);
+    holds_revision(&svc, 2).await;
+    follower.shutdown().await;
+}

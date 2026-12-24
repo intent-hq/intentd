@@ -235,6 +235,17 @@ impl PgStore {
         tx.commit().await.map_err(db)
     }
 
+    pub async fn script_monitor_maintenance_needed(&self) -> Result<bool> {
+        self.exists(
+            "SELECT EXISTS(\
+                SELECT 1 FROM script_monitor WHERE tenant_id = $1 AND state = 'active' \
+                UNION ALL SELECT 1 FROM script_notification_job WHERE tenant_id = $1 \
+                UNION ALL SELECT 1 FROM agent_queue_admission WHERE tenant_id = $1)",
+            &[],
+        )
+        .await
+    }
+
     pub async fn pending_script_monitors(&self) -> Result<Vec<(ScriptMonitor, bool)>> {
         let mut tx = self.begin().await?;
         let rows: Vec<(String, i64)> = sqlx::query_as(

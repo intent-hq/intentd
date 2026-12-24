@@ -282,10 +282,12 @@ impl ScriptManager {
                 pending_terminal: None,
             },
         );
-        self.emit_monitor(&row, "registered").await;
         if let Some(services) = &self.owner_services {
             services.start_script_monitor_maintenance();
+        } else {
+            self.locks.monitor_maintenance_wake.notify_one();
         }
+        self.emit_monitor(&row, "registered").await;
 
         Ok(json!({"ok":true,"monitor":row}))
     }
@@ -351,6 +353,7 @@ impl ScriptManager {
                 pending_terminal: None,
             },
         );
+        self.locks.monitor_maintenance_wake.notify_one();
         self.emit_monitor(&old, "registered").await;
     }
 
@@ -384,6 +387,7 @@ impl ScriptManager {
                 {
                     window.pending_terminal = Some(row.clone());
                 }
+                self.locks.monitor_maintenance_wake.notify_one();
                 return Err(error);
             }
         };
@@ -393,6 +397,7 @@ impl ScriptManager {
                 .lock()
                 .unwrap()
                 .remove(&row.monitor_id);
+            self.locks.monitor_maintenance_wake.notify_one();
             self.emit_monitor(row, &row.state).await;
             if let Some(services) = self.owner_services.clone() {
                 let row = row.clone();

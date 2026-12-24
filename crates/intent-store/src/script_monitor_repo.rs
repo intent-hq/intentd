@@ -114,6 +114,15 @@ impl Store {
         dispatch!(self, backend => backend.pending_script_monitors().await)
     }
 
+    /// Cheap read-only check of whether the script-monitor maintenance loop has
+    /// any active monitors, pending notification jobs, or admission rows
+    /// (pending, accepted, or completed) to process.
+    /// # Errors
+    /// Returns storage failures.
+    pub async fn script_monitor_maintenance_needed(&self) -> Result<bool> {
+        dispatch!(self, backend => backend.script_monitor_maintenance_needed().await)
+    }
+
     /// Read pending notification work, never monitor history.
     /// # Errors
     /// Returns storage/decoding failures.
@@ -397,6 +406,18 @@ impl crate::SqliteStore {
         sqlx::query("UPDATE script_monitor SET cancel_intent=? WHERE workspace_id=? AND id=? AND state='active'")
             .bind(reserve).bind(ws.as_str()).bind(id).execute(self.write_pool()).await.map_err(db)?;
         Ok(())
+    }
+
+    pub async fn script_monitor_maintenance_needed(&self) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(\
+                SELECT 1 FROM script_monitor WHERE state='active' \
+                UNION ALL SELECT 1 FROM script_notification_job \
+                UNION ALL SELECT 1 FROM agent_queue_admission)",
+        )
+        .fetch_one(self.read_pool())
+        .await
+        .map_err(db)
     }
 
     pub async fn pending_script_monitors(&self) -> Result<Vec<(ScriptMonitor, bool)>> {
