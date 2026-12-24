@@ -220,7 +220,7 @@ pub async fn serve_tenant_with_kind(
         ClaimMode::Start,
         kind,
         default_repos_transport(kind),
-        crate::object_storage::object_storage(),
+        crate::object_storage::object_storage_for_tenant(kind),
     )
     .await?;
     match claimed {
@@ -260,7 +260,7 @@ pub async fn serve_tenant_with_kind_and_repos_transport(
         ClaimMode::Start,
         kind,
         repos_transport,
-        crate::object_storage::object_storage(),
+        crate::object_storage::object_storage_for_tenant(kind),
     )
     .await?;
     match claimed {
@@ -304,6 +304,47 @@ pub async fn serve_tenant_with_kind_and_repos(
     .await
 }
 
+/// [`serve_tenant_with_kind`] with explicit [`crate::repos::ReposTransport`]
+/// and [`crate::object_storage::ObjectStorageBackend`].
+///
+/// # Errors
+/// As [`serve_tenant`].
+#[expect(clippy::too_many_arguments)]
+pub async fn serve_tenant_with_kind_and_transports(
+    pool: PgPool,
+    tenant: &str,
+    data_dir: &Path,
+    instance: &str,
+    timing: LeaseTiming,
+    sweeps: TenantSweepTiming,
+    keyring: Arc<SecretKeyring>,
+    orchestrator: OrchestratorOnly,
+    kind: TenantKind,
+    repos_transport: Option<Arc<dyn crate::repos::ReposTransport>>,
+    object_storage: Option<Arc<crate::object_storage::ObjectStorageBackend>>,
+) -> Result<ServedTenant> {
+    let claimed = try_serve_tenant_with(
+        pool,
+        tenant,
+        data_dir,
+        instance,
+        timing,
+        &sweeps,
+        keyring,
+        orchestrator,
+        ClaimMode::Start,
+        kind,
+        repos_transport,
+        object_storage,
+    )
+    .await?;
+    match claimed {
+        Claimed::Served(served) => Ok(*served),
+        Claimed::Held(held) => Err(held.into_error()),
+        Claimed::NotOpen(state) => Err(not_open(tenant, state)),
+    }
+}
+
 /// [`serve_tenant_with_kind`] with explicit `intentd-repos` client and object
 /// storage backend (`None` fails closed with `cloud-managed` for cloud tenants).
 ///
@@ -323,26 +364,20 @@ pub async fn serve_tenant_with_kind_and_deps(
     repos_client: Option<Arc<crate::repos::ReposServiceClient>>,
     object_storage: Option<Arc<crate::object_storage::ObjectStorageBackend>>,
 ) -> Result<ServedTenant> {
-    let claimed = try_serve_tenant_with(
+    serve_tenant_with_kind_and_transports(
         pool,
         tenant,
         data_dir,
         instance,
         timing,
-        &sweeps,
+        sweeps,
         keyring,
         orchestrator,
-        ClaimMode::Start,
         kind,
         repos_client.map(|c| c as Arc<dyn crate::repos::ReposTransport>),
         object_storage,
     )
-    .await?;
-    match claimed {
-        Claimed::Served(served) => Ok(*served),
-        Claimed::Held(held) => Err(held.into_error()),
-        Claimed::NotOpen(state) => Err(not_open(tenant, state)),
-    }
+    .await
 }
 
 /// A start never refuses a tenant's state (it reopens it): an internal
@@ -420,7 +455,7 @@ pub async fn try_serve_tenant_with_kind(
         ClaimMode::Start,
         kind,
         default_repos_transport(kind),
-        crate::object_storage::object_storage(),
+        crate::object_storage::object_storage_for_tenant(kind),
     )
     .await
     .and_then(|claimed| match claimed {
@@ -502,46 +537,107 @@ fn uses_local_mirror(
         != Some(crate::object_storage::OrchestratorStorageMode::Object)
 }
 
+/// Whether a tenant of `kind` with `object_storage` uses object-backed A7
+/// storage ports rather than legacy tenant-dir disk roots.
+fn uses_object_backed_storage(
+    kind: TenantKind,
+    object_storage: Option<&Arc<crate::object_storage::ObjectStorageBackend>>,
+) -> bool {
+    kind.is_cloud()
+        || object_storage.is_some()
+        || crate::object_storage::orchestrator_storage_mode_if_installed()
+            == Some(crate::object_storage::OrchestratorStorageMode::Object)
+}
+
+async fn dir_is_non_empty(path: &Path) -> bool {
+    let Ok(mut entries) = tokio::fs::read_dir(path).await else {
+        return false;
+    };
+    entries.next_entry().await.ok().flatten().is_some()
+}
+
+fn app_record_missing_bundle_files(record_json: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(record_json) else {
+        return true;
+    };
+    val.get("bundleFiles")
+        .and_then(serde_json::Value::as_object)
+        .is_none_or(serde_json::Map::is_empty)
+}
+
 /// Preflight guard for `TenantKind::SelfHosted` tenants opening in object mode:
-/// refuse to open if legacy on-disk repositories exist (`workspace.repo_id IS NULL`
-/// with a non-empty `repository_path` or `worktree_path`, or a non-empty
-/// `<tenant_dir>/workspaces` directory) so existing data is never silently
-/// orphaned before migration.
-async fn check_legacy_repos_preflight(store: &Store, dir: &Path, tenant: &str) -> Result<()> {
+/// refuse to open if legacy on-disk repositories or A7 files/rows exist so
+/// existing data is never silently hidden before migration (R22, R23).
+async fn check_legacy_storage_preflight(
+    store: &Store,
+    dir: &Path,
+    tenant: &str,
+    check_repos: bool,
+    check_a7: bool,
+) -> Result<()> {
     let mut findings = Vec::new();
-    let workspaces_dir = dir.join("workspaces");
-    if let Ok(mut entries) = tokio::fs::read_dir(&workspaces_dir).await {
-        if entries.next_entry().await.ok().flatten().is_some() {
+    if check_repos {
+        let workspaces_dir = dir.join("workspaces");
+        if dir_is_non_empty(&workspaces_dir).await {
             findings.push(format!("non-empty {}", workspaces_dir.display()));
         }
+        let workspaces = store
+            .list_workspaces(intent_core::WorkspaceListFilter {
+                include_archived: true,
+                include_retired: true,
+            })
+            .await?;
+        let has_non_empty = |opt: Option<&str>| opt.map(str::trim).is_some_and(|p| !p.is_empty());
+        let unmigrated_rows = workspaces
+            .iter()
+            .filter(|ws| {
+                ws.status != intent_core::WorkspaceStatus::Deleted
+                    && ws.repo_id.is_none()
+                    && (has_non_empty(ws.repository_path.as_deref())
+                        || has_non_empty(ws.worktree_path.as_deref()))
+            })
+            .count();
+        if unmigrated_rows > 0 {
+            findings.push(format!(
+                "{unmigrated_rows} workspace row(s) with repo_id IS NULL and local repo/worktree path set"
+            ));
+        }
     }
-    let workspaces = store
-        .list_workspaces(intent_core::WorkspaceListFilter {
-            include_archived: true,
-            include_retired: true,
-        })
-        .await?;
-    let has_non_empty = |opt: Option<&str>| opt.map(str::trim).is_some_and(|p| !p.is_empty());
-    let unmigrated_rows = workspaces
-        .iter()
-        .filter(|ws| {
-            ws.status != intent_core::WorkspaceStatus::Deleted
-                && ws.repo_id.is_none()
-                && (has_non_empty(ws.repository_path.as_deref())
-                    || has_non_empty(ws.worktree_path.as_deref()))
-        })
-        .count();
-    if unmigrated_rows > 0 {
-        findings.push(format!(
-            "{unmigrated_rows} workspace row(s) with repo_id IS NULL and local repo/worktree path set"
-        ));
+    if check_a7 {
+        for legacy_dir in [
+            dir.join("assets"),
+            dir.join("apps"),
+            dir.join("script-output"),
+            chief_cwd_root(dir).join(".intent").join("attachments"),
+        ] {
+            if dir_is_non_empty(&legacy_dir).await {
+                findings.push(format!("non-empty {}", legacy_dir.display()));
+            }
+        }
+        let obj_store = intent_store::postgres::TenantObjectStore::new(store)?;
+        let unmigrated_attachments = obj_store.count_unmigrated_attachments().await?;
+        if unmigrated_attachments > 0 {
+            findings.push(format!(
+                "{unmigrated_attachments} attachment row(s) with object_key IS NULL"
+            ));
+        }
+        let app_records = store.list_app_records().await?;
+        let unmigrated_apps = app_records
+            .iter()
+            .filter(|json| app_record_missing_bundle_files(json))
+            .count();
+        if unmigrated_apps > 0 {
+            findings.push(format!(
+                "{unmigrated_apps} installed app(s) without object-backed bundleFiles"
+            ));
+        }
     }
     if findings.is_empty() {
         return Ok(());
     }
     Err(Error::Internal(format!(
-        "tenant {tenant}: unmigrated legacy on-disk repositories detected ({}); \
-         set {}=legacy to keep serving on-disk hubs until migration runs",
+        "tenant {tenant}: unmigrated legacy on-disk storage detected ({}); \
+         set {}=legacy to keep serving on-disk storage until migration runs",
         findings.join("; "),
         crate::object_storage::ORCHESTRATOR_STORAGE_MODE_ENV,
     )))
@@ -641,10 +737,15 @@ async fn try_serve_tenant_with(
             crate::tenant_scratch_dir(&dir).display()
         ))
     }));
+    let object_backed = uses_object_backed_storage(kind, object_storage.as_ref());
     if local_mirror {
         crate::process::probe_cow(dir.join("workspaces"));
-    } else if !kind.is_cloud() {
-        or_give_back!(check_legacy_repos_preflight(&store, &dir, tenant).await);
+    }
+    if !kind.is_cloud() && (!local_mirror || object_backed) {
+        or_give_back!(
+            check_legacy_storage_preflight(&store, &dir, tenant, !local_mirror, object_backed)
+                .await
+        );
     }
     let bus = or_give_back!(crate::tenant_bus(&store, tenant).await);
     let reverse = Arc::new(PrimaryReverseRegistry::new());
@@ -969,13 +1070,38 @@ fn follow_settings(services: &Services, fence: &TenantFence) -> SettingsFollower
     slot
 }
 
+fn apply_object_storage_ports(
+    services: Services,
+    tenant: &str,
+    scratch: &Path,
+    backend: &Arc<crate::object_storage::ObjectStorageBackend>,
+) -> Result<Services> {
+    let obj_store = intent_store::postgres::TenantObjectStore::new(services.store())?;
+    let att = backend.attachment_blobs(tenant, services.store().clone(), obj_store.clone())?;
+    let assets = backend.asset_blobs(tenant, obj_store.clone())?;
+    let apps = backend.app_bundles(tenant, obj_store.clone())?;
+    let scripts = backend.script_output_archive(tenant, scratch, obj_store.clone())?;
+    let maintenance = backend.tenant_maintenance(tenant, obj_store)?;
+    Ok(services
+        .with_upload_staging_budget(backend.staging_budget())
+        .with_object_storage_maintenance(maintenance)
+        .with_attachment_blobs(att)
+        .with_asset_blobs(assets)
+        .with_app_bundles(apps)
+        .with_script_output_archive(scripts))
+}
+
 /// Choose the tenant's four storage ports for `kind` (A7 design §2.3).
 ///
-/// `TenantKind::SelfHosted` keeps local disk implementations unchanged.
-/// `TenantKind::Cloud` swaps all four ports (`AttachmentBlobs`, `AssetBlobs`,
-/// `AppBundles`, `ScriptOutputArchive`) to S3-backed object implementations
-/// when `object_storage` is configured, or fails closed with `cloud-managed`
-/// (`UnconfiguredCloud*`) when absent (steps O6–O7).
+/// - `TenantKind::Cloud` swaps all four ports (`AttachmentBlobs`, `AssetBlobs`,
+///   `AppBundles`, `ScriptOutputArchive`) to S3-backed object implementations
+///   when `object_storage` is configured, or fails closed with `cloud-managed`
+///   (`UnconfiguredCloud*`) when absent.
+/// - `TenantKind::SelfHosted` uses the same object-backed ports whenever
+///   `object_storage` is supplied (S3 or `FsObjectStore`), fails closed with
+///   `UnconfiguredOrchestrator*` when `INTENTD_ORCHESTRATOR_STORAGE_MODE=object`
+///   is active without a backend (e.g. multi-replica without explicit shared
+///   storage), and keeps local disk implementations in legacy mode.
 fn apply_tenant_storage_ports(
     services: Services,
     kind: TenantKind,
@@ -985,39 +1111,43 @@ fn apply_tenant_storage_ports(
     object_storage: Option<Arc<crate::object_storage::ObjectStorageBackend>>,
 ) -> Result<Services> {
     match kind {
-        TenantKind::SelfHosted => Ok(services
-            .with_attachment_blobs(Arc::new(
-                intent_services::storage_ports::LocalAttachmentBlobs,
-            ))
-            .with_asset_blobs(Arc::new(
-                intent_services::storage_ports::LocalAssetBlobs::new(Some(dir.join("assets"))),
-            ))
-            .with_app_bundles(Arc::new(
-                intent_services::storage_ports::LocalAppBundles::new(dir.join("apps")),
-            ))
-            .with_script_output_archive(Arc::new(
-                intent_services::storage_ports::LocalScriptOutputArchive::new(dir.to_path_buf()),
-            ))),
-        TenantKind::Cloud => match object_storage {
-            Some(backend) => {
-                let obj_store = intent_store::postgres::TenantObjectStore::new(services.store())?;
-                let att = backend.attachment_blobs(
-                    tenant,
-                    services.store().clone(),
-                    obj_store.clone(),
-                )?;
-                let assets = backend.asset_blobs(tenant, obj_store.clone())?;
-                let apps = backend.app_bundles(tenant, obj_store.clone())?;
-                let scripts = backend.script_output_archive(tenant, scratch, obj_store.clone())?;
-                let maintenance = backend.tenant_maintenance(tenant, obj_store)?;
+        TenantKind::SelfHosted => match object_storage {
+            Some(backend) => apply_object_storage_ports(services, tenant, scratch, &backend),
+            None if crate::object_storage::orchestrator_storage_mode_if_installed()
+                == Some(crate::object_storage::OrchestratorStorageMode::Object) =>
+            {
                 Ok(services
-                    .with_upload_staging_budget(backend.staging_budget())
-                    .with_object_storage_maintenance(maintenance)
-                    .with_attachment_blobs(att)
-                    .with_asset_blobs(assets)
-                    .with_app_bundles(apps)
-                    .with_script_output_archive(scripts))
+                    .with_attachment_blobs(Arc::new(
+                        crate::object_storage::UnconfiguredOrchestratorAttachmentBlobs,
+                    ))
+                    .with_asset_blobs(Arc::new(
+                        crate::object_storage::UnconfiguredOrchestratorAssetBlobs,
+                    ))
+                    .with_app_bundles(Arc::new(
+                        crate::object_storage::UnconfiguredOrchestratorAppBundles,
+                    ))
+                    .with_script_output_archive(Arc::new(
+                        crate::object_storage::UnconfiguredCloudScriptOutputArchive::new(scratch),
+                    )))
             }
+            None => Ok(services
+                .with_attachment_blobs(Arc::new(
+                    intent_services::storage_ports::LocalAttachmentBlobs,
+                ))
+                .with_asset_blobs(Arc::new(
+                    intent_services::storage_ports::LocalAssetBlobs::new(Some(dir.join("assets"))),
+                ))
+                .with_app_bundles(Arc::new(
+                    intent_services::storage_ports::LocalAppBundles::new(dir.join("apps")),
+                ))
+                .with_script_output_archive(Arc::new(
+                    intent_services::storage_ports::LocalScriptOutputArchive::new(
+                        dir.to_path_buf(),
+                    ),
+                ))),
+        },
+        TenantKind::Cloud => match object_storage {
+            Some(backend) => apply_object_storage_ports(services, tenant, scratch, &backend),
             None => Ok(services
                 .with_attachment_blobs(Arc::new(
                     crate::object_storage::UnconfiguredCloudAttachmentBlobs,
@@ -1147,7 +1277,8 @@ fn tenant_services(
         .with_provider_profiles_store(provider_profiles)
         .with_orchestrator_mode(true)
         .with_tenant_kind(kind);
-    if kind.is_cloud() {
+    let object_backed_storage = uses_object_backed_storage(kind, object_storage.as_ref());
+    if object_backed_storage {
         services = services.with_script_output_dir(&scratch);
     } else {
         services = services
@@ -1247,6 +1378,9 @@ pub struct ServedReplica {
     /// Repository transport injected when the replica opened, preserved if
     /// [`ServedReplica::try_claim`] promotes this replica to owner.
     repos_transport: Option<Arc<dyn crate::repos::ReposTransport>>,
+    /// Object storage backend injected when the replica opened, preserved if
+    /// [`ServedReplica::try_claim`] promotes this replica to owner.
+    object_storage: Option<Arc<crate::object_storage::ObjectStorageBackend>>,
 }
 
 impl Drop for ServedReplica {
@@ -1405,6 +1539,7 @@ pub async fn serve_replica_with_kind_and_repos_transport(
     let (holder_tx, holder_rx) = tokio::sync::watch::channel(holder.clone());
     let (state_tx, state_rx) = tokio::sync::watch::channel(state);
     let replica = ReplicaState::new(holder_rx.clone());
+    let object_storage = crate::object_storage::object_storage_for_tenant(kind);
     let services = tenant_services(
         store.clone(),
         bus.clone(),
@@ -1420,7 +1555,7 @@ pub async fn serve_replica_with_kind_and_repos_transport(
         0,
         Some(pool_for_repos),
         repos_transport.clone(),
-        crate::object_storage::object_storage(),
+        object_storage.clone(),
     )?;
     let settings_follower = SettingsFollowerSlot(Arc::new(tokio::sync::Mutex::new(Some(
         StoreSettingsFollower::start(services.clone(), settings_poll_interval()),
@@ -1455,6 +1590,7 @@ pub async fn serve_replica_with_kind_and_repos_transport(
         #[cfg(unix)]
         listeners: Arc::default(),
         repos_transport,
+        object_storage,
     })
 }
 
@@ -1714,7 +1850,9 @@ impl ServedReplica {
             self.repos_transport
                 .clone()
                 .or_else(|| default_repos_transport(self.services.tenant_kind())),
-            crate::object_storage::object_storage(),
+            self.object_storage.clone().or_else(|| {
+                crate::object_storage::object_storage_for_tenant(self.services.tenant_kind())
+            }),
         )
         .await
         {

@@ -82,8 +82,8 @@ impl JobHandler for WorkspaceObjectDeleteJob {
     }
 }
 
-/// Daily periodic job handler for [`OBJECT_ORPHAN_SWEEP_JOB`], wanted only on
-/// cloud tenants with object storage configured.
+/// Daily periodic job handler for [`OBJECT_ORPHAN_SWEEP_JOB`], wanted whenever
+/// object storage maintenance is configured on the tenant.
 pub struct ObjectOrphanSweepJob {
     period: Duration,
     min_age: Duration,
@@ -110,8 +110,7 @@ impl JobHandler for ObjectOrphanSweepJob {
     }
 
     fn wanted(&self, services: &Services) -> WantedFuture {
-        let wanted =
-            services.tenant_kind().is_cloud() && services.object_storage_maintenance().is_some();
+        let wanted = services.object_storage_maintenance().is_some();
         Box::pin(std::future::ready(wanted))
     }
 

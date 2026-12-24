@@ -1436,16 +1436,7 @@ async fn write_ready<W: AsyncWrite + Unpin>(
             None => false,
         }
     };
-    let obj_health =
-        crate::object_storage::object_storage().map(
-            |b| {
-                if b.is_healthy() {
-                    "ok"
-                } else {
-                    "degraded"
-                }
-            },
-        );
+    let obj_health = crate::object_storage::ready_object_storage_health();
     let (status, body) = if tenants > 0 && nats_unready {
         (
             "503 Service Unavailable",

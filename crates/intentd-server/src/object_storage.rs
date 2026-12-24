@@ -24,14 +24,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use intent_core::blob::{BlobStorage, LocalBlobStorage};
-use intent_core::{BoxFuture, Error, Result, WorkspaceId};
+use intent_core::{BoxFuture, Error, Result, TenantKind, WorkspaceId};
 #[cfg(feature = "postgres")]
 use intent_object_store::{
     ByteRange, ListOptions, ObjectKind, ObjectStoreError, PutBody, PutCondition, PutOptions,
     TenantId as ObjTenantId, TenantStore,
 };
 use intent_object_store::{
-    ObjectStore, S3ObjectStore, S3ObjectStoreConfig, StaticCredentials, TenantRoleConfig,
+    FsObjectStore, ObjectStore, S3ObjectStore, S3ObjectStoreConfig, StaticCredentials,
+    TenantRoleConfig,
 };
 use intent_services::feature_api::{
     AppBundleFile, AppBundles, AssetBlobChunk, AssetBlobData, AssetBlobSummary, AssetBlobs,
@@ -154,7 +155,41 @@ pub const DEFAULT_QUOTA_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 /// Default per-process upload staging budget (8 GiB, A7 design §2.4, §6).
 pub const DEFAULT_STAGING_BUDGET_BYTES: u64 = DEFAULT_UPLOAD_STAGING_BUDGET_BYTES;
 
-/// Parsed server object storage configuration.
+/// Parsed per-tenant quota and per-process upload staging budget shared by both
+/// S3 and filesystem object storage backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjectStorageLimits {
+    pub quota_bytes: u64,
+    pub staging_budget_bytes: u64,
+}
+
+impl Default for ObjectStorageLimits {
+    fn default() -> Self {
+        Self {
+            quota_bytes: DEFAULT_QUOTA_BYTES,
+            staging_budget_bytes: DEFAULT_STAGING_BUDGET_BYTES,
+        }
+    }
+}
+
+impl ObjectStorageLimits {
+    /// Parse [`QUOTA_BYTES_ENV`] and [`STAGING_BUDGET_BYTES_ENV`] with defaults.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if either variable is not a valid `u64`.
+    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> std::result::Result<Self, String> {
+        let quota_bytes = parse_u64(&get, QUOTA_BYTES_ENV, DEFAULT_QUOTA_BYTES)?;
+        let staging_budget_bytes =
+            parse_u64(&get, STAGING_BUDGET_BYTES_ENV, DEFAULT_STAGING_BUDGET_BYTES)?;
+        Ok(Self {
+            quota_bytes,
+            staging_budget_bytes,
+        })
+    }
+}
+
+/// Parsed server S3 object storage configuration (used for `TenantKind::Cloud`
+/// and optionally `TenantKind::SelfHosted`; never reads `INTENTD_OBJECTS_FS_DIR`).
 #[derive(Debug, Clone)]
 pub struct ObjectStorageConfig {
     pub s3: S3ObjectStoreConfig,
@@ -535,6 +570,18 @@ impl ObjectStorageBackend {
         ))
     }
 
+    /// Initialize a filesystem-backed [`ObjectStorageBackend`] for self-hosted
+    /// orchestrators (single-host or operator-provisioned RWX volume; never
+    /// used for `TenantKind::Cloud` via environment configuration).
+    #[must_use]
+    pub fn from_fs_dir(root: PathBuf, limits: ObjectStorageLimits) -> Self {
+        Self::new(
+            Arc::new(FsObjectStore::new(root)),
+            limits.quota_bytes,
+            limits.staging_budget_bytes,
+        )
+    }
+
     /// Underlying process-wide [`ObjectStore`] handle.
     #[must_use]
     pub fn object_store(&self) -> Arc<dyn ObjectStore> {
@@ -682,8 +729,9 @@ impl ObjectStorageBackend {
 }
 
 static OBJECT_STORAGE: OnceLock<Arc<ObjectStorageBackend>> = OnceLock::new();
+static ORCHESTRATOR_OBJECT_STORAGE: OnceLock<Arc<ObjectStorageBackend>> = OnceLock::new();
 
-/// Install the process-wide object storage backend (called once at startup).
+/// Install the process-wide S3 object storage backend (called once at startup).
 ///
 /// # Errors
 /// When a backend is already installed.
@@ -695,14 +743,131 @@ pub fn install_object_storage(
         .map_err(|_| "object storage backend is already installed".to_owned())
 }
 
-/// Process-wide object storage backend if configured.
+/// Process-wide S3 object storage backend if configured.
 #[must_use]
 pub fn object_storage() -> Option<Arc<ObjectStorageBackend>> {
     OBJECT_STORAGE.get().cloned()
 }
 
+/// Install the process-wide local filesystem object storage backend for
+/// `TenantKind::SelfHosted` orchestrators (`INTENTD_OBJECTS_FS_DIR` or
+/// single-host `<data_dir>/objects`). Never returned to `TenantKind::Cloud`.
+///
+/// # Errors
+/// When an orchestrator filesystem object storage backend is already installed.
+pub fn install_orchestrator_object_storage(
+    backend: Arc<ObjectStorageBackend>,
+) -> std::result::Result<(), String> {
+    ORCHESTRATOR_OBJECT_STORAGE
+        .set(backend)
+        .map_err(|_| "orchestrator object storage backend is already installed".to_owned())
+}
+
+/// Process-wide self-hosted filesystem object storage backend if configured.
+#[must_use]
+pub fn orchestrator_object_storage() -> Option<Arc<ObjectStorageBackend>> {
+    ORCHESTRATOR_OBJECT_STORAGE.get().cloned()
+}
+
+/// Resolve the process-wide [`ObjectStorageBackend`] eligible for `kind`.
+///
+/// - `TenantKind::Cloud` ONLY ever receives the S3 backend ([`object_storage`]),
+///   never the local filesystem backend (R14).
+/// - `TenantKind::SelfHosted` returns `None` unless
+///   `INTENTD_ORCHESTRATOR_STORAGE_MODE=object` is installed; when active, it
+///   uses S3 if configured, otherwise the local filesystem backend.
+#[must_use]
+pub fn object_storage_for_tenant(kind: TenantKind) -> Option<Arc<ObjectStorageBackend>> {
+    resolve_object_storage_for_tenant(
+        kind,
+        orchestrator_storage_mode_if_installed(),
+        object_storage(),
+        orchestrator_object_storage(),
+    )
+}
+
+fn resolve_object_storage_for_tenant(
+    kind: TenantKind,
+    storage_mode: Option<OrchestratorStorageMode>,
+    s3_backend: Option<Arc<ObjectStorageBackend>>,
+    fs_backend: Option<Arc<ObjectStorageBackend>>,
+) -> Option<Arc<ObjectStorageBackend>> {
+    match kind {
+        TenantKind::Cloud => s3_backend,
+        TenantKind::SelfHosted => {
+            if storage_mode == Some(OrchestratorStorageMode::Object) {
+                s3_backend.or(fs_backend)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Combined object-storage health string for `GET /ready` across whichever
+/// backend (S3 or self-hosted `FsObjectStore`) is installed (R12).
+#[must_use]
+pub fn ready_object_storage_health() -> Option<&'static str> {
+    ready_object_storage_health_from(
+        object_storage().as_deref(),
+        orchestrator_object_storage().as_deref(),
+    )
+}
+
+fn ready_object_storage_health_from(
+    s3: Option<&ObjectStorageBackend>,
+    fs: Option<&ObjectStorageBackend>,
+) -> Option<&'static str> {
+    if s3.is_none() && fs.is_none() {
+        return None;
+    }
+    let ok = s3.is_none_or(ObjectStorageBackend::is_healthy)
+        && fs.is_none_or(ObjectStorageBackend::is_healthy);
+    Some(if ok { "ok" } else { "degraded" })
+}
+
+/// Resolve `(backend, include_cloud, include_static)` for
+/// [`TenantObjectDeletionRunner`] across both static and dynamic server modes.
+///
+/// - When S3 is installed, deletes deleted `Cloud` tenants and (when
+///   `INTENTD_ORCHESTRATOR_STORAGE_MODE=object`) deleted `Static` tenants.
+/// - When only the local `FsObjectStore` backend is installed, deletes ONLY
+///   deleted `Static` tenants (never `Cloud`, R14).
+#[must_use]
+pub fn tenant_deletion_target() -> Option<(Arc<ObjectStorageBackend>, bool, bool)> {
+    resolve_tenant_deletion_target(
+        orchestrator_storage_mode_if_installed(),
+        object_storage(),
+        orchestrator_object_storage(),
+    )
+}
+
+fn resolve_tenant_deletion_target(
+    storage_mode: Option<OrchestratorStorageMode>,
+    s3_backend: Option<Arc<ObjectStorageBackend>>,
+    fs_backend: Option<Arc<ObjectStorageBackend>>,
+) -> Option<(Arc<ObjectStorageBackend>, bool, bool)> {
+    let include_static = storage_mode == Some(OrchestratorStorageMode::Object);
+    if let Some(s3) = s3_backend {
+        return Some((s3, true, include_static));
+    }
+    if include_static {
+        if let Some(fs) = fs_backend {
+            return Some((fs, false, true));
+        }
+    }
+    None
+}
+
 fn unconfigured_err() -> Error {
     Error::CloudManaged("object storage is not configured on this server".to_owned())
+}
+
+fn unconfigured_orchestrator_err() -> Error {
+    Error::StorageUnavailable(format!(
+        "object storage is not configured for this orchestrator server; \
+         set {S3_BUCKET_ENV} or {FS_DIR_ENV}, or set {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy"
+    ))
 }
 
 #[cfg(feature = "postgres")]
@@ -859,6 +1024,145 @@ impl AssetBlobs for UnconfiguredCloudAssetBlobs {
         _length: u64,
     ) -> BoxFuture<'a, Result<AssetBlobChunk>> {
         Box::pin(async { Err(unconfigured_err()) })
+    }
+
+    fn list<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+    ) -> BoxFuture<'a, Result<Vec<AssetBlobSummary>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// Fail-closed [`AttachmentBlobs`] installed for `TenantKind::SelfHosted` in
+/// `object` mode when no shared object store is configured (for example
+/// multi-replica mode with neither `INTENTD_OBJECTS_S3_BUCKET` nor
+/// `INTENTD_OBJECTS_FS_DIR`, R13).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnconfiguredOrchestratorAttachmentBlobs;
+
+impl AttachmentBlobs for UnconfiguredOrchestratorAttachmentBlobs {
+    fn is_object_backed(&self) -> bool {
+        true
+    }
+
+    fn place<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _attachment_id: &'a str,
+        _root: Option<&'a str>,
+        _file_name: &'a str,
+        _source: &'a intent_services::storage_ports::AttachmentSource<'a>,
+    ) -> BoxFuture<'a, Result<PlacedAttachmentBlob>> {
+        Box::pin(async { Err(unconfigured_orchestrator_err()) })
+    }
+
+    fn keep_home_copy<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _attachment_id: &'a str,
+        _root: Option<&'a str>,
+        _stored_path: &'a str,
+        _source: &'a intent_services::storage_ports::AttachmentSource<'a>,
+    ) -> BoxFuture<'a, Result<KeptAttachmentBlob>> {
+        Box::pin(async { Err(unconfigured_orchestrator_err()) })
+    }
+
+    fn delete_placed<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _root: Option<&'a str>,
+        _stored_path: &'a str,
+        _object_key: Option<&'a str>,
+        _size: u64,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn exists<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _root: Option<&'a str>,
+        _record: &'a intent_store::AttachmentRecord,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async { Err(unconfigured_orchestrator_err()) })
+    }
+
+    fn read_range<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _root: Option<&'a str>,
+        _record: &'a intent_store::AttachmentRecord,
+        _max_bytes: u64,
+        _range: Option<(u64, u64)>,
+    ) -> BoxFuture<'a, Result<AttachmentBlobBytes>> {
+        Box::pin(async { Err(unconfigured_orchestrator_err()) })
+    }
+
+    fn import_file<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _attachment_id: &'a str,
+        _source_path: &'a Path,
+    ) -> BoxFuture<'a, Result<Option<ImportedAttachmentBlob>>> {
+        Box::pin(async { Err(unconfigured_orchestrator_err()) })
+    }
+}
+
+/// Fail-closed [`AssetBlobs`] installed for `TenantKind::SelfHosted` in
+/// `object` mode when no shared object store is configured (R13).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnconfiguredOrchestratorAssetBlobs;
+
+impl AssetBlobs for UnconfiguredOrchestratorAssetBlobs {
+    fn is_object_backed(&self) -> bool {
+        true
+    }
+
+    fn is_configured(&self) -> bool {
+        true
+    }
+
+    fn save<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _base_asset_id: &'a str,
+        _bytes: Vec<u8>,
+        _original_name: Option<String>,
+        _mime_type: String,
+        _created_at: String,
+    ) -> BoxFuture<'a, Result<SavedAssetBlob>> {
+        Box::pin(async { Err(unconfigured_orchestrator_err()) })
+    }
+
+    fn save_imported<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _asset_id: &'a str,
+        _bytes: Vec<u8>,
+        _original_name: Option<String>,
+        _mime_type: String,
+        _created_at: String,
+    ) -> BoxFuture<'a, Result<SavedAssetBlob>> {
+        Box::pin(async { Err(unconfigured_orchestrator_err()) })
+    }
+
+    fn read<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _asset_id: &'a str,
+    ) -> BoxFuture<'a, Result<AssetBlobData>> {
+        Box::pin(async { Err(unconfigured_orchestrator_err()) })
+    }
+
+    fn read_chunk<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _asset_id: &'a str,
+        _offset: u64,
+        _length: u64,
+    ) -> BoxFuture<'a, Result<AssetBlobChunk>> {
+        Box::pin(async { Err(unconfigured_orchestrator_err()) })
     }
 
     fn list<'a>(
@@ -1680,6 +1984,44 @@ impl AppBundles for UnconfiguredCloudAppBundles {
         _file_sha256: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
         Box::pin(async { Err(unconfigured_err()) })
+    }
+
+    fn delete_bundle<'a>(&'a self, _app_id: &'a str, _bundle_hash: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn delete_app<'a>(&'a self, _app_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// Fail-closed [`AppBundles`] installed for `TenantKind::SelfHosted` in
+/// `object` mode when no shared object store is configured (R13).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnconfiguredOrchestratorAppBundles;
+
+impl AppBundles for UnconfiguredOrchestratorAppBundles {
+    fn is_object_backed(&self) -> bool {
+        true
+    }
+
+    fn write_bundle<'a>(
+        &'a self,
+        _app_id: &'a str,
+        _bundle_hash: &'a str,
+        _files: Vec<AppBundleFile>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Err(unconfigured_orchestrator_err()) })
+    }
+
+    fn read_file<'a>(
+        &'a self,
+        _app_id: &'a str,
+        _bundle_hash: &'a str,
+        _path: &'a str,
+        _file_sha256: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+        Box::pin(async { Err(unconfigured_orchestrator_err()) })
     }
 
     fn delete_bundle<'a>(&'a self, _app_id: &'a str, _bundle_hash: &'a str) -> BoxFuture<'a, ()> {
@@ -2774,6 +3116,10 @@ pub struct TenantObjectDeletionConfig {
     pub holder_id: String,
     pub lease_ttl: Duration,
     pub poll_interval: Duration,
+    /// Whether to sweep deleted `PlacementKind::Cloud` tenants.
+    pub include_cloud: bool,
+    /// Whether to sweep deleted `PlacementKind::Static` (self-hosted) tenants.
+    pub include_static: bool,
 }
 
 #[cfg(feature = "postgres")]
@@ -2784,16 +3130,29 @@ impl TenantObjectDeletionConfig {
             holder_id: holder_id.into(),
             lease_ttl: DEFAULT_TENANT_DELETE_LEASE_TTL,
             poll_interval: DEFAULT_TENANT_DELETE_POLL_INTERVAL,
+            include_cloud: true,
+            include_static: true,
         }
+    }
+
+    /// Restrict which `tenant_placement.kind` values this runner sweeps.
+    ///
+    /// A runner backed by `FsObjectStore` sets `include_cloud = false` so it
+    /// never touches cloud tenants (R14).
+    #[must_use]
+    pub const fn with_placement_kinds(mut self, include_cloud: bool, include_static: bool) -> Self {
+        self.include_cloud = include_cloud;
+        self.include_static = include_static;
+        self
     }
 }
 
 /// Coordinates per-tenant deletion of the server's four object kinds
 /// (`attachments/`, `note-assets/`, `apps/`, `script-output/`) for deleted
-/// cloud tenants (`tenant_placement.status = 'deleted'`) across multiple
+/// tenants (`tenant_placement.status = 'deleted'`) across multiple
 /// `intentd-server` processes using the unified `lease` table.
 ///
-/// Never touches `repos/` (owned by `intentd-repos`, A3d-R8).
+/// Never touches `repos/` (owned by `intentd-repos` / `RepoEngine` maintenance, A3d-R8).
 #[cfg(feature = "postgres")]
 pub struct TenantObjectDeletionRunner {
     pool: intent_store::postgres::PgPool,
@@ -2821,12 +3180,32 @@ impl TenantObjectDeletionRunner {
     /// # Errors
     /// Propagates database errors.
     pub async fn discover_deleted_cloud_tenants(&self) -> Result<Vec<ObjTenantId>> {
+        self.discover_deleted_by_kinds(true, false).await
+    }
+
+    /// Discover deleted tenants matching this runner's configured placement
+    /// kinds (`Cloud` and/or `Static`) from cluster-scoped `tenant_placement`.
+    ///
+    /// # Errors
+    /// Propagates database errors.
+    pub async fn discover_deleted_tenants(&self) -> Result<Vec<ObjTenantId>> {
+        self.discover_deleted_by_kinds(self.config.include_cloud, self.config.include_static)
+            .await
+    }
+
+    async fn discover_deleted_by_kinds(
+        &self,
+        include_cloud: bool,
+        include_static: bool,
+    ) -> Result<Vec<ObjTenantId>> {
         let rows = intent_store::postgres::tenant_placements(&self.pool).await?;
         let mut out = Vec::new();
         for row in rows {
-            if row.kind == intent_store::postgres::PlacementKind::Cloud
-                && row.status == intent_store::postgres::PlacementStatus::Deleted
-            {
+            let kind_matches = match row.kind {
+                intent_store::postgres::PlacementKind::Cloud => include_cloud,
+                intent_store::postgres::PlacementKind::Static => include_static,
+            };
+            if kind_matches && row.status == intent_store::postgres::PlacementStatus::Deleted {
                 if let Ok(tid) = ObjTenantId::from_postgres_tenant(row.tenant.as_str()) {
                     out.push(tid);
                 }
@@ -2993,7 +3372,7 @@ impl TenantObjectDeletionRunner {
             tokio::select! {
                 () = &mut shutdown => break,
                 _ = tick.tick() => {
-                    match self.discover_deleted_cloud_tenants().await {
+                    match self.discover_deleted_tenants().await {
                         Ok(deleted) if !deleted.is_empty() => {
                             let _ = self.run_tenant_deletion_pass(&deleted).await;
                         }
@@ -3001,7 +3380,7 @@ impl TenantObjectDeletionRunner {
                         Err(err) => {
                             tracing::warn!(
                                 error = %err,
-                                "discover_deleted_cloud_tenants failed"
+                                "discover_deleted_tenants failed"
                             );
                         }
                     }
@@ -3068,6 +3447,138 @@ mod config_tests {
         let s3_err = ObjectStorageConfig::from_env(|k| both.get(k).map(|v| (*v).to_owned()))
             .expect_err("both FS and S3 must error in ObjectStorageConfig::from_env");
         assert!(s3_err.contains(S3_BUCKET_ENV) && s3_err.contains(FS_DIR_ENV));
+    }
+
+    #[test]
+    fn object_storage_limits_from_env_parses_defaults_and_rejects_bad_values() {
+        let empty: HashMap<&str, &str> = HashMap::new();
+        assert_eq!(
+            ObjectStorageLimits::from_env(|k| empty.get(k).map(|v| (*v).to_owned())).unwrap(),
+            ObjectStorageLimits::default()
+        );
+        let custom = HashMap::from([
+            (QUOTA_BYTES_ENV, "1024"),
+            (STAGING_BUDGET_BYTES_ENV, "2048"),
+        ]);
+        assert_eq!(
+            ObjectStorageLimits::from_env(|k| custom.get(k).map(|v| (*v).to_owned())).unwrap(),
+            ObjectStorageLimits {
+                quota_bytes: 1024,
+                staging_budget_bytes: 2048,
+            }
+        );
+        let bad = HashMap::from([(QUOTA_BYTES_ENV, "not-a-number")]);
+        let err = ObjectStorageLimits::from_env(|k| bad.get(k).map(|v| (*v).to_owned()))
+            .expect_err("invalid quota must fail");
+        assert!(err.contains(QUOTA_BYTES_ENV));
+    }
+
+    #[test]
+    fn cloud_never_receives_fs_backend_and_ready_health_covers_both() {
+        let fs = Arc::new(ObjectStorageBackend::from_fs_dir(
+            PathBuf::from("unused-fs"),
+            ObjectStorageLimits::default(),
+        ));
+        let s3_like = Arc::new(ObjectStorageBackend::from_fs_dir(
+            PathBuf::from("unused-s3"),
+            ObjectStorageLimits::default(),
+        ));
+
+        // Cloud NEVER receives fs_backend even in object mode (R14).
+        assert!(resolve_object_storage_for_tenant(
+            TenantKind::Cloud,
+            Some(OrchestratorStorageMode::Object),
+            None,
+            Some(Arc::clone(&fs)),
+        )
+        .is_none());
+        // SelfHosted gets fs_backend only in Object mode, never in Legacy mode.
+        assert!(resolve_object_storage_for_tenant(
+            TenantKind::SelfHosted,
+            Some(OrchestratorStorageMode::Legacy),
+            None,
+            Some(Arc::clone(&fs)),
+        )
+        .is_none());
+        assert!(resolve_object_storage_for_tenant(
+            TenantKind::SelfHosted,
+            Some(OrchestratorStorageMode::Object),
+            None,
+            Some(Arc::clone(&fs)),
+        )
+        .is_some());
+
+        // Deletion target for Fs-only never includes Cloud placements (R14).
+        let (_, include_cloud, include_static) = resolve_tenant_deletion_target(
+            Some(OrchestratorStorageMode::Object),
+            None,
+            Some(Arc::clone(&fs)),
+        )
+        .expect("fs target in object mode");
+        assert!(!include_cloud);
+        assert!(include_static);
+        assert!(resolve_tenant_deletion_target(
+            Some(OrchestratorStorageMode::Legacy),
+            None,
+            Some(Arc::clone(&fs)),
+        )
+        .is_none());
+
+        // Ready health reflects Fs and S3 backends (R12).
+        assert_eq!(ready_object_storage_health_from(None, None), None);
+        assert_eq!(
+            ready_object_storage_health_from(None, Some(&fs)),
+            Some("ok")
+        );
+        fs.set_healthy(false);
+        assert_eq!(
+            ready_object_storage_health_from(None, Some(&fs)),
+            Some("degraded")
+        );
+        assert_eq!(
+            ready_object_storage_health_from(Some(&s3_like), Some(&fs)),
+            Some("degraded")
+        );
+        fs.set_healthy(true);
+        assert_eq!(
+            ready_object_storage_health_from(Some(&s3_like), Some(&fs)),
+            Some("ok")
+        );
+    }
+
+    #[tokio::test]
+    async fn unconfigured_orchestrator_ports_fail_closed_with_storage_unavailable() {
+        let ws = WorkspaceId::from_string("ws-unconf".to_owned());
+        let att_err = UnconfiguredOrchestratorAttachmentBlobs
+            .place(
+                &ws,
+                "att-1",
+                None,
+                "a.txt",
+                &intent_services::storage_ports::AttachmentSource::Bytes(b"hi"),
+            )
+            .await
+            .expect_err("attachment place must fail closed");
+        assert!(matches!(att_err, Error::StorageUnavailable(_)));
+
+        let asset_err = UnconfiguredOrchestratorAssetBlobs
+            .save(
+                &ws,
+                "asset-1",
+                vec![1, 2, 3],
+                None,
+                "image/png".to_owned(),
+                "2026-01-01T00:00:00Z".to_owned(),
+            )
+            .await
+            .expect_err("asset save must fail closed");
+        assert!(matches!(asset_err, Error::StorageUnavailable(_)));
+
+        let app_err = UnconfiguredOrchestratorAppBundles
+            .read_file("demo", "sha256:abc", "index.html", Some("deadbeef"))
+            .await
+            .expect_err("app read_file must fail closed");
+        assert!(matches!(app_err, Error::StorageUnavailable(_)));
     }
 }
 

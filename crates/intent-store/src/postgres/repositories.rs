@@ -1611,7 +1611,9 @@ impl PgStore {
                 let map = monitor_map.as_ref().unwrap_or(map);
                 if *table == "attachments" {
                     if let Some(raw_key) = map.get("object_key").filter(|v| !v.is_null()) {
-                        let expected_prefix = format!("tenants/{}/attachments/", self.tenant());
+                        let tenant_seg =
+                            super::object_pointers::object_key_tenant_segment(self.tenant());
+                        let expected_prefix = format!("tenants/{tenant_seg}/attachments/");
                         let valid = raw_key
                             .as_str()
                             .is_some_and(|k| k.starts_with(&expected_prefix));

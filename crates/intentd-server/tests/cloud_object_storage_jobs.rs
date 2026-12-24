@@ -1052,40 +1052,41 @@ async fn quota_and_staging_budget_enforce_limits_and_self_hosted_stays_unchanged
 
     cloud.drain(None).await;
 
-    // 2. Self-hosted tenant is unchanged: no maintenance port, orphan sweep unwanted,
-    // workspace delete does not enqueue storage.workspace-delete.
-    let sh_tenant = format!("t-o8-sh-{}", run_id());
-    let self_hosted = serve_tenant_with_kind_and_deps(
+    // 2. Self-hosted tenant in legacy mode (no object storage backend) stays unchanged:
+    // no maintenance port, orphan sweep unwanted, workspace delete does not enqueue
+    // storage.workspace-delete.
+    let sh_tenant = format!("t-o8-sh-legacy-{}", run_id());
+    let self_hosted_legacy = serve_tenant_with_kind_and_deps(
         pool.clone(),
         &sh_tenant,
-        &tmp.path().join("sh"),
-        "server-sh",
+        &tmp.path().join("sh-legacy"),
+        "server-sh-legacy",
         lease_timing(),
         TenantSweepTiming::default(),
         test_keyring(),
         OrchestratorOnly::for_tests(),
         TenantKind::SelfHosted,
         None,
-        Some(backend),
+        None,
     )
     .await
     .unwrap();
-    assert!(self_hosted
+    assert!(self_hosted_legacy
         .services()
         .object_storage_maintenance()
         .is_none());
     assert!(
         !ObjectOrphanSweepJob::default()
-            .wanted(self_hosted.services())
+            .wanted(self_hosted_legacy.services())
             .await
     );
-    let sh_ws = WorkspaceId::from_string(format!("ws-sh-{}", run_id()));
-    self_hosted
+    let sh_ws = WorkspaceId::from_string(format!("ws-sh-legacy-{}", run_id()));
+    self_hosted_legacy
         .services()
         .store()
         .insert_workspace(&Workspace {
             id: sh_ws.clone(),
-            title: "sh".into(),
+            title: "sh-legacy".into(),
             branch: "main".into(),
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:00Z".into(),
@@ -1095,21 +1096,136 @@ async fn quota_and_staging_budget_enforce_limits_and_self_hosted_stays_unchanged
         .unwrap();
     with_caller(
         owner(),
-        self_hosted.services().delete_workspace(sh_ws.clone()),
+        self_hosted_legacy
+            .services()
+            .delete_workspace(sh_ws.clone()),
     )
     .await
     .unwrap();
     assert!(
-        self_hosted
+        self_hosted_legacy
             .services()
             .store()
             .job_status(WORKSPACE_OBJECT_DELETE_JOB, sh_ws.as_str())
             .await
             .unwrap()
             .is_none(),
-        "self-hosted tenant must not enqueue storage.workspace-delete"
+        "legacy self-hosted tenant must not enqueue storage.workspace-delete"
     );
-    self_hosted.drain(None).await;
+    self_hosted_legacy.drain(None).await;
+
+    // 3. Self-hosted tenant in object mode (with ObjectStorageBackend) uses the
+    // shared maintenance port, enables ObjectOrphanSweepJob, enforces quota, and
+    // enqueues storage.workspace-delete to free quota on workspace hard delete.
+    let sh_obj_tenant = format!("t-o8-sh-obj-{}", run_id());
+    let self_hosted_obj = serve_tenant_with_kind_and_deps(
+        pool.clone(),
+        &sh_obj_tenant,
+        &tmp.path().join("sh-obj"),
+        "server-sh-obj",
+        lease_timing(),
+        fast_sweep_timing(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        None,
+        Some(backend),
+    )
+    .await
+    .unwrap();
+    assert!(self_hosted_obj
+        .services()
+        .object_storage_maintenance()
+        .is_some());
+    assert!(
+        ObjectOrphanSweepJob::default()
+            .wanted(self_hosted_obj.services())
+            .await,
+        "object-backed self-hosted tenant must want ObjectOrphanSweepJob"
+    );
+    let sh_obj_ws = WorkspaceId::from_string(format!("ws-sh-obj-{}", run_id()));
+    self_hosted_obj
+        .services()
+        .store()
+        .insert_workspace(&Workspace {
+            id: sh_obj_ws.clone(),
+            title: "sh-obj".into(),
+            branch: "main".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    self_hosted_obj
+        .services()
+        .asset_blobs()
+        .save(
+            &sh_obj_ws,
+            "sh-asset-a",
+            vec![0x44u8; 80],
+            Some("sh.png".into()),
+            "image/png".into(),
+            "2026-01-01T00:00:00Z".into(),
+        )
+        .await
+        .expect("80 B fits in 100 B quota for self-hosted object mode");
+    let sh_quota_err = self_hosted_obj
+        .services()
+        .asset_blobs()
+        .save(
+            &sh_obj_ws,
+            "sh-asset-b",
+            vec![0x55u8; 40],
+            Some("sh2.png".into()),
+            "image/png".into(),
+            "2026-01-01T00:00:00Z".into(),
+        )
+        .await
+        .expect_err("80 + 40 > 100 must fail with storage-quota on self-hosted object mode");
+    assert!(
+        matches!(
+            sh_quota_err,
+            Error::StorageQuota {
+                current: 80,
+                max: 100
+            }
+        ),
+        "expected StorageQuota {{ current: 80, max: 100 }}, got {sh_quota_err:?}"
+    );
+    with_caller(
+        owner(),
+        self_hosted_obj
+            .services()
+            .delete_workspace(sh_obj_ws.clone()),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            loop {
+                if self_hosted_obj
+                    .services()
+                    .store()
+                    .job_status(WORKSPACE_OBJECT_DELETE_JOB, sh_obj_ws.as_str())
+                    .await
+                    .unwrap()
+                    .is_none()
+                {
+                    let obj = TenantObjectStore::new(self_hosted_obj.services().store()).unwrap();
+                    if obj.get_object_usage().await.unwrap() == 0 {
+                        return;
+                    }
+                }
+                // timing-guard: poll interval waiting for workspace delete job to release quota
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        },
+    )
+    .await
+    .expect("storage.workspace-delete job should free 80 B quota on self-hosted object mode");
+    self_hosted_obj.drain(None).await;
 }
 
 /// `ObjectStore` wrapper that pauses `put()` calls whose key contains
