@@ -2789,6 +2789,10 @@ async fn self_hosted_orchestrator_failover_sigkill_creates_and_merges_pr_with_ze
         .env("INTENTD_SERVER_WS_PORT", "0")
         .env("INTENTD_DATA_DIR", &server1_data_dir)
         .env(
+            intentd_server::object_storage::ORCHESTRATOR_STORAGE_MODE_ENV,
+            "object",
+        )
+        .env(
             intentd_server::object_storage::FS_DIR_ENV,
             &shared_objects_dir,
         )

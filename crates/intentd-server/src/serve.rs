@@ -472,14 +472,14 @@ async fn give_back(
 ///
 /// - `TenantKind::Cloud` only ever uses the remote `intentd-repos` client
 ///   (`INTENTD_REPOS_URL`), never the in-process engine.
-/// - `TenantKind::SelfHosted` returns `None` when `INTENTD_ORCHESTRATOR_STORAGE_MODE=legacy`;
-///   otherwise prefers `INTENTD_REPOS_URL` and falls back to `in_process_repos()`.
+/// - `TenantKind::SelfHosted` returns `None` unless `INTENTD_ORCHESTRATOR_STORAGE_MODE=object`
+///   is active; when active, prefers `INTENTD_REPOS_URL` and falls back to `in_process_repos()`.
 fn default_repos_transport(kind: TenantKind) -> Option<Arc<dyn crate::repos::ReposTransport>> {
     if kind.is_cloud() {
         return crate::repos::repos_client().map(|c| c as Arc<dyn crate::repos::ReposTransport>);
     }
     if crate::object_storage::orchestrator_storage_mode_if_installed()
-        == Some(crate::object_storage::OrchestratorStorageMode::Legacy)
+        != Some(crate::object_storage::OrchestratorStorageMode::Object)
     {
         return None;
     }

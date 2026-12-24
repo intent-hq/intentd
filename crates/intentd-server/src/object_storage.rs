@@ -75,28 +75,32 @@ pub const STAGING_BUDGET_BYTES_ENV: &str = "INTENTD_OBJECTS_STAGING_BUDGET_BYTES
 /// Optional local filesystem object store root for self-hosted orchestrators
 /// (never used for `TenantKind::Cloud`).
 pub const FS_DIR_ENV: &str = "INTENTD_OBJECTS_FS_DIR";
-/// Storage mode for self-hosted orchestrator tenants: `"object"` (default) or
-/// `"legacy"` (keep on-disk hub repositories under `<tenant_dir>/workspaces`).
+/// Storage mode for self-hosted orchestrator tenants: `"legacy"` (default until
+/// one-off start-up migration ships) or `"object"` (opt-in to the shared object
+/// store + Postgres metadata path).
 pub const ORCHESTRATOR_STORAGE_MODE_ENV: &str = "INTENTD_ORCHESTRATOR_STORAGE_MODE";
 
 /// Storage mode selected for `TenantKind::SelfHosted` orchestrator tenants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrchestratorStorageMode {
-    /// Use the shared object store + Postgres metadata path (default).
+    /// Use the shared object store + Postgres metadata path (opt-in until
+    /// start-up migration ships, then default).
     Object,
-    /// Legacy fallback: keep on-disk hub repositories under `<tenant_dir>/workspaces`.
+    /// Legacy on-disk hub repositories under `<tenant_dir>/workspaces`
+    /// (default until start-up migration ships so existing orchestrator
+    /// tenants upgrade safely).
     Legacy,
 }
 
 impl OrchestratorStorageMode {
-    /// Parse [`ORCHESTRATOR_STORAGE_MODE_ENV`] (`"object"` or unset -> `Object`,
-    /// `"legacy"` -> `Legacy`).
+    /// Parse [`ORCHESTRATOR_STORAGE_MODE_ENV`] (`"legacy"` or unset -> `Legacy`,
+    /// `"object"` -> `Object`).
     ///
     /// # Errors
     /// Returns a human-readable error for any unrecognized value.
     pub fn from_env(get: impl Fn(&str) -> Option<String>) -> std::result::Result<Self, String> {
         match non_empty(&get, ORCHESTRATOR_STORAGE_MODE_ENV) {
-            None => Ok(Self::Object),
+            None => Ok(Self::Legacy),
             Some(raw) => match raw.to_ascii_lowercase().as_str() {
                 "object" => Ok(Self::Object),
                 "legacy" => Ok(Self::Legacy),
@@ -3017,7 +3021,7 @@ mod config_tests {
         let empty: HashMap<&str, &str> = HashMap::new();
         assert_eq!(
             OrchestratorStorageMode::from_env(|k| empty.get(k).map(|v| (*v).to_owned())).unwrap(),
-            OrchestratorStorageMode::Object
+            OrchestratorStorageMode::Legacy
         );
 
         for (raw, expected) in [
