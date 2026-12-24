@@ -806,6 +806,7 @@ impl ScriptManager {
             )
             .await;
         }
+        self.refresh_scripts_running(ws).await;
     }
 
     pub(crate) fn with_tasks(

@@ -877,6 +877,16 @@ impl MachineRuns {
         }
     }
 
+    /// Whether `workspace_id` has a live command-mode machine run (never
+    /// services), feeding `Workspace.scriptsRunning` (§5.1).
+    pub(crate) fn workspace_command_running(&self, workspace_id: &WorkspaceId) -> bool {
+        lock(&self.inner.runs).iter().any(|(place, run)| {
+            &place.workspace_id == workspace_id
+                && run.def.mode == ScriptMode::Command
+                && is_live(&run.state)
+        })
+    }
+
     fn note_command_settled(&self) {
         *lock(&self.inner.command_settled_at) = Some(std::time::Instant::now());
     }
