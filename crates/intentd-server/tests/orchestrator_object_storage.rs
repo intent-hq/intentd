@@ -36,8 +36,9 @@
 //!      shared `INTENTD_OBJECTS_FS_DIR`, verifies `GET /ready` and byte-for-byte
 //!      read parity for every artifact (R10, R11).
 //! 4. `self_hosted_multi_replica_object_mode_refuses_pod_local_default`:
-//!    - Spawns a real `intentd-server` child with `INTENTD_SERVER_FORWARDING=1`
-//!      and `INTENTD_ORCHESTRATOR_STORAGE_MODE=object` and neither
+//!    - Spawns a real `intentd-server` child with `INTENTD_SERVER_REPLICA=1`
+//!      plus `INTENTD_SERVER_REQUEST_WRITES=1` and
+//!      `INTENTD_ORCHESTRATOR_STORAGE_MODE=object` and neither
 //!      `INTENTD_OBJECTS_S3_BUCKET` nor `INTENTD_OBJECTS_FS_DIR`.
 //!    - Proves `<data_dir>/objects` is never created and object storage writes
 //!      fail closed with `storage-unavailable` (R13).
@@ -209,6 +210,7 @@ fn app_manifest(id: &str, version: &str) -> Vec<u8> {
 
 /// Walk `data_dir` and return every file or symlink outside `<tenant>/scratch/`
 /// and disposable `<data_dir>/repos-cache/`.
+#[track_caller]
 fn collect_stray_files(data_dir: &Path, tenant: &str) -> Vec<String> {
     let allowed_scratch = intentd_server::tenant_dir(data_dir, tenant).join("scratch");
     let allowed_repos_cache = data_dir.join("repos-cache");
