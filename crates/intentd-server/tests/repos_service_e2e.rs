@@ -462,7 +462,6 @@ impl RefStore for PgRefStore {
             .into_iter()
             .map(|p| PlacedTenant {
                 tenant_id: p.tenant_id,
-                kind: p.kind,
                 status: p.status,
             })
             .collect())

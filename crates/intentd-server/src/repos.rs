@@ -1986,7 +1986,9 @@ mod in_process {
     use intent_core::{BoxFuture, Error, Result};
     use intent_git::node_git::{GitServiceStream, ReceiveRefPolicy, MAX_RECEIVE_BYTES};
     use intent_object_store::{ObjectStore, TenantId, TenantStore};
-    use intent_repo_engine::jobs::{MaintenanceConfig, MaintenanceRunner, NoopMaintenanceMetrics};
+    use intent_repo_engine::jobs::{
+        MaintenanceConfig, MaintenanceRunner, NoopMaintenanceMetrics, TenantDiscoverer,
+    };
     use intent_repo_engine::{
         EngineConfig, EngineError, EnsureRequest, ExpectedRemoteHead, FetchRequest,
         PostgresRefStore, PushToForgeRequest, ReceivePackRequest, RefExpectation, RefStore,
@@ -2107,6 +2109,7 @@ mod in_process {
     /// against the shared [`ObjectStore`] (for single-server orchestrators,
     /// dev, and CI; containers and EKS use `intentd-repos` via `INTENTD_REPOS_URL`).
     pub struct InProcessReposTransport {
+        pool: PgPool,
         engine: Arc<RepoEngine<PostgresRefStore>>,
         object_store: Arc<dyn ObjectStore>,
         max_repo_bytes: u64,
@@ -2115,6 +2118,60 @@ mod in_process {
         allowed_forge_hosts: Vec<String>,
         allow_file_urls_for_tests: bool,
         tenant_semaphores: Mutex<HashMap<String, Arc<Semaphore>>>,
+    }
+
+    pub(crate) fn partition_self_hosted_placements(
+        placements: &[intent_store::postgres::TenantPlacement],
+        static_tenants: &[TenantId],
+    ) -> (Vec<TenantId>, Vec<TenantId>) {
+        let mut excluded_cloud = std::collections::HashSet::new();
+        let mut seen_active = std::collections::HashSet::new();
+        let mut seen_deleted = std::collections::HashSet::new();
+        let mut active = Vec::new();
+        let mut deleted = Vec::new();
+        for p in placements {
+            let Ok(tid) = TenantId::from_postgres_tenant(&p.tenant) else {
+                continue;
+            };
+            if p.kind == intent_store::postgres::PlacementKind::Cloud {
+                excluded_cloud.insert(tid.raw_id().to_owned());
+                continue;
+            }
+            if p.status == intent_store::postgres::PlacementStatus::Deleted {
+                if seen_deleted.insert(tid.raw_id().to_owned()) {
+                    deleted.push(tid);
+                }
+            } else if seen_active.insert(tid.raw_id().to_owned()) {
+                active.push(tid);
+            }
+        }
+        for tid in static_tenants {
+            if !excluded_cloud.contains(tid.raw_id())
+                && !seen_deleted.contains(tid.raw_id())
+                && seen_active.insert(tid.raw_id().to_owned())
+            {
+                active.push(tid.clone());
+            }
+        }
+        (active, deleted)
+    }
+
+    struct SelfHostedTenantDiscoverer {
+        pool: PgPool,
+        static_tenants: Vec<TenantId>,
+    }
+
+    #[async_trait]
+    impl TenantDiscoverer for SelfHostedTenantDiscoverer {
+        async fn discover(&self) -> intent_repo_engine::Result<(Vec<TenantId>, Vec<TenantId>)> {
+            let placements = intent_store::postgres::tenant_placements(&self.pool)
+                .await
+                .map_err(|e| intent_repo_engine::EngineError::Internal(e.to_string()))?;
+            Ok(partition_self_hosted_placements(
+                &placements,
+                &self.static_tenants,
+            ))
+        }
     }
 
     impl InProcessReposTransport {
@@ -2138,13 +2195,14 @@ mod in_process {
                     format!("resolve current_exe for in-process pre-receive hook: {e}")
                 })?,
             };
-            let ref_store = Arc::new(PostgresRefStore::new(RepositoryStore::new(pool)));
+            let ref_store = Arc::new(PostgresRefStore::new(RepositoryStore::new(pool.clone())));
             let mut engine_cfg = EngineConfig::new(config.cache_root, pre_receive_bin);
             engine_cfg.cache_budget_bytes = config.cache_budget_bytes;
             engine_cfg.allow_file_protocol_for_tests = config.allow_file_urls_for_tests;
             let engine = RepoEngine::new(ref_store, engine_cfg)
                 .map_err(|e| format!("initialize in-process repository engine: {e}"))?;
             Ok(Self {
+                pool,
                 engine: Arc::new(engine),
                 object_store,
                 max_repo_bytes: config.max_repo_bytes,
@@ -2187,16 +2245,21 @@ mod in_process {
                 .collect();
             let cfg = MaintenanceConfig {
                 holder_id,
-                static_tenants: static_ids,
-                exclude_cloud_tenants: true,
                 ..MaintenanceConfig::default()
             };
-            let runner = Arc::new(MaintenanceRunner::new(
-                Arc::clone(&self.engine),
-                Arc::clone(&self.object_store),
-                Arc::new(NoopMaintenanceMetrics),
-                cfg,
-            ));
+            let discoverer = Arc::new(SelfHostedTenantDiscoverer {
+                pool: self.pool.clone(),
+                static_tenants: static_ids,
+            });
+            let runner = Arc::new(
+                MaintenanceRunner::new(
+                    Arc::clone(&self.engine),
+                    Arc::clone(&self.object_store),
+                    Arc::new(NoopMaintenanceMetrics),
+                    cfg,
+                )
+                .with_discoverer(discoverer),
+            );
             let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
             let handle = tokio::spawn(async move {
                 runner
@@ -2724,5 +2787,53 @@ mod tests {
         assert!(host
             .delete_workspace_refs(Path::new("/cloud/repo"), "ws-1")
             .is_err());
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn partition_self_hosted_placements_excludes_cloud_tenants() {
+        use intent_object_store::TenantId as ObjTenantId;
+        use intent_store::postgres::{PlacementKind, PlacementStatus, TenantPlacement};
+
+        let placements = vec![
+            TenantPlacement {
+                tenant: "cloud-active".to_owned(),
+                kind: PlacementKind::Cloud,
+                status: PlacementStatus::Active,
+                holder_hint: None,
+                hint_age: None,
+            },
+            TenantPlacement {
+                tenant: "cloud-deleted".to_owned(),
+                kind: PlacementKind::Cloud,
+                status: PlacementStatus::Deleted,
+                holder_hint: None,
+                hint_age: None,
+            },
+            TenantPlacement {
+                tenant: "static-placed".to_owned(),
+                kind: PlacementKind::Static,
+                status: PlacementStatus::Active,
+                holder_hint: None,
+                hint_age: None,
+            },
+            TenantPlacement {
+                tenant: "static-deleted".to_owned(),
+                kind: PlacementKind::Static,
+                status: PlacementStatus::Deleted,
+                holder_hint: None,
+                hint_age: None,
+            },
+        ];
+        let static_tenants = vec![
+            ObjTenantId::from_postgres_tenant("static-only").unwrap(),
+            ObjTenantId::from_postgres_tenant("cloud-active").unwrap(),
+        ];
+        let (active, deleted) =
+            in_process::partition_self_hosted_placements(&placements, &static_tenants);
+        let active_ids: Vec<&str> = active.iter().map(ObjTenantId::raw_id).collect();
+        let deleted_ids: Vec<&str> = deleted.iter().map(ObjTenantId::raw_id).collect();
+        assert_eq!(active_ids, vec!["static-placed", "static-only"]);
+        assert_eq!(deleted_ids, vec!["static-deleted"]);
     }
 }
