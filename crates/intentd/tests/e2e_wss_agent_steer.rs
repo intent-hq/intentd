@@ -577,6 +577,26 @@ where
     panic!("turn never streamed for {agent_id}");
 }
 
+async fn await_tool_completed<S>(sub: &mut WebSocketStream<S>, agent_id: &str) -> Vec<Value>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut events = Vec::new();
+    for _ in 0..400 {
+        let frame = wss_event(sub, 60).await;
+        let ev = frame["params"]["event"].clone();
+        if ev["data"]["agentId"].as_str() != Some(agent_id) {
+            continue;
+        }
+        let done = ev["type"] == "agent:tool:call" && ev["data"]["status"] == "completed";
+        events.push(ev);
+        if done {
+            return events;
+        }
+    }
+    panic!("pre-steer tool never completed for {agent_id}");
+}
+
 async fn agent_row<S>(rpc: &mut WebSocketStream<S>, id: i64, ws_id: &str, agent_id: &str) -> Value
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -634,7 +654,7 @@ async fn steer_mid_turn_keeps_one_turn_over_wss() {
     let behavior = json!({
         "response": "STEER_E2E_REPLY",
         "agentInfo": claude_info(),
-        "steering": { "advertise": true, "holdOn": "HOLD_FOR_STEER" },
+        "steering": { "advertise": true, "holdOn": "HOLD_FOR_STEER", "closeBeforeSteer": true },
     });
     let mut rig = start_rig(&script, &behavior).await;
     let (ws_id, agent_id) = (rig.ws_id.clone(), rig.agent_id.clone());
@@ -649,7 +669,7 @@ async fn steer_mid_turn_keeps_one_turn_over_wss() {
     .await;
     assert_eq!(first["queued"], json!(false), "{first}");
     let turn_id = first["turnId"].as_str().expect("turnId").to_string();
-    let mut events = await_first_chunk(&mut rig.sub, &agent_id).await;
+    let mut events = await_tool_completed(&mut rig.sub, &agent_id).await;
     let row = agent_row(&mut rig.rpc, 21, &ws_id, &agent_id).await;
     assert_eq!(row["steerable"], json!(true), "{row}");
 
@@ -953,7 +973,7 @@ async fn steered_row_stays_between_the_output_before_and_after_it_over_wss() {
     let behavior = json!({
         "response": "STEER_E2E_REPLY",
         "agentInfo": claude_info(),
-        "steering": { "advertise": true, "holdOn": "HOLD_FOR_STEER" },
+        "steering": { "advertise": true, "holdOn": "HOLD_FOR_STEER", "closeBeforeSteer": true },
     });
     let mut rig = start_rig(&script, &behavior).await;
     let (ws_id, agent_id) = (rig.ws_id.clone(), rig.agent_id.clone());
@@ -969,11 +989,12 @@ async fn steered_row_stays_between_the_output_before_and_after_it_over_wss() {
     )
     .await;
     assert_eq!(first["queued"], json!(false), "{first}");
-    await_first_chunk(&mut rig.sub, &agent_id).await;
-    while !row_shapes(&rows)
-        .iter()
-        .any(|(_, text)| text.contains("working-before-steer"))
-    {
+    await_tool_completed(&mut rig.sub, &agent_id).await;
+    while !rows.iter().any(|row| {
+        row["contentBlocks"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result"))
+    }) {
         let frame = chat_push(&mut chat, deadline).await;
         apply_chat_delta(&mut rows, &frame["params"]["delta"]);
     }
@@ -1020,6 +1041,79 @@ async fn steered_row_stays_between_the_output_before_and_after_it_over_wss() {
     }
 
     // After a reload: a fresh snapshot and the conversation read agree.
+    let (_reloaded, snapshot) = open_chat(&rig).await;
+    assert_eq!(row_shapes(&snapshot), expected, "{snapshot:?}");
+    let messages = conversation(&mut rig.rpc, 22, &ws_id, &agent_id).await;
+    assert_eq!(row_shapes(&messages), expected, "{messages:?}");
+}
+
+/// Regression: steering while an assistant text block is mid-flight places the
+/// steered user row before that open block rather than slicing it across two
+/// assistant rows, keeping finished prior blocks above the steer and the open
+/// block intact below it on both live `chat.subscribe` and reload.
+#[tokio::test]
+async fn steer_mid_text_block_places_steer_before_intact_block_over_wss() {
+    let Some(script) = gate("WSS steer mid-text-block E2E") else {
+        return;
+    };
+    let behavior = json!({
+        "response": "STEER_E2E_REPLY",
+        "agentInfo": claude_info(),
+        "steering": {
+            "advertise": true,
+            "holdOn": "HOLD_FOR_STEER",
+            "closeBeforeSteer": true,
+            "beforeText": "1. **PR #404 (`LUL",
+            "afterText": "-111`):** merging now.\n",
+        },
+    });
+    let mut rig = start_rig(&script, &behavior).await;
+    let (ws_id, agent_id) = (rig.ws_id.clone(), rig.agent_id.clone());
+    let (mut chat, mut rows) = open_chat(&rig).await;
+    let deadline =
+        tokio::time::Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(60));
+
+    let first = wss_rpc(
+        &mut rig.rpc,
+        20,
+        "agent.sendMessage",
+        json!({ "workspaceId": ws_id, "agentId": agent_id, "content": "please HOLD_FOR_STEER" }),
+    )
+    .await;
+    assert_eq!(first["queued"], json!(false), "{first}");
+    await_tool_completed(&mut rig.sub, &agent_id).await;
+    while !row_shapes(&rows)
+        .iter()
+        .any(|(_, text)| text.contains("1. **PR #404 (`LUL"))
+    {
+        let frame = chat_push(&mut chat, deadline).await;
+        apply_chat_delta(&mut rows, &frame["params"]["delta"]);
+    }
+
+    let steered = wss_rpc(
+        &mut rig.rpc,
+        21,
+        "agent.sendMessage",
+        json!({ "workspaceId": ws_id, "agentId": agent_id, "content": "already done", "priority": "steer" }),
+    )
+    .await;
+    assert_eq!(steered["queued"], json!(false), "{steered}");
+
+    let expected = [
+        ("user", "please HOLD_FOR_STEER".to_string()),
+        ("assistant", "working-before-steer\n".to_string()),
+        ("user", "already done".to_string()),
+        (
+            "assistant",
+            "1. **PR #404 (`LUL-111`):** merging now.\n".to_string(),
+        ),
+    ];
+    turn_events(&mut rig.sub, &agent_id).await;
+    while row_shapes(&rows) != expected || rows.iter().any(|m| m["seq"].is_null()) {
+        let frame = chat_push(&mut chat, deadline).await;
+        apply_chat_delta(&mut rows, &frame["params"]["delta"]);
+    }
+
     let (_reloaded, snapshot) = open_chat(&rig).await;
     assert_eq!(row_shapes(&snapshot), expected, "{snapshot:?}");
     let messages = conversation(&mut rig.rpc, 22, &ws_id, &agent_id).await;

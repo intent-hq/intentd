@@ -13790,9 +13790,9 @@ async fn route_updates(
 }
 
 /// A steer closes the assistant row (PROTOCOL §5.5): finished output stays
-/// in the old row, in order and under its ids. Only a tool call that is
-/// still running moves to the new row, re-stamped, so its completion
-/// patches the new row.
+/// in the old row, in order and under its ids. Still-running tool calls and
+/// any open streaming text/thinking block move intact to the new row, so a
+/// steer never splits an in-flight block mid-stream.
 #[tokio::test]
 async fn steer_split_moves_only_running_tool_calls_to_the_new_row() {
     let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
@@ -13808,68 +13808,287 @@ async fn steer_split_moves_only_running_tool_calls_to_the_new_row() {
     let (old_id, kept) = transcript.split_off("after".into()).expect("split");
     assert_eq!(old_id, "before");
     let kept_ids: Vec<&str> = kept.iter().map(|b| b["id"].as_str().unwrap()).collect();
-    assert_eq!(
-        kept_ids,
-        ["before:0", "before:1", "before:2", "before:4"],
-        "{kept:?}"
-    );
-    assert_eq!(kept[3]["text"], "Still running.");
+    assert_eq!(kept_ids, ["before:0", "before:1", "before:2"], "{kept:?}");
+    assert_eq!(kept[0]["text"], "Looking.");
     assert_eq!(transcript.message_id(), "after");
+    assert_eq!(transcript.pending_text_str(), "Still running.");
     route_updates(&services, &agent_id, &workspace_id, &mut transcript, &[
+        json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": " Almost there." } }),
         json!({ "sessionUpdate": "tool_call_update", "toolCallId": "running", "status": "completed", "rawOutput": "passed" }),
         json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Done." } }),
     ])
     .await;
     let blocks = transcript.into_blocks();
     let ids: Vec<&str> = blocks.iter().map(|b| b["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["after:0", "after:1", "after:2"], "{blocks:?}");
+    assert_eq!(
+        ids,
+        ["after:0", "after:1", "after:2", "after:3"],
+        "{blocks:?}"
+    );
     assert_eq!(blocks[0]["type"], "tool_use");
     assert_eq!(blocks[0]["metadata"]["status"], "completed", "{blocks:?}");
-    assert_eq!(blocks[1]["type"], "tool_result");
-    assert_eq!(blocks[1]["output"], "passed");
-    assert_eq!(blocks[2]["text"], "Done.");
+    assert_eq!(blocks[1]["type"], "text");
+    assert_eq!(blocks[1]["text"], "Still running. Almost there.");
+    assert_eq!(blocks[2]["type"], "tool_result");
+    assert_eq!(blocks[2]["output"], "passed");
+    assert_eq!(blocks[3]["text"], "Done.");
 }
 
 /// Regression: a tool call the provider abandoned (Claude drops a partial
 /// tool call when a steer arrives and never finishes it) stays open for the
 /// rest of the turn. The next steer must still close the row with the work
 /// finished after it, so that work shows above the steered row; only the
-/// abandoned call moves.
+/// abandoned call and any open trailing text move.
 #[tokio::test]
 async fn steer_split_keeps_finished_work_after_an_abandoned_tool_call() {
     let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
     let mut transcript = super::Transcript::new("before".to_string());
     route_updates(&services, &agent_id, &workspace_id, &mut transcript, &[
         json!({ "sessionUpdate": "tool_call", "toolCallId": "abandoned", "title": "Terminal", "kind": "execute", "status": "pending" }),
+        json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Delegating the GitLab task." } }),
         json!({ "sessionUpdate": "tool_call", "toolCallId": "grep", "title": "grep -n token", "kind": "execute", "status": "in_progress" }),
         json!({ "sessionUpdate": "tool_call_update", "toolCallId": "grep", "status": "completed", "rawOutput": "3 matches" }),
-        json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Delegating the GitLab task." } }),
     ])
     .await;
     let (_, kept) = transcript.split_off("after".into()).expect("split");
     let kept_ids: Vec<&str> = kept.iter().map(|b| b["id"].as_str().unwrap()).collect();
     assert_eq!(kept_ids, ["before:1", "before:2", "before:3"], "{kept:?}");
-    assert_eq!(kept[1]["output"], "3 matches");
-    assert_eq!(kept[2]["text"], "Delegating the GitLab task.");
+    assert_eq!(kept[0]["text"], "Delegating the GitLab task.");
+    assert_eq!(kept[2]["output"], "3 matches");
     let blocks = transcript.into_blocks();
     assert_eq!(blocks.len(), 1, "{blocks:?}");
     assert_eq!(blocks[0]["id"], "after:0");
     assert_eq!(blocks[0]["metadata"]["status"], "started");
 }
 
-/// No tool call running: the whole output so far stays in the old row and
-/// the new row starts empty.
-#[test]
-fn steer_split_without_running_tools_keeps_all_output() {
+/// Regression: steering mid-text-block (e.g. in the middle of a Markdown span)
+/// keeps finished prior blocks in the closed row and moves the open text block
+/// intact into the continued row so later chunks join without tearing syntax.
+#[tokio::test]
+async fn steer_split_keeps_open_text_block_intact_in_continued_row() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
     let mut transcript = super::Transcript::new("before".to_string());
-    transcript.push_chunk("Output before the steer.", false);
+    route_updates(&services, &agent_id, &workspace_id, &mut transcript, &[
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "check", "title": "Check PR", "kind": "read", "status": "in_progress" }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "check", "status": "completed", "rawOutput": "ready" }),
+        json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "All three are underway:\n\n1. **PR #404 (`LUL" } }),
+    ])
+    .await;
     let (_, kept) = transcript.split_off("after".into()).expect("split");
-    assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0]["text"], "Output before the steer.");
-    transcript.push_chunk("After.", false);
+    assert_eq!(
+        kept.len(),
+        2,
+        "only the finished tool blocks stay before the steer: {kept:?}"
+    );
+    assert_eq!(kept[0]["id"], "before:0");
+    assert_eq!(kept[1]["id"], "before:1");
+    transcript.push_chunk("-111`):** merging now.", false);
     let blocks = transcript.into_blocks();
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
     assert_eq!(blocks[0]["id"], "after:0");
-    assert_eq!(blocks[0]["text"], "After.");
+    assert_eq!(
+        blocks[0]["text"],
+        "All three are underway:\n\n1. **PR #404 (`LUL-111`):** merging now."
+    );
+}
+
+/// Regression: steering mid-thinking-block moves the open thinking block intact
+/// into the continued row instead of splitting reasoning across two rows.
+#[test]
+fn steer_split_keeps_open_thinking_block_intact_in_continued_row() {
+    let mut transcript = super::Transcript::new("before".to_string());
+    transcript.push_chunk("Checking step ", true);
+    let (_, kept) = transcript.split_off("after".into()).expect("split");
+    assert!(
+        kept.is_empty(),
+        "open thinking block moves to the continued row: {kept:?}"
+    );
+    assert!(transcript.is_pending_thought());
+    transcript.push_chunk("two.", true);
+    let blocks = transcript.into_blocks();
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert_eq!(blocks[0]["type"], "thinking");
+    assert_eq!(blocks[0]["id"], "after:0");
+    assert_eq!(blocks[0]["text"], "Checking step two.");
+}
+
+/// Regression: when only an open text block has streamed so far,
+/// `split_steered_segment` persists no empty closed row, moves the open block
+/// to the continued row on `live_turn`, and emits a `chat:stream:delta` for
+/// the moved prefix at `textOffset: 0` so live subscribers keep the full text.
+#[tokio::test]
+async fn steer_split_with_only_open_text_persists_no_empty_row_and_emits_moved_delta() {
+    let (_tmp, services, bus, agent_id, workspace_id) = setup().await;
+    let mut sub = bus.subscribe(SubscriptionFilter::default());
+    let mut transcript = super::Transcript::new("before".to_string());
+    let live_guard = services.begin_live_turn(&agent_id, "before", "2026-01-01T00:00:00Z");
+    transcript.attach_live_slot(live_guard.slot());
+    route_updates(&services, &agent_id, &workspace_id, &mut transcript, &[
+        json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "1. **PR #404 (`LUL" } }),
+    ])
+    .await;
+    // Wait for the initial chunk event before splitting.
+    loop {
+        let batch = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(2)),
+            sub.recv(),
+        )
+        .await
+        .expect("initial delta timed out")
+        .expect("subscription open");
+        if batch
+            .iter()
+            .any(|ev| ev.event_type == intent_core::events::CHAT_STREAM_DELTA)
+        {
+            break;
+        }
+    }
+
+    let mut seg_started = now_iso();
+    assert!(
+        services
+            .split_steered_segment(
+                &agent_id,
+                &workspace_id,
+                None,
+                &mut transcript,
+                &mut seg_started,
+            )
+            .await
+    );
+    assert!(
+        services
+            .store
+            .get_agent_message_by_id(&agent_id, "before")
+            .await
+            .expect("read")
+            .is_none(),
+        "no empty closed assistant row may be persisted"
+    );
+    let next_id = transcript.message_id().to_string();
+    assert_ne!(next_id, "before");
+    let live = services.live_turn(&agent_id).expect("live turn");
+    assert_eq!(live.message_id, next_id);
+    assert_eq!(live.blocks.len(), 1);
+    assert_eq!(live.blocks[0]["id"], format!("{next_id}:0"));
+    assert_eq!(live.blocks[0]["text"], "1. **PR #404 (`LUL");
+
+    let moved_delta = loop {
+        let batch = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(2)),
+            sub.recv(),
+        )
+        .await
+        .expect("moved delta timed out")
+        .expect("subscription open");
+        if let Some(ev) = batch
+            .into_iter()
+            .find(|ev| ev.event_type == intent_core::events::CHAT_STREAM_DELTA)
+        {
+            break ev.data;
+        }
+    };
+    assert_eq!(moved_delta["messageId"], next_id);
+    assert_eq!(moved_delta["blockId"], format!("{next_id}:0"));
+    assert_eq!(moved_delta["blockType"], "text");
+    assert_eq!(moved_delta["content"], "1. **PR #404 (`LUL");
+    assert_eq!(moved_delta["textOffset"], 0);
+
+    // Subsequent chunk appends with textOffset equal to the moved prefix length.
+    route_updates(&services, &agent_id, &workspace_id, &mut transcript, &[
+        json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "-111`):** done" } }),
+    ])
+    .await;
+    let next_delta = loop {
+        let batch = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(2)),
+            sub.recv(),
+        )
+        .await
+        .expect("tail delta timed out")
+        .expect("subscription open");
+        if let Some(ev) = batch
+            .into_iter()
+            .find(|ev| ev.event_type == intent_core::events::CHAT_STREAM_DELTA)
+        {
+            break ev.data;
+        }
+    };
+    assert_eq!(next_delta["messageId"], next_id);
+    assert_eq!(next_delta["blockId"], format!("{next_id}:0"));
+    assert_eq!(next_delta["content"], "-111`):** done");
+    assert_eq!(next_delta["textOffset"], "1. **PR #404 (`LUL".len());
+
+    let blocks = transcript.into_blocks();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["text"], "1. **PR #404 (`LUL-111`):** done");
+    drop(live_guard);
+}
+
+/// Regression: a steer split must not flush text held by the leading-directive
+/// filter into the closed row; it stays held for the continued row so a
+/// directive split across chunks still resolves cleanly on `next_id`.
+#[tokio::test]
+async fn steer_split_preserves_held_leading_directive_for_continued_row() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let mut transcript = super::Transcript::new("before".to_string());
+    let live_guard = services.begin_live_turn(&agent_id, "before", "2026-01-01T00:00:00Z");
+    transcript.attach_live_slot(live_guard.slot());
+    route_updates(&services, &agent_id, &workspace_id, &mut transcript, &[
+        json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "::b" } }),
+    ])
+    .await;
+    assert_eq!(transcript.held_text().as_deref(), Some("::b"));
+    let mut seg_started = now_iso();
+    assert!(
+        services
+            .split_steered_segment(
+                &agent_id,
+                &workspace_id,
+                None,
+                &mut transcript,
+                &mut seg_started,
+            )
+            .await
+    );
+    assert!(services
+        .store
+        .get_agent_message_by_id(&agent_id, "before")
+        .await
+        .expect("read")
+        .is_none());
+    assert_eq!(transcript.held_text().as_deref(), Some("::b"));
+    route_updates(&services, &agent_id, &workspace_id, &mut transcript, &[
+        json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "ar\nhello" } }),
+    ])
+    .await;
+    let blocks = transcript.into_blocks();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["text"], "::bar\nhello");
+    drop(live_guard);
+}
+
+/// Finished blocks stay in the closed row and an open text block moves intact
+/// to the new row when no tool call is running.
+#[tokio::test]
+async fn steer_split_without_running_tools_keeps_finished_blocks_and_moves_open_text() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let mut transcript = super::Transcript::new("before".to_string());
+    route_updates(&services, &agent_id, &workspace_id, &mut transcript, &[
+        json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Finished before tool." } }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "done", "title": "Read a.rs", "kind": "read", "status": "in_progress" }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "done", "status": "completed", "rawOutput": "ok" }),
+        json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Open " } }),
+    ])
+    .await;
+    let (_, kept) = transcript.split_off("after".into()).expect("split");
+    assert_eq!(kept.len(), 3, "{kept:?}");
+    assert_eq!(kept[0]["text"], "Finished before tool.");
+    transcript.push_chunk("text.", false);
+    let blocks = transcript.into_blocks();
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert_eq!(blocks[0]["id"], "after:0");
+    assert_eq!(blocks[0]["text"], "Open text.");
 }
 
 /// A running call whose own block was staged mid-turn under the old id
@@ -13979,7 +14198,7 @@ async fn interrupt_flush_moves_staged_bodies_of_a_steer_prefix() {
     );
 }
 
-/// Finding the split point changes nothing but the pending text, so a row
+/// Finding the split point changes nothing (not even pending text), so a row
 /// that fails to store leaves the turn whole.
 #[test]
 fn steer_split_point_keeps_the_turn_whole_until_applied() {
@@ -13990,6 +14209,7 @@ fn steer_split_point_keeps_the_turn_whole_until_applied() {
         Some(Vec::new())
     );
     assert_eq!(transcript.message_id(), "before");
+    assert_eq!(transcript.pending_text_str(), "Output before the steer.");
     let blocks = transcript.into_blocks();
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0]["id"], "before:0");
@@ -14062,25 +14282,29 @@ async fn interrupt_flush_stores_a_pending_steer_prefix_first() {
 #[test]
 fn steer_split_restore_puts_the_turn_back() {
     let mut transcript = super::Transcript::new("before".to_string());
+    transcript.push_chunk("Before.", false);
     transcript.push_block(
         json!({ "type": "tool_use", "name": "Bash", "metadata": { "status": "in_progress" } }),
     );
-    transcript.seed_open_tool_call_for_test("running", 0, false);
+    transcript.seed_open_tool_call_for_test("running", 1, false);
     transcript.push_chunk("Looking.", false);
     let mut plan = transcript.split_point().expect("split point");
     let saved = transcript.split_state();
     let (old_id, prefix) = transcript.split_off_at(&mut plan, "after".into());
     assert_eq!(old_id, "before");
     assert_eq!(prefix.len(), 1);
+    assert_eq!(prefix[0]["text"], "Before.");
     assert_eq!(transcript.tool_use_index_for_test("running"), Some(0));
+    assert_eq!(transcript.pending_text_str(), "Looking.");
     transcript.restore_split(saved);
     assert_eq!(transcript.message_id(), "before");
-    assert_eq!(transcript.tool_use_index_for_test("running"), Some(0));
+    assert_eq!(transcript.tool_use_index_for_test("running"), Some(1));
     let blocks = transcript.into_blocks();
     let ids: Vec<&str> = blocks.iter().map(|b| b["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["before:0", "before:1"]);
-    assert_eq!(blocks[0]["type"], "tool_use");
-    assert_eq!(blocks[1]["text"], "Looking.");
+    assert_eq!(ids, ["before:0", "before:1", "before:2"]);
+    assert_eq!(blocks[0]["text"], "Before.");
+    assert_eq!(blocks[1]["type"], "tool_use");
+    assert_eq!(blocks[2]["text"], "Looking.");
 }
 
 /// A pending steer prefix that cannot be stored stops the interrupt flush:

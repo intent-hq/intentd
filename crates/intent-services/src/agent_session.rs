@@ -1474,15 +1474,14 @@ mod transcript {
 
         /// Where a steer may close the assistant row (PROTOCOL §5.5 "Steering a
         /// running turn"): every finished block stays in the current row, in
-        /// order. A tool call that is still running moves to the next row with
-        /// its result and proposal blocks, so its later updates patch that row.
+        /// order. Still-running tool calls (with their result and proposal
+        /// blocks) and any open streaming `text`/`thinking` block move intact to
+        /// the next row, so a steer never slices an in-flight block mid-stream.
         /// A call the provider abandoned stays open for the rest of the turn, so
         /// moving every block after it would move the work done since then too.
         /// `None` when a block that would move was staged mid-turn (its body is
-        /// stored under the current id). Flushes pending text so it belongs to
-        /// the current row.
-        pub(super) fn split_point(&mut self) -> Option<SplitPlan> {
-            self.flush_text();
+        /// stored under the current id).
+        pub(super) fn split_point(&self) -> Option<SplitPlan> {
             let mut moved: Vec<usize> = self
                 .open_tool_calls
                 .iter()
@@ -8771,8 +8770,6 @@ impl Services {
         transcript: &mut Transcript,
         segment_started_at: &mut String,
     ) -> bool {
-        self.publish_held_text(workspace_id, agent_id, transcript)
-            .await;
         let Some(mut plan) = transcript.split_point() else {
             tracing::debug!(agent = %agent_id, "steer: a staged block would move; the turn keeps one assistant row");
             return false;
@@ -8864,16 +8861,53 @@ impl Services {
         drop(old_prefix);
         trace_stream_correlation_mapping(&next_id, turn_id);
         *segment_started_at = split_at;
-        let Some(message) = message else {
-            return true;
-        };
-        self.invalidate_agent_list_cache(workspace_id);
-        self.publish_agent_message_events(workspace_id, agent_id, &message, turn_id)
-            .await;
-        let markers = PersistedTurnMarkers::scan(&blocks);
-        self.surface_persisted_turn_markers(workspace_id, agent_id, &message_id, &markers)
+        if let Some(message) = message {
+            self.invalidate_agent_list_cache(workspace_id);
+            self.publish_agent_message_events(workspace_id, agent_id, &message, turn_id)
+                .await;
+            let markers = PersistedTurnMarkers::scan(&blocks);
+            self.surface_persisted_turn_markers(workspace_id, agent_id, &message_id, &markers)
+                .await;
+        }
+        self.publish_moved_pending_text(workspace_id, agent_id, transcript)
             .await;
         true
+    }
+
+    /// Re-emit an open streaming `text`/`thinking` block that a steer split
+    /// moved onto the continued assistant row so live `chat.subscribe` clients
+    /// receive its already-streamed prefix at `textOffset: 0` before later
+    /// chunks append.
+    async fn publish_moved_pending_text(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        transcript: &Transcript,
+    ) {
+        let pending = transcript.pending_text_str();
+        if pending.is_empty() {
+            return;
+        }
+        let block_index = transcript.block_count();
+        let block_type = if transcript.is_pending_thought() {
+            "thinking"
+        } else {
+            "text"
+        };
+        let mut delta = json!({
+            "agentId": agent_id.0,
+            "content": pending,
+            "messageId": transcript.message_id(),
+            "blockIndex": block_index,
+            "blockId": transcript.block_id(block_index),
+            "blockType": block_type,
+            "textOffset": 0,
+        });
+        if let Some(media) = transcript.pending_media_arc() {
+            delta["media"] = (*media).clone();
+        }
+        self.publish_agent_event(workspace_id, agent_id, CHAT_STREAM_DELTA, delta)
+            .await;
     }
 
     /// Apply post-persist marker updates (pending questions, surfaced secret
