@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.549] - 2026-12-24
+
+### 🐛 Bug Fixes
+
+- *(steer)* Place steered prompt before open streaming blocks ([#4718](https://github.com/intent-hq/intentd/pull/4718))
+
+
 ## [0.11.548] - 2026-12-23
 
 ### 🐛 Bug Fixes
