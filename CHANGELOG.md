@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.552] - 2026-12-24
+
+### 🐛 Bug Fixes
+
+- *(scripts)* Include remote command machine runs in Workspace.scriptsRunning ([#4724](https://github.com/intent-hq/intentd/pull/4724))
+
+
 ## [0.11.551] - 2026-12-24
 
 ### 🐛 Bug Fixes
