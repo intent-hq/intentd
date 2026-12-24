@@ -657,7 +657,19 @@ async function handlePrompt(id, params) {
   if (behavior.steering && typeof behavior.steering.holdOn === 'string'
     && extractPromptText(params).includes(behavior.steering.holdOn)) {
     maybeSpawnAsyncTask(behavior, params);
-    steerChunk(params && params.sessionId, 'working-before-steer\n');
+    const sid = params && params.sessionId;
+    if (behavior.steering.closeBeforeSteer) {
+      steerChunk(sid, 'working-before-steer\n');
+      note('session/update', { sessionId: sid || SESSION_ID,
+        update: { sessionUpdate: 'tool_call', toolCallId: 'pre-steer-tool', title: 'Check status', kind: 'read', status: 'in_progress' } });
+      note('session/update', { sessionId: sid || SESSION_ID,
+        update: { sessionUpdate: 'tool_call_update', toolCallId: 'pre-steer-tool', status: 'completed', rawOutput: 'ok' } });
+    }
+    if (typeof behavior.steering.beforeText === 'string') {
+      steerChunk(sid, behavior.steering.beforeText);
+    } else if (!behavior.steering.closeBeforeSteer) {
+      steerChunk(sid, 'working-before-steer\n');
+    }
     steerParkedPromptId = id;
     return;
   }
@@ -1960,7 +1972,10 @@ async function dispatch(msg) {
       };
       const ackDelay = behavior.steering.backgroundBeforeAckMs;
       const finish = () => setTimeout(() => {
-        steerChunk(p.sessionId, `STEERED:${text}\n`);
+        const afterText = typeof behavior.steering.afterText === 'string'
+          ? behavior.steering.afterText
+          : `STEERED:${text}\n`;
+        steerChunk(p.sessionId, afterText);
         result(parked, { stopReason: 'end_turn' });
       }, 300);
       if (Number.isFinite(ackDelay)) {

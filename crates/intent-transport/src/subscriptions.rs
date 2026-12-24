@@ -1902,10 +1902,22 @@ impl ChatDeltaState {
     /// Seed overlap and active-turn streaming state from a condensed snapshot's
     /// `items[]` (either a streaming `reply` item or a trailing `updates.liveSection`).
     fn seed_from_condensed_snapshot(&mut self, snapshot: &Value) {
-        let Some(items) = snapshot.get("items").and_then(Value::as_array) else {
+        let Some(items) = snapshot.get("items") else {
             return;
         };
-        self.snapshot_text.clear();
+        self.seed_from_condensed_items(items, true);
+    }
+
+    /// Seed overlap and active-turn streaming state from condensed `items[]`.
+    /// Pass `clear_snapshot = true` for a full reset snapshot and `false` for a
+    /// `timeline_delta` that replaces a superseded live row after `reset_turn`.
+    pub(crate) fn seed_from_condensed_items(&mut self, items: &Value, clear_snapshot: bool) {
+        let Some(items) = items.as_array() else {
+            return;
+        };
+        if clear_snapshot {
+            self.snapshot_text.clear();
+        }
         let mut live_msg: Option<&Value> = None;
         for item in items {
             match item.get("kind").and_then(Value::as_str) {

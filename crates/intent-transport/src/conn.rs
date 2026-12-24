@@ -4755,8 +4755,10 @@ async fn emit_condensed_settlement(
             {
                 return false;
             }
-            if !reset_turn {
-                if let Some(items) = td.get("items") {
+            if let Some(items) = td.get("items") {
+                if reset_turn {
+                    state.seed_from_condensed_items(items, false);
+                } else {
                     state.seed_condensed_items_history(items);
                 }
             }

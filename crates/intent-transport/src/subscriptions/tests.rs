@@ -4711,6 +4711,124 @@ mod chat_message_delta {
         assert_eq!(d["removedIds"], json!(["asst-a:1"]), "{d}");
         assert_eq!(d["added"][0]["messageId"], "asst-b", "{d}");
     }
+
+    /// Regression: moving an open streaming text block across a steer split
+    /// strips the moved block from the old row (`removedIds`), emits its
+    /// already-streamed prefix on the new row at `textOffset: 0`, and appends
+    /// later chunks seamlessly in both Full and Incremental encodings.
+    #[tokio::test]
+    async fn steer_moving_open_text_transfers_prefix_without_loss() {
+        fn text_chunk(message_id: &str, block_id: &str, text: &str, offset: usize) -> Event {
+            let mut ev = chunk_event(message_id, block_id, "text", &json!(text));
+            ev.data["textOffset"] = json!(offset);
+            ev
+        }
+
+        for encoding in [DeltaEncoding::Full, DeltaEncoding::Incremental] {
+            let api = ConvApi::new(json!({
+                "agentId": "agent-1",
+                "messages": [
+                    { "id": "asst-a", "role": "assistant", "seq": 2,
+                      "contentBlocks": [{ "id": "asst-a:0", "type": "tool_use", "name": "Read" }] }
+                ],
+                "truncated": false,
+                "totalMessages": 1,
+                "nextToken": Value::Null,
+            }));
+            let mut s = ChatDeltaState::new(&agent(), encoding, None);
+            let prefix = "1. **PR #404 (`LUL";
+            let suffix = "-111`):** done";
+            s.delta(&api, &text_chunk("asst-a", "asst-a:1", prefix, 0))
+                .await
+                .expect("open chunk on old row");
+
+            // Moved-prefix delta on the new row closes `asst-a` (removing
+            // `asst-a:1`) and opens `asst-b:0` with `prefix`.
+            let moved = s
+                .delta(&api, &text_chunk("asst-b", "asst-b:0", prefix, 0))
+                .await
+                .expect("moved prefix delta");
+            assert_eq!(moved["removedIds"], json!(["asst-a:1"]), "{moved}");
+            let moved_entity = moved["added"]
+                .as_array()
+                .expect("added array")
+                .iter()
+                .find(|e| e["messageId"] == "asst-b")
+                .expect("moved block on asst-b");
+            assert_eq!(moved_entity["block"]["id"], "asst-b:0", "{moved}");
+            match encoding {
+                DeltaEncoding::Full => {
+                    assert_eq!(moved_entity["block"]["text"], prefix, "{moved}");
+                }
+                DeltaEncoding::Incremental => {
+                    assert_eq!(moved_entity["block"]["textDelta"], prefix, "{moved}");
+                }
+            }
+
+            // Remaining tokens append with zero overlap/loss.
+            let tail = s
+                .delta(
+                    &api,
+                    &text_chunk("asst-b", "asst-b:0", suffix, prefix.len()),
+                )
+                .await
+                .expect("tail chunk");
+            match encoding {
+                DeltaEncoding::Full => {
+                    assert_eq!(
+                        tail["updated"][0]["block"]["text"],
+                        format!("{prefix}{suffix}"),
+                        "{tail}"
+                    );
+                }
+                DeltaEncoding::Incremental => {
+                    assert_eq!(tail["updated"][0]["block"]["textDelta"], suffix, "{tail}");
+                }
+            }
+        }
+    }
+
+    /// Regression: in condensed Incremental mode, after `reset_turn` +
+    /// `seed_from_condensed_items` settles a superseded row (steer moving open
+    /// text to `asst-b`), the triggering moved-prefix event is deduplicated via
+    /// `textOffset` and only subsequent chunks emit `textDelta`.
+    #[test]
+    fn condensed_reset_settlement_deduplicates_moved_open_text_prefix() {
+        let mut s = ChatDeltaState::new(&agent(), DeltaEncoding::Incremental, None);
+        let prefix = "1. **PR #404 (`LUL";
+        let suffix = "-111`):** done";
+        let mut old_ev = chunk_event("asst-a", "asst-a:0", "text", &json!(prefix));
+        old_ev.data["textOffset"] = json!(0);
+        assert!(s.live_delta(&old_ev).is_some());
+
+        let mut moved_ev = chunk_event("asst-b", "asst-b:0", "text", &json!(prefix));
+        moved_ev.data["textOffset"] = json!(0);
+        assert!(s.is_superseded_message(&moved_ev));
+
+        s.reset_turn();
+        let items = json!([
+            {
+                "kind": "reply",
+                "isStreaming": true,
+                "messages": [{
+                    "id": "asst-b",
+                    "role": "assistant",
+                    "contentBlocks": [{ "id": "asst-b:0", "type": "text", "text": prefix }]
+                }]
+            }
+        ]);
+        s.seed_from_condensed_items(&items, false);
+
+        assert!(
+            s.live_delta(&moved_ev).is_none(),
+            "moved prefix already delivered by timeline_delta must not duplicate"
+        );
+        let mut tail_ev = chunk_event("asst-b", "asst-b:0", "text", &json!(suffix));
+        tail_ev.data["textOffset"] = json!(prefix.len());
+        assert!(!s.is_superseded_message(&tail_ev));
+        let tail = s.live_delta(&tail_ev).expect("suffix delta");
+        assert_eq!(tail["updated"][0]["block"]["textDelta"], suffix, "{tail}");
+    }
 }
 
 // --- chat_snapshot — the interrupt-flush drop window (monorepo#2056) -------
