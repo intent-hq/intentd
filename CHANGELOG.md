@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.550] - 2026-12-24
+
+### 🚀 Features
+
+- *(server)* Run self-hosted orchestrators on shared git object store ([#4720](https://github.com/intent-hq/intentd/pull/4720))
+
+
 ## [0.11.549] - 2026-12-24
 
 ### 🐛 Bug Fixes
