@@ -2303,10 +2303,12 @@ impl CheckoutCache {
 
     /// Node side (nodeProtocol 15): put `worktree` on the agent-local
     /// branch `local` at its current commit (created, or reset on a
-    /// relaunch) and make `branch` on `remote_url` its upstream, with
-    /// worktree-scoped config so no other checkout of the shared cache sees
-    /// it: `origin`, its fetch refspec, the branch's remote and merge, and
-    /// `push.default = upstream`. No credential is configured.
+    /// relaunch) and make `branch` on `remote_url` its upstream. `origin`, its
+    /// fetch refspec, and `push.default = upstream` live in worktree-scoped
+    /// config so no other checkout of the shared cache sees them;
+    /// `branch.<local>.remote` and `branch.<local>.merge` live in the local
+    /// repository config so Git and `gh` update the same entries instead of
+    /// duplicating them across config layers. No credential is configured.
     ///
     /// # Errors
     ///
@@ -2383,7 +2385,10 @@ impl CheckoutCache {
             .is_ok_and(|head| head == local_ref))
     }
 
-    /// The worktree-scoped `origin` and upstream of [`Self::set_forge`].
+    /// Write the worktree-scoped `origin` and `push.default` alongside the
+    /// local repository's `branch.<local>` upstream tracking of
+    /// [`Self::set_forge`], removing any pre-existing worktree-scoped copy so
+    /// existing checkouts self-heal on relaunch.
     async fn write_forge_config(
         &self,
         worktree: &Path,
@@ -2397,8 +2402,6 @@ impl CheckoutCache {
         for (key, value) in [
             ("remote.origin.url", remote_url),
             ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
-            (branch_remote.as_str(), "origin"),
-            (branch_merge.as_str(), merge.as_str()),
             ("push.default", "upstream"),
         ] {
             self.git
@@ -2408,7 +2411,30 @@ impl CheckoutCache {
                 )
                 .await?;
         }
+        for (key, value) in [
+            (branch_remote.as_str(), "origin"),
+            (branch_merge.as_str(), merge.as_str()),
+        ] {
+            self.git
+                .git(
+                    worktree,
+                    &["config", "--local", "--replace-all", key, value],
+                )
+                .await?;
+            self.unset_worktree_config(worktree, key).await?;
+        }
         Ok(())
+    }
+
+    async fn unset_worktree_config(&self, worktree: &Path, key: &str) -> Result<()> {
+        let mut command = self.git.command(worktree);
+        command.args(["config", "--worktree", "--unset-all", key]);
+        let output = command.output().await.map_err(io)?;
+        // git-config exits 5 when trying to unset a key that is not present.
+        if output.status.success() || output.status.code() == Some(5) {
+            return Ok(());
+        }
+        Err(git_error(&output.stderr))
     }
 
     /// Whether `worktree` is in the middle of a rebase, merge, cherry-pick
@@ -2520,7 +2546,8 @@ impl CheckoutCache {
     /// `forge`): it then has no `origin`. Missing entries are fine.
     pub async fn clear_forge(&self, worktree: &Path, local: &str) {
         let _serial = self.lock.lock("clear_forge").await;
-        let Ok(own) = self
+        let branch = format!("branch.{local}");
+        if let Ok(own) = self
             .git
             .git(
                 worktree,
@@ -2532,36 +2559,46 @@ impl CheckoutCache {
                 ],
             )
             .await
-        else {
-            return;
-        };
-        if !Path::new(&own).is_file() {
-            return;
+        {
+            if Path::new(&own).is_file() {
+                for args in [
+                    ["config", "--worktree", "--remove-section", "remote.origin"],
+                    ["config", "--worktree", "--remove-section", branch.as_str()],
+                    ["config", "--worktree", "--unset-all", "push.default"],
+                ] {
+                    let _ = self.git.git(worktree, &args).await;
+                }
+            }
         }
-        let branch = format!("branch.{local}");
-        for args in [
-            ["config", "--worktree", "--remove-section", "remote.origin"],
-            ["config", "--worktree", "--remove-section", branch.as_str()],
-            ["config", "--worktree", "--unset-all", "push.default"],
-        ] {
-            let _ = self.git.git(worktree, &args).await;
-        }
+        let _ = self
+            .git
+            .git(
+                worktree,
+                &["config", "--local", "--remove-section", branch.as_str()],
+            )
+            .await;
     }
 
-    /// Delete the agent-local branch `local` from every repository cache,
-    /// once its checkout is gone. Missing branches are fine.
+    /// Delete the agent-local branch `local` and its tracking config from
+    /// every repository cache, once its checkout is gone. Missing branches are
+    /// fine.
     pub async fn delete_branch(&self, local: &str) {
         let _serial = self.lock.lock("delete_branch").await;
         let Ok(entries) = std::fs::read_dir(&self.root) else {
             return;
         };
         let name = format!("refs/heads/{local}");
+        let section = format!("branch.{local}");
         for entry in entries.flatten() {
             let cache = entry.path();
             if cache.extension().is_some_and(|ext| ext == "git") && is_cache(&cache) {
                 if let Err(error) = self.git.git(&cache, &["update-ref", "-d", &name]).await {
                     tracing::warn!(%error, "node git: could not delete an agent branch");
                 }
+                let _ = self
+                    .git
+                    .git(&cache, &["config", "--local", "--remove-section", &section])
+                    .await;
             }
         }
     }
@@ -2893,12 +2930,16 @@ async fn run(mut command: Command) -> Result<String> {
     if output.status.success() {
         return Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned());
     }
+    Err(git_error(&output.stderr))
+}
+
+fn git_error(stderr: &[u8]) -> Error {
     // The end of git's stderr names the failure; keep a bounded tail.
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(stderr);
     let stderr = stderr.trim();
     let skip = stderr.chars().count().saturating_sub(1200);
     let detail: String = stderr.chars().skip(skip).collect();
-    Err(Error::Internal(format!("node-git-failed: {detail}")))
+    Error::Internal(format!("node-git-failed: {detail}"))
 }
 
 pub mod forge;
