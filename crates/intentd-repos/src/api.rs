@@ -751,7 +751,13 @@ fn validate_receive_policy_prefix(prefix: &str) -> Result<(), ApiError> {
 }
 
 fn parse_tenant(raw: &str) -> Result<TenantId, ApiError> {
-    TenantId::new(raw).map_err(|e| ApiError::InvalidInput(format!("invalid tenant id: {e}")))
+    if raw == "." || raw == ".." {
+        return Err(ApiError::InvalidInput(format!(
+            "invalid tenant id: {raw:?}"
+        )));
+    }
+    TenantId::from_postgres_tenant(raw)
+        .map_err(|e| ApiError::InvalidInput(format!("invalid tenant id: {e}")))
 }
 
 fn validate_repo_id(repo_id: &str) -> Result<(), ApiError> {

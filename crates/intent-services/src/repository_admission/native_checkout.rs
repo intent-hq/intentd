@@ -1454,7 +1454,8 @@ pub(crate) fn warm(
             // A cloud tenant fills no repository cache on the server
             // (monorepo cloud accounts design §6.8): the selection is
             // checked, and the checkout is made on the workspace's home.
-            if services.tenant_kind().is_cloud() {
+            if services.tenant_kind().is_cloud() || !services.repository_host().holds_local_mirror()
+            {
                 r.validate(&lease).await?;
                 return Ok(CheckoutResult::Ready {
                     value: CheckoutWarm {

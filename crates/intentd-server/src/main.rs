@@ -161,6 +161,14 @@ fn main() -> ExitCode {
     if let Some(code) = intent_core::workload::dispatch_shim() {
         return code;
     }
+    // The in-process repository engine's `pre-receive` hook shim: `RepoEngine`
+    // symlinks `current_exe()` to `<hooks_dir>/pre-receive`, so `git receive-pack`
+    // invokes us with argv[0] basename `"pre-receive"` and
+    // `INTENT_REPO_PRE_RECEIVE_ENDPOINT` set.
+    if intentd_server::repos::is_pre_receive_invocation() {
+        let code = intent_repo_engine::pre_receive::run_pre_receive_cli();
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
     let command = command();
     if matches!(command, Command::Version) {
         println!(
@@ -193,6 +201,11 @@ fn main() -> ExitCode {
         intentd_server::object_storage::ObjectStorageConfig::from_env(|name| {
             std::env::var(name).ok()
         });
+    let object_fs_dir =
+        intentd_server::object_storage::fs_dir_from_env(|name| std::env::var(name).ok());
+    let storage_mode = intentd_server::object_storage::OrchestratorStorageMode::from_env(|name| {
+        std::env::var(name).ok()
+    });
     std::env::remove_var(intentd_server::object_storage::S3_SECRET_KEY_ENV);
     if matches!(command, Command::Migrate) {
         let Ok(url) = url else {
@@ -236,6 +249,20 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let object_fs_dir = match object_fs_dir {
+        Ok(dir) => dir,
+        Err(error) => {
+            tracing::error!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let storage_mode = match storage_mode {
+        Ok(mode) => mode,
+        Err(error) => {
+            tracing::error!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -246,7 +273,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(url, keyring, object_storage_cfg)) {
+    match runtime.block_on(run(
+        url,
+        keyring,
+        object_storage_cfg,
+        object_fs_dir,
+        storage_mode,
+    )) {
         Ok(code) => code,
         Err(error) => {
             tracing::error!(%error, "orchestrator stopped");
@@ -299,13 +332,37 @@ fn migrate(url: &str) -> ExitCode {
 /// tenant stopped by then, so each call still arriving is refused before
 /// dispatch, and each replica learns which of its unanswered calls never ran
 /// (`intentd_server::forward::drain`) instead of losing them with the link.
+/// Drops the maintenance shutdown channel so the background repository
+/// maintenance loop exits cleanly on every return path of [`serve`].
+struct ReposMaintenanceGuard {
+    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for ReposMaintenanceGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 async fn run(
     url: String,
     keyring: Arc<SecretKeyring>,
     object_storage_cfg: Option<intentd_server::object_storage::ObjectStorageConfig>,
+    object_fs_dir: Option<std::path::PathBuf>,
+    storage_mode: intentd_server::object_storage::OrchestratorStorageMode,
 ) -> Result<ExitCode, String> {
     let peer_drain = std::sync::OnceLock::new();
-    let result = serve(url, keyring, object_storage_cfg, &peer_drain).await;
+    let result = serve(
+        url,
+        keyring,
+        object_storage_cfg,
+        object_fs_dir,
+        storage_mode,
+        &peer_drain,
+    )
+    .await;
     if let Some(drain) = peer_drain.get() {
         let links = drain.live_links();
         if !drain
@@ -326,6 +383,8 @@ async fn serve(
     url: String,
     keyring: Arc<SecretKeyring>,
     object_storage_cfg: Option<intentd_server::object_storage::ObjectStorageConfig>,
+    object_fs_dir: Option<std::path::PathBuf>,
+    storage_mode: intentd_server::object_storage::OrchestratorStorageMode,
     peer_drain: &std::sync::OnceLock<intentd_server::forward::PeerLinkDrain>,
 ) -> Result<ExitCode, String> {
     // Process-owned, like the containment it cleans up after: every tenant's
@@ -480,10 +539,67 @@ async fn serve(
     .await?;
     #[cfg(unix)]
     intentd_server::repos::install_from_env(|name| std::env::var(name).ok())?;
+    intentd_server::object_storage::install_orchestrator_storage_mode(storage_mode)?;
     if let Some(obj_cfg) = object_storage_cfg {
         let backend =
             intentd_server::object_storage::ObjectStorageBackend::from_config(obj_cfg).await?;
         intentd_server::object_storage::install_object_storage(Arc::new(backend))?;
+    }
+
+    // In-process repository engine for single-host self-hosted orchestrators
+    // (dev, CI, single-server) when `INTENTD_REPOS_URL` is unset and storage
+    // mode is `object`. Multi-replica / container / EKS modes (`PLACEMENT=dynamic`,
+    // `REPLICA=1`, `FORWARDING=1`) always use the repository service
+    // (`INTENTD_REPOS_URL`) so distroless server images never require `git` on
+    // PATH and never fall back to pod-local `<data_dir>/objects`. A bare
+    // distroless container without `git` and without an explicit
+    // `INTENTD_OBJECTS_FS_DIR` also skips in-process init so `/health` and
+    // `/ready` boot cleanly while repository operations fail closed via
+    // `UnconfiguredOrchestratorRepositoryHost`.
+    let mut _repos_maintenance: Option<ReposMaintenanceGuard> = None;
+    if storage_mode == intentd_server::object_storage::OrchestratorStorageMode::Object
+        && intentd_server::repos::repos_client().is_none()
+    {
+        let multi_replica = dynamic || replica || forwarding;
+        let explicit_fs = object_fs_dir.is_some();
+        if multi_replica {
+            tracing::info!(
+                "multi-replica mode without INTENTD_REPOS_URL: in-process repository engine \
+                 is disabled; configure INTENTD_REPOS_URL for shared repository storage"
+            );
+        } else if !explicit_fs && !intentd_server::repos::InProcessReposTransport::git_available() {
+            tracing::warn!(
+                "git not found on PATH and INTENTD_REPOS_URL is unset: in-process repository \
+                 engine is disabled; repository operations on self-hosted tenants will fail \
+                 closed until INTENTD_REPOS_URL is configured"
+            );
+        } else {
+            let store: Arc<dyn intent_object_store::ObjectStore> =
+                if let Some(backend) = intentd_server::object_storage::object_storage() {
+                    backend.object_store()
+                } else if let Some(root) = object_fs_dir {
+                    Arc::new(intent_object_store::FsObjectStore::new(root))
+                } else {
+                    Arc::new(intent_object_store::FsObjectStore::new(
+                        data_dir.join("objects"),
+                    ))
+                };
+            let cfg = intentd_server::repos::InProcessReposConfig::from_env(&data_dir, |name| {
+                std::env::var(name).ok()
+            })?;
+            let transport = Arc::new(intentd_server::repos::InProcessReposTransport::new(
+                pool.clone(),
+                store,
+                cfg,
+            )?);
+            let (stop_tx, _maint_handle) =
+                transport.spawn_maintenance(&tenants, format!("intentd-server-{instance}"));
+            _repos_maintenance = Some(ReposMaintenanceGuard {
+                stop_tx: Some(stop_tx),
+            });
+            intentd_server::repos::install_in_process_repos(transport)?;
+            tracing::info!("in-process repository engine configured for self-hosted orchestrator");
+        }
     }
 
     if dynamic {

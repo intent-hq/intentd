@@ -539,6 +539,12 @@ const ENTRY_POINTS: &[EntryPoint] = &[
         function: "watches_checkout_here",
         route: Route::Port(&["holds_local_mirror"]),
     },
+    // §12 #1 — native checkout cache warm
+    EntryPoint {
+        file: "crates/intent-services/src/repository_admission/native_checkout.rs",
+        function: "warm",
+        route: Route::Port(&["holds_local_mirror"]),
+    },
     // §12 #1 — GitLab native checkout (deferred to R11 per design §14 #6)
     EntryPoint {
         file: "crates/intent-services/src/repository_admission/native_checkout/create.rs",
@@ -561,7 +567,7 @@ const ENTRY_POINTS: &[EntryPoint] = &[
     EntryPoint {
         file: "crates/intent-services/src/retire.rs",
         function: "revive_retired_checkout",
-        route: Route::Port(&["provision_worktree"]),
+        route: Route::Port(&["holds_local_mirror", "provision_worktree"]),
     },
     // §12 #4 — GitStorage users & NodeInbound bridge in intent-svc-remote
     EntryPoint {

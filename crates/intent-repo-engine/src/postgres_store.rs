@@ -35,7 +35,7 @@ impl PostgresRefStore {
 }
 
 fn pg_tenant(tenant: &TenantId) -> Result<PgTenantId> {
-    PgTenantId::new(tenant.as_str())
+    PgTenantId::new(tenant.raw_id())
         .map_err(|e| EngineError::InvalidInput(format!("invalid tenant id: {e}")))
 }
 

@@ -11,10 +11,14 @@
 
 use std::fmt;
 
+use sha2::{Digest as _, Sha256};
+
 use crate::error::{ObjectStoreError, Result};
 
 const MAX_TENANT_LEN: usize = 128;
 const MAX_SEGMENT_LEN: usize = 255;
+const ENCODED_TENANT_PREFIX: &str = "=h=";
+const ENCODED_TENANT_LEN: usize = ENCODED_TENANT_PREFIX.len() + 64;
 
 /// Validate a single safe path segment.
 ///
@@ -47,12 +51,51 @@ pub(crate) fn validate_segment(kind: &str, value: &str, max_len: usize) -> Resul
     Ok(())
 }
 
+/// Validate a tenant segment appearing in an object key (`tenants/<seg>/...`).
+/// Accepts either a plain segment ([`validate_segment`]) or the canonical
+/// encoded form `=h=<64-lowercase-hex>` produced by [`TenantId::from_postgres_tenant`].
+fn validate_tenant_key_segment(value: &str) -> Result<()> {
+    if let Some(hex) = value.strip_prefix(ENCODED_TENANT_PREFIX) {
+        if value.len() == ENCODED_TENANT_LEN
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Ok(());
+        }
+        return Err(ObjectStoreError::InvalidKey(format!(
+            "tenant contains malformed encoded segment: {value:?}"
+        )));
+    }
+    validate_segment("tenant", value, MAX_TENANT_LEN)
+}
+
+fn encode_postgres_tenant_segment(raw: &str) -> String {
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut out = String::with_capacity(ENCODED_TENANT_LEN);
+    out.push_str(ENCODED_TENANT_PREFIX);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 /// Validated tenant identifier used to scope a [`crate::TenantStore`].
+///
+/// Carries both the raw Postgres tenant identifier ([`Self::raw_id`], used for
+/// Postgres rows and lease fencing) and the safe object-key path segment
+/// ([`Self::key_segment`], used under `tenants/<key_segment>/<kind>/...`).
+/// For every tenant accepted by [`Self::new`], both are identical.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct TenantId(String);
+pub struct TenantId {
+    raw: String,
+    key_segment: String,
+}
 
 impl TenantId {
-    /// Validate and wrap a tenant identifier.
+    /// Validate and wrap a strict tenant identifier (`[A-Za-z0-9-_.]`, no
+    /// leading `.`, no `..`).
     ///
     /// # Errors
     ///
@@ -61,19 +104,67 @@ impl TenantId {
     pub fn new(value: impl Into<String>) -> Result<Self> {
         let value = value.into();
         validate_segment("tenant", &value, MAX_TENANT_LEN)?;
-        Ok(Self(value))
+        Ok(Self {
+            key_segment: value.clone(),
+            raw: value,
+        })
     }
 
-    /// Borrow the validated tenant identifier string.
+    /// Wrap any valid Postgres tenant identifier (`1..=128` bytes of
+    /// `[A-Za-z0-9-_.:]`), keeping the raw identifier for Postgres/lease calls
+    /// while encoding only the object-store key segment (`=h=<sha256>`) when
+    /// `raw` contains `:`, leading `.`, or `..`.
+    ///
+    /// Because Postgres `TenantId` forbids `=`, the `=h=` encoding is
+    /// mathematically collision-free with all verbatim tenant IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObjectStoreError::InvalidKey`] if `value` is not a valid
+    /// Postgres tenant identifier.
+    pub fn from_postgres_tenant(value: impl Into<String>) -> Result<Self> {
+        let raw = value.into();
+        let pg_valid = (1..=MAX_TENANT_LEN).contains(&raw.len())
+            && raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
+        if !pg_valid {
+            return Err(ObjectStoreError::InvalidKey(format!(
+                "tenant is not a valid Postgres tenant id: {raw:?}"
+            )));
+        }
+        let key_segment = if validate_segment("tenant", &raw, MAX_TENANT_LEN).is_ok() {
+            raw.clone()
+        } else {
+            encode_postgres_tenant_segment(&raw)
+        };
+        Ok(Self { raw, key_segment })
+    }
+
+    /// Borrow the raw tenant identifier string (matches Postgres `tenant_id`).
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.raw
+    }
+
+    /// Borrow the raw Postgres tenant identifier (alias for [`Self::as_str`]).
+    #[must_use]
+    pub fn raw_id(&self) -> &str {
+        &self.raw
+    }
+
+    /// Borrow the safe path segment used in `tenants/<key_segment>/<kind>/...`
+    /// and STS session tags. Identical to [`Self::raw_id`] for all tenants
+    /// accepted by [`Self::new`].
+    #[must_use]
+    pub fn key_segment(&self) -> &str {
+        &self.key_segment
     }
 }
 
 impl fmt::Display for TenantId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.raw)
     }
 }
 
@@ -172,7 +263,7 @@ impl TenantKeyBuilder {
         }
         let full = format!(
             "tenants/{}/{}/{}",
-            self.tenant.as_str(),
+            self.tenant.key_segment(),
             kind.as_str(),
             validated.join("/")
         );
@@ -196,11 +287,11 @@ impl TenantKeyBuilder {
             validated.push((*seg).to_owned());
         }
         let full = if validated.is_empty() {
-            format!("tenants/{}/{}/", self.tenant.as_str(), kind.as_str())
+            format!("tenants/{}/{}/", self.tenant.key_segment(), kind.as_str())
         } else {
             format!(
                 "tenants/{}/{}/{}/",
-                self.tenant.as_str(),
+                self.tenant.key_segment(),
                 kind.as_str(),
                 validated.join("/")
             )
@@ -240,11 +331,11 @@ impl ObjectKey {
                 "missing tenant in key: {raw:?}"
             )));
         };
-        let tenant = TenantId::new(tenant_str)?;
-        if &tenant != expected_tenant {
+        validate_tenant_key_segment(tenant_str)?;
+        if tenant_str != expected_tenant.key_segment() {
             return Err(ObjectStoreError::CrossTenantAccess {
-                expected: expected_tenant.as_str().to_owned(),
-                actual: tenant.as_str().to_owned(),
+                expected: expected_tenant.key_segment().to_owned(),
+                actual: tenant_str.to_owned(),
             });
         }
         let Some(kind_str) = parts.next() else {
@@ -254,7 +345,7 @@ impl ObjectKey {
         };
         let kind = ObjectKind::parse(kind_str)?;
         let segments: Vec<&str> = parts.collect();
-        TenantKeyBuilder::new(tenant).key(kind, &segments)
+        TenantKeyBuilder::new(expected_tenant.clone()).key(kind, &segments)
     }
 
     /// Bound tenant identifier.
@@ -448,5 +539,46 @@ mod tests {
             ObjectKey::parse_for_tenant(&tenant, log_key.as_str()).unwrap(),
             log_key
         );
+    }
+
+    #[test]
+    fn from_postgres_tenant_preserves_raw_id_and_encodes_only_unsafe_segments() {
+        let plain = TenantId::from_postgres_tenant("acme-prod").expect("plain pg tenant");
+        assert_eq!(plain.raw_id(), "acme-prod");
+        assert_eq!(plain.key_segment(), "acme-prod");
+
+        for raw in ["org:team", ".leading", "a..b", "org:a..b"] {
+            let tenant = TenantId::from_postgres_tenant(raw).expect("valid pg tenant");
+            assert_eq!(tenant.raw_id(), raw);
+            assert!(tenant.key_segment().starts_with("=h="));
+            assert_eq!(tenant.key_segment().len(), ENCODED_TENANT_LEN);
+
+            let builder = TenantKeyBuilder::new(tenant.clone());
+            let key = builder
+                .key(ObjectKind::Repos, &["repo-1", "packs", "abc.pack"])
+                .expect("build key");
+            assert!(key
+                .as_str()
+                .starts_with(&format!("tenants/{}/repos/", tenant.key_segment())));
+            let parsed = ObjectKey::parse_for_tenant(&tenant, key.as_str()).expect("round-trip");
+            assert_eq!(parsed, key);
+            assert_eq!(parsed.tenant().raw_id(), raw);
+
+            let other = TenantId::from_postgres_tenant("other:team").unwrap();
+            assert!(matches!(
+                ObjectKey::parse_for_tenant(&other, key.as_str()),
+                Err(ObjectStoreError::CrossTenantAccess { .. })
+            ));
+        }
+
+        // Non-tenant segments must still reject `=h=...`
+        let builder = TenantKeyBuilder::new(plain);
+        assert!(matches!(
+            builder.key(
+                ObjectKind::Repos,
+                &["=h=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
+            ),
+            Err(ObjectStoreError::InvalidKey(_))
+        ));
     }
 }

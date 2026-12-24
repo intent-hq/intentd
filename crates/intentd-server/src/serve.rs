@@ -219,7 +219,47 @@ pub async fn serve_tenant_with_kind(
         orchestrator,
         ClaimMode::Start,
         kind,
-        crate::repos::repos_client(),
+        default_repos_transport(kind),
+        crate::object_storage::object_storage(),
+    )
+    .await?;
+    match claimed {
+        Claimed::Served(served) => Ok(*served),
+        Claimed::Held(held) => Err(held.into_error()),
+        Claimed::NotOpen(state) => Err(not_open(tenant, state)),
+    }
+}
+
+/// [`serve_tenant_with_kind`] with an explicit [`crate::repos::ReposTransport`]
+/// (`ReposServiceClient` or `InProcessReposTransport`).
+///
+/// # Errors
+/// As [`serve_tenant`].
+#[expect(clippy::too_many_arguments)]
+pub async fn serve_tenant_with_kind_and_repos_transport(
+    pool: PgPool,
+    tenant: &str,
+    data_dir: &Path,
+    instance: &str,
+    timing: LeaseTiming,
+    sweeps: TenantSweepTiming,
+    keyring: Arc<SecretKeyring>,
+    orchestrator: OrchestratorOnly,
+    kind: TenantKind,
+    repos_transport: Option<Arc<dyn crate::repos::ReposTransport>>,
+) -> Result<ServedTenant> {
+    let claimed = try_serve_tenant_with(
+        pool,
+        tenant,
+        data_dir,
+        instance,
+        timing,
+        &sweeps,
+        keyring,
+        orchestrator,
+        ClaimMode::Start,
+        kind,
+        repos_transport,
         crate::object_storage::object_storage(),
     )
     .await?;
@@ -249,26 +289,19 @@ pub async fn serve_tenant_with_kind_and_repos(
     kind: TenantKind,
     repos_client: Option<Arc<crate::repos::ReposServiceClient>>,
 ) -> Result<ServedTenant> {
-    let claimed = try_serve_tenant_with(
+    serve_tenant_with_kind_and_repos_transport(
         pool,
         tenant,
         data_dir,
         instance,
         timing,
-        &sweeps,
+        sweeps,
         keyring,
         orchestrator,
-        ClaimMode::Start,
         kind,
-        repos_client,
-        crate::object_storage::object_storage(),
+        repos_client.map(|c| c as Arc<dyn crate::repos::ReposTransport>),
     )
-    .await?;
-    match claimed {
-        Claimed::Served(served) => Ok(*served),
-        Claimed::Held(held) => Err(held.into_error()),
-        Claimed::NotOpen(state) => Err(not_open(tenant, state)),
-    }
+    .await
 }
 
 /// [`serve_tenant_with_kind`] with explicit `intentd-repos` client and object
@@ -301,7 +334,7 @@ pub async fn serve_tenant_with_kind_and_deps(
         orchestrator,
         ClaimMode::Start,
         kind,
-        repos_client,
+        repos_client.map(|c| c as Arc<dyn crate::repos::ReposTransport>),
         object_storage,
     )
     .await?;
@@ -386,7 +419,7 @@ pub async fn try_serve_tenant_with_kind(
         orchestrator,
         ClaimMode::Start,
         kind,
-        crate::repos::repos_client(),
+        default_repos_transport(kind),
         crate::object_storage::object_storage(),
     )
     .await
@@ -435,6 +468,85 @@ async fn give_back(
     error
 }
 
+/// Resolve the process-wide [`crate::repos::ReposTransport`] for `kind`.
+///
+/// - `TenantKind::Cloud` only ever uses the remote `intentd-repos` client
+///   (`INTENTD_REPOS_URL`), never the in-process engine.
+/// - `TenantKind::SelfHosted` returns `None` unless `INTENTD_ORCHESTRATOR_STORAGE_MODE=object`
+///   is active; when active, prefers `INTENTD_REPOS_URL` and falls back to `in_process_repos()`.
+fn default_repos_transport(kind: TenantKind) -> Option<Arc<dyn crate::repos::ReposTransport>> {
+    if kind.is_cloud() {
+        return crate::repos::repos_client().map(|c| c as Arc<dyn crate::repos::ReposTransport>);
+    }
+    if crate::object_storage::orchestrator_storage_mode_if_installed()
+        != Some(crate::object_storage::OrchestratorStorageMode::Object)
+    {
+        return None;
+    }
+    if let Some(client) = crate::repos::repos_client() {
+        return Some(client as Arc<dyn crate::repos::ReposTransport>);
+    }
+    crate::repos::in_process_repos().map(|t| t as Arc<dyn crate::repos::ReposTransport>)
+}
+
+/// Whether opening a tenant of `kind` with `repos_transport` keeps a local
+/// hub mirror under `<tenant_dir>/workspaces`.
+fn uses_local_mirror(
+    kind: TenantKind,
+    repos_transport: Option<&Arc<dyn crate::repos::ReposTransport>>,
+) -> bool {
+    if kind.is_cloud() || repos_transport.is_some() {
+        return false;
+    }
+    crate::object_storage::orchestrator_storage_mode_if_installed()
+        != Some(crate::object_storage::OrchestratorStorageMode::Object)
+}
+
+/// Preflight guard for `TenantKind::SelfHosted` tenants opening in object mode:
+/// refuse to open if legacy on-disk repositories exist (`workspace.repo_id IS NULL`
+/// with a non-empty `repository_path` or `worktree_path`, or a non-empty
+/// `<tenant_dir>/workspaces` directory) so existing data is never silently
+/// orphaned before migration.
+async fn check_legacy_repos_preflight(store: &Store, dir: &Path, tenant: &str) -> Result<()> {
+    let mut findings = Vec::new();
+    let workspaces_dir = dir.join("workspaces");
+    if let Ok(mut entries) = tokio::fs::read_dir(&workspaces_dir).await {
+        if entries.next_entry().await.ok().flatten().is_some() {
+            findings.push(format!("non-empty {}", workspaces_dir.display()));
+        }
+    }
+    let workspaces = store
+        .list_workspaces(intent_core::WorkspaceListFilter {
+            include_archived: true,
+            include_retired: true,
+        })
+        .await?;
+    let has_non_empty = |opt: Option<&str>| opt.map(str::trim).is_some_and(|p| !p.is_empty());
+    let unmigrated_rows = workspaces
+        .iter()
+        .filter(|ws| {
+            ws.status != intent_core::WorkspaceStatus::Deleted
+                && ws.repo_id.is_none()
+                && (has_non_empty(ws.repository_path.as_deref())
+                    || has_non_empty(ws.worktree_path.as_deref()))
+        })
+        .count();
+    if unmigrated_rows > 0 {
+        findings.push(format!(
+            "{unmigrated_rows} workspace row(s) with repo_id IS NULL and local repo/worktree path set"
+        ));
+    }
+    if findings.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Internal(format!(
+        "tenant {tenant}: unmigrated legacy on-disk repositories detected ({}); \
+         set {}=legacy to keep serving on-disk hubs until migration runs",
+        findings.join("; "),
+        crate::object_storage::ORCHESTRATOR_STORAGE_MODE_ENV,
+    )))
+}
+
 #[expect(clippy::too_many_arguments)]
 async fn try_serve_tenant_with(
     pool: PgPool,
@@ -447,11 +559,12 @@ async fn try_serve_tenant_with(
     orchestrator: OrchestratorOnly,
     mode: ClaimMode,
     kind: TenantKind,
-    repos_client: Option<Arc<crate::repos::ReposServiceClient>>,
+    repos_transport: Option<Arc<dyn crate::repos::ReposTransport>>,
     object_storage: Option<Arc<crate::object_storage::ObjectStorageBackend>>,
 ) -> Result<Claimed> {
     let pool_for_repos = pool.clone();
     let id = TenantId::new(tenant)?;
+    let local_mirror = uses_local_mirror(kind, repos_transport.as_ref());
     // The tenant's secret store blocks on the multi-thread runtime; refuse
     // any other before the lease is claimed, so nothing is set up.
     if tokio::runtime::Handle::current().runtime_flavor()
@@ -461,13 +574,15 @@ async fn try_serve_tenant_with(
             "tenant {tenant}: serving needs the multi-thread Tokio runtime"
         )));
     }
-    // Machines push their agents' and homes' work into this head: without
-    // the hooks every push is refused. Fatal on purpose, unlike `intentd`
-    // (which also runs local agents): an orchestrator runs agents only on
-    // machines, so a head that refuses every push cannot serve. Before the
-    // claim, so a failure claims nothing.
-    install_receive_hooks(data_dir)
-        .map_err(|e| Error::Internal(format!("tenant {tenant}: node git receive hooks: {e}")))?;
+    // Machines push their agents' and homes' work into this head: in legacy
+    // local-mirror mode, without the hooks every push is refused. In object
+    // mode `RepoEngine` / `intentd-repos` installs its own `pre-receive` hook
+    // per scratch repo. Before the claim, so a failure claims nothing.
+    if local_mirror {
+        install_receive_hooks(data_dir).map_err(|e| {
+            Error::Internal(format!("tenant {tenant}: node git receive hooks: {e}"))
+        })?;
+    }
     let (store, lease) = match mode {
         ClaimMode::Start => {
             let opened = Store::try_open_postgres_owned(
@@ -526,7 +641,11 @@ async fn try_serve_tenant_with(
             crate::tenant_scratch_dir(&dir).display()
         ))
     }));
-    crate::process::probe_cow(dir.join("workspaces"));
+    if local_mirror {
+        crate::process::probe_cow(dir.join("workspaces"));
+    } else if !kind.is_cloud() {
+        or_give_back!(check_legacy_repos_preflight(&store, &dir, tenant).await);
+    }
     let bus = or_give_back!(crate::tenant_bus(&store, tenant).await);
     let reverse = Arc::new(PrimaryReverseRegistry::new());
     let secrets = Arc::new(or_give_back!(crate::secrets::TenantSecrets::new(
@@ -559,7 +678,7 @@ async fn try_serve_tenant_with(
         tenant,
         epoch,
         Some(pool_for_repos),
-        repos_client,
+        repos_transport,
         object_storage,
     ));
     // Only the owner mints terminals.
@@ -936,7 +1055,7 @@ fn tenant_services(
     tenant: &str,
     lease_epoch: i64,
     pg_pool: Option<PgPool>,
-    repos_client: Option<Arc<crate::repos::ReposServiceClient>>,
+    repos_transport: Option<Arc<dyn crate::repos::ReposTransport>>,
     object_storage: Option<Arc<crate::object_storage::ObjectStorageBackend>>,
 ) -> Result<Services> {
     // Multi-tenant hosts never run in-process Whisper inference or share a
@@ -967,16 +1086,21 @@ fn tenant_services(
     }
     // Cloud tenants use `intentd-repos` when configured, or fail closed with
     // `cloud-managed` (no fallback to server-local disk). Self-hosted tenants
-    // keep `LocalRepositoryHost` unchanged.
+    // use the same `ReposServiceHost` over `ReposTransport` (`intentd-repos`
+    // or in-process `RepoEngine`) in object mode, fail closed in unconfigured
+    // multi-replica object mode, and keep `LocalRepositoryHost` only in legacy
+    // mode (or standalone library callers without a transport).
     if kind.is_cloud() {
-        let host: Arc<dyn intent_services::repository_host::RepositoryHost> = match repos_client {
-            Some(client) => {
-                let mut h = crate::repos::ReposServiceHost::new(
-                    client,
+        let host: Arc<dyn intent_services::repository_host::RepositoryHost> = match repos_transport
+        {
+            Some(transport) => {
+                let mut h = crate::repos::ReposServiceHost::from_transport(
+                    transport,
                     tenant,
                     lease_epoch,
                     tokio::runtime::Handle::current(),
-                );
+                )
+                .with_is_cloud(true);
                 if let Some(pool) = pg_pool {
                     h = h.with_pg_pool(pool);
                 }
@@ -985,6 +1109,24 @@ fn tenant_services(
             None => Arc::new(intent_services::repository_host::UnconfiguredCloudRepositoryHost),
         };
         services = services.with_repository_host(host);
+    } else if let Some(transport) = repos_transport {
+        let mut h = crate::repos::ReposServiceHost::from_transport(
+            transport,
+            tenant,
+            lease_epoch,
+            tokio::runtime::Handle::current(),
+        )
+        .with_is_cloud(false);
+        if let Some(pool) = pg_pool {
+            h = h.with_pg_pool(pool);
+        }
+        services = services.with_repository_host(Arc::new(h));
+    } else if crate::object_storage::orchestrator_storage_mode_if_installed()
+        == Some(crate::object_storage::OrchestratorStorageMode::Object)
+    {
+        services = services.with_repository_host(Arc::new(
+            crate::repos::UnconfiguredOrchestratorRepositoryHost,
+        ));
     }
     let scratch = crate::tenant_scratch_dir(dir);
     let mut services = services
@@ -1102,6 +1244,9 @@ pub struct ServedReplica {
     /// first by [`ServedReplica::shutdown`].
     #[cfg(unix)]
     listeners: Arc<std::sync::Mutex<Vec<crate::listen::ListenersStop>>>,
+    /// Repository transport injected when the replica opened, preserved if
+    /// [`ServedReplica::try_claim`] promotes this replica to owner.
+    repos_transport: Option<Arc<dyn crate::repos::ReposTransport>>,
 }
 
 impl Drop for ServedReplica {
@@ -1190,6 +1335,37 @@ pub async fn serve_replica_with_kind(
     timing: ReplicaTiming,
     kind: TenantKind,
 ) -> Result<ServedReplica> {
+    serve_replica_with_kind_and_repos_transport(
+        pool,
+        tenant,
+        data_dir,
+        instance,
+        keyring,
+        orchestrator,
+        timing,
+        kind,
+        default_repos_transport(kind),
+    )
+    .await
+}
+
+/// [`serve_replica_with_kind`] with an explicit [`crate::repos::ReposTransport`].
+///
+/// # Errors
+/// As [`serve_replica_with`].
+#[expect(clippy::too_many_arguments)]
+pub async fn serve_replica_with_kind_and_repos_transport(
+    pool: PgPool,
+    tenant: &str,
+    data_dir: &Path,
+    instance: &str,
+    keyring: Arc<SecretKeyring>,
+    orchestrator: OrchestratorOnly,
+    timing: ReplicaTiming,
+    kind: TenantKind,
+    repos_transport: Option<Arc<dyn crate::repos::ReposTransport>>,
+) -> Result<ServedReplica> {
+    let pool_for_repos = pool.clone();
     let id = TenantId::new(tenant)?;
     if tokio::runtime::Handle::current().runtime_flavor()
         != tokio::runtime::RuntimeFlavor::MultiThread
@@ -1242,8 +1418,8 @@ pub async fn serve_replica_with_kind(
         kind,
         tenant,
         0,
-        None,
-        crate::repos::repos_client(),
+        Some(pool_for_repos),
+        repos_transport.clone(),
         crate::object_storage::object_storage(),
     )?;
     let settings_follower = SettingsFollowerSlot(Arc::new(tokio::sync::Mutex::new(Some(
@@ -1278,6 +1454,7 @@ pub async fn serve_replica_with_kind(
         watcher,
         #[cfg(unix)]
         listeners: Arc::default(),
+        repos_transport,
     })
 }
 
@@ -1534,7 +1711,9 @@ impl ServedReplica {
             orchestrator,
             ClaimMode::Reclaim,
             self.services.tenant_kind(),
-            crate::repos::repos_client(),
+            self.repos_transport
+                .clone()
+                .or_else(|| default_repos_transport(self.services.tenant_kind())),
             crate::object_storage::object_storage(),
         )
         .await

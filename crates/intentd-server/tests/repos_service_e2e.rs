@@ -62,8 +62,14 @@ use intentd_repos::tls::{repos_tls_config, PEER_ROLE_REPOS, PEER_ROLE_SERVER};
 use intentd_server::listen::{
     INTERNAL_CA_ENV, INTERNAL_CERT_ENV, INTERNAL_KEY_ENV, INTERNAL_PORT_ENV,
 };
-use intentd_server::repos::{ReposServiceClient, ReposServiceHost, REPOS_URL_ENV};
-use intentd_server::serve::serve_tenant_with_kind_and_repos;
+use intentd_server::repos::{
+    InProcessReposConfig, InProcessReposTransport, ReposServiceClient, ReposServiceHost,
+    ReposTransport, REPOS_URL_ENV,
+};
+use intentd_server::serve::{
+    serve_replica_with_kind_and_repos_transport, serve_tenant_with_kind_and_repos,
+    serve_tenant_with_kind_and_repos_transport, ReplicaTiming,
+};
 use lease_timing::{lease_timing, short_lease};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -2336,4 +2342,635 @@ async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_z
     served2.fence().fire("test: done");
     served2.stopped().await;
     drop(minio_guard);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn self_hosted_orchestrator_in_process_fs_object_store_end_to_end() {
+    let Some(pool) = pool().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let origin_root = dir.path().join("fake-github");
+    let (bare_origin, initial_sha) = create_bare_origin(&origin_root);
+    let origin_url = format!("file://{}", bare_origin.display());
+
+    // Use a Postgres tenant id containing ':' to prove R5 (raw Postgres id vs
+    // encoded '=h=<sha256>' object-store & cache key segment) end-to-end.
+    let tenant = format!("org:self-e2e-{}", run_id());
+    let pg_tenant = PgTenantId::new(&tenant).expect("valid pg tenant id");
+    let obj_tenant = ObjTenantId::from_postgres_tenant(&tenant).expect("valid obj tenant id");
+    assert!(obj_tenant.key_segment().starts_with("=h="));
+
+    let objects_dir = dir.path().join("objects");
+    let object_store: Arc<dyn ObjectStore> = Arc::new(FsObjectStore::new(&objects_dir));
+
+    // Point `pre_receive_bin` directly at the real `intentd-server` binary to
+    // prove its argv[0] `"pre-receive"` symlink shim runs without `/bin/sh` or
+    // `intent-repo-pre-receive`.
+    let mut in_proc_cfg = InProcessReposConfig::from_env(dir.path(), |_| None).unwrap();
+    in_proc_cfg.cache_root = dir.path().join("inproc-cache");
+    in_proc_cfg.pre_receive_bin = Some(PathBuf::from(env!("CARGO_BIN_EXE_intentd-server")));
+    in_proc_cfg.allow_file_urls_for_tests = true;
+    let transport: Arc<dyn ReposTransport> = Arc::new(
+        InProcessReposTransport::new(pool.clone(), Arc::clone(&object_store), in_proc_cfg)
+            .expect("init InProcessReposTransport"),
+    );
+
+    let data_dir = dir.path().join("server-data");
+    let mut served = serve_tenant_with_kind_and_repos_transport(
+        pool.clone(),
+        &tenant,
+        &data_dir,
+        "srv-self-inproc",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        Some(Arc::clone(&transport)),
+    )
+    .await
+    .expect("serve self-hosted tenant with InProcessReposTransport");
+
+    let svc = served
+        .services()
+        .clone()
+        .with_remote_launch_port(Arc::new(OneCloudHome))
+        .with_allow_test_clone_urls(true);
+    assert!(
+        !svc.repository_host().holds_local_mirror(),
+        "object-backed self-hosted tenant must not hold a local mirror"
+    );
+
+    // 1. workspace.create registers the repository in-process with zero local clones.
+    let ws = with_caller(
+        Caller::Daemon,
+        svc.create_workspace(
+            WorkspaceCreate {
+                github_url: Some(origin_url.clone()),
+                ..Default::default()
+            },
+            None,
+        ),
+    )
+    .await
+    .expect("self-hosted workspace.create via in-process RepoEngine")
+    .workspace;
+
+    let repo_id = ws.repo_id.clone().expect("workspace must carry repo_id");
+    assert!(ws.repository_path.is_none());
+    assert!(ws.worktree_path.is_none());
+    assert_eq!(ws.base_commit_sha.as_deref(), Some(initial_sha.as_str()));
+
+    let tenant_workspaces_dir = intentd_server::tenant_dir(&data_dir, &tenant).join("workspaces");
+    assert!(
+        !tenant_workspaces_dir.exists(),
+        "object-backed self-hosted tenant must not create <tenant>/workspaces/"
+    );
+
+    let repo_host = svc.repository_host();
+    let repo_path = cloud_repo_path(&repo_id);
+
+    // 2. Seed home/head, fetch on home checkout, commit, and push via the
+    //    `intentd-server` pre-receive symlink shim.
+    let home_id = HomeId::new();
+    let home_remote = AgentRemote::home(ws.id.as_str(), home_id.as_str()).unwrap();
+    let home_head_ref = format!("refs/intent/ws/{}/home/head", ws.id.as_str());
+    let initial_oid = git2::Oid::from_str(&initial_sha).unwrap();
+    {
+        let git_store = repo_host.git_storage();
+        let rp = repo_path.clone();
+        let href = home_head_ref.clone();
+        tokio::task::spawn_blocking(move || {
+            let repo = git_store.open(&rp).expect("open managed ref repo");
+            repo.update_ref(
+                &href,
+                RefExpect::Absent,
+                Some(initial_oid),
+                "seed home head",
+            )
+            .expect("seed home/head");
+        })
+        .await
+        .unwrap();
+    }
+
+    let bridge = write_git_bridge(dir.path());
+    let home_checkout = dir.path().join("node-home-checkout");
+    std::fs::create_dir_all(&home_checkout).unwrap();
+    git(&home_checkout, &["init", "--initial-branch=main"]);
+
+    let upload_session = repo_host
+        .open_upload_pack_session(&repo_path, &home_remote)
+        .await
+        .expect("open home upload-pack");
+    let _ = run_git_over_stream(
+        &home_checkout,
+        &bridge,
+        &[
+            "fetch",
+            "--no-tags",
+            "ssh://dummy/repo",
+            &format!("{home_head_ref}:refs/heads/home-work"),
+        ],
+        upload_session,
+    )
+    .await;
+    git(&home_checkout, &["checkout", "home-work"]);
+    std::fs::write(
+        home_checkout.join("SELF_HOSTED.txt"),
+        "from self-hosted home\n",
+    )
+    .unwrap();
+    git(&home_checkout, &["add", "SELF_HOSTED.txt"]);
+    git(&home_checkout, &["commit", "-m", "self-hosted home commit"]);
+    let home_commit_sha = git(&home_checkout, &["rev-parse", "HEAD"]);
+    assert_ne!(home_commit_sha, initial_sha);
+
+    let policy = home_remote.receive_policy();
+    let receive_session = repo_host
+        .open_receive_pack_session(&repo_path, &home_remote, &policy)
+        .await
+        .expect("open home receive-pack");
+    let _ = run_git_over_stream(
+        &home_checkout,
+        &bridge,
+        &["push", "ssh://dummy/repo", &format!("HEAD:{home_head_ref}")],
+        receive_session,
+    )
+    .await;
+
+    // Verify packs landed in FsObjectStore under the encoded key_segment and
+    // refs landed in Postgres under the raw ':' tenant id.
+    let packs_prefix = TenantKeyBuilder::new(obj_tenant.clone())
+        .prefix(ObjectKind::Repos, &[&repo_id, "packs"])
+        .expect("packs prefix");
+    let pack_page = object_store
+        .list(&packs_prefix, ListOptions::default())
+        .await
+        .expect("list packs in FsObjectStore");
+    assert!(
+        pack_page.objects.len() >= 2,
+        "expected pack + idx in FsObjectStore, got {}",
+        pack_page.objects.len()
+    );
+    let repo_store = RepositoryStore::new(pool.clone());
+    let pg_refs = repo_store
+        .list_refs_by_prefix(&pg_tenant, &repo_id, &home_head_ref)
+        .await
+        .expect("list refs in Postgres");
+    assert!(
+        pg_refs
+            .iter()
+            .any(|r| r.name == home_head_ref && r.target == home_commit_sha),
+        "Postgres repository_ref must hold pushed home/head under raw tenant id"
+    );
+
+    // 3. Replica (`lease_epoch = 0`, `Some(pool)`) reads `remote_url` and refs
+    //    but is fenced on ref writes.
+    let replica_data_dir = dir.path().join("replica-data");
+    let replica = serve_replica_with_kind_and_repos_transport(
+        pool.clone(),
+        &tenant,
+        &replica_data_dir,
+        "srv-self-replica",
+        keyring(),
+        OrchestratorOnly::for_tests(),
+        ReplicaTiming::default(),
+        TenantKind::SelfHosted,
+        Some(Arc::clone(&transport)),
+    )
+    .await
+    .expect("serve self-hosted replica");
+    let replica_host = replica.services().repository_host();
+    {
+        let host = Arc::clone(&replica_host);
+        let rp = repo_path.clone();
+        let url = tokio::task::spawn_blocking(move || host.remote_url(&rp, "origin"))
+            .await
+            .unwrap()
+            .expect("replica remote_url");
+        assert_eq!(url.as_deref(), Some(origin_url.as_str()));
+    }
+    {
+        let r_store = replica_host.git_storage();
+        let rp = repo_path.clone();
+        let href = home_head_ref.clone();
+        let expected_oid = git2::Oid::from_str(&home_commit_sha).unwrap();
+        let (found, write_err) = tokio::task::spawn_blocking(move || {
+            let repo = r_store.open(&rp).expect("open replica ref repo");
+            let found = repo
+                .find_commit_ref(&href)
+                .expect("replica find_commit_ref");
+            let write_err = repo
+                .update_ref(
+                    "refs/intent/ws/replica-fence/base",
+                    RefExpect::Absent,
+                    Some(expected_oid),
+                    "replica write must be fenced",
+                )
+                .expect_err("replica lease_epoch=0 write must be fenced");
+            (found, write_err)
+        })
+        .await
+        .unwrap();
+        assert_eq!(found, Some(expected_oid));
+        assert!(
+            write_err.message().contains("fenced"),
+            "expected fenced error from replica write, got: {write_err}"
+        );
+    }
+    replica.shutdown().await;
+
+    // 4. Tenant-open preflight refuses a self-hosted tenant with unmigrated
+    //    legacy files under `<tenant_dir>/workspaces` in object mode.
+    let legacy_tenant = format!("t-self-legacy-preflight-{}", run_id());
+    let legacy_dir = dir.path().join("legacy-check");
+    let legacy_ws_dir = intentd_server::tenant_dir(&legacy_dir, &legacy_tenant)
+        .join("workspaces")
+        .join("old-hub");
+    std::fs::create_dir_all(&legacy_ws_dir).unwrap();
+    let preflight_err = serve_tenant_with_kind_and_repos_transport(
+        pool.clone(),
+        &legacy_tenant,
+        &legacy_dir,
+        "srv-preflight",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        Some(Arc::clone(&transport)),
+    )
+    .await
+    .err()
+    .expect("tenant with non-empty legacy workspaces dir must be refused in object mode");
+    let preflight_msg = preflight_err.to_string();
+    assert!(
+        preflight_msg.contains("INTENTD_ORCHESTRATOR_STORAGE_MODE=legacy"),
+        "preflight error must name INTENTD_ORCHESTRATOR_STORAGE_MODE=legacy, got: {preflight_msg}"
+    );
+
+    assert_no_repo_data(&data_dir);
+    served.fence().fire("test: done");
+    served.stopped().await;
+}
+
+/// Two-process `SIGKILL` failover + PR create/merge on `TenantKind::SelfHosted`
+/// using the local `FsObjectStore` + `InProcessReposTransport` path (zero S3,
+/// zero `intentd-repos`, zero server-side clones).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn self_hosted_orchestrator_failover_sigkill_creates_and_merges_pr_with_zero_clones() {
+    let Some((db_url, pool)) = common::fresh_isolated_db().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let origin_root = dir.path().join("fake-github");
+    let (bare_origin, initial_sha) = create_bare_origin(&origin_root);
+    let origin_url = format!("file://{}", bare_origin.display());
+
+    let shared_objects_dir = dir.path().join("shared-objects");
+    let object_store: Arc<dyn ObjectStore> = Arc::new(FsObjectStore::new(&shared_objects_dir));
+    let tenant = format!("t-self-failover-{}", run_id());
+    let pg_tenant = PgTenantId::new(&tenant).unwrap();
+    let test_github_token = format!("ghp_self_failover_{}", run_id());
+
+    let make_transport = |cache_dir: PathBuf| -> Arc<dyn ReposTransport> {
+        let mut cfg = InProcessReposConfig::from_env(dir.path(), |_| None).unwrap();
+        cfg.cache_root = cache_dir;
+        cfg.pre_receive_bin = Some(PathBuf::from(env!("CARGO_BIN_EXE_intentd-server")));
+        cfg.allow_file_urls_for_tests = true;
+        Arc::new(
+            InProcessReposTransport::new(pool.clone(), Arc::clone(&object_store), cfg)
+                .expect("init InProcessReposTransport"),
+        )
+    };
+
+    // Phase 1: Seed workspace, home commit push, and GitHub PAT on Holder 0.
+    let seed_data_dir = dir.path().join("seed-data");
+    let seed_cache = dir.path().join("seed-cache");
+    let seed_lease = short_lease(Duration::from_secs(3), Duration::from_secs(1));
+    let mut served_seed = serve_tenant_with_kind_and_repos_transport(
+        pool.clone(),
+        &tenant,
+        &seed_data_dir,
+        "srv-self-seed",
+        seed_lease,
+        TenantSweepTiming::default(),
+        keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        Some(make_transport(seed_cache.clone())),
+    )
+    .await
+    .expect("seed self-hosted tenant");
+
+    {
+        let secrets = Arc::clone(served_seed.secrets());
+        let token = test_github_token.clone();
+        tokio::task::spawn_blocking(move || {
+            secrets
+                .store(intent_sourcecontrol::token::SECRET_ACCOUNT, &token)
+                .expect("store tenant github_token");
+        })
+        .await
+        .unwrap();
+    }
+
+    let svc_seed = served_seed
+        .services()
+        .clone()
+        .with_remote_launch_port(Arc::new(OneCloudHome))
+        .with_allow_test_clone_urls(true);
+
+    let ws = with_caller(
+        Caller::Daemon,
+        svc_seed.create_workspace(
+            WorkspaceCreate {
+                github_url: Some(origin_url.clone()),
+                ..Default::default()
+            },
+            None,
+        ),
+    )
+    .await
+    .expect("seed self-hosted workspace.create")
+    .workspace;
+    let repo_id = ws.repo_id.clone().expect("workspace repo_id");
+    assert!(ws.repository_path.is_none());
+    assert!(ws.worktree_path.is_none());
+
+    let repo_host_seed = svc_seed.repository_host();
+    let repo_path = cloud_repo_path(&repo_id);
+    let home_id = HomeId::new();
+    let home_remote = AgentRemote::home(ws.id.as_str(), home_id.as_str()).unwrap();
+    let home_head_ref = format!("refs/intent/ws/{}/home/head", ws.id.as_str());
+    let initial_oid = git2::Oid::from_str(&initial_sha).unwrap();
+    {
+        let git_store = repo_host_seed.git_storage();
+        let rp = repo_path.clone();
+        let href = home_head_ref.clone();
+        tokio::task::spawn_blocking(move || {
+            let repo = git_store.open(&rp).unwrap();
+            repo.update_ref(
+                &href,
+                RefExpect::Absent,
+                Some(initial_oid),
+                "seed home head",
+            )
+            .unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    let bridge = write_git_bridge(dir.path());
+    let home_checkout = dir.path().join("node-home-checkout");
+    std::fs::create_dir_all(&home_checkout).unwrap();
+    git(&home_checkout, &["init", "--initial-branch=main"]);
+    let upload_session = repo_host_seed
+        .open_upload_pack_session(&repo_path, &home_remote)
+        .await
+        .expect("seed upload-pack");
+    let _ = run_git_over_stream(
+        &home_checkout,
+        &bridge,
+        &[
+            "fetch",
+            "--no-tags",
+            "ssh://dummy/repo",
+            &format!("{home_head_ref}:refs/heads/home-work"),
+        ],
+        upload_session,
+    )
+    .await;
+    git(&home_checkout, &["checkout", "home-work"]);
+    std::fs::write(home_checkout.join("FAILOVER.txt"), "self-hosted failover\n").unwrap();
+    git(&home_checkout, &["add", "FAILOVER.txt"]);
+    git(
+        &home_checkout,
+        &["commit", "-m", "self-hosted failover commit"],
+    );
+    let home_commit_sha = git(&home_checkout, &["rev-parse", "HEAD"]);
+    assert_ne!(home_commit_sha, initial_sha);
+
+    let policy = home_remote.receive_policy();
+    let receive_session = repo_host_seed
+        .open_receive_pack_session(&repo_path, &home_remote, &policy)
+        .await
+        .expect("seed receive-pack");
+    let _ = run_git_over_stream(
+        &home_checkout,
+        &bridge,
+        &["push", "ssh://dummy/repo", &format!("HEAD:{home_head_ref}")],
+        receive_session,
+    )
+    .await;
+
+    let (_seed_holder, seed_epoch) = common::tenant_lease_row(&pool, &tenant).await;
+    served_seed.fence().fire("seed handoff");
+    served_seed.stopped().await;
+    served_seed
+        .lease()
+        .release()
+        .await
+        .expect("release seed lease");
+
+    // Phase 2: Spawn a real `intentd-server` OS process serving this static
+    // self-hosted tenant on `INTENTD_OBJECTS_FS_DIR`, then SIGKILL it.
+    let server1_data_dir = dir.path().join("server1-data");
+    let server1_log = dir.path().join("server1.log");
+    std::fs::create_dir_all(&server1_data_dir).unwrap();
+    let log_file = std::fs::File::create(&server1_log).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_intentd-server"));
+    cmd.env("INTENTD_POSTGRES_URL", &db_url)
+        .env("INTENTD_POSTGRES_TENANTS", &tenant)
+        .env("INTENTD_SERVER_INSTANCE", "srv-self-holder-1")
+        .env("INTENTD_SERVER_WS_PORT", "0")
+        .env("INTENTD_DATA_DIR", &server1_data_dir)
+        .env(
+            intentd_server::object_storage::ORCHESTRATOR_STORAGE_MODE_ENV,
+            "object",
+        )
+        .env(
+            intentd_server::object_storage::FS_DIR_ENV,
+            &shared_objects_dir,
+        )
+        .env("RUST_LOG", "info")
+        .env("NO_COLOR", "1")
+        .env(
+            "INTENTD_SECRETS_KEY",
+            "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU=",
+        )
+        .env("INTENTD_SECRETS_KEY_ID", "k1")
+        .env_remove(intentd_server::placement::PLACEMENT_ENV)
+        .env_remove(intentd_server::REPLICA_ENV)
+        .env_remove(intentd_server::REQUEST_WRITES_ENV)
+        .env_remove(intentd_server::HANDOFF_ENV)
+        .env_remove(REPOS_URL_ENV)
+        .stdin(std::process::Stdio::null())
+        .stdout(log_file.try_clone().unwrap())
+        .stderr(log_file);
+    let mut holder1_child = intentd_test_support::GuardedChild::spawn(&mut cmd)
+        .expect("spawn real intentd-server holder 1");
+
+    let epoch1 = common::wait_for_child_lease_claim(
+        &pool,
+        &tenant,
+        "srv-self-holder-1",
+        seed_epoch,
+        Duration::from_secs(30),
+        &mut holder1_child,
+        &server1_log,
+    )
+    .await;
+    assert!(epoch1 > seed_epoch);
+
+    // Abruptly SIGKILL Server 1 without releasing its lease.
+    holder1_child.kill().expect("SIGKILL srv-self-holder-1");
+    let _ = holder1_child.wait();
+
+    // Wipe seed cache too so Server 2 starts completely cold and must hydrate
+    // packs from `FsObjectStore` and refs from Postgres.
+    let _ = std::fs::remove_dir_all(&seed_cache);
+
+    // Phase 3: Server 2 claims the expired lease (cold data dir, cold cache,
+    // higher epoch), proves epoch1 is fenced, pushes to forge, creates & merges PR.
+    let merge_sha = "2222222222222222222222222222222222222222".to_owned();
+    let mock_github = MockGitHubServer::start(
+        test_github_token.clone(),
+        home_commit_sha.clone(),
+        merge_sha.clone(),
+    )
+    .await;
+
+    let server2_data_dir = dir.path().join("server2-data");
+    let server2_cache = dir.path().join("server2-cache");
+    let server2_transport = make_transport(server2_cache);
+    let mut served2 = tokio::time::timeout(
+        intentd_test_support::test_timeout(LEASE_TTL + Duration::from_secs(30)),
+        async {
+            loop {
+                match serve_tenant_with_kind_and_repos_transport(
+                    pool.clone(),
+                    &tenant,
+                    &server2_data_dir,
+                    "srv-self-holder-2",
+                    lease_timing(),
+                    TenantSweepTiming::default(),
+                    keyring(),
+                    OrchestratorOnly::for_tests(),
+                    TenantKind::SelfHosted,
+                    Some(Arc::clone(&server2_transport)),
+                )
+                .await
+                {
+                    Ok(served) => break served,
+                    Err(Error::NotOwner(_)) => {
+                        // timing-guard: poll interval while waiting for SIGKILL'd holder's lease to expire
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    Err(other) => panic!("server 2 unexpected error claiming lease: {other:?}"),
+                }
+            }
+        },
+    )
+    .await
+    .expect("server 2 timed out claiming lease after srv-self-holder-1 SIGKILL");
+
+    let (holder2, epoch2) = common::tenant_lease_row(&pool, &tenant).await;
+    assert_eq!(holder2, "srv-self-holder-2");
+    assert!(epoch2 > epoch1);
+
+    // Stale epoch1 from the SIGKILL'd process is fenced.
+    let stale_host = ReposServiceHost::from_transport(
+        Arc::clone(&server2_transport),
+        &tenant,
+        epoch1,
+        tokio::runtime::Handle::current(),
+    )
+    .with_is_cloud(false);
+    {
+        let stale_storage = stale_host.git_storage();
+        let rp = repo_path.clone();
+        let stale_ref = format!("refs/intent/ws/{}/agents/zombie/base", ws.id.as_str());
+        let commit_oid = git2::Oid::from_str(&home_commit_sha).unwrap();
+        let err = tokio::task::spawn_blocking(move || {
+            let repo = stale_storage.open(&rp).unwrap();
+            repo.update_ref(&stale_ref, RefExpect::Absent, Some(commit_oid), "zombie")
+        })
+        .await
+        .unwrap()
+        .expect_err("SIGKILL'd holder's stale epoch must be fenced");
+        assert!(err.message().contains("fenced"), "got: {err}");
+    }
+
+    let svc2 = served2
+        .services()
+        .clone()
+        .with_remote_launch_port(Arc::new(OneCloudHome))
+        .with_allow_test_clone_urls(true)
+        .with_github_api_base_uri(mock_github.base_url.clone());
+
+    let push_res = with_caller(Caller::Daemon, svc2.git_push(ws.id.clone(), false))
+        .await
+        .expect("server 2 git.push from cold FsObjectStore hydration");
+    assert_eq!(push_res["branch"], ws.branch);
+    assert_eq!(push_res["pushedSha"], home_commit_sha);
+    assert_eq!(
+        git(
+            &bare_origin,
+            &["rev-parse", &format!("refs/heads/{}", ws.branch)]
+        ),
+        home_commit_sha
+    );
+
+    let pr_created = with_caller(
+        Caller::Daemon,
+        svc2.github_pulls_create(
+            "intent-hq".into(),
+            "cloud-failover-demo".into(),
+            "Self-hosted failover PR".into(),
+            "Created on new holder after SIGKILL failover".into(),
+            ws.branch.clone(),
+            "main".into(),
+            false,
+        ),
+    )
+    .await
+    .expect("server 2 github.pullsCreate");
+    assert_eq!(pr_created["pull"]["number"], 42);
+
+    let pr_merged = with_caller(
+        Caller::Daemon,
+        svc2.github_pulls_merge(
+            "intent-hq".into(),
+            "cloud-failover-demo".into(),
+            42,
+            Some("squash".into()),
+            Some("Squash self-hosted failover PR".into()),
+            None,
+        ),
+    )
+    .await
+    .expect("server 2 github.pullsMerge");
+    assert_eq!(pr_merged["merged"], true);
+    assert_eq!(pr_merged["sha"], merge_sha);
+
+    // Zero clones / repository data on EITHER server's disk.
+    assert_no_repo_data(&server1_data_dir);
+    assert_no_repo_data(&server2_data_dir);
+
+    let repo_store = RepositoryStore::new(pool.clone());
+    let refs = repo_store
+        .list_refs_by_prefix(&pg_tenant, &repo_id, "refs/intent/ws/")
+        .await
+        .expect("list refs in Postgres");
+    assert!(refs
+        .iter()
+        .any(|r| r.name == home_head_ref && r.target == home_commit_sha));
+
+    mock_github.stop().await;
+    served2.fence().fire("test: done");
+    served2.stopped().await;
 }

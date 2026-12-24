@@ -240,7 +240,7 @@ impl RepoCache {
         repo_id: &str,
         packs: &[RepositoryPackRecord],
     ) -> Result<CacheLease> {
-        let tenant = store.tenant().as_str();
+        let tenant = store.tenant().key_segment();
         validate_path_component("tenant", tenant)?;
         validate_path_component("repo_id", repo_id)?;
 

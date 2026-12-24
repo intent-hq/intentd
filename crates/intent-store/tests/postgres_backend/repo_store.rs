@@ -1503,7 +1503,28 @@ async fn repos_narrow_role_leases_are_scoped_and_guard_compaction() {
         .unwrap();
 
     let tenant = tid("trepolease001");
+    let deleted_tenant = tid("trepolease002");
+    sqlx::query(
+        "INSERT INTO tenant_placement (tenant, kind, status) VALUES ($1, 'cloud', 'active'), ($2, 'cloud', 'deleted') \
+         ON CONFLICT (tenant) DO UPDATE SET status = EXCLUDED.status",
+    )
+    .bind(tenant.as_str())
+    .bind(deleted_tenant.as_str())
+    .execute(&db.admin)
+    .await
+    .unwrap();
+
     let store = RepositoryStore::new(narrow.clone());
+    // Narrow intentd-repos role only has SELECT (tenant, status) on
+    // tenant_placement (never kind); list_placed_tenants must succeed under it.
+    let placed = store.list_placed_tenants().await.unwrap();
+    assert!(placed
+        .iter()
+        .any(|p| p.tenant_id == tenant.as_str() && p.status == "active"));
+    assert!(placed
+        .iter()
+        .any(|p| p.tenant_id == deleted_tenant.as_str() && p.status == "deleted"));
+
     store
         .ensure_repository(&tenant, &sample_repo("repo-1", "hub-1"), None)
         .await
