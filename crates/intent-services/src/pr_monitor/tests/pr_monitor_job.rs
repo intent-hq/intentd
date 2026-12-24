@@ -222,14 +222,35 @@ async fn the_runner_shares_one_fetch_across_siblings_and_removes_on_terminal() {
     // Terminal merge completes both monitors and removes the job row.
     forge.edit(|s| s.pr_state = PrState::Merged);
     svc.wake_job(PR_MONITOR_JOB, &key).await.unwrap();
-    eventually("both monitors complete and row is removed", async || {
-        let r1 = svc.store().get_pr_monitor(&m1.monitor_id).await.unwrap();
-        let r2 = svc.store().get_pr_monitor(&m2.monitor_id).await.unwrap();
-        let row = svc.store().job_status(PR_MONITOR_JOB, &key).await.unwrap();
-        r1.state == PrMonitorState::Completed
-            && r2.state == PrMonitorState::Completed
-            && row.is_none()
-    })
+    // `pr_monitor_job_au_inactive` deletes the job row in the same SQL
+    // statement that marks the last active sibling `Completed`, while the
+    // runner is still running that sibling's completion tail (merge wake +
+    // events). Wait for the runner to release the PR key's job lease so the
+    // terminal run has finished before asserting both wakes were delivered.
+    eventually(
+        "both monitors complete, row is removed, and terminal run releases its lease",
+        async || {
+            let r1 = svc.store().get_pr_monitor(&m1.monitor_id).await.unwrap();
+            let r2 = svc.store().get_pr_monitor(&m2.monitor_id).await.unwrap();
+            let row = svc.store().job_status(PR_MONITOR_JOB, &key).await.unwrap();
+            if r1.state != PrMonitorState::Completed
+                || r2.state != PrMonitorState::Completed
+                || row.is_some()
+            {
+                return false;
+            }
+            let Some(free) = svc
+                .store()
+                .acquire_job_lease(PR_MONITOR_JOB, &key, Duration::from_secs(5), u32::MAX)
+                .await
+                .unwrap()
+            else {
+                return false;
+            };
+            svc.store().release_lease(free).await.unwrap();
+            true
+        },
+    )
     .await;
     assert!(owner_messages(&svc, &owner1).await.contains("merged"));
     assert!(owner_messages(&svc, &owner2).await.contains("merged"));
