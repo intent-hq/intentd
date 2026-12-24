@@ -38,7 +38,36 @@ fn keyring() -> Arc<SecretKeyring> {
     Arc::new(SecretKeyring::new("k1", &[b'Z'; 32]).expect("test keyring"))
 }
 
+/// Force every currently open pooled backend to flush its backend-local
+/// `pg_stat` counters to shared memory before `pg_stat_user_tables` is read.
+///
+/// Postgres 15+ buffers per-table scan counters inside each backend and
+/// defers flushing idle backends for up to `PGSTAT_IDLE_INTERVAL` (10 s on
+/// PG 18). Calling `pg_stat_force_next_flush()` flags the backend to flush
+/// after `ReadyForQuery` (before reading its next command), so the follow-up
+/// `SELECT 1` round-trip guarantees the flush has landed in shared memory
+/// before this helper returns and prevents startup scans from leaking into a
+/// later idle measurement window.
+async fn flush_pool_pg_stats(pool: &PgPool) {
+    let mut held = Vec::new();
+    let deadline = tokio::time::Instant::now() + test_timeout(Duration::from_secs(2));
+    while held.len() < pool.size() as usize && tokio::time::Instant::now() < deadline {
+        if let Some(mut conn) = pool.try_acquire() {
+            let _ = sqlx::query("SELECT pg_stat_force_next_flush()")
+                .execute(&mut *conn)
+                .await;
+            let _ = sqlx::query("SELECT 1").execute(&mut *conn).await;
+            held.push(conn);
+        } else {
+            // timing-guard: yield while an in-flight background query returns its pooled connection
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    drop(held);
+}
+
 async fn table_total_scans(pool: &PgPool) -> BTreeMap<String, i64> {
+    flush_pool_pg_stats(pool).await;
     // Acquire a single session so `pg_stat_clear_snapshot()` applies to the
     // `pg_stat_user_tables` query, and sum `seq_scan + idx_scan` so empty-table
     // planner choices (`Seq Scan` vs `Index Scan`) cannot hide polling regressions.
