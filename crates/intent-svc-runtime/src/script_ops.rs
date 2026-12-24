@@ -799,6 +799,7 @@ impl ScriptManager {
                 ),
             )
             .await;
+            self.refresh_scripts_running(ws).await;
         }
     }
 

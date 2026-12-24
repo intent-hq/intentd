@@ -2062,6 +2062,11 @@ impl RuntimePort for RuntimeFeature {
 
     fn workspace_scripts_running(&self, svc: &Services, workspace_id: &WorkspaceId) -> bool {
         script_ops::workspace_command_running(&svc.runtime().scripts, workspace_id)
+            || svc
+                .runtime()
+                .machine_runs
+                .get()
+                .is_some_and(|runs| runs.workspace_command_running(workspace_id))
     }
 
     fn workspace_any_script_running(&self, svc: &Services, workspace_id: &WorkspaceId) -> bool {

@@ -95,7 +95,7 @@ impl RemoteLaunchPort for FakeMachine {
 struct Harness {
     tmp: TempDb,
     svc: Services,
-    _bus: EventBus,
+    bus: EventBus,
     ws: WorkspaceId,
     parent: AgentId,
     remote: AgentId,
@@ -217,7 +217,7 @@ impl Harness {
         Self {
             tmp,
             svc,
-            _bus: bus,
+            bus,
             ws,
             parent,
             remote,
@@ -454,6 +454,105 @@ async fn command_script_activity_includes_live_machine_runs() {
     assert!(
         after.last_settled_at.is_some_and(|at| at >= before),
         "settlement timestamp must be recorded: {after:?}"
+    );
+}
+
+/// `Workspace.scriptsRunning` (§5.1) and `workspace:scriptsRunning-changed`
+/// reflect live command-mode machine runs, while service-mode machine runs
+/// never set it.
+#[intent_test_macros::daemon_test]
+async fn workspace_scripts_running_tracks_live_command_machine_runs() {
+    let h = Harness::new().await;
+    let ws = h
+        .svc
+        .get_workspace(h.ws.clone())
+        .await
+        .expect("get_workspace while command machine run is live");
+    assert!(
+        ws.scripts_running,
+        "live command machine run must set Workspace.scriptsRunning"
+    );
+
+    let mut rx = h
+        .bus
+        .subscribe(intent_services::SubscriptionFilter::default());
+    let runs_mgr = h.svc.script_manager();
+    let runs = runs_mgr.machine_runs().expect("machine runs");
+    runs.link_lost("mac", "remote-script-lost: test").await;
+
+    let ws_after = h
+        .svc
+        .get_workspace(h.ws.clone())
+        .await
+        .expect("get_workspace after machine run ends");
+    assert!(
+        !ws_after.scripts_running,
+        "Workspace.scriptsRunning must clear once command machine run settles"
+    );
+
+    let mut saw_false = false;
+    while let Ok(Some(batch)) = tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_millis(200)),
+        rx.recv(),
+    )
+    .await
+    {
+        if batch.iter().any(|event| {
+            event.event_type == intent_core::events::WORKSPACE_SCRIPTS_RUNNING_CHANGED
+                && event.workspace_id == h.ws
+                && event.data["scriptsRunning"] == json!(false)
+        }) {
+            saw_false = true;
+            break;
+        }
+    }
+    assert!(
+        saw_false,
+        "ending a live command machine run must emit workspace:scriptsRunning-changed(false)"
+    );
+
+    // A service-mode machine run never sets Workspace.scriptsRunning.
+    let service = h
+        .svc
+        .script_create(
+            h.ws.clone(),
+            ScriptCreateParams {
+                name: "Mac service".into(),
+                command: "python keeper.py".into(),
+                mode: ScriptMode::Service,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("script.create service");
+    let service_id = service["id"].as_str().expect("service id").to_owned();
+    let def = h
+        .svc
+        .store()
+        .get_script_in_workspace(&h.ws, &service_id)
+        .await
+        .expect("read service")
+        .expect("service def");
+    runs.start(
+        &RunPlace {
+            workspace_id: h.ws.clone(),
+            script_id: service_id,
+            agent_id: h.remote.clone(),
+        },
+        &def,
+        None,
+    )
+    .await
+    .expect("service machine run starts");
+
+    let ws_service = h
+        .svc
+        .get_workspace(h.ws.clone())
+        .await
+        .expect("get_workspace with live service machine run");
+    assert!(
+        !ws_service.scripts_running,
+        "service-mode machine run must not set Workspace.scriptsRunning"
     );
 }
 
