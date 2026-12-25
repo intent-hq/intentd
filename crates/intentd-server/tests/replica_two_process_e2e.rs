@@ -173,9 +173,6 @@ impl Orch {
             .env("INTENTD_SECRETS_KEY_ID", "test")
             .env_remove(REPLICA_ENV)
             .env(REQUEST_WRITES_ENV, "1")
-            // Multi-process forwarding/spread tests exercise `host.exec`, `host.execStream`,
-            // and `/tunnel` across holder/replica hand-offs.
-            .env(intentd_server::ORCHESTRATOR_ALLOW_HEAD_EXECUTION_ENV, "1")
             .stdin(Stdio::null())
             .stdout(out.try_clone().unwrap())
             .stderr(out);
