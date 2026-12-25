@@ -22918,7 +22918,11 @@ impl WorkspaceApi for Services {
     }
 
     fn specialists_user_dir(&self) -> Option<PathBuf> {
-        self.specialists_user_tier.dir()
+        if self.host_catalog_policy().is_isolated() {
+            None
+        } else {
+            self.specialists_user_tier.dir()
+        }
     }
 
     fn specialists_user_store(&self) -> Option<Arc<dyn intent_core::UserSpecialistsSnapshot>> {

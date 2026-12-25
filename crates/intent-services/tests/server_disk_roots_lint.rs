@@ -85,6 +85,29 @@ const GH_LOGOUT_HOST_CREDS_GATE: Gate = Gate::Text(
     "crates/intent-services/src/direct_secret_ops.rs",
     "self.host_isolation_policy().allow_host_credentials",
 );
+const SPECIALISTS_DIR_ISOLATION_GATE: Gate = Gate::Fn(
+    "crates/intent-services/src/specialists.rs",
+    "with_host_catalog",
+    "if host_catalog.is_isolated() && matches!(self.user_tier, UserTier::Dir(_))",
+);
+const SPECIALISTS_CLAUDE_ISOLATION_GATE: Gate = Gate::Fn(
+    "crates/intent-services/src/specialists.rs",
+    "claude_catalog_with_diagnostics",
+    "if self.host_catalog.is_isolated()",
+);
+const SPECIALISTS_WATCHER_ISOLATION_GATE: Gate = Gate::Text(
+    "crates/intent-services/src/events/specialists_watcher.rs",
+    "user_store.is_some() || host_catalog.is_isolated()",
+);
+const SPECIALISTS_USER_DIR_ISOLATION_GATE: Gate = Gate::Fn(
+    "crates/intent-services/src/lib.rs",
+    "specialists_user_dir",
+    "if self.host_catalog_policy().is_isolated()",
+);
+const WORKSPACE_JSON_ORCHESTRATOR_GATE: Gate = Gate::Text(
+    "crates/intent-services/src/lib.rs",
+    "&& !services.orchestrator_mode()",
+);
 const APP_FS_READ: Gate = Gate::Text(CATALOG, "(\"app.fs.read\", CloudRefusal::HeadExecution)");
 const APP_FS_WRITE: Gate = Gate::Text(CATALOG, "(\"app.fs.write\", CloudRefusal::HeadExecution)");
 const APP_FS_DELETE: Gate = Gate::Text(CATALOG, "(\"app.fs.delete\", CloudRefusal::HeadExecution)");
@@ -565,6 +588,26 @@ fn orchestrator_host_isolation_gates_hold() {
         (
             "direct_secret_ops.rs github.disconnect gh_sync gate",
             &GH_LOGOUT_HOST_CREDS_GATE,
+        ),
+        (
+            "specialists.rs with_host_catalog suppresses UserTier::Dir",
+            &SPECIALISTS_DIR_ISOLATION_GATE,
+        ),
+        (
+            "specialists.rs claude_catalog_with_diagnostics host-catalog gate",
+            &SPECIALISTS_CLAUDE_ISOLATION_GATE,
+        ),
+        (
+            "specialists_watcher.rs host-catalog gate",
+            &SPECIALISTS_WATCHER_ISOLATION_GATE,
+        ),
+        (
+            "lib.rs specialists_user_dir host-catalog gate",
+            &SPECIALISTS_USER_DIR_ISOLATION_GATE,
+        ),
+        (
+            "lib.rs workspace.json skip guard for all orchestrators",
+            &WORKSPACE_JSON_ORCHESTRATOR_GATE,
         ),
     ];
     let problems: Vec<String> = gates

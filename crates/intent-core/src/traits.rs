@@ -128,7 +128,10 @@ pub trait WorkspaceApi: Send + Sync {
     /// tenants and self-hosted orchestrators (`intentd-server`), and
     /// [`crate::HostCatalogPolicy::HostLocal`] for the desktop daemon.
     fn host_catalog_policy(&self) -> crate::HostCatalogPolicy {
-        crate::HostCatalogPolicy::for_daemon(self.tenant_kind(), false)
+        crate::HostCatalogPolicy::for_daemon(
+            self.tenant_kind(),
+            self.daemon_mode() == crate::settings_file::DaemonMode::Orchestrator,
+        )
     }
 
     /// Whether this `WorkspaceApi` serves its tenant as a replica (stage D,

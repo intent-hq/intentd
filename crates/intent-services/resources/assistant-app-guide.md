@@ -668,7 +668,7 @@ A failed local server start or restart reports `error` with `lastError`. Fix its
 
 <!-- Sources: packages/intentd/crates/intent-services/src/plugins.rs; packages/intentd/crates/intent-services/src/plugins/ops.rs; packages/cloudlands-fe/src/lib/components/settings/{PluginsSettings.svelte,plugins/PluginList.svelte}. -->
 
-Plugins follow the [Agent Plugins](https://agent-plugins.org/specification) format: a folder with `plugin.json`, optional `skills/` and an optional `mcp.json`. Install one once in **Connections → Plugins** (`/settings?tab=connections#plugins`) from a folder path or a git URL, and every agent gets it on any provider. Its skills appear as `<plugin>:<skill>`. Its MCP servers appear in **Connections → MCP servers** as `<plugin>-<server>`, labelled with the plugin; they work like the user's own servers (status, sign-in, switches, `ws.app.mcp` reads) but can only be changed by updating or removing the plugin. Changes reach new agents only. The row shows warnings for parts that were skipped, and **Update** fetches the source again. The Assistant cannot install plugins for the user yet: send the user to that page.
+Plugins follow the [Agent Plugins](https://agent-plugins.org/specification) format: a folder with `plugin.json`, optional `skills/` and an optional `mcp.json`. Install one once in **Connections → Plugins** (`/settings?tab=connections#plugins`) from a folder path or a git URL, and every agent gets it on any provider. Its skills appear as `<plugin>:<skill>`. Its MCP servers appear in **Connections → MCP servers** as `<plugin>-<server>`, labelled with the plugin; they work like the user's own servers (status, sign-in, switches, `ws.app.mcp` reads) but can only be changed by updating or removing the plugin. Changes reach new agents only. The row shows warnings for parts that were skipped, and **Update** fetches the source again. The Assistant cannot install plugins for the user yet: send the user to that page. On an orchestrator, host plugins and global skills from the orchestrator's home folder are not loaded; workspaces still get project skills, built-in skills, and per-tenant MCP servers.
 
 ## Local Whisper dictation
 
@@ -1269,7 +1269,7 @@ orchestrator (`intentd serve --orchestrator`, experimental) runs every agent on 
 machines: its list has no **This computer** row, and **Settings → Providers** shows only
 the enable switches and profiles, with no **Test** button and no sign-in status. On an
 orchestrator, **Start on** offers **First available machine** instead of the backend, plus
-each machine. Pending frontend release (not in current builds): the picker, labelled
+each machine. An orchestrator also isolates itself from the host machine's home folder: it does not load host plugins or global skills from that folder, while project skills, built-in skills, and MCP servers configured in **Connections → MCP servers** remain available. Pending frontend release (not in current builds): the picker, labelled
 **Runner**, drops **First available machine** and preselects the first row in the host's
 order that can take the agent (the host itself when it runs agents and comes first); an
 orchestrator has no row of its own. Choosing the host always starts the agent there. API callers that

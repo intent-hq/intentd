@@ -1747,12 +1747,21 @@ impl SpecialistsService {
     }
 
     /// Set the host-catalog isolation policy (default [`HostCatalogPolicy::HostLocal`]).
+    ///
+    /// Under [`HostCatalogPolicy::TenantIsolated`], any directory-backed user tier
+    /// (`UserTier::Dir(_)`) is suppressed so an isolated tenant never reads or
+    /// writes the daemon host's `~/.intent/specialists` or `~/.claude/agents`
+    /// (`$CLAUDE_CONFIG_DIR/agents`). Row-backed `UserTier::Store` and
+    /// `UserTier::Snapshot` tiers are preserved.
     #[must_use]
     pub(crate) fn with_host_catalog(
         mut self,
         host_catalog: intent_core::HostCatalogPolicy,
     ) -> Self {
         self.host_catalog = host_catalog;
+        if host_catalog.is_isolated() && matches!(self.user_tier, UserTier::Dir(_)) {
+            self.user_tier = UserTier::Dir(None);
+        }
         self
     }
 
@@ -2251,11 +2260,14 @@ impl SpecialistsService {
         &self,
         workspace_path: Option<&Path>,
     ) -> claude_agents::Catalog {
-        let mut catalog = self
-            .user_tier
-            .claude_user_root()
-            .map(|root| claude_agents::collect(&root, "user"))
-            .unwrap_or_default();
+        let mut catalog = if self.host_catalog.is_isolated() {
+            claude_agents::Catalog::default()
+        } else {
+            self.user_tier
+                .claude_user_root()
+                .map(|root| claude_agents::collect(&root, "user"))
+                .unwrap_or_default()
+        };
         if let Some(workspace) = workspace_path {
             let project = claude_agents::collect(&workspace.join(".claude/agents"), "project");
             for diagnostic in project.diagnostics {
@@ -2992,6 +3004,98 @@ mod tests {
             missing(intent_core::HostCatalogPolicy::TenantIsolated),
             Some(json!(["acme:review"]))
         );
+    }
+
+    #[test]
+    fn tenant_isolated_suppresses_dir_user_tier_and_claude_agents_but_keeps_store_and_snapshot() {
+        let home = crate::test_support::test_tempdir("isolated-specialists-");
+        let user_dir = home.path().join(".intent/specialists");
+        let claude_dir = home.path().join(".claude/agents");
+        let empty_bundled = home.path().join("bundled");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::create_dir_all(&empty_bundled).unwrap();
+        std::fs::write(
+            user_dir.join("host-only-spec.md"),
+            "---\nname: Host Only\ndescription: From server $HOME\n---\n\nHost prompt",
+        )
+        .unwrap();
+        std::fs::write(
+            claude_dir.join("host-claude-agent.md"),
+            "---\nname: host-claude-agent\ndescription: From server ~/.claude/agents\n---\n\nClaude prompt",
+        )
+        .unwrap();
+
+        let ids_of = |svc: &SpecialistsService| -> Vec<String> {
+            svc.list(None).unwrap()["specialists"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|s| s.get("id").and_then(Value::as_str).map(str::to_owned))
+                .collect()
+        };
+
+        // Control: HostLocal sees both host ~/.intent/specialists and ~/.claude/agents.
+        let local_svc =
+            SpecialistsService::new(Some(user_dir.clone()), Some(empty_bundled.clone()))
+                .with_host_catalog(intent_core::HostCatalogPolicy::HostLocal);
+        let local_ids = ids_of(&local_svc);
+        assert!(local_ids.iter().any(|id| id == "host-only-spec"));
+        assert!(local_ids.iter().any(|id| id == "host-claude-agent"));
+
+        // TenantIsolated with user_store == None suppresses both directory tiers
+        // and refuses user-scope writes without touching host disk.
+        let isolated_dir_svc =
+            SpecialistsService::new(Some(user_dir.clone()), Some(empty_bundled.clone()))
+                .with_host_catalog(intent_core::HostCatalogPolicy::TenantIsolated);
+        let isolated_ids = ids_of(&isolated_dir_svc);
+        assert!(
+            !isolated_ids.iter().any(|id| id == "host-only-spec"),
+            "TenantIsolated leaked host ~/.intent/specialists: {isolated_ids:?}"
+        );
+        assert!(
+            !isolated_ids.iter().any(|id| id == "host-claude-agent"),
+            "TenantIsolated leaked host ~/.claude/agents: {isolated_ids:?}"
+        );
+        assert!(
+            isolated_dir_svc
+                .create(
+                    "attempted-host-write",
+                    &json!({ "name": "Nope", "prompt": "x" }),
+                    Some("user"),
+                    None,
+                )
+                .is_err(),
+            "TenantIsolated with Dir user tier must refuse user-scope writes"
+        );
+        assert!(!user_dir.join("attempted-host-write.md").exists());
+
+        // Row-backed Store and Snapshot user tiers stay active under TenantIsolated,
+        // while host Claude user agents remain excluded.
+        let store = Arc::new(UserSpecialistsStore::in_memory());
+        store
+            .create(
+                "tenant-row-spec",
+                "---\nname: Tenant Spec\ndescription: Row-backed\n---\n\nTenant prompt",
+            )
+            .unwrap();
+        let store_svc =
+            SpecialistsService::new(Some(user_dir.clone()), Some(empty_bundled.clone()))
+                .with_user_store(Arc::clone(&store))
+                .with_host_catalog(intent_core::HostCatalogPolicy::TenantIsolated);
+        let store_ids = ids_of(&store_svc);
+        assert!(store_ids.iter().any(|id| id == "tenant-row-spec"));
+        assert!(!store_ids.iter().any(|id| id == "host-only-spec"));
+        assert!(!store_ids.iter().any(|id| id == "host-claude-agent"));
+
+        let snap: Arc<dyn UserSpecialistsSnapshot> = store;
+        let snap_svc = SpecialistsService::new(Some(user_dir), Some(empty_bundled))
+            .with_user_snapshot(snap)
+            .with_host_catalog(intent_core::HostCatalogPolicy::TenantIsolated);
+        let snap_ids = ids_of(&snap_svc);
+        assert!(snap_ids.iter().any(|id| id == "tenant-row-spec"));
+        assert!(!snap_ids.iter().any(|id| id == "host-only-spec"));
+        assert!(!snap_ids.iter().any(|id| id == "host-claude-agent"));
     }
 
     /// A temp dir holding seeded `<id>.md` specialist files for hermetic

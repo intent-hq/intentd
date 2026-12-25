@@ -13,7 +13,12 @@
 //! 5. Never borrows ambient `GITHUB_TOKEN`/`GH_TOKEN` or `gh auth token` fallbacks,
 //!    and isolates each tenant's stored GitHub token in Postgres.
 //! 6. Never writes legacy `.workspace/workspace.json` files on orchestrator
-//!    workspace creation (both object-backed and legacy storage modes).
+//!    workspace creation (object-backed fixture; legacy-mode skip guard is
+//!    also enforced by `server_disk_roots_lint`).
+//! 7. Never leaks host `$HOME/.intent/specialists` or `$HOME/.claude/agents`
+//!    (`$CLAUDE_CONFIG_DIR/agents`) into `specialist.list`, both on
+//!    `intentd-server` tenants and on a standalone `orchestrator_mode` service
+//!    with no row-backed `UserSpecialistsStore`.
 
 #![cfg(all(unix, feature = "postgres"))]
 
@@ -153,6 +158,14 @@ fn seed_sentinel_home(home: &Path) {
             &format!("---\nname: {name}\ndescription: Host user skill.\n---\nBody\n"),
         );
     }
+    write_file(
+        &home.join(".intent/specialists/host-specialist.md"),
+        "---\nname: Host Specialist\ndescription: Must never leak on orchestrators.\n---\n\nHost specialist prompt\n",
+    );
+    write_file(
+        &home.join(".claude/agents/host-claude-agent.md"),
+        "---\nname: host-claude-agent\ndescription: Must never leak on orchestrators.\n---\n\nHost claude agent prompt\n",
+    );
 }
 
 #[track_caller]
@@ -555,6 +568,35 @@ async fn two_self_hosted_orchestrator_tenants_isolate_host_home_plugins_skills_w
         legacy_meta.is_empty(),
         "orchestrator must not write legacy .workspace/workspace.json: {legacy_meta:?}"
     );
+
+    // 7. Specialists: neither `intentd-server` tenants nor a standalone
+    //    `orchestrator_mode` service without `UserSpecialistsStore` leak host
+    //    `$HOME/.intent/specialists` or `$HOME/.claude/agents` (`$CLAUDE_CONFIG_DIR`).
+    let standalone_store = intent_store::Store::open(&tmp.path().join("standalone.db"))
+        .await
+        .expect("open standalone sqlite store");
+    let standalone_orch = Services::new(standalone_store).with_orchestrator_mode(true);
+    for (label, svc) in [
+        ("tenant A", svc_a),
+        ("tenant B", svc_b),
+        ("standalone orchestrator (no user_store)", &standalone_orch),
+    ] {
+        let specs_val = with_caller(owner(), svc.specialist_list(None, None))
+            .await
+            .expect("specialist.list");
+        let spec_ids: Vec<String> = specs_val["specialists"]
+            .as_array()
+            .expect("specialists array")
+            .iter()
+            .filter_map(|s| s.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        for forbidden in ["host-specialist", "host-claude-agent"] {
+            assert!(
+                !spec_ids.iter().any(|id| id == forbidden),
+                "{label}: host specialist {forbidden:?} leaked into specialist.list: {spec_ids:?}"
+            );
+        }
+    }
 
     served_a.drain(None).await;
     served_b.drain(None).await;
