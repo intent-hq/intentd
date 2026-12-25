@@ -1778,6 +1778,30 @@ impl<'a> McpServersService<'a> {
         Ok(())
     }
 
+    /// Refuse a remote HTTP/SSE MCP server URL disallowed by the hub's
+    /// restricted SSRF egress policy before persisting the definition.
+    async fn reject_refused_remote_url(&self, config: &Value) -> Result<()> {
+        let policy = self.hub.egress_policy();
+        if !policy.is_restricted() {
+            return Ok(());
+        }
+        let transport = config.get("transport").and_then(Value::as_str);
+        if !matches!(transport, Some("http" | "sse")) {
+            return Ok(());
+        }
+        let Some(url) = config
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        intent_sourcecontrol::egress_http::validate_admission_url(url, &policy)
+            .await
+            .map_err(Error::InvalidParams)
+    }
+
     /// The effective typed settings; schema defaults when no registry is wired.
     fn effective(&self) -> SettingsFile {
         self.registry
@@ -1860,6 +1884,7 @@ impl<'a> McpServersService<'a> {
     pub(crate) async fn create(&self, config: Value) -> Result<Value> {
         let normalized = normalize_config(config, None)?;
         self.reject_refused_transport(&normalized)?;
+        self.reject_refused_remote_url(&normalized).await?;
         reject_redacted_secrets(&normalized)?;
         let id = config_id(&normalized);
         reject_plugin_server(&id)?;
@@ -1892,6 +1917,7 @@ impl<'a> McpServersService<'a> {
         };
         let normalized = merge_redacted_secrets(normalize_config(config, Some(server_id))?, stored);
         self.reject_refused_transport(&normalized)?;
+        self.reject_refused_remote_url(&normalized).await?;
         configs.insert(server_id.to_string(), normalized.clone());
         write_configs(self.secrets, &configs).await?;
         // Apply the saved definition using configured eligibility, not the

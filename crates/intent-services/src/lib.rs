@@ -2793,6 +2793,7 @@ impl Services {
     #[must_use]
     pub fn with_allow_test_clone_urls(mut self, allow: bool) -> Self {
         self.allow_test_clone_urls = allow.then_some(());
+        self.sync_egress_policy();
         self
     }
 
@@ -3092,6 +3093,14 @@ impl Services {
         self
     }
 
+    /// Synchronize the effective [`intent_core::EgressPolicy`] onto long-lived
+    /// sub-components (`McpHub` and `RepositoryConnectionDirectory`).
+    ///
+    /// Note: both sub-components hold shared `Arc<RwLock<EgressPolicy>>` cells
+    /// across `Services::clone()`. In production, builder methods run once per
+    /// tenant before sharing `Services`; tests needing independent policies
+    /// should construct separate `Services` instances instead of cloning one
+    /// and mutating its policy.
     fn sync_egress_policy(&self) {
         let policy = self.egress_policy();
         self.mcp_hub.set_egress_policy(policy.clone());
@@ -3125,6 +3134,39 @@ impl Services {
             let Some(path) = entry.get("path").and_then(|v| v.as_str()) else {
                 continue;
             };
+            if path == "mcp.servers" {
+                let parsed_map = match entry.get("value") {
+                    Some(serde_json::Value::Object(map)) => Some(map.clone()),
+                    Some(serde_json::Value::String(raw)) if !raw.trim().is_empty() => {
+                        serde_json::from_str::<serde_json::Value>(raw)
+                            .ok()
+                            .and_then(|v| v.as_object().cloned())
+                    }
+                    _ => None,
+                };
+                if let Some(map) = parsed_map {
+                    for cfg in map.values() {
+                        let transport = cfg.get("transport").and_then(|v| v.as_str());
+                        if transport == Some("stdio") {
+                            continue;
+                        }
+                        if let Some(url) = cfg
+                            .get("url")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            intent_sourcecontrol::egress_http::validate_admission_url(
+                                url,
+                                &egress_policy,
+                            )
+                            .await
+                            .map_err(|e| self.refuse_egress_url(path, e))?;
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(raw) = entry.get("value").and_then(|v| v.as_str()) else {
                 continue;
             };
@@ -3144,16 +3186,16 @@ impl Services {
                     .map_err(|e| self.refuse_egress_url(path, e))?;
                 }
                 "sourceControl.gitlab.host" => {
-                    if let Ok(parsed) =
-                        intent_sourcecontrol::gitlab_auth::GitlabHost::parse(trimmed)
-                    {
-                        intent_sourcecontrol::egress_http::validate_admission_url(
-                            &parsed.api_base(),
-                            &egress_policy,
-                        )
-                        .await
-                        .map_err(|e| self.refuse_egress_url(path, e))?;
-                    }
+                    let parsed = intent_sourcecontrol::gitlab_auth::GitlabHost::parse(trimmed)
+                        .map_err(|e| {
+                            Error::InvalidParams(format!("invalid sourceControl.gitlab.host: {e}"))
+                        })?;
+                    intent_sourcecontrol::egress_http::validate_admission_url(
+                        &parsed.api_base(),
+                        &egress_policy,
+                    )
+                    .await
+                    .map_err(|e| self.refuse_egress_url(path, e))?;
                 }
                 _ => {}
             }
@@ -3164,6 +3206,9 @@ impl Services {
     /// Outbound SSRF egress policy for this daemon or server tenant.
     #[must_use]
     pub fn egress_policy(&self) -> intent_core::EgressPolicy {
+        if self.allows_test_clone_urls() {
+            return intent_core::EgressPolicy::Unrestricted;
+        }
         let empty = intent_core::EgressAllowlist::default();
         let allowlist = self.egress_allowlist.as_deref().unwrap_or(&empty);
         intent_core::EgressPolicy::for_daemon(self.tenant_kind, self.orchestrator_mode(), allowlist)

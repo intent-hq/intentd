@@ -68,7 +68,14 @@ fn log_and_scrub(reason: EgressBlockReason, context: &str) -> String {
         context,
         "outbound HTTP request blocked by egress policy"
     );
-    format!("{reason} (configure {EGRESS_ALLOWLIST_ENV} to allow a trusted self-hosted target)")
+    match reason {
+        EgressBlockReason::PrivateNetwork(_) => format!(
+            "{reason} (configure {EGRESS_ALLOWLIST_ENV} to allow a trusted self-hosted target)"
+        ),
+        EgressBlockReason::CloudMetadata(_) | EgressBlockReason::UnspecifiedOrSpecial(_) => {
+            reason.to_string()
+        }
+    }
 }
 
 fn is_static_blocked_hostname(host: &str) -> bool {
@@ -116,6 +123,9 @@ pub async fn validate_and_resolve_url_with_resolver(
 ) -> Result<PinnedTarget, String> {
     if !policy.is_restricted() {
         return Ok(PinnedTarget::Unrestricted);
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("outbound HTTP URL must not embed userinfo credentials".into());
     }
     let port = port_for_url(url)?;
     let raw_host = url
@@ -254,18 +264,23 @@ pub async fn resolve_and_check_uri_with_resolver(
     policy: &EgressPolicy,
     resolver: &ResolverFn,
 ) -> Result<Vec<SocketAddr>, String> {
-    let port = match (uri.scheme_str(), uri.port_u16()) {
-        (Some("https" | "http"), Some(p)) => p,
-        (Some("https"), None) => 443,
-        (Some("http"), None) => 80,
-        (other, _) => {
-            return Err(format!(
-                "outbound HTTP scheme {other:?} is not permitted under restricted egress policy"
-            ));
-        }
-    };
-    let raw_host = uri
-        .host()
+    if uri
+        .authority()
+        .is_some_and(|authority| authority.as_str().contains('@'))
+    {
+        return Err("outbound HTTP URL must not embed userinfo credentials".into());
+    }
+    // Parse through WHATWG `reqwest::Url` so non-canonical IPv4 literals
+    // (`127.1`, `0x7f000001`, `0177.0.0.1`, integer IPv4) canonicalize to
+    // standard `IpAddr`s before policy evaluation, and reject embedded userinfo.
+    let parsed = reqwest::Url::parse(&uri.to_string())
+        .map_err(|_| "invalid outbound HTTP URI".to_owned())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("outbound HTTP URL must not embed userinfo credentials".into());
+    }
+    let port = port_for_url(&parsed)?;
+    let raw_host = parsed
+        .host_str()
         .filter(|h| !h.is_empty())
         .ok_or_else(|| "outbound HTTP URI has no host".to_owned())?;
     let unbracketed = raw_host
@@ -379,6 +394,10 @@ mod tests {
             "https://10.0.0.5/api/v4/user",
             "https://127.0.0.1:8443/mcp",
             "https://[::ffff:127.0.0.1]/mcp",
+            "https://127.1/mcp",
+            "https://0x7f000001/mcp",
+            "https://user:pass@example.com/api",
+            "https://user@example.com/api",
             "file:///etc/passwd",
         ] {
             let url = reqwest::Url::parse(raw).unwrap();
@@ -391,6 +410,42 @@ mod tests {
                 "{raw}: error must not echo internal IP: {err}"
             );
         }
+
+        // `resolve_and_check_uri_with_resolver` must also reject embedded userinfo
+        // and canonicalize non-canonical IPv4 literals before calling DNS.
+        let dns_calls = Arc::new(AtomicUsize::new(0));
+        let dns_calls_c = Arc::clone(&dns_calls);
+        let resolver: ResolverFn = Arc::new(move |_host, _port| {
+            dns_calls_c.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(vec![SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                    443,
+                )])
+            })
+        });
+        for raw_uri in [
+            "https://user:pass@example.com/api",
+            "https://127.1/api",
+            "https://0x7f000001/api",
+            "https://0177.0.0.1/api",
+            "https://2130706433/api",
+            "https://169.254.169.254/latest/meta-data",
+        ] {
+            let uri: http::Uri = raw_uri.parse().unwrap();
+            let err = resolve_and_check_uri_with_resolver(&uri, &policy, &resolver)
+                .await
+                .unwrap_err();
+            assert!(
+                !err.contains("127.0.0.1") && !err.contains("169.254.169.254"),
+                "{raw_uri}: error must not echo internal IP: {err}"
+            );
+        }
+        assert_eq!(
+            dns_calls.load(Ordering::SeqCst),
+            0,
+            "non-canonical IPv4 literals and userinfo URIs must be rejected before DNS lookup"
+        );
     }
 
     #[tokio::test]

@@ -582,7 +582,11 @@ async fn refresh_grant_inner(
             // Doorkeeper always rotates; keep the old one only if the body
             // somehow omitted a replacement so the next refresh can still try.
             if let Some(observer) = &observer {
-                observer.verified_user(validate_pat(host, access_token.expose_secret()).await.ok());
+                observer.verified_user(
+                    validate_pat_with_egress(host, access_token.expose_secret(), egress_policy)
+                        .await
+                        .ok(),
+                );
             }
             Ok(GitlabGrant {
                 store,

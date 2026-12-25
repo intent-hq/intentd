@@ -878,6 +878,23 @@ impl Services {
         token: Option<String>,
     ) -> Result<Value> {
         let target = self.collaboration_connect_target(provider, host)?;
+        let egress_policy = self.egress_policy();
+        if egress_policy.is_restricted() {
+            if let Target::Gitlab { host: gl_host } = &target {
+                intent_sourcecontrol::egress_http::validate_admission_url(
+                    gl_host.base_url(),
+                    &egress_policy,
+                )
+                .await
+                .map_err(|e| self.refuse_egress_url("collaboration.connect", e))?;
+                intent_sourcecontrol::egress_http::validate_admission_url(
+                    &gl_host.api_base(),
+                    &egress_policy,
+                )
+                .await
+                .map_err(|e| self.refuse_egress_url("collaboration.connect", e))?;
+            }
+        }
         let entry = self.collaboration_credential(&target).await?;
         let method = method.unwrap_or("device");
         if !matches!(method, "device" | "pat") {

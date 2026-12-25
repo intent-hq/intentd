@@ -118,6 +118,25 @@ impl<'a> McpOauthService<'a> {
     /// scalar) so the FE's bag shape can evolve without a daemon change.
     pub(crate) async fn set(&self, server_id: &str, token_bag: Value) -> Result<Value> {
         let server_id = Self::require_server_id(server_id)?;
+        if self.egress_policy.is_restricted() {
+            if let Some(obj) = token_bag.as_object() {
+                for key in ["token_endpoint", "tokenEndpoint"] {
+                    if let Some(endpoint) = obj
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        intent_sourcecontrol::egress_http::validate_admission_url(
+                            endpoint,
+                            &self.egress_policy,
+                        )
+                        .await
+                        .map_err(Error::InvalidParams)?;
+                    }
+                }
+            }
+        }
         let raw = serde_json::to_string(&token_bag)
             .map_err(|e| Error::Internal(format!("encode mcp oauth token failed: {e}")))?;
         self.store
@@ -1217,12 +1236,27 @@ mod tests {
         let resp: &'static str = Box::leak(ok_token_response(body).into_boxed_str());
         let ep = token_endpoint(resp, 0).await;
 
-        // 1. Restricted default policy must block loopback token_endpoint with 0 HTTP hits
-        //    and fail-soft to the stored access token.
+        // 1. Restricted default policy must reject loopback token_endpoint at
+        //    admission time (`mcp.oauth.set`) AND block runtime refresh of a
+        //    pre-existing stored bag with 0 HTTP hits (fail-soft to stored token).
         let blocked_id = unique_id("ssrf-blocked");
         let blocked_svc = McpOauthService::new(&store)
             .with_egress_policy(intent_core::EgressPolicy::restricted_default());
-        blocked_svc
+        let admission_err = blocked_svc
+            .set(
+                &blocked_id,
+                refreshable_bag(&ep.url, json!(now_secs() - 100)),
+            )
+            .await
+            .expect_err(
+                "mcp.oauth.set must reject loopback token_endpoint under restricted policy",
+            );
+        assert!(
+            matches!(admission_err, Error::InvalidParams(_)),
+            "expected InvalidParams, got {admission_err:?}"
+        );
+        // Simulate a bag persisted prior to enabling restricted policy.
+        McpOauthService::new(&store)
             .set(
                 &blocked_id,
                 refreshable_bag(&ep.url, json!(now_secs() - 100)),

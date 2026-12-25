@@ -542,6 +542,57 @@ async fn orchestrator_http_clients_and_settings_enforce_egress_policy() {
             before_hits,
             "refused GitLab connect must not touch the loopback listener"
         );
+
+        // 8. mcp.servers.create refuses private/loopback URL before saving config,
+        //    and accepts an allowlisted endpoint on SelfHosted orchestrator.
+        let mcp_create_err = sh_default
+            .mcp_servers_create(serde_json::json!({
+                "id": "ssrf-mcp",
+                "transport": "http",
+                "url": loopback_mcp,
+                "enabled": false,
+            }))
+            .await
+            .expect_err("mcp.servers.create must refuse loopback URL on default orchestrator");
+        assert!(
+            matches!(mcp_create_err, Error::InvalidParams(_)),
+            "expected InvalidParams for blocked mcp.servers.create, got {mcp_create_err:?}"
+        );
+        sh_allow
+            .mcp_servers_create(serde_json::json!({
+                "id": "ssrf-mcp-ok",
+                "transport": "http",
+                "url": loopback_mcp,
+                "enabled": false,
+            }))
+            .await
+            .expect("allowlisted mcp.servers.create must succeed");
+
+        // 9. settings.update for `mcp.servers` and malformed `sourceControl.gitlab.host`
+        //    also fail closed before persisting config.
+        let mcp_settings_err = sh_default
+            .settings_update(serde_json::json!([{
+                "path": "mcp.servers",
+                "value": serde_json::json!({
+                    "bad": { "id": "bad", "transport": "http", "url": loopback_mcp, "enabled": false }
+                }).to_string()
+            }]))
+            .await
+            .expect_err("settings.update(mcp.servers) must refuse loopback URL");
+        assert!(
+            matches!(mcp_settings_err, Error::OrchestratorMode(_)),
+            "expected OrchestratorMode for mcp.servers SSRF, got {mcp_settings_err:?}"
+        );
+        let bad_host_err = sh_default
+            .settings_update(serde_json::json!([
+                { "path": "sourceControl.gitlab.host", "value": "http://169.254.169.254" }
+            ]))
+            .await
+            .expect_err("malformed sourceControl.gitlab.host must fail closed");
+        assert!(
+            matches!(bad_host_err, Error::InvalidParams(_)),
+            "expected InvalidParams for malformed sourceControl.gitlab.host, got {bad_host_err:?}"
+        );
     })
     .await;
 

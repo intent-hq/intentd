@@ -1747,6 +1747,22 @@ impl crate::Services {
                 Some((host.logical_base_url().into(), Arc::downgrade(write)));
         }
         let result = async {
+            // Re-validate after `prepare_connect`, which can rewrite `host`
+            // with a stored `sourceControl.gitlab.apiBaseUrl` override.
+            if egress_policy.is_restricted() {
+                intent_sourcecontrol::egress_http::validate_admission_url(
+                    host.base_url(),
+                    &egress_policy,
+                )
+                .await
+                .map_err(|e| self.refuse_egress_url("sourceControl.connect", e))?;
+                intent_sourcecontrol::egress_http::validate_admission_url(
+                    &host.api_base(),
+                    &egress_policy,
+                )
+                .await
+                .map_err(|e| self.refuse_egress_url("sourceControl.connect", e))?;
+            }
             let validated = validate_pat_with_egress(&host, &token, &egress_policy).await;
             if let Some(write) = &write {
                 write.check_preflight().map_err(crate::pr_ops::map_sc_err)?;
@@ -2005,6 +2021,34 @@ impl crate::Services {
             });
             (flow_id, client_id, write)
         };
+        // Re-validate after `prepare_connect`, which can rewrite `host` with a
+        // stored `sourceControl.gitlab.apiBaseUrl` override. Clear our startup
+        // slot if admission refuses so no stale `starting` marker remains.
+        if egress_policy.is_restricted() {
+            let post_check = async {
+                intent_sourcecontrol::egress_http::validate_admission_url(
+                    host.base_url(),
+                    &egress_policy,
+                )
+                .await
+                .map_err(|e| self.refuse_egress_url("sourceControl.connect", e))?;
+                intent_sourcecontrol::egress_http::validate_admission_url(
+                    &host.api_base(),
+                    &egress_policy,
+                )
+                .await
+                .map_err(|e| self.refuse_egress_url("sourceControl.connect", e))?;
+                Ok::<(), Error>(())
+            }
+            .await;
+            if let Err(err) = post_check {
+                let mut guard = self.gitlab_auth.lock().await;
+                if matches!(guard.starting.as_ref(), Some(s) if s.id == flow_id) {
+                    guard.starting = None;
+                }
+                return Err(err);
+            }
+        }
         let started = intent_sourcecontrol::gitlab_auth::start_device_grant_with_store_and_egress(
             &host,
             &client_id,
