@@ -337,6 +337,7 @@ fn multi_config(
         },
         internal,
         forwarding_enabled: false,
+        health_listen: None,
     }
 }
 

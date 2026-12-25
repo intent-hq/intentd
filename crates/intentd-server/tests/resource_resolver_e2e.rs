@@ -907,6 +907,7 @@ async fn fenced_link_holder_through_production_handler_falls_back_to_tenant_hold
             peer_ca_pem: None,
         }),
         forwarding_enabled: true,
+        health_listen: None,
     };
 
     // Peer B starts as owner, acquires `machine-link` lease for `machine-1`,

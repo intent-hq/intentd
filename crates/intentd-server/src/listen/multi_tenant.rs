@@ -26,7 +26,7 @@
 //!   single-tenant setup.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -59,11 +59,13 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
+use super::health::{self, ProbeResponse, ServerProbeSource, HEALTH_LISTEN_ENV};
 use super::{
     attach_tenant_surfaces, parse_public_hosts, sample_usage, tenant_guest_limits, AbortOnDrop,
     ListenConfig, StatusControl, StoreGuestSeats, TenantConnections, UsageSample, GUEST_SEAT_TTL,
     INSECURE_ENV, PUBLIC_HOSTS_ENV,
 };
+use crate::metrics::{ServerMetrics, ServerMetricsSnapshot};
 use crate::DEFAULT_TENANT;
 
 /// Public router domain (`<tenant>.<domain>`); unset in standalone/dev mode.
@@ -168,6 +170,11 @@ pub struct MultiTenantListenConfig {
     /// Whether `/internal/forward` is mounted (`INTENTD_SERVER_FORWARDING=1`).
     /// Off by default (`false`): when off, every hop kind gets `404` on `/internal/*`.
     pub forwarding_enabled: bool,
+    /// Optional pod-local plain-HTTP probe & Prometheus metrics listener
+    /// (`INTENTD_SERVER_HEALTH_LISTEN=<ip:port>`). When set, serves `/health`,
+    /// `/healthz`, `/ready`, `/readyz`, and `/metrics` on this dedicated port
+    /// and disables probe paths on the WSS port.
+    pub health_listen: Option<SocketAddr>,
 }
 
 impl MultiTenantListenConfig {
@@ -271,6 +278,7 @@ impl MultiTenantListenConfig {
             None
         };
         let forwarding_enabled = forwarding_from_env(var(FORWARDING_ENV).as_deref())?;
+        let health_listen = health::parse_health_listen(var(HEALTH_LISTEN_ENV).as_deref())?;
 
         Ok(Self {
             listen,
@@ -282,6 +290,7 @@ impl MultiTenantListenConfig {
             },
             internal,
             forwarding_enabled,
+            health_listen,
         })
     }
 }
@@ -393,6 +402,7 @@ impl ServerPairingInfo for TenantPairing {
 struct MountedTenant {
     ws: Arc<WsApiServer>,
     fence: Option<TenantFence>,
+    is_replica: bool,
     connections: ClientConnections,
     reverse: Arc<PrimaryReverseRegistry>,
     guest_seats: Option<Arc<StoreGuestSeats>>,
@@ -431,6 +441,10 @@ impl LocalSocket {
 struct SharedRouterState {
     router: PublicRouterConfig,
     forwarding_enabled: bool,
+    /// When `true`, probes and `/metrics` are served exclusively on the
+    /// dedicated plain-HTTP health listener (`INTENTD_SERVER_HEALTH_LISTEN`)
+    /// and never on the public WSS port.
+    dedicated_health_listener: bool,
     /// Currently bound public listener addresses (never includes internal mTLS
     /// addresses); updated when a skipped public address recovers.
     public_bound_addresses: Mutex<Vec<IpAddr>>,
@@ -445,6 +459,8 @@ struct SharedRouterState {
     /// `GET /ready` succeeds with no tenant mounted (a dynamic server, which
     /// takes clients for whatever it claims next).
     ready_without_tenants: std::sync::atomic::AtomicBool,
+    /// Lock-free Prometheus counters served on `GET /metrics`.
+    metrics: ServerMetrics,
 }
 
 impl ForwardTargetLookup for SharedRouterState {
@@ -504,18 +520,118 @@ impl SharedRouterState {
         for addr in self.public_bound_addresses() {
             slot.ws.add_bound_address(addr);
         }
+        self.metrics.record_tenant_mount();
         map.insert(tenant, slot)
     }
 
-    fn health_counts(&self) -> (usize, usize, usize) {
+    fn tenant_role_counts(&self) -> (usize, usize, usize, usize) {
         let map = self
             .tenants
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tenant_count = map.len();
-        let clients: usize = map.values().map(|t| t.ws.client_count()).sum();
-        let guests: usize = map.values().map(|t| t.ws.guest_connections()).sum();
-        (tenant_count, clients, guests)
+        let mut owners = 0;
+        let mut replicas = 0;
+        let mut clients = 0;
+        let mut guests = 0;
+        for slot in map.values() {
+            if slot.is_replica {
+                replicas += 1;
+            } else {
+                owners += 1;
+            }
+            clients += slot.ws.client_count();
+            guests += slot.ws.guest_connections();
+        }
+        (owners, replicas, clients, guests)
+    }
+
+    fn health_counts(&self) -> (usize, usize, usize) {
+        let (owners, replicas, clients, guests) = self.tenant_role_counts();
+        (owners + replicas, clients, guests)
+    }
+
+    fn evaluate_health(&self) -> ProbeResponse {
+        let (_, clients, guests) = self.health_counts();
+        let nats = self
+            .nats_readiness()
+            .map_or("not_used", |r| r.state().as_str());
+        let body = format!(
+            "{{\"status\":\"ok\",\"clients\":{clients},\"guestConnections\":{guests},\"nats\":\"{nats}\"}}"
+        );
+        ProbeResponse {
+            status: hyper::StatusCode::OK,
+            body,
+        }
+    }
+
+    async fn evaluate_ready_parts(
+        &self,
+    ) -> (bool, &'static str, String, usize, Option<&'static str>) {
+        let (tenants, _, _) = self.health_counts();
+        let tenants = if self
+            .ready_without_tenants
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            tenants.max(1)
+        } else {
+            tenants
+        };
+        // A process holding a tenant lease is never made unready for NATS: it
+        // serves its own tenants' events without NATS, and taking the holder out
+        // of rotation would blackhole them (today's holder-sticky routing sends
+        // every client there).
+        let nats_unready = if self.holds_tenant_lease() {
+            false
+        } else {
+            match self.nats_readiness() {
+                Some(readiness) => readiness.unready().await,
+                None => false,
+            }
+        };
+        let obj_health = crate::object_storage::ready_object_storage_health();
+        #[cfg(feature = "postgres")]
+        let migrating = crate::startup_migration::migrating_tenants_count();
+        #[cfg(not(feature = "postgres"))]
+        let migrating = 0;
+        let (status, body) = ready_response(tenants, migrating, nats_unready, obj_health);
+        let is_ready = status == "200 OK";
+        (is_ready, status, body, migrating, obj_health)
+    }
+
+    async fn evaluate_ready(&self) -> ProbeResponse {
+        let (is_ready, _, body, _, _) = self.evaluate_ready_parts().await;
+        ProbeResponse {
+            status: if is_ready {
+                hyper::StatusCode::OK
+            } else {
+                hyper::StatusCode::SERVICE_UNAVAILABLE
+            },
+            body,
+        }
+    }
+
+    async fn build_metrics_snapshot(&self) -> ServerMetricsSnapshot {
+        let (tenants_owner, tenants_replica, clients_connected, guest_connections) =
+            self.tenant_role_counts();
+        let (ready, _, _, tenants_migrating, object_storage_health) =
+            self.evaluate_ready_parts().await;
+        let nats_state = self
+            .nats_readiness()
+            .map_or("not_used", |r| r.state().as_str());
+        let tokio_alive_tasks = tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks();
+        ServerMetricsSnapshot {
+            tenants_owner,
+            tenants_replica,
+            clients_connected,
+            guest_connections,
+            tenants_migrating,
+            ready,
+            nats_state,
+            object_storage_health,
+            tokio_alive_tasks,
+        }
     }
 
     /// Whether a mounted tenant is owned by this process (mounted with its
@@ -545,6 +661,24 @@ impl SharedRouterState {
     }
 }
 
+impl ServerProbeSource for SharedRouterState {
+    fn health_probe(&self) -> ProbeResponse {
+        self.evaluate_health()
+    }
+
+    fn ready_probe(&self) -> BoxFuture<'_, ProbeResponse> {
+        Box::pin(self.evaluate_ready())
+    }
+
+    fn metrics_snapshot(&self) -> BoxFuture<'_, ServerMetricsSnapshot> {
+        Box::pin(self.build_metrics_snapshot())
+    }
+
+    fn metrics(&self) -> &ServerMetrics {
+        &self.metrics
+    }
+}
+
 /// Dynamic listener handles shared with skipped-address retry tasks.
 #[derive(Default)]
 struct ListenerHandles {
@@ -561,6 +695,7 @@ pub struct MultiTenantListener {
     tls: Option<TlsCertificate>,
     ws_port: u16,
     internal_port: Option<u16>,
+    health_addr: Option<SocketAddr>,
     shared: Arc<SharedRouterState>,
     handles: Arc<tokio::sync::Mutex<ListenerHandles>>,
     local_socket: tokio::sync::Mutex<Option<LocalSocket>>,
@@ -625,9 +760,23 @@ impl MultiTenantListener {
             None => None,
         };
 
+        let health_bound = match config.health_listen {
+            Some(addr) => {
+                let listener = TcpListener::bind(addr)
+                    .await
+                    .map_err(|e| format!("health listener on {addr}: {e}"))?;
+                let bound = listener
+                    .local_addr()
+                    .map_err(|e| format!("health listener local_addr on {addr}: {e}"))?;
+                Some((listener, bound))
+            }
+            None => None,
+        };
+
         let shared = Arc::new(SharedRouterState {
             router: config.router.clone(),
             forwarding_enabled: config.forwarding_enabled,
+            dedicated_health_listener: health_bound.is_some(),
             public_bound_addresses: Mutex::new(bound_addresses),
             tenants: RwLock::new(HashMap::new()),
             last_client_ip: Mutex::new(None),
@@ -635,6 +784,7 @@ impl MultiTenantListener {
             nats_readiness: RwLock::new(None),
             peer_drain: PeerLinkDrain::default(),
             ready_without_tenants: std::sync::atomic::AtomicBool::new(false),
+            metrics: ServerMetrics::new(),
         });
 
         let handles = Arc::new(tokio::sync::Mutex::new(ListenerHandles::default()));
@@ -691,9 +841,26 @@ impl MultiTenantListener {
             None
         };
 
+        let health_addr = if let Some((listener, bound)) = health_bound {
+            let mut h = handles.lock().await;
+            let (tx, rx) = oneshot::channel();
+            let source: Arc<dyn ServerProbeSource> = shared.clone();
+            h.shutdown_txs.push(tx);
+            h.accept_tasks.push(tokio::spawn(async move {
+                health::serve_health(listener, source, async move {
+                    let _ = rx.await;
+                })
+                .await;
+            }));
+            Some(bound)
+        } else {
+            None
+        };
+
         tracing::info!(
             ws_port,
             internal_port = ?internal_port,
+            health_addr = ?health_addr,
             secure = !config.listen.insecure,
             domain = ?config.router.domain,
             "multi-tenant client listener started"
@@ -705,6 +872,7 @@ impl MultiTenantListener {
             tls,
             ws_port,
             internal_port,
+            health_addr,
             shared,
             handles,
             local_socket: tokio::sync::Mutex::new(None),
@@ -916,6 +1084,7 @@ impl MultiTenantListener {
         let slot = MountedTenant {
             ws,
             fence,
+            is_replica: mount.services.is_replica(),
             connections: mount.connections.clone(),
             reverse: mount.reverse.clone(),
             guest_seats,
@@ -986,6 +1155,7 @@ impl MultiTenantListener {
             map.remove(tenant)
         };
         if let Some(slot) = removed {
+            self.shared.metrics.record_tenant_unmount();
             slot.stop().await;
         }
     }
@@ -1022,6 +1192,26 @@ impl MultiTenantListener {
     #[must_use]
     pub fn internal_port(&self) -> Option<u16> {
         self.internal_port
+    }
+
+    /// The bound dedicated plain-HTTP probe and metrics address, when
+    /// [`HEALTH_LISTEN_ENV`] is configured.
+    #[must_use]
+    pub fn health_addr(&self) -> Option<SocketAddr> {
+        self.health_addr
+    }
+
+    /// The bound dedicated plain-HTTP probe and metrics port, when
+    /// [`HEALTH_LISTEN_ENV`] is configured.
+    #[must_use]
+    pub fn health_port(&self) -> Option<u16> {
+        self.health_addr.map(|addr| addr.port())
+    }
+
+    /// Process-wide Prometheus metrics tracked by this listener.
+    #[must_use]
+    pub fn metrics(&self) -> &ServerMetrics {
+        &self.shared.metrics
     }
 
     /// The pinned SHA-256 certificate fingerprint of the public listener;
@@ -1168,6 +1358,7 @@ async fn accept_loop(
                                                 HopKind::ServerPeerMtls
                                             }
                                             None => {
+                                                shared.metrics.record_tls_rejected();
                                                 return;
                                             }
                                         }
@@ -1180,7 +1371,10 @@ async fn accept_loop(
                                     handle_connection(tls, peer_ip, sni, effective_hop, shared)
                                         .await
                                 }
-                                Err(e) => Err(e),
+                                Err(e) => {
+                                    shared.metrics.record_tls_rejected();
+                                    Err(e)
+                                }
                             },
                             None => handle_connection(tcp, peer_ip, None, hop, shared).await,
                         };
@@ -1218,6 +1412,16 @@ async fn accept_loop(
     }
 }
 
+async fn reject_counted<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    code: u16,
+    reason: &str,
+    shared: &SharedRouterState,
+) -> std::io::Result<()> {
+    shared.metrics.record_rejection(code);
+    reject(stream, code, reason).await
+}
+
 async fn handle_connection<S>(
     mut stream: S,
     peer_ip: IpAddr,
@@ -1228,22 +1432,52 @@ async fn handle_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    match hop {
+        HopKind::Public => shared.metrics.record_public_connection(),
+        HopKind::RouterMtls => shared.metrics.record_router_mtls_connection(),
+        HopKind::ServerPeerMtls => shared.metrics.record_server_peer_mtls_connection(),
+    }
+
     let raw = read_request_head(&mut stream).await?;
     let Some(head) = parse_upgrade_head(&raw) else {
-        return reject(&mut stream, 400, "Bad Request").await;
+        return reject_counted(&mut stream, 400, "Bad Request", &shared).await;
     };
 
-    if head.method.eq_ignore_ascii_case("GET") && head.path == "/health" {
-        return write_health(&mut stream, &shared).await;
-    }
-    if head.method.eq_ignore_ascii_case("GET") && head.path == "/ready" {
-        return write_ready(&mut stream, &shared).await;
+    // Strip any query string before checking probe/metrics paths so variants
+    // like `/health?probe=1` cannot bypass the port restriction and fall
+    // through into `WsApiServer`.
+    let path_only = head.path.split('?').next().unwrap_or(&head.path);
+    if matches!(
+        path_only,
+        "/health" | "/healthz" | "/ready" | "/readyz" | "/metrics"
+    ) {
+        // Dedicated probe/metrics traffic belongs on `INTENTD_SERVER_HEALTH_LISTEN`.
+        // Internal mTLS never serves probes. Legacy WSS `GET /health` and
+        // `GET /ready` remain available only while `INTENTD_SERVER_HEALTH_LISTEN`
+        // is unset so existing Helm deployments upgrade without downtime.
+        if hop == HopKind::Public
+            && !shared.dedicated_health_listener
+            && head.method.eq_ignore_ascii_case("GET")
+        {
+            if path_only == "/health" {
+                return write_health(&mut stream, &shared).await;
+            }
+            if path_only == "/ready" {
+                return write_ready(&mut stream, &shared).await;
+            }
+        }
+        return match hop {
+            HopKind::ServerPeerMtls => reject_counted(&mut stream, 403, "Forbidden", &shared).await,
+            HopKind::Public | HopKind::RouterMtls => {
+                reject_counted(&mut stream, 404, "Not Found", &shared).await
+            }
+        };
     }
 
     // When `INTENTD_SERVER_FORWARDING` is off (the default), `/internal/*` is
     // not mounted: every hop kind gets `404 Not Found` so no new surface opens.
     if !shared.forwarding_enabled && head.path.starts_with("/internal/") {
-        return reject(&mut stream, 404, "Not Found").await;
+        return reject_counted(&mut stream, 404, "Not Found", &shared).await;
     }
 
     // Peer-class access matrix (P0 §2.1, §13.1):
@@ -1252,14 +1486,14 @@ where
     // - ServerPeerMtls: serves `/internal/forward` only; refuses everything else with `403`.
     match hop {
         HopKind::Public if head.path.starts_with("/internal/") => {
-            return reject(&mut stream, 404, "Not Found").await;
+            return reject_counted(&mut stream, 404, "Not Found", &shared).await;
         }
         HopKind::RouterMtls if head.path.starts_with("/internal/") => {
-            return reject(&mut stream, 403, "Forbidden").await;
+            return reject_counted(&mut stream, 403, "Forbidden", &shared).await;
         }
         HopKind::ServerPeerMtls => {
             if head.path != INTERNAL_FORWARD_PATH && head.path != INTERNAL_TUNNEL_PATH {
-                return reject(&mut stream, 403, "Forbidden").await;
+                return reject_counted(&mut stream, 403, "Forbidden", &shared).await;
             }
             let proto_ok = head
                 .peer_protocol
@@ -1267,10 +1501,10 @@ where
                 .and_then(|v| v.parse::<u32>().ok())
                 == Some(PEER_PROTOCOL_VERSION);
             if !proto_ok {
-                return reject(&mut stream, 426, "Upgrade Required").await;
+                return reject_counted(&mut stream, 426, "Upgrade Required", &shared).await;
             }
             let Some(peer_instance) = head.peer_instance.clone().filter(|s| !s.is_empty()) else {
-                return reject(&mut stream, 400, "Bad Request").await;
+                return reject_counted(&mut stream, 400, "Bad Request", &shared).await;
             };
             let validator = shared
                 .peer_instance_validator
@@ -1284,12 +1518,14 @@ where
                         path = %head.path,
                         "rejecting internal peer upgrade from unknown or expired server_process"
                     );
-                    return reject(&mut stream, 403, "Forbidden").await;
+                    return reject_counted(&mut stream, 403, "Forbidden", &shared).await;
                 }
             }
             if head.path == INTERNAL_TUNNEL_PATH {
+                shared.metrics.record_internal_forward_tunnel();
                 return handle_internal_tunnel_ws(stream, head, peer_instance, shared).await;
             }
+            shared.metrics.record_internal_forward_rpc();
             return handle_internal_forward_ws(stream, head, peer_instance, shared).await;
         }
         HopKind::Public | HopKind::RouterMtls => {}
@@ -1307,7 +1543,7 @@ where
                     path = %head.path,
                     "rejecting upgrade during tenant selection"
                 );
-                return reject(&mut stream, code, reason).await;
+                return reject_counted(&mut stream, code, reason, &shared).await;
             }
         };
 
@@ -1318,7 +1554,7 @@ where
             hop = hop.as_str(),
             "tenant is not served by this process"
         );
-        return reject(&mut stream, 421, "Misdirected Request").await;
+        return reject_counted(&mut stream, 421, "Misdirected Request", &shared).await;
     };
 
     *shared
@@ -1333,6 +1569,12 @@ where
         path = %head.path,
         "dispatching tenant upgrade"
     );
+
+    match hop {
+        HopKind::Public => shared.metrics.record_public_upgrade_dispatched(),
+        HopKind::RouterMtls => shared.metrics.record_router_mtls_upgrade_dispatched(),
+        HopKind::ServerPeerMtls => {}
+    }
 
     let hop = intent_transport::AcceptedHop {
         tenant,
@@ -1394,16 +1636,11 @@ async fn write_health<W: AsyncWrite + Unpin>(
     stream: &mut W,
     shared: &SharedRouterState,
 ) -> std::io::Result<()> {
-    let (_, clients, guests) = shared.health_counts();
-    let nats = shared
-        .nats_readiness()
-        .map_or("not_used", |r| r.state().as_str());
-    let body = format!(
-        "{{\"status\":\"ok\",\"clients\":{clients},\"guestConnections\":{guests},\"nats\":\"{nats}\"}}"
-    );
+    let probe = shared.evaluate_health();
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        probe.body.len(),
+        probe.body
     );
     stream.write_all(response.as_bytes()).await?;
     stream.flush().await?;
@@ -1457,35 +1694,9 @@ async fn write_ready<W: AsyncWrite + Unpin>(
     stream: &mut W,
     shared: &SharedRouterState,
 ) -> std::io::Result<()> {
-    let (tenants, _, _) = shared.health_counts();
-    let tenants = if shared
-        .ready_without_tenants
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
-        tenants.max(1)
-    } else {
-        tenants
-    };
-    // A process holding a tenant lease is never made unready for NATS: it
-    // serves its own tenants' events without NATS, and taking the holder out
-    // of rotation would blackhole them (today's holder-sticky routing sends
-    // every client there).
-    let nats_unready = if shared.holds_tenant_lease() {
-        false
-    } else {
-        match shared.nats_readiness() {
-            Some(readiness) => readiness.unready().await,
-            None => false,
-        }
-    };
-    let obj_health = crate::object_storage::ready_object_storage_health();
-    #[cfg(feature = "postgres")]
-    let migrating = crate::startup_migration::migrating_tenants_count();
-    #[cfg(not(feature = "postgres"))]
-    let migrating = 0;
-    let (status, body) = ready_response(tenants, migrating, nats_unready, obj_health);
+    let (_, status, body, _, _) = shared.evaluate_ready_parts().await;
     let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(response.as_bytes()).await?;
@@ -1516,6 +1727,7 @@ mod tests {
         let shared = SharedRouterState {
             router: PublicRouterConfig::default(),
             forwarding_enabled: false,
+            dedicated_health_listener: false,
             public_bound_addresses: Mutex::new(initial.clone()),
             tenants: RwLock::new(HashMap::new()),
             last_client_ip: Mutex::new(None),
@@ -1523,6 +1735,7 @@ mod tests {
             nats_readiness: RwLock::new(None),
             peer_drain: PeerLinkDrain::default(),
             ready_without_tenants: std::sync::atomic::AtomicBool::new(false),
+            metrics: ServerMetrics::new(),
         };
 
         // Mount snapshots `initial` (loopback only) and builds its headless server.
@@ -1551,6 +1764,7 @@ mod tests {
             MountedTenant {
                 ws: ws.clone(),
                 fence: None,
+                is_replica: false,
                 connections: ClientConnections::default(),
                 reverse,
                 guest_seats: None,
@@ -1582,6 +1796,7 @@ mod tests {
         let shared = SharedRouterState {
             router: PublicRouterConfig::default(),
             forwarding_enabled: false,
+            dedicated_health_listener: false,
             public_bound_addresses: Mutex::new(Vec::new()),
             tenants: RwLock::new(HashMap::new()),
             last_client_ip: Mutex::new(None),
@@ -1589,6 +1804,7 @@ mod tests {
             nats_readiness: RwLock::new(None),
             peer_drain: PeerLinkDrain::default(),
             ready_without_tenants: std::sync::atomic::AtomicBool::new(false),
+            metrics: ServerMetrics::new(),
         };
         assert_eq!(
             ready_status(&shared).await,

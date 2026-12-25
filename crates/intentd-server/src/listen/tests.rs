@@ -155,3 +155,50 @@ fn multi_tenant_config_rejects_partial_internal_mtls() {
             .unwrap_err();
     assert!(err.contains(INTERNAL_CERT_ENV), "{err}");
 }
+
+#[test]
+fn multi_tenant_config_parses_opt_in_health_listen() {
+    // Unset or blank leaves the dedicated health listener disabled.
+    let empty: HashMap<String, String> = HashMap::new();
+    let cfg = MultiTenantListenConfig::from_env(
+        |name| empty.get(name).cloned(),
+        Path::new("/data"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(cfg.health_listen, None);
+
+    let blank: HashMap<String, String> = [(HEALTH_LISTEN_ENV.to_owned(), "   ".to_owned())]
+        .into_iter()
+        .collect();
+    let cfg = MultiTenantListenConfig::from_env(
+        |name| blank.get(name).cloned(),
+        Path::new("/data"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(cfg.health_listen, None);
+
+    // Valid IPv4 and IPv6 socket addresses parse cleanly.
+    for raw in ["0.0.0.0:8081", "127.0.0.1:0", "[::1]:8081"] {
+        let vars: HashMap<String, String> = [(HEALTH_LISTEN_ENV.to_owned(), raw.to_owned())]
+            .into_iter()
+            .collect();
+        let cfg = MultiTenantListenConfig::from_env(
+            |name| vars.get(name).cloned(),
+            Path::new("/data"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg.health_listen, Some(raw.parse().unwrap()));
+    }
+
+    // Invalid address fails with a clear error naming the env var.
+    let bad: HashMap<String, String> = [(HEALTH_LISTEN_ENV.to_owned(), "not-a-socket".to_owned())]
+        .into_iter()
+        .collect();
+    let err =
+        MultiTenantListenConfig::from_env(|name| bad.get(name).cloned(), Path::new("/data"), None)
+            .unwrap_err();
+    assert!(err.contains(HEALTH_LISTEN_ENV), "{err}");
+}

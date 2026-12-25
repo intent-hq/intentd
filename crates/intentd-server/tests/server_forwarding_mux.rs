@@ -90,6 +90,7 @@ fn listen_config(
             peer_ca_pem,
         }),
         forwarding_enabled,
+        health_listen: None,
     }
 }
 
