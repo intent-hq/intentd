@@ -2637,6 +2637,9 @@ async fn cmd_serve_owned(
         .with_node_mode(node_mode)
         .with_orchestrator_mode(orchestrator_mode)
         .with_orchestrator_allow_head_execution(orchestrator_allow_head_execution);
+    if !services.host_isolation_policy().allow_head_execution {
+        services.mcp_hub().refuse_stdio();
+    }
     intent_services::skills::follow_settings(&settings_registry);
     // Terminal ids stay unique across restarts, so clients never graft an
     // earlier boot's output onto a new terminal that reuses its id.

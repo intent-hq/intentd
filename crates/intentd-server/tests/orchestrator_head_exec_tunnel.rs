@@ -118,6 +118,7 @@ fn listen_config(
             peer_ca_pem: None,
         }),
         forwarding_enabled,
+        health_listen: None,
     }
 }
 
@@ -326,17 +327,155 @@ async fn self_hosted_orchestrator_refuses_head_execution_and_tunnel_by_default_a
     .await;
     assert_orchestrator_refusal(&r_term, "sh-default terminal.create");
 
-    // Direct require_head_execution (guards app.exec.run, app.fs.*, scripts, setup/archive,
-    // sourcePath attachments, repo.warmCache, local checkout fallback).
-    let head_err = sh_def_svc
-        .require_head_execution("app.exec.run")
-        .unwrap_err();
-    match head_err {
-        Error::OrchestratorMode(msg) => assert!(
-            msg.contains(ORCHESTRATOR_ALLOW_HEAD_EXECUTION_ENV),
-            "unexpected message: {msg}"
-        ),
-        other => panic!("expected Error::OrchestratorMode, got {other:?}"),
+    // Every `CloudRefusal::HeadExecution` method in `CLOUD_TENANT_REFUSED_METHODS`
+    // must be refused at the transport gate on a default self-hosted orchestrator,
+    // while non-HeadExecution methods (e.g. `host.invite.list`) stay served.
+    let mut next_id = 100u64;
+    let mut head_exec_count = 0usize;
+    for &(method, class) in intent_transport::catalog::CLOUD_TENANT_REFUSED_METHODS {
+        if class != intent_transport::catalog::CloudRefusal::HeadExecution {
+            continue;
+        }
+        head_exec_count += 1;
+        let reply = rpc_call(&mut def_ws, next_id, method, json!({})).await;
+        next_id += 1;
+        assert_orchestrator_refusal(&reply, &format!("sh-default catalog {method}"));
+    }
+    assert!(
+        head_exec_count >= 25,
+        "expected full HeadExecution catalog sweep, saw {head_exec_count}"
+    );
+    let r_invites = rpc_call(&mut def_ws, next_id, "host.invite.list", json!({})).await;
+    next_id += 1;
+    assert!(
+        r_invites.get("error").is_none(),
+        "non-HeadExecution method host.invite.list must remain served on sh-default: {r_invites}"
+    );
+
+    // Pre-admission script refusal: `script.start`, `script.restart`, and `script.run`
+    // must refuse with `orchestrator-mode` before admitting or mutating a run.
+    let r_create_script = rpc_call(
+        &mut def_ws,
+        next_id,
+        "script.create",
+        json!({
+            "workspaceId": "__chief__",
+            "name": "local-probe",
+            "command": "echo nope",
+            "mode": "command",
+        }),
+    )
+    .await;
+    next_id += 1;
+    let script_id = r_create_script["result"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected script.create id, got {r_create_script}"))
+        .to_owned();
+    for script_method in ["script.start", "script.restart", "script.run"] {
+        let reply = rpc_call(
+            &mut def_ws,
+            next_id,
+            script_method,
+            json!({ "workspaceId": "__chief__", "scriptId": script_id }),
+        )
+        .await;
+        next_id += 1;
+        assert_orchestrator_refusal(&reply, &format!("sh-default pre-admission {script_method}"));
+    }
+
+    // Stdio MCP servers are refused on a default self-hosted orchestrator.
+    let r_stdio_mcp = rpc_call(
+        &mut def_ws,
+        next_id,
+        "mcp.servers.create",
+        json!({
+            "config": {
+                "id": "stdio-nope",
+                "transport": "stdio",
+                "command": "echo",
+                "enabled": false,
+            }
+        }),
+    )
+    .await;
+    assert!(
+        r_stdio_mcp.get("error").is_some(),
+        "sh-default must refuse stdio MCP server creation: {r_stdio_mcp}"
+    );
+
+    // Defense in depth: direct `WorkspaceApi` calls on `sh_def_svc` refuse with
+    // `Error::OrchestratorMode` even without going through `conn.rs`.
+    {
+        use intent_core::WorkspaceApi as _;
+        let assert_orch_err = |what: &str, err: Error| match err {
+            Error::OrchestratorMode(msg) => assert!(
+                msg.contains(ORCHESTRATOR_ALLOW_HEAD_EXECUTION_ENV),
+                "{what}: unexpected message: {msg}"
+            ),
+            other => panic!("{what}: expected Error::OrchestratorMode, got {other:?}"),
+        };
+        assert_orch_err(
+            "require_head_execution",
+            sh_def_svc
+                .require_head_execution("app.exec.run")
+                .unwrap_err(),
+        );
+        intent_core::with_caller(intent_core::Caller::Daemon, async {
+            assert_orch_err(
+                "git_clone",
+                sh_def_svc
+                    .git_clone(
+                        "https://example.com/org/repo.git".into(),
+                        dir.path().to_string_lossy().into_owned(),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap_err(),
+            );
+            assert_orch_err(
+                "initialize_repository",
+                sh_def_svc
+                    .initialize_repository(
+                        dir.path().join("init-nope").to_string_lossy().into_owned(),
+                    )
+                    .await
+                    .unwrap_err(),
+            );
+            assert_orch_err(
+                "find_repositories",
+                sh_def_svc
+                    .find_repositories(dir.path().to_string_lossy().into_owned())
+                    .await
+                    .unwrap_err(),
+            );
+            assert_orch_err("repo_list", sh_def_svc.repo_list().await.unwrap_err());
+            assert_orch_err(
+                "repo_remove",
+                sh_def_svc
+                    .repo_remove(dir.path().to_string_lossy().into_owned())
+                    .await
+                    .unwrap_err(),
+            );
+            assert_orch_err(
+                "app.session.grantPath",
+                sh_def_svc
+                    .app_call(
+                        "app.session.grantPath".into(),
+                        json!({
+                            "sessionId": "s1",
+                            "path": dir.path().to_string_lossy(),
+                            "access": "read",
+                        })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    )
+                    .await
+                    .unwrap_err(),
+            );
+        })
+        .await;
     }
 
     // `/tunnel` on default self-hosted orchestrator returns 403 with explanatory body.

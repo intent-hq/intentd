@@ -497,6 +497,10 @@ impl McpHub {
         self.inner.stdio_refused.store(true, Ordering::Relaxed);
     }
 
+    pub(crate) fn set_stdio_refused(&self, refused: bool) {
+        self.inner.stdio_refused.store(refused, Ordering::Relaxed);
+    }
+
     fn stdio_refused(&self) -> bool {
         self.inner.stdio_refused.load(Ordering::Relaxed)
     }
@@ -3878,25 +3882,60 @@ for line in sys.stdin:
         assert!(s.remote_proxies(&ws_id).await.unwrap().is_empty());
     }
 
-    /// The single-user daemon keeps stdio servers in orchestrator mode:
-    /// only the multi-tenant orchestrator refuses them, per tenant.
+    /// A self-hosted orchestrator refuses stdio MCP servers by default and
+    /// accepts them only when head execution is explicitly opted in; cloud
+    /// tenants refuse stdio regardless of the opt-in.
     #[tokio::test]
-    async fn a_single_user_daemon_in_orchestrator_mode_accepts_stdio_servers() {
+    async fn orchestrator_stdio_servers_follow_head_execution_policy() {
         use intent_core::WorkspaceApi as _;
 
         let (_tmp, store) = open_store().await;
-        let services = crate::Services::new(store)
+        let default_orch = crate::Services::new(store.clone())
             .with_secret_store(Arc::new(InMemorySecretStore::default()))
             .with_orchestrator_mode(true);
-        intent_core::with_caller(
+        assert!(default_orch.mcp_hub().stdio_refused());
+        let err = intent_core::with_caller(
             intent_core::Caller::Daemon,
-            services.mcp_servers_create(json!({
+            default_orch.mcp_servers_create(json!({
                 "id": "local", "transport": "stdio", "command": BOGUS_CMD, "enabled": false,
             })),
         )
         .await
-        .expect("a stdio server is accepted");
-        assert!(!services.mcp_hub().stdio_refused());
+        .expect_err("default orchestrator must refuse stdio MCP servers");
+        assert!(matches!(err, Error::InvalidParams(_)), "{err:?}");
+
+        let opt_in_orch = crate::Services::new(store.clone())
+            .with_secret_store(Arc::new(InMemorySecretStore::default()))
+            .with_orchestrator_mode(true)
+            .with_orchestrator_allow_head_execution(true);
+        assert!(!opt_in_orch.mcp_hub().stdio_refused());
+        intent_core::with_caller(
+            intent_core::Caller::Daemon,
+            opt_in_orch.mcp_servers_create(json!({
+                "id": "local", "transport": "stdio", "command": BOGUS_CMD, "enabled": false,
+            })),
+        )
+        .await
+        .expect("opt-in single-host orchestrator accepts stdio MCP servers");
+
+        let cloud_orch = crate::Services::new(store)
+            .with_secret_store(Arc::new(InMemorySecretStore::default()))
+            .with_orchestrator_mode(true)
+            .with_orchestrator_allow_head_execution(true)
+            .with_tenant_kind(intent_core::TenantKind::Cloud);
+        assert!(cloud_orch.mcp_hub().stdio_refused());
+        let cloud_err = intent_core::with_caller(
+            intent_core::Caller::Daemon,
+            cloud_orch.mcp_servers_create(json!({
+                "id": "local", "transport": "stdio", "command": BOGUS_CMD, "enabled": false,
+            })),
+        )
+        .await
+        .expect_err("cloud tenant must refuse stdio MCP servers even with opt-in");
+        assert!(
+            matches!(cloud_err, Error::InvalidParams(_)),
+            "{cloud_err:?}"
+        );
     }
 
     /// A hub that refuses stdio is offered no stdio server, even one stored

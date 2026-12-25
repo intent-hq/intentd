@@ -3035,6 +3035,7 @@ impl Services {
         } else {
             intent_core::settings_file::DaemonMode::Regular
         };
+        self.sync_mcp_stdio_policy();
         self
     }
 
@@ -3050,6 +3051,7 @@ impl Services {
     #[must_use]
     pub fn with_tenant_kind(mut self, kind: intent_core::TenantKind) -> Self {
         self.tenant_kind = kind;
+        self.sync_mcp_stdio_policy();
         self
     }
 
@@ -3065,7 +3067,13 @@ impl Services {
     #[must_use]
     pub fn with_orchestrator_allow_head_execution(mut self, allow: bool) -> Self {
         self.orchestrator_head_execution = intent_core::HeadExecutionPolicy::from_allowed(allow);
+        self.sync_mcp_stdio_policy();
         self
+    }
+
+    fn sync_mcp_stdio_policy(&self) {
+        self.mcp_hub
+            .set_stdio_refused(!self.host_isolation_policy().allow_head_execution);
     }
 
     /// Typed host-isolation policy for this daemon or server tenant.
@@ -28793,6 +28801,7 @@ impl WorkspaceApi for Services {
 
     fn find_repositories(&self, directory: String) -> BoxFuture<'_, Result<Vec<String>>> {
         Box::pin(async move {
+            self.require_head_execution("workspace.findRepositories")?;
             self.require_host_execution("workspace.findRepositories")
                 .await?;
             let requested = PathBuf::from(&directory);
@@ -28826,6 +28835,7 @@ impl WorkspaceApi for Services {
 
     fn initialize_repository(&self, path: String) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
+            self.require_head_execution("workspace.initializeRepository")?;
             self.require_host_execution("workspace.initializeRepository")
                 .await?;
             let repo_path = PathBuf::from(&path);
@@ -34061,6 +34071,7 @@ impl WorkspaceApi for Services {
         let registry = (*self.settings_registry).clone();
         let secrets = self.secret_source();
         self.execution_call(async move {
+            self.require_head_execution("git.clone")?;
             self.require_host_execution("git.clone").await?;
             if url.trim().is_empty() {
                 return Err(Error::InvalidParams("url is required".to_string()));
@@ -34137,6 +34148,7 @@ impl WorkspaceApi for Services {
         let boot_root = self.workspaces_root.clone();
         let worktrees_location = self.configured_worktrees_location();
         Box::pin(async move {
+            self.require_head_execution("repo.list")?;
             self.require_host_execution("repo.list").await?;
             // Return the known repos immediately — don't block on the sync.
             let repos = store.list_known_repos().await?;
@@ -34176,6 +34188,7 @@ impl WorkspaceApi for Services {
     fn repo_remove(&self, path: String) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
         Box::pin(async move {
+            self.require_head_execution("repo.remove")?;
             Self::require_administrator("repo.remove")?;
             let removed = store.remove_known_repo(&path).await?;
             Ok(serde_json::json!({ "removed": removed }))

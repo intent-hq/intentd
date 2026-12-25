@@ -1606,9 +1606,20 @@ pub(crate) async fn process_captured_frame(
         // A cloud tenant (monorepo cloud accounts design §6.8) refuses
         // membership, credential and server-host methods on every transport
         // and to every caller, before any fast path or the router runs.
-        if !method.is_empty() && api.tenant_kind().is_cloud() {
-            if let Some(refusal) = catalog::cloud_tenant_refusal(&method) {
-                return refuse_cloud_tenant(&method, refusal, rpc_id, out_tx).await;
+        // A self-hosted orchestrator without head-execution opt-in refuses the
+        // `HeadExecution` subset with `orchestrator-mode`.
+        if !method.is_empty() {
+            if api.tenant_kind().is_cloud() {
+                if let Some(refusal) = catalog::cloud_tenant_refusal(&method) {
+                    return refuse_cloud_tenant(&method, refusal, rpc_id, out_tx).await;
+                }
+            } else if !api.host_isolation_policy().allow_head_execution
+                && matches!(
+                    catalog::cloud_tenant_refusal(&method),
+                    Some(catalog::CloudRefusal::HeadExecution)
+                )
+            {
+                return refuse_orchestrator_head_execution(&method, rpc_id, out_tx).await;
             }
         }
         // A machine's hidden home record (nodeProtocol 19) answers only the
@@ -2520,11 +2531,19 @@ async fn dispatch_app_frame(
         return refuse_forbidden(&method, rpc_id, out_tx).await;
     }
     // An attached app connection skips `process_captured_frame`'s gates, so
-    // a cloud tenant's refusal list (A0 §6.8) is checked here too.
+    // a cloud tenant's refusal list (A0 §6.8) and a self-hosted orchestrator's
+    // head-execution policy are checked here too.
     if api.tenant_kind().is_cloud() {
         if let Some(refusal) = catalog::cloud_tenant_refusal(&method) {
             return refuse_cloud_tenant(&method, refusal, rpc_id, out_tx).await;
         }
+    } else if !api.host_isolation_policy().allow_head_execution
+        && matches!(
+            catalog::cloud_tenant_refusal(&method),
+            Some(catalog::CloudRefusal::HeadExecution)
+        )
+    {
+        return refuse_orchestrator_head_execution(&method, rpc_id, out_tx).await;
     }
     let Ok(slot) = out_tx.reserve_priority().await else {
         return false;
@@ -2924,6 +2943,31 @@ async fn refuse_cloud_tenant(
                 catalog::FORBIDDEN_ERROR_CODE,
                 catalog::CLOUD_MANAGED_ERROR_MESSAGE,
                 &catalog::cloud_managed_error_data(&detail),
+            ))
+            .await
+            .is_ok(),
+        None => !out_tx.is_closed(),
+    }
+}
+
+async fn refuse_orchestrator_head_execution(
+    method: &str,
+    rpc_id: Option<Value>,
+    out_tx: &OutboundSender,
+) -> bool {
+    tracing::debug!(
+        method,
+        "refusing RPC: self-hosted orchestrator head execution disabled"
+    );
+    let detail = intent_core::orchestrator_head_execution_refusal_message(method);
+    let message = format!("Not available on an orchestrator: {detail}");
+    match rpc_id {
+        Some(id) => out_tx
+            .send_priority(events::error_frame_with_data(
+                &id,
+                catalog::FORBIDDEN_ERROR_CODE,
+                &message,
+                &catalog::orchestrator_mode_error_data(&detail),
             ))
             .await
             .is_ok(),

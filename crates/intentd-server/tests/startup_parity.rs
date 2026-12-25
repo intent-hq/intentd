@@ -46,6 +46,11 @@ const STEPS: &[(&str, Step)] = &[
         Wired("with_orchestrator_allow_head_execution"),
     ),
     (
+        "services.host_isolation_policy",
+        Wired("host_isolation_policy"),
+    ),
+    ("services.mcp_hub().refuse_stdio", Wired("refuse_stdio")),
+    (
         "intent_core::parse_orchestrator_allow_head_execution",
         Wired("orchestrator_allow_head_execution_from_env"),
     ),

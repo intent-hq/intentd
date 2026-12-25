@@ -218,12 +218,15 @@ fn check_gate(root: &std::path::Path, gate: &Gate) -> Result<(), String> {
         Gate::Fn(file, name) => {
             let src = read(file)?;
             let body = fn_body(&src, name).ok_or_else(|| format!("{file}: no fn {name}"))?;
-            if body.contains("require_head_execution(") || body.contains("tenant_kind().is_cloud()")
+            if body.contains("require_head_execution(")
+                || body.contains("tenant_kind().is_cloud()")
+                || body.contains("host_isolation_policy().allow_head_execution")
             {
                 Ok(())
             } else {
                 Err(format!(
-                    "{file}: fn {name} no longer asks require_head_execution / tenant_kind().is_cloud()"
+                    "{file}: fn {name} no longer asks require_head_execution / \
+                     tenant_kind().is_cloud() / host_isolation_policy().allow_head_execution"
                 ))
             }
         }
