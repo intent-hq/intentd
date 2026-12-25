@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.553] - 2026-12-25
+
+### 🚀 Features
+
+- *(server)* Wire local object storage for self-hosted orchestrators ([#4727](https://github.com/intent-hq/intentd/pull/4727))
+
+### ⚡ Performance
+
+- Gate idle push-publisher lease and back off NATS tail checks ([#4732](https://github.com/intent-hq/intentd/pull/4732))
+
+
 ## [0.11.552] - 2026-12-24
 
 ### 🐛 Bug Fixes
