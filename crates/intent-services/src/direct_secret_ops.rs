@@ -252,7 +252,7 @@ impl Services {
     async fn github_revoke_owned(&self) -> Result<Value> {
         let secrets = &self.secrets;
         // The host `gh` login is the operator's, never an orchestrator tenant's.
-        let logout_gh = !self.orchestrator_mode()
+        let logout_gh = self.host_isolation_policy().allow_host_credentials
             && crate::github_auth_ops::is_production_login_host(
                 &crate::github_auth_ops::resolve_login_base_uri(
                     self.github_login_base_uri.as_deref(),

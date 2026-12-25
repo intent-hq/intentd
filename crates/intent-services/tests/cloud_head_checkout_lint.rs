@@ -89,9 +89,10 @@ const NATIVE_WARM: Gate = Gate::Fn(
 );
 
 // The plugin folder is the server process's own, shared by every tenant:
-// a cloud tenant changes no plugin, at the method gate and in the service.
-const PLUGIN_INSTALL: Gate = Gate::Text(LIB, "self.refuse_cloud_plugins(\"plugin.install\")?");
-const PLUGIN_UPDATE: Gate = Gate::Text(LIB, "self.refuse_cloud_plugins(\"plugin.update\")?");
+// isolated tenants (cloud and self-hosted orchestrators) change no plugin, at
+// the method gate and in the service.
+const PLUGIN_INSTALL: Gate = Gate::Text(LIB, "self.refuse_isolated_plugins(\"plugin.install\")?");
+const PLUGIN_UPDATE: Gate = Gate::Text(LIB, "self.refuse_isolated_plugins(\"plugin.update\")?");
 const PLUGIN_INSTALL_METHOD: Gate = Gate::Text(
     CATALOG,
     "(\"plugin.install\", CloudRefusal::SharedServerState)",

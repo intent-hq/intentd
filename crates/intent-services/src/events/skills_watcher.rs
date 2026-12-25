@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use intent_core::{
-    events::SKILLS_CHANGED, now_iso, ActorType, EventActor, TenantKind, WorkspaceId,
+    events::SKILLS_CHANGED, now_iso, ActorType, EventActor, HostCatalogPolicy, WorkspaceId,
 };
 use intent_store::NewEvent;
 use serde_json::json;
@@ -36,8 +36,8 @@ const DEBOUNCE: Duration = Duration::from_millis(500);
 type UserCatalog =
     Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = u64> + Send>> + Send + Sync>;
 
-fn user_catalog(tenant: TenantKind) -> UserCatalog {
-    Arc::new(move || Box::pin(skills_fingerprint(Path::new(""), tenant)))
+fn user_catalog(policy: HostCatalogPolicy) -> UserCatalog {
+    Arc::new(move || Box::pin(skills_fingerprint(Path::new(""), policy)))
 }
 
 /// Holds watchers for all skills directories (user-tier + project-tier).
@@ -69,16 +69,17 @@ impl SkillsWatcher {
 
     /// Start watching skills directories for all workspaces.
     /// `workspaces` is a list of (`workspace_id`, `workspace_path`) pairs.
-    /// A `tenant` cloud tenant sees no skill from the daemon process's user
-    /// tiers or plugin folder ([`crate::skills::for_tenant`]), so its watcher
-    /// neither watches them nor counts them in a change.
+    /// Under [`HostCatalogPolicy::TenantIsolated`] (cloud tenants and
+    /// self-hosted orchestrators), no skill is read from the daemon process's
+    /// `$HOME` user tiers or plugin folder ([`crate::skills::for_catalog`]), so
+    /// its watcher neither watches them nor counts them in a change.
     pub(super) fn start(
         hub: &Arc<SharedWatchHub>,
         bus: EventBus,
         workspaces: Vec<(WorkspaceId, PathBuf)>,
-        tenant: TenantKind,
+        policy: HostCatalogPolicy,
     ) -> Self {
-        Self::start_with(hub, bus, workspaces, user_catalog(tenant), tenant)
+        Self::start_with(hub, bus, workspaces, user_catalog(policy), policy)
     }
 
     fn start_with(
@@ -86,13 +87,13 @@ impl SkillsWatcher {
         bus: EventBus,
         workspaces: Vec<(WorkspaceId, PathBuf)>,
         user_catalog: UserCatalog,
-        tenant: TenantKind,
+        policy: HostCatalogPolicy,
     ) -> Self {
         let (raw_tx, raw_rx) = mpsc::unbounded_channel::<SkillsMsg>();
 
         // Start user-tier watchers (affect all workspaces)
         let mut user_watchers = Vec::new();
-        let user_roots = get_user_skill_roots(tenant);
+        let user_roots = get_user_skill_roots(policy);
         for root in user_roots {
             user_watchers.push(watch_directory(hub, root, None, raw_tx.clone()));
         }
@@ -113,7 +114,7 @@ impl SkillsWatcher {
             Arc::clone(hub),
             raw_tx.clone(),
             user_catalog,
-            tenant,
+            policy,
         ));
 
         Self {
@@ -239,14 +240,14 @@ struct LinkedSkillWatches {
 }
 
 impl LinkedSkillWatches {
-    async fn refresh_user(&mut self) {
-        let directories = crate::skills::linked_skill_watch_directories("").await;
+    async fn refresh_user(&mut self, policy: HostCatalogPolicy) {
+        let directories = crate::skills::linked_skill_watch_directories("", policy).await;
         self.watches.sync_user(directories);
     }
 
-    async fn refresh(&mut self, id: &WorkspaceId, path: &Path) {
+    async fn refresh(&mut self, id: &WorkspaceId, path: &Path, policy: HostCatalogPolicy) {
         let directories =
-            crate::skills::linked_skill_watch_directories(&path.to_string_lossy()).await;
+            crate::skills::linked_skill_watch_directories(&path.to_string_lossy(), policy).await;
         self.watches.sync_project(id.clone(), directories);
     }
 }
@@ -277,9 +278,10 @@ enum SkillsMsg {
 /// Fingerprint the resolved skill set for a workspace: a hash of the
 /// serialized [`crate::skills::SkillMetadata`] list, including descriptions
 /// and locations. Body-only edits do not change the discovery catalog.
-async fn skills_fingerprint(workspace_path: &Path, tenant: TenantKind) -> u64 {
-    let skills = crate::skills::discover_skills(&workspace_path.to_string_lossy()).await;
-    fingerprint_of(&crate::skills::for_tenant(tenant, skills))
+async fn skills_fingerprint(workspace_path: &Path, policy: HostCatalogPolicy) -> u64 {
+    let skills =
+        crate::skills::discover_skills_for_catalog(&workspace_path.to_string_lossy(), policy).await;
+    fingerprint_of(&skills)
 }
 
 fn fingerprint_of(skills: &[crate::skills::SkillMetadata]) -> u64 {
@@ -311,9 +313,9 @@ fn is_skill_md(path: &Path) -> bool {
             .is_ok_and(|metadata| metadata.is_symlink())
 }
 
-fn get_user_skill_roots(tenant: TenantKind) -> Vec<PathBuf> {
+fn get_user_skill_roots(policy: HostCatalogPolicy) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if tenant.is_cloud() {
+    if policy.is_isolated() {
         return roots;
     }
     if let Some(home) = home_dir() {
@@ -355,7 +357,7 @@ async fn debounce_loop(
     hub: Arc<SharedWatchHub>,
     tx: mpsc::UnboundedSender<SkillsMsg>,
     user_catalog: UserCatalog,
-    tenant: TenantKind,
+    policy: HostCatalogPolicy,
 ) {
     let mut pending: HashMap<WorkspaceId, tokio::time::Instant> = HashMap::new();
     let mut workspace_paths: HashMap<WorkspaceId, PathBuf> = workspaces.into_iter().collect();
@@ -367,17 +369,17 @@ async fn debounce_loop(
             let _ = tx.send(SkillsMsg::Change(scope));
         }),
     };
-    if !tenant.is_cloud() {
-        linked.refresh_user().await;
+    if !policy.is_isolated() {
+        linked.refresh_user(policy).await;
     }
-    let mut user_baseline = if tenant.is_cloud() {
+    let mut user_baseline = if policy.is_isolated() {
         0
     } else {
         user_catalog().await
     };
     let mut user_deadline: Option<tokio::time::Instant> = None;
     for (id, path) in &workspace_paths {
-        linked.refresh(id, path).await;
+        linked.refresh(id, path, policy).await;
     }
 
     loop {
@@ -410,7 +412,7 @@ async fn debounce_loop(
                 }
                 Some(SkillsMsg::Add(ws_id, path)) => {
                     suspend_baselines.remove(&ws_id);
-                    linked.refresh(&ws_id, &path).await;
+                    linked.refresh(&ws_id, &path, policy).await;
                     workspace_paths.insert(ws_id, path);
                 }
                 Some(SkillsMsg::Remove(ws_id)) => {
@@ -422,13 +424,13 @@ async fn debounce_loop(
                 Some(SkillsMsg::Pause(ws_id)) => {
                     linked.watches.remove(&ws_id);
                     if let Some(path) = workspace_paths.get(&ws_id) {
-                        suspend_baselines.insert(ws_id.clone(), skills_fingerprint(path, tenant).await);
+                        suspend_baselines.insert(ws_id.clone(), skills_fingerprint(path, policy).await);
                     }
                     workspace_paths.remove(&ws_id);
                     pending.remove(&ws_id);
                 }
                 Some(SkillsMsg::Resume(ws_id, path)) => {
-                    linked.refresh(&ws_id, &path).await;
+                    linked.refresh(&ws_id, &path, policy).await;
                     workspace_paths.insert(ws_id.clone(), path);
                     // Catch-up: flush after the normal debounce so the
                     // re-registered watches' own events coalesce into it.
@@ -440,15 +442,15 @@ async fn debounce_loop(
                 }
                 None => {
                     // All senders dropped: flush and exit
-                    flush_all(&bus, &workspace_paths, &mut suspend_baselines, &mut pending, &mut linked, tenant).await;
+                    flush_all(&bus, &workspace_paths, &mut suspend_baselines, &mut pending, &mut linked, policy).await;
                     return;
                 }
             },
             () = sleep_until(next_deadline), if next_deadline.is_some() => {
                 if user_deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
                     user_deadline = None;
-                    if !tenant.is_cloud() {
-                        linked.refresh_user().await;
+                    if !policy.is_isolated() {
+                        linked.refresh_user(policy).await;
                         // Past the scan bounds a workspace's merged scan can
                         // truncate differently from this user-only one, so a
                         // change hidden here may still shift its catalog. Its
@@ -463,7 +465,7 @@ async fn debounce_loop(
                         }
                     }
                 }
-                flush_due(&bus, &workspace_paths, &mut suspend_baselines, &mut pending, &mut linked, tenant).await;
+                flush_due(&bus, &workspace_paths, &mut suspend_baselines, &mut pending, &mut linked, policy).await;
             }
         }
     }
@@ -475,7 +477,7 @@ async fn flush_due(
     suspend_baselines: &mut HashMap<WorkspaceId, u64>,
     pending: &mut HashMap<WorkspaceId, tokio::time::Instant>,
     linked: &mut LinkedSkillWatches,
-    tenant: TenantKind,
+    policy: HostCatalogPolicy,
 ) {
     let now = tokio::time::Instant::now();
     let due: Vec<WorkspaceId> = pending
@@ -487,9 +489,9 @@ async fn flush_due(
     for ws_id in due {
         pending.remove(&ws_id);
         if let Some(path) = workspace_paths.get(&ws_id) {
-            linked.refresh(&ws_id, path).await;
+            linked.refresh(&ws_id, path, policy).await;
             let baseline = suspend_baselines.get(&ws_id).copied();
-            let fingerprint = emit_skills_changed(bus, &ws_id, path, baseline, tenant).await;
+            let fingerprint = emit_skills_changed(bus, &ws_id, path, baseline, policy).await;
             suspend_baselines.insert(ws_id, fingerprint);
         }
     }
@@ -501,13 +503,13 @@ async fn flush_all(
     suspend_baselines: &mut HashMap<WorkspaceId, u64>,
     pending: &mut HashMap<WorkspaceId, tokio::time::Instant>,
     linked: &mut LinkedSkillWatches,
-    tenant: TenantKind,
+    policy: HostCatalogPolicy,
 ) {
     for (ws_id, _) in pending.drain() {
         if let Some(path) = workspace_paths.get(&ws_id) {
-            linked.refresh(&ws_id, path).await;
+            linked.refresh(&ws_id, path, policy).await;
             let baseline = suspend_baselines.get(&ws_id).copied();
-            let fingerprint = emit_skills_changed(bus, &ws_id, path, baseline, tenant).await;
+            let fingerprint = emit_skills_changed(bus, &ws_id, path, baseline, policy).await;
             suspend_baselines.insert(ws_id, fingerprint);
         }
     }
@@ -520,11 +522,11 @@ async fn emit_skills_changed(
     workspace_id: &WorkspaceId,
     workspace_path: &Path,
     suspend_baseline: Option<u64>,
-    tenant: TenantKind,
+    policy: HostCatalogPolicy,
 ) -> u64 {
     // Re-run discovery to check if the skill set actually changed
     let (skills, _) =
-        crate::skills::check_skills_changed(&workspace_path.to_string_lossy(), tenant).await;
+        crate::skills::check_skills_changed(&workspace_path.to_string_lossy(), policy).await;
     let fingerprint = fingerprint_of(&skills);
     let changed = match suspend_baseline {
         Some(baseline) => fingerprint != baseline,
@@ -683,7 +685,7 @@ mod tests {
             &SharedWatchHub::new(),
             bus.clone(),
             vec![],
-            TenantKind::SelfHosted,
+            HostCatalogPolicy::HostLocal,
         );
         watcher.wait_established(LIVENESS).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -754,7 +756,7 @@ mod tests {
             &hub,
             bus,
             vec![(WorkspaceId::from("ws-skills-dead"), ws_path)],
-            TenantKind::SelfHosted,
+            HostCatalogPolicy::HostLocal,
         ));
         let waiter = Arc::clone(&watcher);
         let panic = tokio::spawn(async move { waiter.wait_established(LIVENESS).await })
@@ -810,7 +812,7 @@ mod tests {
                 (WorkspaceId::from("ws-user-fan-2"), ws2.path.clone()),
             ],
             catalog,
-            TenantKind::SelfHosted,
+            HostCatalogPolicy::HostLocal,
         );
         watcher.wait_established(LIVENESS).await;
         tokio::time::sleep(DEBOUNCE * 2).await;
@@ -867,7 +869,7 @@ mod tests {
             &SharedWatchHub::new(),
             bus.clone(),
             vec![(ws_id.clone(), ws.path.clone())],
-            TenantKind::SelfHosted,
+            HostCatalogPolicy::HostLocal,
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
 
@@ -912,7 +914,13 @@ mod tests {
             })
         });
 
-        let watcher = SkillsWatcher::start_with(&hub, bus, Vec::new(), catalog, TenantKind::Cloud);
+        let watcher = SkillsWatcher::start_with(
+            &hub,
+            bus,
+            Vec::new(),
+            catalog,
+            HostCatalogPolicy::TenantIsolated,
+        );
         watcher.barrier().await;
         assert_eq!(
             catalog_reads.load(Ordering::SeqCst),

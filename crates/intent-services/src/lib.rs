@@ -3053,6 +3053,19 @@ impl Services {
         self.tenant_kind
     }
 
+    /// Typed host-isolation policy for this daemon or server tenant.
+    #[must_use]
+    pub fn host_isolation_policy(&self) -> intent_core::HostIsolationPolicy {
+        intent_core::HostIsolationPolicy::for_daemon(self.tenant_kind, self.orchestrator_mode())
+    }
+
+    /// Host-catalog isolation policy (server `$HOME` plugins, user skills,
+    /// plugin MCP servers, and host watchers).
+    #[must_use]
+    pub fn host_catalog_policy(&self) -> intent_core::HostCatalogPolicy {
+        self.host_isolation_policy().catalog
+    }
+
     /// Admit Intent cloud sign-ins for tenant `tenant` with `authority` (a
     /// cloud tenant only; `intentd-server` sets it with the tenant kind).
     #[must_use]
@@ -3078,7 +3091,7 @@ impl Services {
     ///
     /// [`intent_core::Error::CloudManaged`] for a cloud tenant.
     pub fn require_head_execution(&self, what: &str) -> Result<()> {
-        if self.tenant_kind.is_cloud() {
+        if !self.host_isolation_policy().allow_head_execution {
             return Err(Error::CloudManaged(format!(
                 "{what} runs only on a machine for an Intent cloud tenant"
             )));
@@ -3086,19 +3099,27 @@ impl Services {
         Ok(())
     }
 
-    /// Refuse a plugin change for a cloud tenant: the plugin folder is this
-    /// process's own, shared by every tenant it serves, so a cloud tenant
-    /// has no plugins (monorepo `docs/protocol/methods/plugins.md` "Cloud
-    /// tenants"). The transport refuses these methods first
-    /// (`CLOUD_TENANT_REFUSED_METHODS`); this holds behind it.
+    /// Refuse a plugin change when host-catalog isolation is active: the plugin
+    /// folder is this process's own, shared by every tenant it serves, so
+    /// neither cloud tenants nor self-hosted orchestrators may mutate it
+    /// (monorepo `docs/protocol/methods/plugins.md`). For cloud tenants the
+    /// transport refuses these methods first (`CLOUD_TENANT_REFUSED_METHODS`);
+    /// this holds behind it and also protects self-hosted orchestrators.
     ///
     /// # Errors
     ///
-    /// [`Error::CloudManaged`] for a cloud tenant.
-    fn refuse_cloud_plugins(&self, what: &str) -> Result<()> {
+    /// [`Error::CloudManaged`] for a cloud tenant; [`Error::OrchestratorMode`]
+    /// for a self-hosted orchestrator.
+    fn refuse_isolated_plugins(&self, what: &str) -> Result<()> {
         if self.tenant_kind().is_cloud() {
             return Err(Error::CloudManaged(format!(
                 "{what}: plugins are not available for Intent cloud tenants yet"
+            )));
+        }
+        if self.host_catalog_policy().is_isolated() {
+            return Err(Error::OrchestratorMode(format!(
+                "{what} is off: plugins are not available in orchestrator mode because the plugin \
+                 folder is shared across tenants"
             )));
         }
         Ok(())
@@ -3429,10 +3450,10 @@ impl Services {
                 self.secrets.backing_store(),
                 (**self.secrets).clone(),
             ));
-        if self.orchestrator_mode() {
-            Arc::new(intent_core::WithoutHostCredentials(store))
-        } else {
+        if self.host_isolation_policy().allow_host_credentials {
             store
+        } else {
+            Arc::new(intent_core::WithoutHostCredentials(store))
         }
     }
 
@@ -3713,7 +3734,7 @@ impl Services {
         } else {
             service
         };
-        service.with_tenant(self.tenant_kind)
+        service.with_host_catalog(self.host_catalog_policy())
     }
 
     fn specialist_list_inner(
@@ -7296,7 +7317,7 @@ impl Services {
             &self.mcp_hub,
             Some(&self.store),
         )
-        .with_tenant(self.tenant_kind)
+        .with_host_catalog(self.host_catalog_policy())
     }
 
     /// Build an [`McpOauthService`](mcp_oauth::McpOauthService) view over the
@@ -21637,6 +21658,10 @@ impl WorkspaceApi for Services {
         self.tenant_kind
     }
 
+    fn host_catalog_policy(&self) -> intent_core::HostCatalogPolicy {
+        Services::host_catalog_policy(self)
+    }
+
     fn is_replica(&self) -> bool {
         Services::is_replica(self)
     }
@@ -22784,9 +22809,11 @@ impl WorkspaceApi for Services {
             let workspace_path = crate::git_ops::worktree_path(&ws).unwrap_or_default();
 
             // Check if skills changed and emit event if they did
-            let (skills, changed) =
-                skills::check_skills_changed(&workspace_path.to_string_lossy(), self.tenant_kind())
-                    .await;
+            let (skills, changed) = skills::check_skills_changed(
+                &workspace_path.to_string_lossy(),
+                self.host_catalog_policy(),
+            )
+            .await;
             if changed {
                 publish_event(self.event_bus.as_ref(), skills_changed_event(&workspace_id)).await;
             }
@@ -22816,9 +22843,11 @@ impl WorkspaceApi for Services {
             self.require_member(&workspace_id).await?;
             let ws = self.store.get_workspace(&workspace_id).await?;
             let workspace_path = crate::git_ops::worktree_path(&ws).unwrap_or_default();
-            let (skills, changed) =
-                skills::check_skills_changed(&workspace_path.to_string_lossy(), self.tenant_kind())
-                    .await;
+            let (skills, changed) = skills::check_skills_changed(
+                &workspace_path.to_string_lossy(),
+                self.host_catalog_policy(),
+            )
+            .await;
             if changed {
                 publish_event(self.event_bus.as_ref(), skills_changed_event(&workspace_id)).await;
             }
@@ -22889,7 +22918,11 @@ impl WorkspaceApi for Services {
     }
 
     fn specialists_user_dir(&self) -> Option<PathBuf> {
-        self.specialists_user_tier.dir()
+        if self.host_catalog_policy().is_isolated() {
+            None
+        } else {
+            self.specialists_user_tier.dir()
+        }
     }
 
     fn specialists_user_store(&self) -> Option<Arc<dyn intent_core::UserSpecialistsSnapshot>> {
@@ -22968,7 +23001,7 @@ impl WorkspaceApi for Services {
     fn plugin_list(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             Self::require_administrator("plugin.list")?;
-            if self.tenant_kind().is_cloud() {
+            if self.host_catalog_policy().is_isolated() {
                 return Ok(serde_json::json!({ "plugins": [] }));
             }
             plugins::ops::list().await
@@ -22978,7 +23011,7 @@ impl WorkspaceApi for Services {
     fn plugin_install(&self, source: String) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             Self::require_administrator("plugin.install")?;
-            self.refuse_cloud_plugins("plugin.install")?;
+            self.refuse_isolated_plugins("plugin.install")?;
             let out = plugins::ops::install(source).await?;
             self.mcp_servers_service().sync_plugin_servers(None).await;
             Ok(out)
@@ -22988,7 +23021,7 @@ impl WorkspaceApi for Services {
     fn plugin_update(&self, name: String) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             Self::require_administrator("plugin.update")?;
-            self.refuse_cloud_plugins("plugin.update")?;
+            self.refuse_isolated_plugins("plugin.update")?;
             let out = plugins::ops::update(name.clone()).await?;
             self.mcp_servers_service()
                 .sync_plugin_servers(Some(&name))
@@ -23004,7 +23037,7 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             Self::require_administrator("plugin.uninstall")?;
-            self.refuse_cloud_plugins("plugin.uninstall")?;
+            self.refuse_isolated_plugins("plugin.uninstall")?;
             let out = plugins::ops::uninstall(name, keep_data).await?;
             self.mcp_servers_service().sync_plugin_servers(None).await;
             Ok(out)
@@ -23018,7 +23051,7 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             Self::require_administrator("plugin.toggle")?;
-            self.refuse_cloud_plugins("plugin.toggle")?;
+            self.refuse_isolated_plugins("plugin.toggle")?;
             let out = plugins::ops::toggle(name, enabled).await?;
             self.mcp_servers_service().sync_plugin_servers(None).await;
             Ok(out)
@@ -23096,7 +23129,8 @@ impl WorkspaceApi for Services {
             if !has_auth {
                 if let Some(name) = server_name.as_deref().filter(|s| !s.is_empty()) {
                     let saved_url =
-                        mcp_servers::config_url(&self.secrets, self.tenant_kind, name).await;
+                        mcp_servers::config_url(&self.secrets, self.host_catalog_policy(), name)
+                            .await;
                     if saved_url.is_some_and(|saved| mcp_servers::same_origin(&saved, &url)) {
                         if let Ok(Some(value)) =
                             self.mcp_oauth_service().authorization_header(name).await
@@ -27546,12 +27580,14 @@ impl WorkspaceApi for Services {
                         return Err(e);
                     }
                     // Write the legacy `<root>/<id>/.workspace/workspace.json`
-                    // file so renderer paths (FE `FileSystemWorkspaceRepository`)
+                    // file so desktop renderer paths (FE `FileSystemWorkspaceRepository`)
                     // find their per-workspace metadata without ENOENT spam.
-                    // Skipped for cloud tenants and object-backed orchestrator
-                    // tenants, which keep no durable repo files on disk outside
-                    // `scratch/`. Best-effort — a failure warns and continues.
-                    if !services.tenant_kind().is_cloud()
+                    // Skipped for cloud tenants and all orchestrators (both
+                    // object-backed and legacy), which keep no desktop metadata
+                    // files under `workspaces/`. Best-effort — a failure warns
+                    // and continues.
+                    if services.host_isolation_policy().allow_head_execution
+                        && !services.orchestrator_mode()
                         && services.repository_host().holds_local_mirror()
                     {
                         if let Err(e) =
@@ -38954,8 +38990,8 @@ impl WorkspaceApi for Services {
             // (see `github_auth_ops::is_production_login_host`).
             // Never in orchestrator mode: the host `gh` login is the operator's,
             // not the tenant's.
-            let sync_gh =
-                github_auth_ops::is_production_login_host(&base_uri) && !self.orchestrator_mode();
+            let sync_gh = github_auth_ops::is_production_login_host(&base_uri)
+                && self.host_isolation_policy().allow_host_credentials;
             let _poll = self
                 .store_tasks
                 .spawn_draining(github_auth_ops::run_poll_loop(

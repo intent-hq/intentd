@@ -101,6 +101,45 @@ async fn a_cloud_tenant_lists_no_plugins() {
     );
 }
 
+#[track_caller]
+fn assert_orchestrator_mode<T: std::fmt::Debug>(result: &intent_core::Result<T>, what: &str) {
+    match result {
+        Err(e @ Error::OrchestratorMode(_)) => assert_eq!(e.code(), -32003, "{what}"),
+        other => panic!("{what}: expected orchestrator-mode, got {other:?}"),
+    }
+}
+
+#[intent_test_macros::daemon_test]
+async fn a_self_hosted_orchestrator_refuses_plugin_changes_and_lists_no_plugins() {
+    let f = fixture().await;
+    let orch = f
+        .svc
+        .clone()
+        .with_tenant_kind(TenantKind::SelfHosted)
+        .with_orchestrator_mode(true);
+    let (_dir, source) = local_plugin();
+    assert_eq!(
+        orch.plugin_list().await.unwrap(),
+        serde_json::json!({ "plugins": [] })
+    );
+    assert_orchestrator_mode(&orch.plugin_install(source).await, "path source");
+    assert_orchestrator_mode(
+        &orch
+            .plugin_install("https://github.com/o/plugin.git".into())
+            .await,
+        "git source",
+    );
+    assert_orchestrator_mode(&orch.plugin_update("demo".into()).await, "plugin.update");
+    assert_orchestrator_mode(
+        &orch.plugin_uninstall("demo".into(), false).await,
+        "plugin.uninstall",
+    );
+    assert_orchestrator_mode(
+        &orch.plugin_toggle("demo".into(), false).await,
+        "plugin.toggle",
+    );
+}
+
 #[intent_test_macros::daemon_test]
 async fn a_self_hosted_tenant_keeps_plugin_changes() {
     let f = fixture().await;

@@ -36,13 +36,81 @@ impl TenantKind {
     }
 }
 
+/// Whether a daemon reads, mutates, and watches the host process's `$HOME`
+/// plugin and user-skill catalogs.
+///
+/// Desktop (`intentd`) runs for a single local user and uses
+/// [`Self::HostLocal`]. Every `intentd-server` tenant (`TenantKind::Cloud`
+/// and `TenantKind::SelfHosted` orchestrators) uses [`Self::TenantIsolated`]
+/// so no tenant can read, mutate, or open OS `inotify` watches on the server
+/// process's shared `$HOME` plugin or user-skill directories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum HostCatalogPolicy {
+    /// Desktop / single-user daemon: reads and watches local `$HOME` plugins
+    /// and user skills.
+    #[default]
+    HostLocal,
+    /// Multi-tenant or orchestrator server (`intentd-server`): never reads,
+    /// mutates, or watches the server process's `$HOME` plugin or user-skill
+    /// folders; keeps only workspace project skills and Intent's bundled skills.
+    TenantIsolated,
+}
+
+impl HostCatalogPolicy {
+    /// Whether server `$HOME` plugin/skill catalogs and host watchers are disabled.
+    #[must_use]
+    pub const fn is_isolated(self) -> bool {
+        matches!(self, Self::TenantIsolated)
+    }
+
+    /// Derive the policy for a daemon with `(kind, orchestrator_mode)`.
+    #[must_use]
+    pub const fn for_daemon(kind: TenantKind, orchestrator_mode: bool) -> Self {
+        if kind.is_cloud() || orchestrator_mode {
+            Self::TenantIsolated
+        } else {
+            Self::HostLocal
+        }
+    }
+}
+
+/// Typed host-isolation policy for a daemon or `intentd-server` tenant.
+///
+/// Replaces scattered `tenant_kind().is_cloud()` / `orchestrator_mode()` checks
+/// with explicit capabilities:
+/// - `catalog`: whether server `$HOME` plugins, user skills, plugin MCP
+///   servers, and host skill watchers are isolated ([`HostCatalogPolicy`]).
+/// - `allow_head_execution`: whether work may fall back to running or reading
+///   paths on the server host (`false` for `TenantKind::Cloud`).
+/// - `allow_host_credentials`: whether the daemon may sync into `$HOME/.config/gh`
+///   or fall back to ambient host env/`gh` credentials (`false` for all
+///   orchestrator and cloud tenants).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HostIsolationPolicy {
+    pub catalog: HostCatalogPolicy,
+    pub allow_head_execution: bool,
+    pub allow_host_credentials: bool,
+}
+
+impl HostIsolationPolicy {
+    /// Derive the policy for a daemon with `(kind, orchestrator_mode)`.
+    #[must_use]
+    pub const fn for_daemon(kind: TenantKind, orchestrator_mode: bool) -> Self {
+        Self {
+            catalog: HostCatalogPolicy::for_daemon(kind, orchestrator_mode),
+            allow_head_execution: !kind.is_cloud(),
+            allow_host_credentials: !kind.is_cloud() && !orchestrator_mode,
+        }
+    }
+}
+
 /// `error.data.code` of a cloud-tenant refusal: the path is managed by the
 /// Intent cloud (the account API, or a machine) rather than this server.
 pub const CLOUD_MANAGED_CODE: &str = "cloud-managed";
 
 #[cfg(test)]
 mod tests {
-    use super::TenantKind;
+    use super::{HostCatalogPolicy, HostIsolationPolicy, TenantKind};
 
     #[test]
     fn default_is_self_hosted() {
@@ -51,5 +119,28 @@ mod tests {
         assert!(TenantKind::Cloud.is_cloud());
         assert_eq!(TenantKind::Cloud.as_str(), "cloud");
         assert_eq!(TenantKind::SelfHosted.as_str(), "self-hosted");
+    }
+
+    #[test]
+    fn host_isolation_policy_isolates_cloud_and_self_hosted_orchestrators() {
+        let desktop = HostIsolationPolicy::for_daemon(TenantKind::SelfHosted, false);
+        assert_eq!(desktop.catalog, HostCatalogPolicy::HostLocal);
+        assert!(!desktop.catalog.is_isolated());
+        assert!(desktop.allow_head_execution);
+        assert!(desktop.allow_host_credentials);
+
+        let orchestrator = HostIsolationPolicy::for_daemon(TenantKind::SelfHosted, true);
+        assert_eq!(orchestrator.catalog, HostCatalogPolicy::TenantIsolated);
+        assert!(orchestrator.catalog.is_isolated());
+        assert!(orchestrator.allow_head_execution);
+        assert!(!orchestrator.allow_host_credentials);
+
+        for orch in [false, true] {
+            let cloud = HostIsolationPolicy::for_daemon(TenantKind::Cloud, orch);
+            assert_eq!(cloud.catalog, HostCatalogPolicy::TenantIsolated);
+            assert!(cloud.catalog.is_isolated());
+            assert!(!cloud.allow_head_execution);
+            assert!(!cloud.allow_host_credentials);
+        }
     }
 }

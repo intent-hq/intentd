@@ -52,13 +52,61 @@ const NO_LOCAL_PROVIDER_SPAWN: Gate = Gate::Text(
     "crates/intent-services/src/agent_manager.rs",
     "if !self.services.may_spawn_provider_locally()",
 );
-const SKILLS_CLOUD_GATE: Gate = Gate::Text(
+const SKILLS_HOST_CATALOG_GATE: Gate = Gate::Text(
     "crates/intent-services/src/skills.rs",
-    "if !kind.is_cloud()",
+    "if !policy.is_isolated()",
 );
-const SKILLS_WATCHER_CLOUD_GATE: Gate = Gate::Text(
+const SKILLS_WATCHER_HOST_CATALOG_GATE: Gate = Gate::Text(
     "crates/intent-services/src/events/skills_watcher.rs",
-    "if tenant.is_cloud()",
+    "if policy.is_isolated()",
+);
+const PLUGINS_HOST_CATALOG_GATE: Gate = Gate::Text(
+    "crates/intent-services/src/plugins.rs",
+    "user.filter(|_| !policy.is_isolated())",
+);
+const MCP_SERVERS_HOST_CATALOG_GATE: Gate = Gate::Text(
+    "crates/intent-services/src/mcp_servers.rs",
+    "PluginPaths::for_catalog(policy)",
+);
+const REGISTRY_HOST_CATALOG_GATE: Gate = Gate::Text(
+    "crates/intent-services/src/events/registry.rs",
+    "let host_catalog = services.host_catalog_policy();",
+);
+const SECRET_SOURCE_HOST_CREDS_GATE: Gate = Gate::Fn(
+    "crates/intent-services/src/lib.rs",
+    "secret_source",
+    "self.host_isolation_policy().allow_host_credentials",
+);
+const GH_SYNC_HOST_CREDS_GATE: Gate = Gate::Text(
+    "crates/intent-services/src/lib.rs",
+    "&& self.host_isolation_policy().allow_host_credentials;",
+);
+const GH_LOGOUT_HOST_CREDS_GATE: Gate = Gate::Text(
+    "crates/intent-services/src/direct_secret_ops.rs",
+    "self.host_isolation_policy().allow_host_credentials",
+);
+const SPECIALISTS_DIR_ISOLATION_GATE: Gate = Gate::Fn(
+    "crates/intent-services/src/specialists.rs",
+    "with_host_catalog",
+    "if host_catalog.is_isolated() && matches!(self.user_tier, UserTier::Dir(_))",
+);
+const SPECIALISTS_CLAUDE_ISOLATION_GATE: Gate = Gate::Fn(
+    "crates/intent-services/src/specialists.rs",
+    "claude_catalog_with_diagnostics",
+    "if self.host_catalog.is_isolated()",
+);
+const SPECIALISTS_WATCHER_ISOLATION_GATE: Gate = Gate::Text(
+    "crates/intent-services/src/events/specialists_watcher.rs",
+    "user_store.is_some() || host_catalog.is_isolated()",
+);
+const SPECIALISTS_USER_DIR_ISOLATION_GATE: Gate = Gate::Fn(
+    "crates/intent-services/src/lib.rs",
+    "specialists_user_dir",
+    "if self.host_catalog_policy().is_isolated()",
+);
+const WORKSPACE_JSON_ORCHESTRATOR_GATE: Gate = Gate::Text(
+    "crates/intent-services/src/lib.rs",
+    "&& !services.orchestrator_mode()",
 );
 const APP_FS_READ: Gate = Gate::Text(CATALOG, "(\"app.fs.read\", CloudRefusal::HeadExecution)");
 const APP_FS_WRITE: Gate = Gate::Text(CATALOG, "(\"app.fs.write\", CloudRefusal::HeadExecution)");
@@ -205,7 +253,11 @@ const SITES: &[(&str, CloudClass)] = &[
     ),
     (
         "crates/intent-services/src/events/skills_watcher.rs",
-        CloudClass::NotOnServer(&[SKILLS_WATCHER_CLOUD_GATE]),
+        CloudClass::NotOnServer(&[
+            ORCHESTRATOR_MODE,
+            SKILLS_WATCHER_HOST_CATALOG_GATE,
+            REGISTRY_HOST_CATALOG_GATE,
+        ]),
     ),
     (
         "crates/intent-services/src/feature_api.rs",
@@ -245,7 +297,7 @@ const SITES: &[(&str, CloudClass)] = &[
     ),
     (
         "crates/intent-services/src/skills.rs",
-        CloudClass::NotOnServer(&[SKILLS_CLOUD_GATE]),
+        CloudClass::NotOnServer(&[ORCHESTRATOR_MODE, SKILLS_HOST_CATALOG_GATE]),
     ),
     (
         "crates/intent-services/src/specialists.rs",
@@ -495,6 +547,77 @@ fn every_server_disk_root_site_is_classified() {
         SITES.iter().map(|(rel, _)| *rel).collect::<Vec<_>>(),
         "SITES must be sorted"
     );
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn orchestrator_host_isolation_gates_hold() {
+    let root = workspace_root();
+    let gates: &[(&str, &Gate)] = &[
+        ("serve.rs orchestrator mode", &ORCHESTRATOR_MODE),
+        ("skills.rs host-catalog gate", &SKILLS_HOST_CATALOG_GATE),
+        (
+            "skills_watcher.rs host-catalog gate",
+            &SKILLS_WATCHER_HOST_CATALOG_GATE,
+        ),
+        ("plugins.rs host-catalog gate", &PLUGINS_HOST_CATALOG_GATE),
+        (
+            "mcp_servers.rs host-catalog gate",
+            &MCP_SERVERS_HOST_CATALOG_GATE,
+        ),
+        (
+            "events/registry.rs host-catalog wiring",
+            &REGISTRY_HOST_CATALOG_GATE,
+        ),
+        (
+            "tenant_watch.rs HeadCheckouts forwards host_catalog_policy",
+            &Gate::Fn(
+                "crates/intentd-server/src/tenant_watch.rs",
+                "host_catalog_policy",
+                "WorkspaceApi::host_catalog_policy(&self.services)",
+            ),
+        ),
+        (
+            "lib.rs secret_source host-credentials gate",
+            &SECRET_SOURCE_HOST_CREDS_GATE,
+        ),
+        (
+            "lib.rs github.connect gh_sync gate",
+            &GH_SYNC_HOST_CREDS_GATE,
+        ),
+        (
+            "direct_secret_ops.rs github.disconnect gh_sync gate",
+            &GH_LOGOUT_HOST_CREDS_GATE,
+        ),
+        (
+            "specialists.rs with_host_catalog suppresses UserTier::Dir",
+            &SPECIALISTS_DIR_ISOLATION_GATE,
+        ),
+        (
+            "specialists.rs claude_catalog_with_diagnostics host-catalog gate",
+            &SPECIALISTS_CLAUDE_ISOLATION_GATE,
+        ),
+        (
+            "specialists_watcher.rs host-catalog gate",
+            &SPECIALISTS_WATCHER_ISOLATION_GATE,
+        ),
+        (
+            "lib.rs specialists_user_dir host-catalog gate",
+            &SPECIALISTS_USER_DIR_ISOLATION_GATE,
+        ),
+        (
+            "lib.rs workspace.json skip guard for all orchestrators",
+            &WORKSPACE_JSON_ORCHESTRATOR_GATE,
+        ),
+    ];
+    let problems: Vec<String> = gates
+        .iter()
+        .filter_map(|(label, gate)| {
+            check_gate(&root, gate)
+                .err()
+                .map(|e| format!("{label}: {e}"))
+        })
+        .collect();
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 

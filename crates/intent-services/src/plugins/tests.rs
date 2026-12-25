@@ -379,11 +379,12 @@ fn mcp_configs_launch_through_plugin_exec_with_plugin_ids() {
 }
 
 /// The plugin folder is the server process's own, shared by every tenant it
-/// serves: a cloud tenant's agents load no plugin skill from it (its
-/// `plugin.list` is empty), while a self-hosted tenant keeps them.
+/// serves: under [`HostCatalogPolicy::TenantIsolated`] (cloud tenants and
+/// self-hosted orchestrators), no plugin skill is loaded from it (and
+/// `plugin.list` is empty), while desktop (`HostLocal`) keeps them.
 #[test]
 fn a_cloud_tenant_gets_no_plugin_skills_from_the_shared_folder() {
-    use intent_core::TenantKind;
+    use intent_core::HostCatalogPolicy;
     let home = crate::test_support::test_tempdir("intentd-plugin-tenant-");
     let paths = PluginPaths::new(home.path().join(".intent"));
     let root = paths.plugin_dir("acme");
@@ -394,42 +395,50 @@ fn a_cloud_tenant_gets_no_plugin_skills_from_the_shared_folder() {
         &skill("solo"),
     );
     let found = crate::skills::discover_skills_sync(None, Some(home.path().to_path_buf()));
-    let names = |kind: TenantKind| -> Vec<String> {
-        crate::skills::for_tenant(kind, found.clone())
+    let names = |policy: HostCatalogPolicy| -> Vec<String> {
+        crate::skills::for_catalog(policy, found.clone())
             .into_iter()
             .map(|s| s.name)
             .collect()
     };
-    assert_eq!(names(TenantKind::SelfHosted), ["acme:review", "solo"]);
+    assert_eq!(names(HostCatalogPolicy::HostLocal), ["acme:review", "solo"]);
     assert!(
-        !names(TenantKind::Cloud).contains(&"acme:review".to_string()),
+        !names(HostCatalogPolicy::TenantIsolated).contains(&"acme:review".to_string()),
         "{:?}",
-        names(TenantKind::Cloud)
+        names(HostCatalogPolicy::TenantIsolated)
     );
-    // `skill.read` reads from the tenant's list: a cloud tenant cannot open
+    // `discover_skills_sync_for_catalog` with `TenantIsolated` skips `$HOME`
+    // and plugin scanning altogether.
+    let isolated_direct = crate::skills::discover_skills_sync_for_catalog(
+        None,
+        Some(home.path().to_path_buf()),
+        HostCatalogPolicy::TenantIsolated,
+    );
+    assert!(isolated_direct.is_empty(), "{isolated_direct:?}");
+    // `skill.read` reads from the tenant's list: an isolated tenant cannot open
     // a plugin skill by name.
-    let read = |kind: TenantKind| {
+    let read = |policy: HostCatalogPolicy| {
         crate::skills::read_listed_skill(
-            &crate::skills::for_tenant(kind, found.clone()),
+            &crate::skills::for_catalog(policy, found.clone()),
             "acme:review",
         )
     };
-    assert!(read(TenantKind::SelfHosted).is_ok());
+    assert!(read(HostCatalogPolicy::HostLocal).is_ok());
     assert!(
         matches!(
-            read(TenantKind::Cloud),
+            read(HostCatalogPolicy::TenantIsolated),
             Err(intent_core::Error::NotFound(_))
         ),
         "{:?}",
-        read(TenantKind::Cloud)
+        read(HostCatalogPolicy::TenantIsolated)
     );
 }
 
-/// Nor any plugin MCP server: a cloud tenant's MCP configs (what the hub
+/// Nor any plugin MCP server: an isolated tenant's MCP configs (what the hub
 /// starts and agents receive) hold only its own servers.
 #[tokio::test]
 async fn a_cloud_tenant_gets_no_plugin_mcp_servers_from_the_shared_folder() {
-    use intent_core::TenantKind;
+    use intent_core::HostCatalogPolicy;
     let home = crate::test_support::test_tempdir("intentd-plugin-tenant-");
     let paths = PluginPaths::new(home.path().join(".intent"));
     let root = paths.plugin_dir("acme");
@@ -447,27 +456,27 @@ async fn a_cloud_tenant_gets_no_plugin_mcp_servers_from_the_shared_folder() {
     let own = crate::mcp_servers::read_all_configs_from(
         &secrets,
         &[],
-        PluginPaths::for_tenant_from(TenantKind::SelfHosted, Some(paths.clone())),
+        PluginPaths::for_catalog_from(HostCatalogPolicy::HostLocal, Some(paths.clone())),
     )
     .await;
     assert_eq!(ids(own), ["plugin:acme/docs"]);
-    let cloud = crate::mcp_servers::read_all_configs_from(
+    let isolated = crate::mcp_servers::read_all_configs_from(
         &secrets,
         &[],
-        PluginPaths::for_tenant_from(TenantKind::Cloud, Some(paths)),
+        PluginPaths::for_catalog_from(HostCatalogPolicy::TenantIsolated, Some(paths)),
     )
     .await;
-    assert!(cloud.is_empty(), "{cloud:?}");
+    assert!(isolated.is_empty(), "{isolated:?}");
 }
 
-/// A cloud tenant reads no skill from the server's disk: not the shared
-/// plugin folder, and not the server process's own user tiers
-/// (`~/.agents/skills`, `~/.claude/skills`, `~/.intent/skills`,
-/// `~/.augment/skills`), which hold the operator's content. Its workspace's
-/// project skills stay. A self-hosted tenant keeps every tier.
+/// An isolated server tenant (cloud or self-hosted orchestrator) reads no skill
+/// from the server's disk: not the shared plugin folder, and not the server
+/// process's own user tiers (`~/.agents/skills`, `~/.claude/skills`,
+/// `~/.intent/skills`, `~/.augment/skills`), which hold the operator's content.
+/// Its workspace's project skills stay. Desktop (`HostLocal`) keeps every tier.
 #[test]
 fn a_cloud_tenant_reads_no_skill_from_the_servers_user_tiers() {
-    use intent_core::TenantKind;
+    use intent_core::HostCatalogPolicy;
     let home = crate::test_support::test_tempdir("intentd-user-tier-");
     let workspace = crate::test_support::test_tempdir("intentd-user-tier-ws-");
     let paths = PluginPaths::new(home.path().join(".intent"));
@@ -497,14 +506,14 @@ fn a_cloud_tenant_reads_no_skill_from_the_servers_user_tiers() {
         Some(workspace.path()),
         Some(home.path().to_path_buf()),
     );
-    let names = |kind: TenantKind| -> Vec<String> {
-        crate::skills::for_tenant(kind, found.clone())
+    let names = |policy: HostCatalogPolicy| -> Vec<String> {
+        crate::skills::for_catalog(policy, found.clone())
             .into_iter()
             .map(|s| s.name)
             .collect()
     };
     assert_eq!(
-        names(TenantKind::SelfHosted),
+        names(HostCatalogPolicy::HostLocal),
         [
             "acme:review",
             "proj",
@@ -514,5 +523,14 @@ fn a_cloud_tenant_reads_no_skill_from_the_servers_user_tiers() {
             "user-intent",
         ]
     );
-    assert_eq!(names(TenantKind::Cloud), ["proj"]);
+    assert_eq!(names(HostCatalogPolicy::TenantIsolated), ["proj"]);
+    let isolated_direct: Vec<String> = crate::skills::discover_skills_sync_for_catalog(
+        Some(workspace.path()),
+        Some(home.path().to_path_buf()),
+        HostCatalogPolicy::TenantIsolated,
+    )
+    .into_iter()
+    .map(|s| s.name)
+    .collect();
+    assert_eq!(isolated_direct, ["proj"]);
 }

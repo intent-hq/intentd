@@ -271,8 +271,8 @@ impl WatcherRegistry {
         }
         tracing::info!(count = git_watchers.len(), "git metadata watchers started");
 
-        let skills =
-            SkillsWatcher::start(&hub, bus.clone(), initial.clone(), services.tenant_kind());
+        let host_catalog = services.host_catalog_policy();
+        let skills = SkillsWatcher::start(&hub, bus.clone(), initial.clone(), host_catalog);
         tracing::info!("skills watcher started");
         let specialists = SpecialistsWatcher::start(
             &hub,
@@ -280,6 +280,7 @@ impl WatcherRegistry {
             initial,
             services.specialists_user_dir(),
             services.specialists_user_store(),
+            host_catalog,
         );
         tracing::info!("specialists watcher started");
 
