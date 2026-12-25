@@ -341,6 +341,27 @@ pub async fn migrate_tenant_on_startup(params: MigrationParams<'_>) -> Result<Mi
     let mut report = MigrationReport::default();
     let mut app_object_sizes: HashMap<(String, String, String), u64> = HashMap::new();
 
+    // Pre-pass (before Stage 1 writes any A7 objects or pointers): validate
+    // workspace directories and confirm every live legacy git checkout exists
+    // and is clean of uncommitted, untracked, ignored, or stray attachment
+    // files so a dirty checkout fails closed with zero partial writes.
+    let prepared_repos = if params.migrate_repos {
+        verify_no_stray_workspace_dirs(tenant, &workspaces_dir, &all_workspaces).await?;
+        Some(
+            prepare_hub_repo_migration(
+                tenant,
+                params.store,
+                params.dir,
+                params.scratch,
+                params.fence,
+                &unmigrated_workspaces,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
     // Stage 1: Attachments (must run BEFORE hub repos clear `worktree_path` /
     // `repository_path` so crash-retry always retains workspace attachment roots).
     if params.migrate_a7 {
@@ -385,19 +406,15 @@ pub async fn migrate_tenant_on_startup(params: MigrationParams<'_>) -> Result<Mi
     }
 
     // Stage 5: Legacy hub repositories (`workspace.repo_id IS NULL`).
-    if params.migrate_repos {
-        verify_no_stray_workspace_dirs(tenant, &workspaces_dir, &all_workspaces).await?;
-        report.workspaces_migrated = migrate_hub_repos(
+    if let Some(prepared) = prepared_repos {
+        report.workspaces_migrated = execute_hub_repo_migration(
             tenant,
             params.pool,
-            params.store,
-            params.dir,
-            params.scratch,
             params.lease_epoch,
             params.fence,
             &tenant_store,
             &obj_store,
-            &unmigrated_workspaces,
+            prepared,
         )
         .await?;
     }
@@ -1747,6 +1764,22 @@ struct PackedMigrationPack {
     objects: i64,
 }
 
+/// Returns `true` iff `<repo_dir>/.intent/.gitignore` is a regular,
+/// non-symlink file whose contents match the daemon-generated boilerplate
+/// [`intent_services::repo_config::REPO_INTENT_GITIGNORE`] verbatim.
+async fn is_daemon_boilerplate_intent_gitignore(repo_dir: &Path) -> bool {
+    let path = repo_dir.join(".intent").join(".gitignore");
+    let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return false;
+    }
+    tokio::fs::read(&path)
+        .await
+        .is_ok_and(|bytes| bytes == intent_services::repo_config::REPO_INTENT_GITIGNORE.as_bytes())
+}
+
 async fn check_workspace_clean_for_migration(
     tenant: &str,
     store: &Store,
@@ -1771,6 +1804,7 @@ async fn check_workspace_clean_for_migration(
     status_cmd.arg("-C").arg(repo_dir).args([
         "status",
         "--porcelain=v1",
+        "-z",
         "--untracked-files=all",
         "--",
         ".",
@@ -1784,8 +1818,47 @@ async fn check_workspace_clean_for_migration(
             repo_dir.display()
         ))
     })?;
-    if !status_out.trim().is_empty() {
-        let preview = status_out.lines().take(5).collect::<Vec<_>>().join(", ");
+
+    let mut ignored_cmd = sanitized_git(empty_hooks_dir);
+    ignored_cmd.arg("-C").arg(repo_dir).args([
+        "ls-files",
+        "-z",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--",
+        ".",
+        ":!.intent/attachments",
+    ]);
+    let ignored_out = run_git_output(ignored_cmd, None).await.map_err(|e| {
+        Error::Internal(format!(
+            "tenant {tenant}: inspect ignored files of workspace {} ({}): {e}; \
+             set {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy to keep serving on-disk storage",
+            ws.id,
+            repo_dir.display()
+        ))
+    })?;
+
+    let boilerplate_gitignore = if status_out.contains(".intent/.gitignore")
+        || ignored_out.contains(".intent/.gitignore")
+    {
+        is_daemon_boilerplate_intent_gitignore(repo_dir).await
+    } else {
+        false
+    };
+
+    let dirty_entries: Vec<&str> = status_out
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+        .filter(|entry| !(boilerplate_gitignore && *entry == "?? .intent/.gitignore"))
+        .collect();
+    if !dirty_entries.is_empty() {
+        let preview = dirty_entries
+            .iter()
+            .take(5)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ");
         return Err(Error::Internal(format!(
             "tenant {tenant}: workspace {} ({}) has uncommitted or untracked changes ({preview}); \
              refusing to migrate and delete legacy worktree; commit/stash changes or set \
@@ -1794,6 +1867,28 @@ async fn check_workspace_clean_for_migration(
             repo_dir.display()
         )));
     }
+
+    let ignored_entries: Vec<&str> = ignored_out
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+        .filter(|entry| !(boilerplate_gitignore && *entry == ".intent/.gitignore"))
+        .collect();
+    if !ignored_entries.is_empty() {
+        let preview = ignored_entries
+            .iter()
+            .take(5)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(Error::Internal(format!(
+            "tenant {tenant}: workspace {} ({}) has ignored local files ({preview}) that are not \
+             stored in git; refusing to migrate and delete legacy worktree; back up/remove them \
+             or set {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy to keep serving on-disk storage",
+            ws.id,
+            repo_dir.display()
+        )));
+    }
+
     let ws_att_dir = repo_dir.join(".intent").join("attachments");
     verify_no_stray_attachments_in_dir(tenant, store, &ws.id, repo_dir, &ws_att_dir).await?;
     Ok(())
@@ -2066,29 +2161,32 @@ enum WorkspaceMigrationPlan<'a> {
     LiveRepo(&'a Workspace, PathBuf),
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "migrates legacy hub repositories under tenant lease in two fenced transactions"
-)]
-async fn migrate_hub_repos(
+struct PreparedHubRepoMigration<'a> {
+    plans: Vec<WorkspaceMigrationPlan<'a>>,
+    migrate_scratch: PathBuf,
+    empty_hooks_dir: Option<PathBuf>,
+}
+
+async fn prepare_hub_repo_migration<'a>(
     tenant: &str,
-    pool: &PgPool,
     store: &Store,
     dir: &Path,
     scratch: &Path,
-    lease_epoch: i64,
     fence: &TenantFence,
-    tenant_store: &TenantStore,
-    obj_store: &TenantObjectStore,
-    unmigrated_workspaces: &[Workspace],
-) -> Result<usize> {
+    unmigrated_workspaces: &'a [Workspace],
+) -> Result<PreparedHubRepoMigration<'a>> {
+    let migrate_scratch = scratch.join("migrate-repos");
     if unmigrated_workspaces.is_empty() {
-        return Ok(0);
+        return Ok(PreparedHubRepoMigration {
+            plans: Vec::new(),
+            migrate_scratch,
+            empty_hooks_dir: None,
+        });
     }
 
     // Pre-pass 1: separate `Retired` workspaces whose checkouts were already
     // deleted by retirement from workspaces with live on-disk checkouts.
-    let mut plans: Vec<WorkspaceMigrationPlan<'_>> =
+    let mut plans: Vec<WorkspaceMigrationPlan<'a>> =
         Vec::with_capacity(unmigrated_workspaces.len());
     let mut has_live_repos = false;
     for ws in unmigrated_workspaces {
@@ -2133,7 +2231,6 @@ async fn migrate_hub_repos(
         plans.push(WorkspaceMigrationPlan::LiveRepo(ws, candidate));
     }
 
-    let migrate_scratch = scratch.join("migrate-repos");
     let empty_hooks_dir = if has_live_repos {
         if !crate::repos::InProcessReposTransport::git_available() {
             return Err(Error::Internal(format!(
@@ -2160,8 +2257,8 @@ async fn migrate_hub_repos(
     };
 
     // Pre-pass 2: validate EVERY live checkout exists and is clean (no staged,
-    // unstaged, untracked, or unreferenced attachment files) BEFORE mutating
-    // Postgres or uploading packs so a dirty workspace fails closed cleanly.
+    // unstaged, untracked, ignored, or unreferenced attachment files) BEFORE
+    // any A7 or repository mutation so a dirty workspace fails closed cleanly.
     if let Some(hooks_dir) = empty_hooks_dir.as_deref() {
         for plan in &plans {
             let WorkspaceMigrationPlan::LiveRepo(ws, candidate) = plan else {
@@ -2186,11 +2283,34 @@ async fn migrate_hub_repos(
         }
     }
 
+    Ok(PreparedHubRepoMigration {
+        plans,
+        migrate_scratch,
+        empty_hooks_dir,
+    })
+}
+
+async fn execute_hub_repo_migration(
+    tenant: &str,
+    pool: &PgPool,
+    lease_epoch: i64,
+    fence: &TenantFence,
+    tenant_store: &TenantStore,
+    obj_store: &TenantObjectStore,
+    prepared: PreparedHubRepoMigration<'_>,
+) -> Result<usize> {
+    if prepared.plans.is_empty() {
+        return Ok(0);
+    }
+
+    let has_live_repos = prepared.empty_hooks_dir.is_some();
+    let migrate_scratch = prepared.migrate_scratch;
+    let empty_hooks_dir = prepared.empty_hooks_dir;
     let ref_store = PostgresRefStore::new(RepositoryStore::new(pool.clone()));
     let obj_tenant = tenant_store.tenant();
     let mut migrated = 0usize;
 
-    for plan in plans {
+    for plan in prepared.plans {
         check_fenced(tenant, fence)?;
         let (ws, candidate) = match plan {
             WorkspaceMigrationPlan::RetiredDeadPath(ws) => {

@@ -1572,8 +1572,9 @@ async fn dirty_worktree_staged_unstaged_and_untracked_fails_closed_preserving_di
             "https://github.com/acme/dirty-check.git",
         ],
     );
+    std::fs::write(ws_repo.join(".gitignore"), b".env\nignored-data/\n").unwrap();
     std::fs::write(ws_repo.join("tracked.txt"), b"clean v1\n").unwrap();
-    git(&ws_repo, &["add", "tracked.txt"]);
+    git(&ws_repo, &["add", ".gitignore", "tracked.txt"]);
     git(&ws_repo, &["commit", "-q", "-m", "initial"]);
 
     let mut legacy = serve_tenant_with_kind_and_transports(
@@ -1729,7 +1730,132 @@ async fn dirty_worktree_staged_unstaged_and_untracked_fails_closed_preserving_di
     assert!(stray_att.exists());
     std::fs::remove_file(&stray_att).unwrap();
 
-    // 5. Once clean, migration succeeds immediately.
+    // 5. Ignored user files (`.env` and `ignored-data/local.db` matching committed
+    // `.gitignore`) MUST fail closed and preserve the files on disk! Also seed a
+    // chief attachment row and prove hoisted Pre-pass fails before any A7 write.
+    let mut seed_att = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &tenant,
+        &data_dir,
+        "srv-dirty-att-seed",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    seed_att
+        .services()
+        .store()
+        .insert_attachment(&AttachmentRecord {
+            id: "att-dirty-prepass".into(),
+            workspace_id: WorkspaceId::chief(),
+            file_name: "keep.txt".into(),
+            mime_type: Some("text/plain".into()),
+            size: 8,
+            uploaded_at: intent_core::now_iso(),
+            stored_path: ".intent/attachments/keep.txt".into(),
+            object_key: None,
+            sha256: None,
+        })
+        .await
+        .unwrap();
+    seed_att.drain(None).await;
+    seed_att.fence().fire("seed att");
+    seed_att.stopped().await;
+    assert!(seed_att.lease().release().await.unwrap());
+    let chief_att_dir = t_dir.join("chief-cwd/.intent/attachments");
+    std::fs::create_dir_all(&chief_att_dir).unwrap();
+    std::fs::write(chief_att_dir.join("keep.txt"), b"chief-a7").unwrap();
+
+    let ignored_env = ws_repo.join(".env");
+    let ignored_db = ws_repo.join("ignored-data/local.db");
+    std::fs::create_dir_all(ignored_db.parent().unwrap()).unwrap();
+    std::fs::write(&ignored_env, b"API_SECRET=keep-me\n").unwrap();
+    std::fs::write(&ignored_db, b"sqlite-data").unwrap();
+    let err_ignored = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &tenant,
+        &data_dir,
+        "srv-dirty-5",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        Some(Arc::clone(&repos_transport)),
+        Some(Arc::clone(&fs_backend)),
+    )
+    .await
+    .err()
+    .expect("ignored user files in worktree must fail closed");
+    assert!(
+        err_ignored.to_string().contains("ignored local files")
+            && err_ignored.to_string().contains(".env")
+            && err_ignored
+                .to_string()
+                .contains(ORCHESTRATOR_STORAGE_MODE_ENV),
+        "unexpected error: {err_ignored}"
+    );
+    assert_eq!(
+        std::fs::read(&ignored_env).unwrap(),
+        b"API_SECRET=keep-me\n"
+    );
+    assert_eq!(std::fs::read(&ignored_db).unwrap(), b"sqlite-data");
+    // Verify hoisted pre-pass prevented any A7 pointer write on dirty/ignored failure.
+    let att_obj_key: Option<String> = sqlx::query_scalar(
+        "SELECT object_key FROM attachments WHERE tenant_id = $1 AND id = 'att-dirty-prepass'",
+    )
+    .bind(&tenant)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        att_obj_key, None,
+        "hoisted repo pre-pass must fail before committing any A7 attachment pointers"
+    );
+    std::fs::remove_file(&ignored_env).unwrap();
+    std::fs::remove_dir_all(ws_repo.join("ignored-data")).unwrap();
+
+    // 6. Customized `.intent/.gitignore` MUST fail closed; verbatim daemon
+    // boilerplate `.intent/.gitignore` MUST migrate cleanly!
+    let intent_gitignore = ws_repo.join(".intent/.gitignore");
+    std::fs::create_dir_all(intent_gitignore.parent().unwrap()).unwrap();
+    std::fs::write(&intent_gitignore, b"# custom user rule\nsecret.txt\n").unwrap();
+    let err_custom_gi = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &tenant,
+        &data_dir,
+        "srv-dirty-6",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        Some(Arc::clone(&repos_transport)),
+        Some(Arc::clone(&fs_backend)),
+    )
+    .await
+    .err()
+    .expect("customized .intent/.gitignore must fail closed");
+    assert!(
+        err_custom_gi
+            .to_string()
+            .contains("uncommitted or untracked"),
+        "unexpected error: {err_custom_gi}"
+    );
+    assert!(intent_gitignore.exists());
+
+    // Replace with verbatim daemon boilerplate `.intent/.gitignore`: MUST migrate!
+    std::fs::write(
+        &intent_gitignore,
+        intent_services::repo_config::REPO_INTENT_GITIGNORE,
+    )
+    .unwrap();
     let migrated = serve_tenant_with_kind_and_transports(
         pool.clone(),
         &tenant,
@@ -1744,7 +1870,7 @@ async fn dirty_worktree_staged_unstaged_and_untracked_fails_closed_preserving_di
         Some(fs_backend),
     )
     .await
-    .expect("clean worktree must migrate");
+    .expect("clean worktree with daemon boilerplate .intent/.gitignore must migrate");
     assert!(migrated
         .services()
         .store()
@@ -1752,6 +1878,14 @@ async fn dirty_worktree_staged_unstaged_and_untracked_fails_closed_preserving_di
         .await
         .unwrap()
         .repo_id
+        .is_some());
+    assert!(migrated
+        .services()
+        .store()
+        .get_attachment("att-dirty-prepass")
+        .await
+        .unwrap()
+        .object_key
         .is_some());
     migrated.drain(None).await;
     common::drop_isolated_db(&db_url, pool).await;
@@ -2388,11 +2522,7 @@ async fn script_output_mismatch_stale_row_stray_app_and_internal_plain_folder_fa
     let data_dir = tmp.path().join("data-script");
     let t_dir = intentd_server::tenant_dir(&data_dir, &tenant);
     let ws = WorkspaceId::from_string(format!("ws-scr-{}", run_id()));
-    let log_dir = t_dir.join("script-output").join(&ws.0).join("sc1");
-    std::fs::create_dir_all(&log_dir).unwrap();
-    let log_path = log_dir.join("r1.log");
     let local_bytes = b"real local script output\n";
-    std::fs::write(&log_path, local_bytes).unwrap();
 
     let mut legacy = serve_tenant_with_kind_and_transports(
         pool.clone(),
@@ -2432,6 +2562,13 @@ async fn script_output_mismatch_stale_row_stray_app_and_internal_plain_folder_fa
     legacy.fence().fire("seed stale snapshot");
     legacy.stopped().await;
     assert!(legacy.lease().release().await.unwrap());
+
+    // Write the legacy on-disk script log AFTER closing the legacy holder so
+    // background sweepers on the seed handle cannot remove it before migration.
+    let log_dir = t_dir.join("script-output").join(&ws.0).join("sc1");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log_path = log_dir.join("r1.log");
+    std::fs::write(&log_path, local_bytes).unwrap();
 
     let missing_err = serve_tenant_with_kind_and_transports(
         pool.clone(),
