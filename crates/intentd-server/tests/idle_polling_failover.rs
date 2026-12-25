@@ -295,6 +295,9 @@ async fn backed_off_loop_wakes_immediately_on_new_script_monitor_notification() 
     let Some((db_url, pool)) = common::fresh_isolated_db().await else {
         return;
     };
+    // This test starts a local `sleep 60` script on the tenant to verify that
+    // the backed-off maintenance loop wakes immediately on monitor registration.
+    let _ = intentd_server::init_orchestrator_allow_head_execution(Some("1"));
     let dir = tempfile::tempdir().expect("tempdir");
     let tenant = "p1-backed-off-wake";
 
