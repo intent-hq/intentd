@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.555] - 2026-12-25
+
+### 🧪 Testing
+
+- *(pr-monitor)* Wait for job lease release before asserting sibling merge wakes ([#4735](https://github.com/intent-hq/intentd/pull/4735))
+
+
 ## [0.11.554] - 2026-12-25
 
 ### 🚀 Features
