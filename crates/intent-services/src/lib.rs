@@ -3104,6 +3104,23 @@ impl Services {
         Ok(())
     }
 
+    fn refuse_chief_file_write(&self, workspace_id: &WorkspaceId) -> Result<()> {
+        if !workspace_id.is_chief() {
+            return Ok(());
+        }
+        if self.tenant_kind().is_cloud() {
+            return Err(Error::CloudManaged(
+                "Assistant workspace file writes are not supported on cloud tenants".into(),
+            ));
+        }
+        if self.attachment_blobs().is_object_backed() {
+            return Err(Error::InvalidParams(
+                "Assistant workspace file writes are not supported in object storage mode".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Serve this tenant as a replica ([`replica`]): another instance holds
     /// its lease. Set by the orchestrator before any listener serves.
     #[must_use]
@@ -23671,11 +23688,7 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
-            if self.tenant_kind().is_cloud() && workspace_id.is_chief() {
-                return Err(Error::CloudManaged(
-                    "Assistant workspace file writes are not supported on cloud tenants".into(),
-                ));
-            }
+            self.refuse_chief_file_write(&workspace_id)?;
             self.refuse_if_retired(&workspace_id).await?;
             let root = file_ops::resolve_root(
                 &store,
@@ -23720,11 +23733,7 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
-            if self.tenant_kind().is_cloud() && workspace_id.is_chief() {
-                return Err(Error::CloudManaged(
-                    "Assistant workspace file writes are not supported on cloud tenants".into(),
-                ));
-            }
+            self.refuse_chief_file_write(&workspace_id)?;
             self.refuse_if_retired(&workspace_id).await?;
             let root = file_ops::resolve_root(
                 &store,
@@ -23792,11 +23801,7 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
-            if self.tenant_kind().is_cloud() && workspace_id.is_chief() {
-                return Err(Error::CloudManaged(
-                    "Assistant workspace file writes are not supported on cloud tenants".into(),
-                ));
-            }
+            self.refuse_chief_file_write(&workspace_id)?;
             self.refuse_if_retired(&workspace_id).await?;
             let root = file_ops::resolve_root(
                 &store,
@@ -23835,11 +23840,7 @@ impl WorkspaceApi for Services {
         let store = self.store.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
-            if self.tenant_kind().is_cloud() && workspace_id.is_chief() {
-                return Err(Error::CloudManaged(
-                    "Assistant workspace file writes are not supported on cloud tenants".into(),
-                ));
-            }
+            self.refuse_chief_file_write(&workspace_id)?;
             self.refuse_if_retired(&workspace_id).await?;
             let root = file_ops::resolve_root(
                 &store,
@@ -23863,11 +23864,7 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
-            if self.tenant_kind().is_cloud() && workspace_id.is_chief() {
-                return Err(Error::CloudManaged(
-                    "Assistant workspace file writes are not supported on cloud tenants".into(),
-                ));
-            }
+            self.refuse_chief_file_write(&workspace_id)?;
             self.refuse_if_retired(&workspace_id).await?;
             let root = file_ops::resolve_root(
                 &store,

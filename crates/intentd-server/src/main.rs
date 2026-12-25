@@ -201,6 +201,10 @@ fn main() -> ExitCode {
         intentd_server::object_storage::ObjectStorageConfig::from_env(|name| {
             std::env::var(name).ok()
         });
+    let object_storage_limits =
+        intentd_server::object_storage::ObjectStorageLimits::from_env(|name| {
+            std::env::var(name).ok()
+        });
     let object_fs_dir =
         intentd_server::object_storage::fs_dir_from_env(|name| std::env::var(name).ok());
     let storage_mode = intentd_server::object_storage::OrchestratorStorageMode::from_env(|name| {
@@ -249,6 +253,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let object_storage_limits = match object_storage_limits {
+        Ok(limits) => limits,
+        Err(error) => {
+            tracing::error!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let object_fs_dir = match object_fs_dir {
         Ok(dir) => dir,
         Err(error) => {
@@ -277,6 +288,7 @@ fn main() -> ExitCode {
         url,
         keyring,
         object_storage_cfg,
+        object_storage_limits,
         object_fs_dir,
         storage_mode,
     )) {
@@ -350,6 +362,7 @@ async fn run(
     url: String,
     keyring: Arc<SecretKeyring>,
     object_storage_cfg: Option<intentd_server::object_storage::ObjectStorageConfig>,
+    object_storage_limits: intentd_server::object_storage::ObjectStorageLimits,
     object_fs_dir: Option<std::path::PathBuf>,
     storage_mode: intentd_server::object_storage::OrchestratorStorageMode,
 ) -> Result<ExitCode, String> {
@@ -358,6 +371,7 @@ async fn run(
         url,
         keyring,
         object_storage_cfg,
+        object_storage_limits,
         object_fs_dir,
         storage_mode,
         &peer_drain,
@@ -383,6 +397,7 @@ async fn serve(
     url: String,
     keyring: Arc<SecretKeyring>,
     object_storage_cfg: Option<intentd_server::object_storage::ObjectStorageConfig>,
+    object_storage_limits: intentd_server::object_storage::ObjectStorageLimits,
     object_fs_dir: Option<std::path::PathBuf>,
     storage_mode: intentd_server::object_storage::OrchestratorStorageMode,
     peer_drain: &std::sync::OnceLock<intentd_server::forward::PeerLinkDrain>,
@@ -539,11 +554,32 @@ async fn serve(
     .await?;
     #[cfg(unix)]
     intentd_server::repos::install_from_env(|name| std::env::var(name).ok())?;
+    let multi_replica = dynamic || replica || forwarding;
     intentd_server::object_storage::install_orchestrator_storage_mode(storage_mode)?;
     if let Some(obj_cfg) = object_storage_cfg {
         let backend =
             intentd_server::object_storage::ObjectStorageBackend::from_config(obj_cfg).await?;
         intentd_server::object_storage::install_object_storage(Arc::new(backend))?;
+    } else if storage_mode == intentd_server::object_storage::OrchestratorStorageMode::Object {
+        if let Some(root) = object_fs_dir.clone() {
+            let backend = intentd_server::object_storage::ObjectStorageBackend::from_fs_dir(
+                root,
+                object_storage_limits,
+            );
+            intentd_server::object_storage::install_orchestrator_object_storage(Arc::new(backend))?;
+        } else if !multi_replica {
+            let backend = intentd_server::object_storage::ObjectStorageBackend::from_fs_dir(
+                data_dir.join("objects"),
+                object_storage_limits,
+            );
+            intentd_server::object_storage::install_orchestrator_object_storage(Arc::new(backend))?;
+        } else {
+            tracing::warn!(
+                "multi-replica mode in object storage mode without INTENTD_OBJECTS_S3_BUCKET or \
+                 INTENTD_OBJECTS_FS_DIR: refusing implicit pod-local <data_dir>/objects default; \
+                 self-hosted object storage operations will fail closed"
+            );
+        }
     }
 
     // In-process repository engine for single-host self-hosted orchestrators
@@ -560,7 +596,6 @@ async fn serve(
     if storage_mode == intentd_server::object_storage::OrchestratorStorageMode::Object
         && intentd_server::repos::repos_client().is_none()
     {
-        let multi_replica = dynamic || replica || forwarding;
         let explicit_fs = object_fs_dir.is_some();
         if multi_replica {
             tracing::info!(
@@ -573,17 +608,10 @@ async fn serve(
                  engine is disabled; repository operations on self-hosted tenants will fail \
                  closed until INTENTD_REPOS_URL is configured"
             );
-        } else {
-            let store: Arc<dyn intent_object_store::ObjectStore> =
-                if let Some(backend) = intentd_server::object_storage::object_storage() {
-                    backend.object_store()
-                } else if let Some(root) = object_fs_dir {
-                    Arc::new(intent_object_store::FsObjectStore::new(root))
-                } else {
-                    Arc::new(intent_object_store::FsObjectStore::new(
-                        data_dir.join("objects"),
-                    ))
-                };
+        } else if let Some(backend) = intentd_server::object_storage::object_storage_for_tenant(
+            intent_core::TenantKind::SelfHosted,
+        ) {
+            let store = backend.object_store();
             let cfg = intentd_server::repos::InProcessReposConfig::from_env(&data_dir, |name| {
                 std::env::var(name).ok()
             })?;
@@ -627,6 +655,34 @@ async fn serve(
             return Err(format!("{PLACEMENT_ENV}=dynamic needs a Unix host"));
         }
     }
+
+    // Periodic deleted-tenant server-object cleanup (A7 §6, R7) in static mode,
+    // matching `dynamic.rs`. Stops cleanly when `serve()` exits via Drop guard.
+    let _tenant_deletion_guard = intentd_server::object_storage::tenant_deletion_target().map(
+        |(backend, include_cloud, include_static)| {
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let runner = Arc::new(
+                intentd_server::object_storage::TenantObjectDeletionRunner::new(
+                    pool.clone(),
+                    backend,
+                    intentd_server::object_storage::TenantObjectDeletionConfig::new(
+                        instance.clone(),
+                    )
+                    .with_placement_kinds(include_cloud, include_static),
+                ),
+            );
+            tokio::spawn(async move {
+                runner
+                    .serve(async move {
+                        let _ = stop_rx.await;
+                    })
+                    .await;
+            });
+            ReposMaintenanceGuard {
+                stop_tx: Some(stop_tx),
+            }
+        },
+    );
 
     // Every tenant's report is watched from the moment it opens, startup
     // included: an overrun fence exits at once, whatever the other tenants

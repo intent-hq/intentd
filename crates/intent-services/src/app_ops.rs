@@ -1022,6 +1022,11 @@ impl Services {
                 "app.install from a workspace path is not supported on a cloud tenant; upload an app package instead".to_owned(),
             ));
         }
+        if self.app_bundles().is_object_backed() {
+            return Err(Error::InvalidParams(
+                "app.install from a workspace path is not supported in object storage mode; upload an app package instead".to_owned(),
+            ));
+        }
 
         let dir = self.install_source(&workspace_id, &path).await?;
         let read = tokio::task::spawn_blocking(move || read_validated_bundle(&dir))

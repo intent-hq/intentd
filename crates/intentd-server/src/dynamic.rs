@@ -185,24 +185,27 @@ pub(crate) async fn serve<S: std::future::Future<Output = ()>>(
         last_hints: None,
     };
     let (tenant_del_stop_tx, mut tenant_del_stop_rx) = tokio::sync::watch::channel(false);
-    let tenant_del_task = intentd_server::object_storage::object_storage().map(|backend| {
-        let runner = Arc::new(
-            intentd_server::object_storage::TenantObjectDeletionRunner::new(
-                state.pool.clone(),
-                backend,
-                intentd_server::object_storage::TenantObjectDeletionConfig::new(
-                    state.instance.clone(),
+    let tenant_del_task = intentd_server::object_storage::tenant_deletion_target().map(
+        |(backend, include_cloud, include_static)| {
+            let runner = Arc::new(
+                intentd_server::object_storage::TenantObjectDeletionRunner::new(
+                    state.pool.clone(),
+                    backend,
+                    intentd_server::object_storage::TenantObjectDeletionConfig::new(
+                        state.instance.clone(),
+                    )
+                    .with_placement_kinds(include_cloud, include_static),
                 ),
-            ),
-        );
-        tokio::spawn(async move {
-            runner
-                .serve(async move {
-                    let _ = tenant_del_stop_rx.changed().await;
-                })
-                .await;
-        })
-    });
+            );
+            tokio::spawn(async move {
+                runner
+                    .serve(async move {
+                        let _ = tenant_del_stop_rx.changed().await;
+                    })
+                    .await;
+            })
+        },
+    );
     let (stopped_tx, mut stopped) = tokio::sync::mpsc::unbounded_channel::<(String, i64)>();
     let mut tick = tokio::time::interval(PLACEMENT_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

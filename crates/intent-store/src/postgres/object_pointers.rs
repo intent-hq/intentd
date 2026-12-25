@@ -704,10 +704,11 @@ impl PgStore {
             return Ok(true);
         }
 
-        // App bundle objects live at `tenants/<tenant>/apps/<app_id>/<bundle_hash_hex>/<file_sha256>`
+        // App bundle objects live at `tenants/<key_segment>/apps/<app_id>/<bundle_hash_hex>/<file_sha256>`
         // and are referenced by `intent_app.record_json` (`bundleHash` + `bundleFiles`).
+        let tenant_seg = object_key_tenant_segment(self.tenant());
         if let Some((app_id, hash_hex, file_sha256)) =
-            parse_app_bundle_object_key(self.tenant(), object_key)
+            parse_app_bundle_object_key(&tenant_seg, object_key)
         {
             let record_json: Option<String> = sqlx::query_scalar(
                 "SELECT record_json FROM intent_app WHERE tenant_id = $1 AND app_id = $2",
@@ -726,15 +727,55 @@ impl PgStore {
         tx.commit().await.map_err(db)?;
         Ok(false)
     }
+
+    async fn count_unmigrated_attachments(&self) -> Result<u64> {
+        let mut tx = self.begin_read_snapshot().await?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM attachments WHERE tenant_id = $1 AND object_key IS NULL",
+        )
+        .bind(self.tenant())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
 }
 
-/// Parse `tenants/<tenant>/apps/<app_id>/<bundle_hash_hex>/<file_sha256>`.
+/// Canonical object-store tenant key segment for a Postgres `tenant_id`,
+/// matching `intent_object_store::TenantId::from_postgres_tenant` byte-for-byte
+/// without pulling `intent-object-store` into `intent-store`.
+pub(crate) fn object_key_tenant_segment(raw: &str) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+
+    let is_plain = (1..=128).contains(&raw.len())
+        && raw != "."
+        && raw != ".."
+        && !raw.starts_with('.')
+        && !raw.contains("..")
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if is_plain {
+        return raw.to_owned();
+    }
+    let digest = sha2::Sha256::digest(raw.as_bytes());
+    let mut out = String::with_capacity(3 + 64);
+    out.push_str("=h=");
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Parse `tenants/<tenant_segment>/apps/<app_id>/<bundle_hash_hex>/<file_sha256>`.
 fn parse_app_bundle_object_key<'a>(
-    tenant: &str,
+    tenant_segment: &str,
     object_key: &'a str,
 ) -> Option<(&'a str, &'a str, &'a str)> {
     let rest = object_key.strip_prefix("tenants/")?;
-    let rest = rest.strip_prefix(tenant)?;
+    let rest = rest.strip_prefix(tenant_segment)?;
     let rest = rest.strip_prefix("/apps/")?;
     let mut parts = rest.split('/');
     let app_id = parts.next()?;
@@ -1105,5 +1146,33 @@ impl TenantObjectStore {
     /// `Error::Internal` on database error.
     pub async fn has_live_object_key(&self, object_key: &str) -> Result<bool> {
         self.store.has_live_object_key(object_key).await
+    }
+
+    /// Count attachment rows for this tenant that still lack an `object_key`
+    /// (legacy on-disk attachments awaiting migration).
+    ///
+    /// # Errors
+    /// Propagates database errors.
+    pub async fn count_unmigrated_attachments(&self) -> Result<u64> {
+        self.store.count_unmigrated_attachments().await
+    }
+}
+
+#[cfg(test)]
+mod object_key_segment_tests {
+    use super::{object_key_tenant_segment, parse_app_bundle_object_key};
+
+    #[test]
+    fn plain_and_encoded_tenant_segments_match_app_bundle_keys() {
+        assert_eq!(object_key_tenant_segment("acme-1_x.y"), "acme-1_x.y");
+        let encoded = object_key_tenant_segment("org:team.sub");
+        assert!(encoded.starts_with("=h="));
+        assert_eq!(encoded.len(), 67);
+        let key = format!("tenants/{encoded}/apps/demo/abc123/def456");
+        assert_eq!(
+            parse_app_bundle_object_key(&encoded, &key),
+            Some(("demo", "abc123", "def456"))
+        );
+        assert_eq!(parse_app_bundle_object_key("org:team.sub", &key), None);
     }
 }
