@@ -26968,6 +26968,7 @@ impl WorkspaceApi for Services {
                             };
                             let provision_progress = progress.clone();
                             let provision_repo_host = services.repository_host();
+                            let provision_egress_policy = services.egress_policy();
                             let provision = |mode: intent_core::CheckoutMode| {
                                 let cache = cache_path.clone();
                                 let pr_checkout = pr_checkout.clone();
@@ -26978,8 +26979,29 @@ impl WorkspaceApi for Services {
                                 let url = hydration_url.clone();
                                 let progress = provision_progress.clone();
                                 let repo_host = provision_repo_host.clone();
+                                let egress_policy = provision_egress_policy.clone();
                                 async move {
                                     let lock_cache = cache.clone();
+                                    let pr_egress_proxy = if pr_checkout.is_some()
+                                        && egress_policy.is_restricted()
+                                    {
+                                        Some(
+                                            intent_git::egress_proxy::EgressProxy::start(
+                                                egress_policy,
+                                            )
+                                            .await
+                                            .map_err(|e| {
+                                                Error::Internal(format!(
+                                                    "start git egress proxy: {e}"
+                                                ))
+                                            })?,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    let pr_proxy_url = pr_egress_proxy
+                                        .as_ref()
+                                        .map(intent_git::egress_proxy::EgressProxy::proxy_url);
                                     // Direct hydration streams its submodule
                                     // population through the reporter (the
                                     // update's `--progress` output, mapped
@@ -27006,13 +27028,14 @@ impl WorkspaceApi for Services {
                                         &lock_cache,
                                         move || {
                                             if let Some((number, sha)) = pr_checkout.as_ref() {
-                                                intent_git::fetch::prepare_cached_pr_branch(
+                                                intent_git::fetch::prepare_cached_pr_branch_with_proxy(
                                                     &cache,
                                                     "origin",
                                                     *number,
                                                     &branch,
                                                     sha.as_deref(),
                                                     pr_token.as_deref(),
+                                                    pr_proxy_url.as_deref(),
                                                 )?;
                                             }
                                             let result = match mode {
@@ -38839,7 +38862,14 @@ impl WorkspaceApi for Services {
                 let url = format!("{base}/{owner}/{repo}.git");
                 let token =
                     github_git_token_for_url(registry.as_deref(), &url, secrets.clone()).await;
-                match intent_git::ls_remote::ls_remote_branches(&url, token.as_deref()).await {
+                let egress_policy = self.egress_policy();
+                match intent_git::ls_remote::ls_remote_branches_with_egress(
+                    &url,
+                    token.as_deref(),
+                    &egress_policy,
+                )
+                .await
+                {
                     Ok(remote) => {
                         let mut result = serde_json::json!({
                             "cached": false,

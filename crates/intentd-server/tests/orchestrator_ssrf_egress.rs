@@ -312,12 +312,13 @@ async fn server_binary_validates_egress_allowlist_and_in_process_repos_enforces_
     child.kill_tree().expect("stop intentd-server");
     let _ = child.wait();
 
-    // 3. InProcessReposTransport enforces SSRF & metadata hard-block on ensure().
+    // 3. InProcessReposTransport enforces SSRF & metadata hard-block on ensure(),
+    //    AND isolates TenantKind::Cloud tenants from operator INTENTD_EGRESS_ALLOWLIST.
     let obj_store: Arc<dyn intent_object_store::ObjectStore> = Arc::new(
         intent_object_store::FsObjectStore::new(work.path().join("inproc-obj")),
     );
     let cfg = InProcessReposConfig::from_env(&work.path().join("inproc-cache"), |k| match k {
-        "INTENTD_EGRESS_ALLOWLIST" => Some("169.254.0.0/16,fc00::/7".into()),
+        "INTENTD_EGRESS_ALLOWLIST" => Some("169.254.0.0/16,fc00::/7,10.20.0.5:8443".into()),
         _ => None,
     })
     .unwrap();
@@ -326,6 +327,7 @@ async fn server_binary_validates_egress_allowlist_and_in_process_repos_enforces_
         "https://169.254.169.254/latest/meta-data",
         "https://[fd00:ec2::254]/latest/meta-data",
         "https://10.0.0.5/org/repo.git",
+        "https://10.20.0.5:9443/org/repo.git",
         "https://127.0.0.1/org/repo.git",
         "http://github.com/org/repo.git",
     ] {
@@ -348,4 +350,37 @@ async fn server_binary_validates_egress_allowlist_and_in_process_repos_enforces_
             "{bad_url}: expected InvalidParams, got {err:?}"
         );
     }
+
+    // Register a Cloud tenant in tenant_placement: even though 10.20.0.5:8443 is in
+    // INTENTD_EGRESS_ALLOWLIST, the Cloud tenant MUST NOT inherit the allowlist.
+    let cloud_tenant = intent_store::postgres::TenantId::new("cloud-tenant-ssrf").unwrap();
+    intent_store::postgres::add_tenant_placement(
+        &pool,
+        &cloud_tenant,
+        intent_store::postgres::PlacementKind::Cloud,
+    )
+    .await
+    .unwrap();
+    let cloud_req = intent_services::repository_host::CloudEnsureRequest {
+        provider: "github".into(),
+        host: "10.20.0.5".into(),
+        owner: "org".into(),
+        name: "repo".into(),
+        hub_key: "gh:org/repo".into(),
+        remote_url: "https://10.20.0.5:8443/org/repo.git".into(),
+        token: None,
+        reported_size_bytes: None,
+    };
+    let cloud_err = transport
+        .ensure("cloud-tenant-ssrf", 1, &cloud_req)
+        .await
+        .expect_err("Cloud tenant in InProcessReposTransport must ignore INTENTD_EGRESS_ALLOWLIST");
+    assert!(
+        matches!(cloud_err, Error::InvalidParams(_)),
+        "expected InvalidParams for cloud tenant private allowlist URL, got {cloud_err:?}"
+    );
+    assert!(
+        !cloud_err.to_string().contains("10.20.0.5"),
+        "SSRF refusal must not echo resolved IP: {cloud_err}"
+    );
 }

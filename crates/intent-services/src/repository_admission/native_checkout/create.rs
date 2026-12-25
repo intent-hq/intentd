@@ -223,9 +223,13 @@ impl Plan {
                         };
                         progress.milestone("receiving", 5, message).await;
                     }
+                    let egress_policy = plan.request.connection.services.egress_policy();
                     match plan.selection.mode {
                         CheckoutMode::Cached => {
-                            let cache = plan.provider.cache(&cache_root, source.url())?;
+                            let cache = plan
+                                .provider
+                                .cache(&cache_root, source.url())?
+                                .with_egress_policy(egress_policy);
                             let credential = plan.provider.native_credential(source.url()).await?;
                             cache
                                 .ensure(selection.clone(), Box::new(credential), None)
@@ -237,11 +241,12 @@ impl Plan {
                                 plan.provider.native_credential(source.url()).await?;
                             let target = path.clone();
                             tokio::task::spawn_blocking(move || {
-                                intent_git::native_checkout::clone_exact(
+                                intent_git::native_checkout::clone_exact_with_egress(
                                     &source,
                                     &target,
                                     &selection,
                                     &mut credential,
+                                    Some(&egress_policy),
                                 )
                             })
                             .await

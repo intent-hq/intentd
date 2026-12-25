@@ -2121,7 +2121,7 @@ mod in_process {
         max_concurrent_per_tenant: usize,
         busy_wait: Duration,
         allowed_forge_hosts: Vec<String>,
-        egress_policy: intent_core::EgressPolicy,
+        tenant_egress_policy: intent_repo_engine::TenantEgressPolicyResolver,
         allow_file_urls_for_tests: bool,
         tenant_semaphores: Mutex<HashMap<String, Arc<Semaphore>>>,
     }
@@ -2202,12 +2202,53 @@ mod in_process {
                 })?,
             };
             let ref_store = Arc::new(PostgresRefStore::new(RepositoryStore::new(pool.clone())));
+            let operator_allowlist = config.egress_allowlist;
             let egress_policy =
-                intent_core::EgressPolicy::restricted_with_allowlist(config.egress_allowlist);
+                intent_core::EgressPolicy::restricted_with_allowlist(operator_allowlist.clone());
+            let placement_pool = pool.clone();
+            let tenant_egress_policy: intent_repo_engine::TenantEgressPolicyResolver = Arc::new(
+                move |tenant| {
+                    let pool = placement_pool.clone();
+                    let allowlist = operator_allowlist.clone();
+                    let tenant_str = tenant.as_str().to_owned();
+                    Box::pin(async move {
+                        if allowlist.is_empty() {
+                            return intent_core::EgressPolicy::restricted_default();
+                        }
+                        let Ok(store_tenant) = intent_store::postgres::TenantId::new(&tenant_str)
+                        else {
+                            return intent_core::EgressPolicy::restricted_default();
+                        };
+                        match intent_store::postgres::tenant_placement_kind(&pool, &store_tenant)
+                            .await
+                        {
+                            Ok(Some(kind)) => intent_core::EgressPolicy::for_daemon(
+                                kind.tenant_kind(),
+                                true,
+                                &allowlist,
+                            ),
+                            Ok(None) => intent_core::EgressPolicy::for_daemon(
+                                intent_core::TenantKind::SelfHosted,
+                                true,
+                                &allowlist,
+                            ),
+                            Err(error) => {
+                                tracing::warn!(
+                                    tenant = %tenant_str,
+                                    %error,
+                                    "tenant_placement lookup failed; failing closed to empty egress allowlist"
+                                );
+                                intent_core::EgressPolicy::restricted_default()
+                            }
+                        }
+                    })
+                },
+            );
             let mut engine_cfg = EngineConfig::new(config.cache_root, pre_receive_bin);
             engine_cfg.cache_budget_bytes = config.cache_budget_bytes;
             engine_cfg.allow_file_protocol_for_tests = config.allow_file_urls_for_tests;
-            engine_cfg.egress_policy = egress_policy.clone();
+            engine_cfg.egress_policy = egress_policy;
+            engine_cfg.tenant_egress_policy = Some(Arc::clone(&tenant_egress_policy));
             let engine = RepoEngine::new(ref_store, engine_cfg)
                 .map_err(|e| format!("initialize in-process repository engine: {e}"))?;
             Ok(Self {
@@ -2218,7 +2259,7 @@ mod in_process {
                 max_concurrent_per_tenant: config.max_concurrent_per_tenant.max(1),
                 busy_wait: config.busy_wait,
                 allowed_forge_hosts: config.allowed_forge_hosts,
-                egress_policy,
+                tenant_egress_policy,
                 allow_file_urls_for_tests: config.allow_file_urls_for_tests,
                 tenant_semaphores: Mutex::new(HashMap::new()),
             })
@@ -2361,12 +2402,13 @@ mod in_process {
             .ok_or_else(|| Error::InvalidParams("clone URL has no host".into()))?;
         let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
         let host_unbracketed = host_lower.trim_start_matches('[').trim_end_matches(']');
+        let port = url.port_or_known_default().unwrap_or(443);
         let allowlist = policy.allowlist();
         let explicitly_allowlisted = allowlist.is_some_and(|a| {
-            a.allows_host(host_unbracketed)
+            a.allows_host_port(host_unbracketed, Some(port))
                 || host_unbracketed
                     .parse::<IpAddr>()
-                    .is_ok_and(|ip| a.allows_ip(ip))
+                    .is_ok_and(|ip| a.allows_ip_port(ip, Some(port)))
         });
         if url.port().is_some_and(|p| p != 443) && !explicitly_allowlisted {
             return Err(Error::InvalidParams(
@@ -2374,12 +2416,12 @@ mod in_process {
             ));
         }
         if (host_lower == "localhost" || host_lower.ends_with(".localhost"))
-            && !allowlist.is_some_and(|a| a.allows_host(&host_lower))
+            && !allowlist.is_some_and(|a| a.allows_host_port(&host_lower, Some(port)))
         {
             return Err(Error::InvalidParams("loopback host is not allowed".into()));
         }
         if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
-            if let Err(reason) = policy.check_ip(Some(host_unbracketed), ip) {
+            if let Err(reason) = policy.check_ip_port(Some(host_unbracketed), ip, Some(port)) {
                 return Err(Error::InvalidParams(reason.to_string()));
             }
         }
@@ -2452,10 +2494,11 @@ mod in_process {
                 }
             }
             if !self.allow_file_urls_for_tests {
+                let policy = (self.tenant_egress_policy)(&tid).await;
                 validate_clone_url_for_orchestrator(
                     &req.remote_url,
                     &self.allowed_forge_hosts,
-                    &self.egress_policy,
+                    &policy,
                 )?;
             }
             let _slot = self.acquire_slot(tid.raw_id()).await?;

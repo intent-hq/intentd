@@ -181,6 +181,21 @@ pub fn clone_exact(
     selection: &NativeCheckoutSelection,
     credential: &mut dyn NativeCheckoutCredentials,
 ) -> Result<NativeCheckoutSelection> {
+    clone_exact_with_egress(source, destination, selection, credential, None)
+}
+
+/// [`clone_exact`] enforcing an optional [`intent_core::EgressPolicy`] with
+/// single-lookup DNS validation and `resolve_to_addrs` pinning.
+///
+/// # Errors
+/// As [`clone_exact`], plus [`Error::OrchestratorMode`] when blocked by `egress_policy`.
+pub fn clone_exact_with_egress(
+    source: &NativeCheckoutSource,
+    destination: &Path,
+    selection: &NativeCheckoutSelection,
+    credential: &mut dyn NativeCheckoutCredentials,
+    egress_policy: Option<&intent_core::EgressPolicy>,
+) -> Result<NativeCheckoutSelection> {
     selection.check()?;
     if destination.exists() {
         return Err(unavailable());
@@ -198,6 +213,7 @@ pub fn clone_exact(
                 &selection.branch,
                 Some(&selection.commit_sha),
                 credential,
+                egress_policy,
             )?;
             let reference = format!("refs/heads/{}", selection.branch);
             let oid = git2::Oid::from_str(&selection.commit_sha).map_err(|_| unavailable())?;
@@ -249,6 +265,21 @@ pub fn fetch_exact(
     selection: &NativeCheckoutSelection,
     credential: &mut dyn NativeCheckoutCredentials,
 ) -> Result<NativeCheckoutSelection> {
+    fetch_exact_with_egress(source, path, selection, credential, None)
+}
+
+/// [`fetch_exact`] enforcing an optional [`intent_core::EgressPolicy`] with
+/// single-lookup DNS validation and `resolve_to_addrs` pinning.
+///
+/// # Errors
+/// As [`fetch_exact`], plus [`Error::OrchestratorMode`] when blocked by `egress_policy`.
+pub fn fetch_exact_with_egress(
+    source: &NativeCheckoutSource,
+    path: &Path,
+    selection: &NativeCheckoutSelection,
+    credential: &mut dyn NativeCheckoutCredentials,
+    egress_policy: Option<&intent_core::EgressPolicy>,
+) -> Result<NativeCheckoutSelection> {
     selection.check()?;
     let repo = Repository::open(path).map_err(|_| unavailable())?;
     reject_transport_overrides(&repo.config().map_err(|_| unavailable())?)?;
@@ -262,6 +293,7 @@ pub fn fetch_exact(
             &selection.branch,
             Some(&selection.commit_sha),
             credential,
+            egress_policy,
         );
     }
     #[cfg(test)]
@@ -296,8 +328,22 @@ pub fn fetch_original(
     branch: &str,
     credential: &mut dyn NativeCheckoutCredentials,
 ) -> Result<NativeCheckoutSelection> {
+    fetch_original_with_egress(path, source, branch, credential, None)
+}
+
+/// [`fetch_original`] enforcing an optional [`intent_core::EgressPolicy`].
+///
+/// # Errors
+/// As [`fetch_original`], plus [`Error::OrchestratorMode`] when blocked by `egress_policy`.
+pub fn fetch_original_with_egress(
+    path: &Path,
+    source: &NativeCheckoutSource,
+    branch: &str,
+    credential: &mut dyn NativeCheckoutCredentials,
+    egress_policy: Option<&intent_core::EgressPolicy>,
+) -> Result<NativeCheckoutSelection> {
     let repo = open_original(path, source)?;
-    http::fetch(&repo, source, branch, None, credential)
+    http::fetch(&repo, source, branch, None, credential, egress_policy)
 }
 
 /// Push the original local branch HEAD to exactly the selected origin/branch.
@@ -311,8 +357,23 @@ pub fn push_original(
     force: bool,
     credential: &mut dyn NativeCheckoutCredentials,
 ) -> Result<NativeCheckoutSelection> {
+    push_original_with_egress(path, source, branch, force, credential, None)
+}
+
+/// [`push_original`] enforcing an optional [`intent_core::EgressPolicy`].
+///
+/// # Errors
+/// As [`push_original`], plus [`Error::OrchestratorMode`] when blocked by `egress_policy`.
+pub fn push_original_with_egress(
+    path: &Path,
+    source: &NativeCheckoutSource,
+    branch: &str,
+    force: bool,
+    credential: &mut dyn NativeCheckoutCredentials,
+    egress_policy: Option<&intent_core::EgressPolicy>,
+) -> Result<NativeCheckoutSelection> {
     let repo = open_original(path, source)?;
-    http::push(&repo, source, branch, force, credential)
+    http::push(&repo, source, branch, force, credential, egress_policy)
 }
 
 fn open_original(path: &Path, source: &NativeCheckoutSource) -> Result<Repository> {

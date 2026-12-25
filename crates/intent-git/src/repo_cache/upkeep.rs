@@ -147,10 +147,54 @@ pub async fn read_default_branch_file(
     rel_path: &str,
     token: Option<&str>,
 ) -> Result<Option<String>> {
+    read_default_branch_file_with_egress(
+        slot,
+        rel_path,
+        token,
+        &intent_core::EgressPolicy::Unrestricted,
+    )
+    .await
+}
+
+/// [`read_default_branch_file`] with an explicit [`intent_core::EgressPolicy`]:
+/// when restricted, validates the slot's origin URL and routes `git fetch`
+/// through an ephemeral [`crate::egress_proxy::EgressProxy`] with full git
+/// config/LFS isolation and redirects disabled.
+///
+/// # Errors
+///
+/// As [`read_default_branch_file`], plus egress policy or proxy bind errors.
+pub async fn read_default_branch_file_with_egress(
+    slot: &CacheSlot,
+    rel_path: &str,
+    token: Option<&str>,
+    egress_policy: &intent_core::EgressPolicy,
+) -> Result<Option<String>> {
+    let proxy = if egress_policy.is_restricted() {
+        let Some(url) = slot.origin_url() else {
+            return Err(Error::Internal(
+                "cached repository has no origin URL".into(),
+            ));
+        };
+        crate::egress_proxy::validate_https_url_with_dns(&url, egress_policy)
+            .await
+            .map_err(|e| Error::Internal(format!("egress policy refused upkeep fetch: {e}")))?;
+        Some(
+            crate::egress_proxy::EgressProxy::start(egress_policy.clone())
+                .await
+                .map_err(|e| Error::Internal(format!("start git egress proxy: {e}")))?,
+        )
+    } else {
+        None
+    };
+    let proxy_url = proxy
+        .as_ref()
+        .map(crate::egress_proxy::EgressProxy::proxy_url);
     let path = slot.path.clone();
     let rel_path = rel_path.to_string();
     let token = token.map(str::to_owned);
-    with_cache_lock_blocking(&slot.lock_key(), move || {
+    let result = with_cache_lock_blocking(&slot.lock_key(), move || {
+        let _proxy_guard = super::EgressProxyUrl::set(proxy_url);
         run_git(
             &path,
             &["fetch", "--prune", "origin"],
@@ -177,7 +221,9 @@ pub async fn read_default_branch_file(
         };
         Ok(std::str::from_utf8(blob.content()).ok().map(str::to_owned))
     })
-    .await
+    .await;
+    drop(proxy);
+    result
 }
 
 /// Delete the staging and trash folders a stopped daemon left behind. Call
@@ -297,8 +343,49 @@ pub async fn stage_fresh_clone(
     url: &str,
     token: Option<&str>,
 ) -> Result<StagedClone> {
+    stage_fresh_clone_with_egress(
+        cache_root,
+        owner,
+        repo,
+        url,
+        token,
+        &intent_core::EgressPolicy::Unrestricted,
+    )
+    .await
+}
+
+/// [`stage_fresh_clone`] with an explicit [`intent_core::EgressPolicy`]:
+/// when restricted, validates `url` with DNS and routes the clone and submodule
+/// hydration through an ephemeral [`crate::egress_proxy::EgressProxy`].
+///
+/// # Errors
+///
+/// As [`stage_fresh_clone`], plus egress policy or proxy bind errors.
+pub async fn stage_fresh_clone_with_egress(
+    cache_root: &Path,
+    owner: &str,
+    repo: &str,
+    url: &str,
+    token: Option<&str>,
+    egress_policy: &intent_core::EgressPolicy,
+) -> Result<StagedClone> {
     validate_segment("owner", owner)?;
     validate_segment("repo", repo)?;
+    let proxy = if egress_policy.is_restricted() {
+        crate::egress_proxy::validate_https_url_with_dns(url, egress_policy)
+            .await
+            .map_err(|e| Error::Internal(format!("egress policy refused upkeep clone: {e}")))?;
+        Some(
+            crate::egress_proxy::EgressProxy::start(egress_policy.clone())
+                .await
+                .map_err(|e| Error::Internal(format!("start git egress proxy: {e}")))?,
+        )
+    } else {
+        None
+    };
+    let proxy_url = proxy
+        .as_ref()
+        .map(crate::egress_proxy::EgressProxy::proxy_url);
     let identity = RepoRef::new(owner, repo);
     let (owner, repo) = identity.identity_parts();
     let path = cache_root
@@ -313,9 +400,14 @@ pub async fn stage_fresh_clone(
     };
     let url = url.to_string();
     let token = token.map(str::to_owned);
-    tokio::task::spawn_blocking(move || clone(&url, &path, token.as_deref(), None))
-        .await
-        .map_err(|e| Error::Internal(format!("repo cache staging task failed: {e}")))??;
+    let res = tokio::task::spawn_blocking(move || {
+        let _proxy_guard = super::EgressProxyUrl::set(proxy_url);
+        clone(&url, &path, token.as_deref(), None)
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("repo cache staging task failed: {e}")))?;
+    drop(proxy);
+    res?;
     Ok(staged)
 }
 

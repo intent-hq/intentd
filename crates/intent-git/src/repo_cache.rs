@@ -1888,7 +1888,7 @@ impl Drop for FollowRedirects {
 struct EgressProxyUrl(Option<String>);
 
 impl EgressProxyUrl {
-    fn set(url: Option<String>) -> Self {
+    pub(crate) fn set(url: Option<String>) -> Self {
         Self(EGRESS_PROXY_URL.with(|u| std::mem::replace(&mut *u.borrow_mut(), url)))
     }
 }
@@ -1903,25 +1903,12 @@ impl Drop for EgressProxyUrl {
 /// attribution read git's English text, so messages are never localized.
 fn cache_git_command(dir: &Path, token: Option<&str>) -> Command {
     let mut cmd = crate::git_command();
-    cmd.arg("-C").arg(dir).env("LC_ALL", "C");
-    if !FOLLOW_REDIRECTS.with(std::cell::Cell::get) {
+    if let Some(proxy_url) = EGRESS_PROXY_URL.with(|u| u.borrow().clone()) {
+        crate::egress_proxy::EgressProxy::configure_std_command_with_url(&mut cmd, &proxy_url);
+    } else if !FOLLOW_REDIRECTS.with(std::cell::Cell::get) {
         cmd.arg("-c").arg("http.followRedirects=false");
     }
-    if let Some(proxy_url) = EGRESS_PROXY_URL.with(|u| u.borrow().clone()) {
-        for var in crate::egress_proxy::AMBIENT_PROXY_ENV_VARS {
-            cmd.env_remove(var);
-        }
-        cmd.args([
-            "-c",
-            "protocol.allow=never",
-            "-c",
-            "protocol.https.allow=always",
-            "-c",
-            "http.followRedirects=false",
-        ])
-        .arg("-c")
-        .arg(format!("http.proxy={proxy_url}"));
-    }
+    cmd.arg("-C").arg(dir).env("LC_ALL", "C");
     // Offer the resolved token as an extra github.com-scoped credential
     // helper, appended after any configured helpers (see `crate::auth`). The
     // helper reads the secret from the environment — argv carries no token.

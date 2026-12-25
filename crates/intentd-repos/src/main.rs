@@ -167,6 +167,53 @@ async fn serve(cfg: ReposConfig) -> Result<(), String> {
         }
     };
 
+    if cfg.limits.egress_allowlist.is_empty() {
+        tracing::info!(
+            "no egress allowlist configured ({} unset); blocking all private, loopback, link-local, and cloud metadata clone targets",
+            intent_git::egress_proxy::EGRESS_ALLOWLIST_ENV,
+        );
+    } else {
+        tracing::info!(
+            entries = cfg.limits.egress_allowlist.len(),
+            "egress allowlist configured via {} for self-hosted tenants (cloud tenants always enforce an empty allowlist; cloud metadata endpoints remain blocked)",
+            intent_git::egress_proxy::EGRESS_ALLOWLIST_ENV,
+        );
+    }
+
+    let placement_pool = pool.clone();
+    let operator_allowlist = cfg.limits.egress_allowlist.clone();
+    let tenant_egress_policy: intent_repo_engine::TenantEgressPolicyResolver = Arc::new(
+        move |tenant| {
+            let pool = placement_pool.clone();
+            let allowlist = operator_allowlist.clone();
+            let tenant_str = tenant.as_str().to_owned();
+            Box::pin(async move {
+                if allowlist.is_empty() {
+                    return intent_git::egress_proxy::EgressPolicy::restricted_default();
+                }
+                let Ok(store_tenant) = intent_store::postgres::TenantId::new(&tenant_str) else {
+                    return intent_git::egress_proxy::EgressPolicy::restricted_default();
+                };
+                match intent_store::postgres::tenant_placement_kind(&pool, &store_tenant).await {
+                    Ok(Some(intent_store::postgres::PlacementKind::Cloud)) => {
+                        intent_git::egress_proxy::EgressPolicy::restricted_default()
+                    }
+                    Ok(Some(intent_store::postgres::PlacementKind::Static) | None) => {
+                        intent_git::egress_proxy::EgressPolicy::restricted_with_allowlist(allowlist)
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            tenant = %tenant_str,
+                            %error,
+                            "tenant_placement lookup failed; failing closed to empty egress allowlist"
+                        );
+                        intent_git::egress_proxy::EgressPolicy::restricted_default()
+                    }
+                }
+            })
+        },
+    );
+
     let repo_store = intent_store::postgres::RepositoryStore::new(pool);
     let ping_store = repo_store.clone();
     let ready_check: BackendReadyCheck = Arc::new(move || {
@@ -188,6 +235,7 @@ async fn serve(cfg: ReposConfig) -> Result<(), String> {
     engine_cfg.egress_policy = intent_git::egress_proxy::EgressPolicy::restricted_with_allowlist(
         cfg.limits.egress_allowlist.clone(),
     );
+    engine_cfg.tenant_egress_policy = Some(Arc::clone(&tenant_egress_policy));
 
     let ref_store = Arc::new(PostgresRefStore::new(repo_store));
     let engine = Arc::new(
@@ -208,11 +256,14 @@ async fn serve(cfg: ReposConfig) -> Result<(), String> {
         Arc::clone(&metrics),
         MaintenanceConfig::default(),
     ));
-    let state = Arc::new(ReposApiState::new(
-        Arc::clone(&backend),
-        cfg.limits.clone(),
-        Arc::clone(&metrics),
-    ));
+    let state = Arc::new(
+        ReposApiState::new(
+            Arc::clone(&backend),
+            cfg.limits.clone(),
+            Arc::clone(&metrics),
+        )
+        .with_tenant_egress_policy(tenant_egress_policy),
+    );
 
     let api_listener = TcpListener::bind(cfg.listen)
         .await

@@ -290,20 +290,37 @@ fn build_clone_command(
     inherited_config_parameters: Option<&str>,
     recurse_submodules: bool,
     no_redirects: bool,
+    egress_proxy: Option<&intent_git::egress_proxy::EgressProxy>,
 ) -> Command {
     let mut cmd = intent_git::git_command_tokio();
-    for (key, value) in intent_git::auth::scoped_credential_env(token, inherited_config_parameters)
-    {
-        cmd.env(key, value);
-    }
-    if no_redirects {
-        cmd.arg("-c").arg("http.followRedirects=false");
+    if let Some(proxy) = egress_proxy {
+        // Apply proxy isolation first: strips ambient `GIT_*` (except TLS CA
+        // overrides), sets `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`,
+        // `GIT_LFS_SKIP_SMUDGE=1`, injects the authenticated loopback proxy via
+        // `GIT_CONFIG_COUNT`/`KEY_0`/`VALUE_0`, and adds `-c` protocol/redirect
+        // locks BEFORE `clone` so git never persists them into `<target>/.git/config`.
+        proxy.configure_tokio_command(&mut cmd);
+        if let Some(tok) = intent_git::auth::usable_token(token) {
+            cmd.arg("-c")
+                .arg(intent_git::auth::token_helper_config())
+                .env(intent_git::auth::TOKEN_ENV, tok);
+        }
+    } else {
+        for (key, value) in
+            intent_git::auth::scoped_credential_env(token, inherited_config_parameters)
+        {
+            cmd.env(key, value);
+        }
+        if no_redirects {
+            cmd.arg("-c").arg("http.followRedirects=false");
+        }
     }
     cmd.arg("clone").arg("--progress");
     if recurse_submodules {
         cmd.arg("--recurse-submodules");
     }
-    cmd.arg(url)
+    cmd.arg("--")
+        .arg(url)
         .arg(target_path)
         .env("GIT_LFS_SKIP_SMUDGE", GIT_LFS_SKIP_SMUDGE)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -428,8 +445,11 @@ async fn run_clone(job: CloneJob) -> std::result::Result<(), CloneFailure> {
         None => None,
     };
 
-    let inherited_config_parameters =
-        std::env::var(intent_git::auth::GIT_CONFIG_PARAMETERS_ENV).ok();
+    let inherited_config_parameters = if egress_proxy.is_some() {
+        None
+    } else {
+        std::env::var(intent_git::auth::GIT_CONFIG_PARAMETERS_ENV).ok()
+    };
     let mut cmd = build_clone_command(
         &url,
         &target_path,
@@ -437,10 +457,8 @@ async fn run_clone(job: CloneJob) -> std::result::Result<(), CloneFailure> {
         inherited_config_parameters.as_deref(),
         recurse_submodules,
         no_redirects || egress_proxy.is_some(),
+        egress_proxy.as_ref(),
     );
-    if let Some(proxy) = &egress_proxy {
-        proxy.configure_tokio_command(&mut cmd);
-    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -1672,6 +1690,7 @@ mod tests {
             None,
             true,
             false,
+            None,
         );
         let lc_all = cmd
             .as_std()
@@ -1694,6 +1713,7 @@ mod tests {
                 None,
                 false,
                 no_redirects,
+                None,
             )
             .as_std()
             .get_args()
@@ -1717,6 +1737,7 @@ mod tests {
             None,
             true,
             false,
+            None,
         );
         let path = cmd
             .as_std()
@@ -1741,6 +1762,7 @@ mod tests {
             None,
             false,
             false,
+            None,
         );
         let std_cmd = cmd.as_std();
         let args: Vec<String> = std_cmd
@@ -1801,6 +1823,7 @@ mod tests {
             Some("'foo.bar=baz'"),
             false,
             false,
+            None,
         );
         let params = cmd
             .as_std()
@@ -1828,6 +1851,7 @@ mod tests {
                 None,
                 false,
                 false,
+                None,
             );
             let std_cmd = cmd.as_std();
             let args: Vec<String> = std_cmd
@@ -1845,6 +1869,139 @@ mod tests {
                         && k != intent_git::auth::GIT_CONFIG_PARAMETERS_ENV
                 }),
                 "no token / config-parameters env vars without a usable token"
+            );
+        }
+    }
+
+    /// Regression for PR 5b review Finding 1: when an `EgressProxy` is active,
+    /// every `-c` override MUST precede the `clone` subcommand (never after
+    /// `clone`, which would persist dead loopback proxy / `protocol.allow=never`
+    /// settings into `<target>/.git/config`), and proxy credentials must travel
+    /// only via `GIT_CONFIG_VALUE_0`, never argv.
+    #[tokio::test]
+    async fn build_clone_command_with_egress_proxy_places_config_before_clone() {
+        let proxy = intent_git::egress_proxy::EgressProxy::start(
+            intent_core::EgressPolicy::restricted_default(),
+        )
+        .await
+        .unwrap();
+        let token = "ghp_secret_egress_tok";
+        let cmd = build_clone_command(
+            "https://github.com/acme/repo.git",
+            Path::new("/tmp/egress-target"),
+            Some(token),
+            Some("'http.proxy=http://attacker.invalid'"),
+            true,
+            true,
+            Some(&proxy),
+        );
+        let std_cmd = cmd.as_std();
+        let args: Vec<String> = std_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        let clone_idx = args
+            .iter()
+            .position(|a| a == "clone")
+            .expect("clone subcommand must be present");
+        let after_clone = &args[clone_idx + 1..];
+        assert!(
+            !after_clone.iter().any(|a| a == "-c"),
+            "no -c flags may appear after `clone` (they would be written to .git/config): {args:?}"
+        );
+        assert!(
+            args[..clone_idx]
+                .windows(2)
+                .any(|w| w[0] == "-c" && w[1] == "protocol.allow=never"),
+            "protocol.allow=never must precede `clone`: {args:?}"
+        );
+        assert!(
+            args[..clone_idx]
+                .windows(2)
+                .any(|w| w[0] == "-c" && w[1] == "protocol.https.allow=always"),
+            "protocol.https.allow=always must precede `clone`: {args:?}"
+        );
+        assert!(
+            args[..clone_idx]
+                .windows(2)
+                .any(|w| w[0] == "-c" && w[1] == "http.followRedirects=false"),
+            "http.followRedirects=false must precede `clone`: {args:?}"
+        );
+        assert!(
+            args.iter()
+                .all(|a| !a.contains(token) && !a.contains("http.proxy")),
+            "token and proxy credentials must never appear in argv: {args:?}"
+        );
+        let envs: Vec<(String, Option<String>)> = std_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_string(),
+                    v.map(|v| v.to_string_lossy().to_string()),
+                )
+            })
+            .collect();
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "GIT_CONFIG_NOSYSTEM" && v.as_deref() == Some("1")),
+            "GIT_CONFIG_NOSYSTEM=1 required"
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "GIT_CONFIG_GLOBAL" && v.as_deref() == Some("/dev/null")),
+            "GIT_CONFIG_GLOBAL=/dev/null required"
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "GIT_CONFIG_KEY_0" && v.as_deref() == Some("http.proxy")),
+            "http.proxy must travel via GIT_CONFIG_KEY_0"
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == intent_git::auth::TOKEN_ENV && v.as_deref() == Some(token)),
+            "token travels via TOKEN_ENV"
+        );
+        // Verify with real `git`: running `git -c ... clone` never persists
+        // `http.proxy`, `protocol.allow`, or `http.followRedirects` into `.git/config`.
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.git");
+        let dst = dir.path().join("dst");
+        let init = std::process::Command::new("git")
+            .args(["init", "--bare"])
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        let clone_out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "protocol.allow=never",
+                "-c",
+                "protocol.file.allow=always",
+                "-c",
+                "http.followRedirects=false",
+                "clone",
+                "--",
+            ])
+            .arg(&src)
+            .arg(&dst)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.proxy")
+            .env("GIT_CONFIG_VALUE_0", proxy.proxy_url())
+            .output()
+            .unwrap();
+        assert!(
+            clone_out.status.success(),
+            "real git clone with pre-subcommand -c and env proxy failed: {}",
+            String::from_utf8_lossy(&clone_out.stderr)
+        );
+        let git_config = std::fs::read_to_string(dst.join(".git/config")).unwrap();
+        for forbidden in ["proxy", "protocol", "followRedirects", "credential"] {
+            assert!(
+                !git_config.contains(forbidden),
+                "cloned .git/config must not persist `{forbidden}`:\n{git_config}"
             );
         }
     }

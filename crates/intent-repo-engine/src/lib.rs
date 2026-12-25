@@ -29,7 +29,7 @@ pub use cache::{CacheLease, RepoCache};
 pub use engine::{
     EngineConfig, EnsureRequest, EnsureResponse, ExpectedRemoteHead, FetchRequest, FetchResult,
     PushToForgeRequest, PushToForgeResult, ReceivePackRequest, ReceivePackResult, RepoEngine,
-    UploadPackRequest,
+    TenantEgressPolicyResolver, UploadPackRequest,
 };
 pub use error::{EngineError, QuotaKind, Result};
 pub use intent_git::node_git::{ReceiveRefAllow, ReceiveRefPolicy, MAX_RECEIVE_BYTES};

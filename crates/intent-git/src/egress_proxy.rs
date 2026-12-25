@@ -32,11 +32,19 @@ pub use intent_core::egress::{
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
+use tokio::sync::{watch, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
 
 const MAX_CONNECT_HEAD_BYTES: usize = 16 * 1024;
 const CONNECT_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const TUNNEL_MAX_DURATION: Duration = Duration::from_secs(900);
+const DEFAULT_MAX_CONCURRENT_TUNNELS: usize = 32;
+
+/// `GIT_*` environment variables preserved when isolating a restricted git
+/// subprocess (only CA trust paths for private corporate/test CAs; never
+/// config, proxy, protocol, hook, or SSH overrides).
+const PRESERVED_GIT_ENV_VARS: &[&str] = &["GIT_SSL_CAINFO", "GIT_SSL_CAPATH"];
 
 /// Ambient proxy environment variables cleared before injecting [`EgressProxy`]
 /// so operator/host shell proxy settings cannot bypass SSRF enforcement.
@@ -158,18 +166,45 @@ pub async fn validate_https_url_with_resolver(
     }
     for addr in &addrs {
         policy
-            .check_ip(Some(&host_label), addr.ip())
-            .map_err(EgressUrlError::Blocked)?;
+            .check_ip_port(Some(&host_label), addr.ip(), Some(port))
+            .map_err(|reason| {
+                tracing::warn!(
+                    host = %host_label,
+                    ip = %reason.ip(),
+                    port,
+                    category = reason.category(),
+                    "egress URL validation blocked target"
+                );
+                EgressUrlError::Blocked(reason)
+            })?;
     }
     Ok(addrs)
 }
 
 /// Ephemeral loopback HTTP `CONNECT` proxy enforcing [`EgressPolicy`] for a
-/// single `git` operation (or short-lived scope). Aborts its accept loop on
-/// drop.
+/// single `git` operation (or short-lived scope).
+///
+/// - Authenticated with a per-proxy 256-bit random `Proxy-Authorization: Basic`
+///   token (`407 Proxy Authentication Required` on missing/wrong credentials).
+/// - Bounded by a concurrency semaphore (`503 Service Unavailable` when full)
+///   and a per-tunnel wall-clock deadline.
+/// - Cancels both its accept loop and every active tunnel on `Drop`.
 pub struct EgressProxy {
     addr: SocketAddr,
+    auth_token: String,
+    #[cfg(test)]
+    expected_auth_header: String,
+    shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
+}
+
+impl fmt::Debug for EgressProxy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EgressProxy")
+            .field("addr", &self.addr)
+            .field("auth_token", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl EgressProxy {
@@ -191,22 +226,64 @@ impl EgressProxy {
         policy: EgressPolicy,
         resolver: ResolverFn,
     ) -> io::Result<Self> {
+        Self::start_with_options(policy, resolver, DEFAULT_MAX_CONCURRENT_TUNNELS).await
+    }
+
+    async fn start_with_options(
+        policy: EgressPolicy,
+        resolver: ResolverFn,
+        max_concurrent_tunnels: usize,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
+        let (auth_token, expected_auth_header) = intent_core::egress::random_proxy_basic_auth();
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let policy = Arc::new(policy);
+        let expected_auth = Arc::new(expected_auth_header.clone());
+        let semaphore = Arc::new(Semaphore::new(max_concurrent_tunnels.max(1)));
         let task = tokio::spawn(async move {
+            let mut active = JoinSet::new();
             loop {
-                let Ok((stream, _peer)) = listener.accept().await else {
-                    break;
-                };
-                let policy = Arc::clone(&policy);
-                let resolver = Arc::clone(&resolver);
-                tokio::spawn(async move {
-                    handle_client(stream, policy, resolver).await;
-                });
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    Some(_) = active.join_next(), if !active.is_empty() => {}
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _peer)) = accepted else {
+                            break;
+                        };
+                        let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                            write_http_error(
+                                &mut stream,
+                                503,
+                                "Service Unavailable",
+                                "egress proxy concurrency limit reached",
+                            )
+                            .await;
+                            continue;
+                        };
+                        let policy = Arc::clone(&policy);
+                        let resolver = Arc::clone(&resolver);
+                        let expected_auth = Arc::clone(&expected_auth);
+                        let client_shutdown = shutdown_rx.clone();
+                        active.spawn(async move {
+                            let _permit = permit;
+                            handle_client(stream, policy, resolver, expected_auth, client_shutdown)
+                                .await;
+                        });
+                    }
+                }
             }
+            active.abort_all();
+            while active.join_next().await.is_some() {}
         });
-        Ok(Self { addr, task })
+        Ok(Self {
+            addr,
+            auth_token,
+            #[cfg(test)]
+            expected_auth_header,
+            shutdown_tx,
+            task,
+        })
     }
 
     /// Loopback socket address of the running proxy.
@@ -215,53 +292,108 @@ impl EgressProxy {
         self.addr
     }
 
-    /// Proxy URL suitable for git `-c http.proxy=...`.
+    /// Authenticated proxy URL suitable for `http.proxy` (contains the
+    /// per-proxy random token — never log this URL).
     #[must_use]
     pub fn proxy_url(&self) -> String {
-        format!("http://{}", self.addr)
+        format!("http://intent:{}@{}", self.auth_token, self.addr)
+    }
+
+    /// Expected `Proxy-Authorization` header value (`Basic ...`) for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn auth_header(&self) -> &str {
+        &self.expected_auth_header
     }
 
     /// Configure a `tokio::process::Command` running `git` to route all HTTPS
-    /// traffic through this proxy with redirects disabled, non-HTTPS protocols
-    /// blocked, and ambient proxy environment variables cleared.
+    /// traffic through this proxy with full git config/LFS isolation, redirects
+    /// disabled, non-HTTPS protocols blocked, and ambient proxy/git env vars
+    /// stripped.
+    ///
+    /// **Important:** Call this **before** appending the git subcommand
+    /// (`clone`, `fetch`, `ls-remote`, `push`, etc.) so `-c` flags are
+    /// process-scoped and never written into a cloned repository's `.git/config`.
     pub fn configure_tokio_command(&self, cmd: &mut tokio::process::Command) {
+        Self::configure_tokio_command_with_url(cmd, &self.proxy_url());
+    }
+
+    /// Configure a `tokio::process::Command` using an explicit authenticated
+    /// proxy URL produced by [`Self::proxy_url`].
+    pub fn configure_tokio_command_with_url(cmd: &mut tokio::process::Command, proxy_url: &str) {
         for var in AMBIENT_PROXY_ENV_VARS {
             cmd.env_remove(var);
         }
-        cmd.args([
-            "-c",
-            "protocol.allow=never",
-            "-c",
-            "protocol.https.allow=always",
-            "-c",
-            "http.followRedirects=false",
-        ])
-        .arg("-c")
-        .arg(format!("http.proxy={}", self.proxy_url()));
+        for (key, _) in std::env::vars_os() {
+            let name = key.to_string_lossy();
+            if name.starts_with("GIT_") && !PRESERVED_GIT_ENV_VARS.contains(&name.as_ref()) {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_LFS_SKIP_SMUDGE", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "")
+            // Pass the authenticated proxy URL via git's environment config
+            // (git >= 2.31) so the per-proxy token never appears in argv or
+            // gets written to `.git/config`, and automatically inherits into
+            // child git processes (`git submodule update`, `git-remote-https`).
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.proxy")
+            .env("GIT_CONFIG_VALUE_0", proxy_url)
+            .args([
+                "-c",
+                "protocol.allow=never",
+                "-c",
+                "protocol.https.allow=always",
+                "-c",
+                "http.followRedirects=false",
+            ]);
     }
 
     /// Configure a `std::process::Command` running `git` to route all HTTPS
-    /// traffic through this proxy with redirects disabled, non-HTTPS protocols
-    /// blocked, and ambient proxy environment variables cleared.
+    /// traffic through this proxy with full git config/LFS isolation.
+    ///
+    /// **Important:** Call this **before** appending the git subcommand.
     pub fn configure_std_command(&self, cmd: &mut std::process::Command) {
+        Self::configure_std_command_with_url(cmd, &self.proxy_url());
+    }
+
+    /// Configure a `std::process::Command` using an explicit authenticated
+    /// proxy URL produced by [`Self::proxy_url`].
+    pub fn configure_std_command_with_url(cmd: &mut std::process::Command, proxy_url: &str) {
         for var in AMBIENT_PROXY_ENV_VARS {
             cmd.env_remove(var);
         }
-        cmd.args([
-            "-c",
-            "protocol.allow=never",
-            "-c",
-            "protocol.https.allow=always",
-            "-c",
-            "http.followRedirects=false",
-        ])
-        .arg("-c")
-        .arg(format!("http.proxy={}", self.proxy_url()));
+        for (key, _) in std::env::vars_os() {
+            let name = key.to_string_lossy();
+            if name.starts_with("GIT_") && !PRESERVED_GIT_ENV_VARS.contains(&name.as_ref()) {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_LFS_SKIP_SMUDGE", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.proxy")
+            .env("GIT_CONFIG_VALUE_0", proxy_url)
+            .args([
+                "-c",
+                "protocol.allow=never",
+                "-c",
+                "protocol.https.allow=always",
+                "-c",
+                "http.followRedirects=false",
+            ]);
     }
 }
 
 impl Drop for EgressProxy {
     fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
         self.task.abort();
     }
 }
@@ -304,7 +436,38 @@ async fn write_http_error(stream: &mut TcpStream, status: u16, reason: &str, bod
     let _ = stream.shutdown().await;
 }
 
-async fn handle_client(mut client: TcpStream, policy: Arc<EgressPolicy>, resolver: ResolverFn) {
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn write_proxy_auth_required(stream: &mut TcpStream) {
+    let body = "proxy authentication required";
+    let resp = format!(
+        "HTTP/1.1 407 Proxy Authentication Required\r\n\
+         Proxy-Authenticate: Basic realm=\"intent-egress\"\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+async fn handle_client(
+    mut client: TcpStream,
+    policy: Arc<EgressPolicy>,
+    resolver: ResolverFn,
+    expected_auth: Arc<String>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 1024];
     let Ok(Ok(header_end)) = tokio::time::timeout(CONNECT_HEAD_TIMEOUT, async {
@@ -337,10 +500,21 @@ async fn handle_client(mut client: TcpStream, policy: Arc<EgressPolicy>, resolve
         write_http_error(&mut client, 400, "Bad Request", "invalid UTF-8 request").await;
         return;
     };
-    let Some(request_line) = head_str.lines().next() else {
+    let mut lines = head_str.lines();
+    let Some(request_line) = lines.next() else {
         write_http_error(&mut client, 400, "Bad Request", "empty request").await;
         return;
     };
+    let authorized = lines.any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("proxy-authorization")
+                && ct_eq(v.trim().as_bytes(), expected_auth.as_bytes())
+        })
+    });
+    if !authorized {
+        write_proxy_auth_required(&mut client).await;
+        return;
+    }
     let mut parts = request_line.split_whitespace();
     let Some(method) = parts.next() else {
         write_http_error(&mut client, 400, "Bad Request", "missing method").await;
@@ -378,11 +552,12 @@ async fn handle_client(mut client: TcpStream, policy: Arc<EgressPolicy>, resolve
     };
 
     for addr in &addrs {
-        if let Err(reason) = policy.check_ip(Some(&host), addr.ip()) {
+        if let Err(reason) = policy.check_ip_port(Some(&host), addr.ip(), Some(port)) {
             tracing::warn!(
                 host = %host,
                 ip = %addr.ip(),
-                %reason,
+                port,
+                category = reason.category(),
                 "egress proxy refused outbound git CONNECT"
             );
             write_http_error(
@@ -425,7 +600,16 @@ async fn handle_client(mut client: TcpStream, policy: Arc<EgressPolicy>, resolve
         return;
     }
 
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    tokio::select! {
+        _ = shutdown_rx.changed() => {}
+        _ = tokio::time::timeout(
+            TUNNEL_MAX_DURATION,
+            tokio::io::copy_bidirectional(&mut client, &mut upstream),
+        ) => {}
+    }
 }
 
 #[cfg(test)]
@@ -436,9 +620,18 @@ mod tests {
 
     use super::*;
 
-    async fn send_connect(proxy_addr: SocketAddr, authority: &str) -> (String, TcpStream) {
-        let mut s = TcpStream::connect(proxy_addr).await.unwrap();
-        let req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    async fn send_connect(
+        proxy: &EgressProxy,
+        authority: &str,
+        auth_header: Option<&str>,
+    ) -> (String, TcpStream) {
+        let mut s = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        let req = match auth_header {
+            Some(auth) => format!(
+                "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: {auth}\r\n\r\n"
+            ),
+            None => format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"),
+        };
         s.write_all(req.as_bytes()).await.unwrap();
         let mut resp = Vec::new();
         let mut byte = [0u8; 1];
@@ -450,6 +643,24 @@ mod tests {
             resp.push(byte[0]);
         }
         (String::from_utf8_lossy(&resp).into_owned(), s)
+    }
+
+    #[tokio::test]
+    async fn proxy_requires_valid_auth_and_rejects_unauthenticated_connect_with_407() {
+        let proxy = EgressProxy::start(EgressPolicy::restricted_default())
+            .await
+            .unwrap();
+        let (no_auth, _) = send_connect(&proxy, "127.0.0.1:443", None).await;
+        assert!(
+            no_auth.starts_with("HTTP/1.1 407 Proxy Authentication Required"),
+            "missing auth must get 407: {no_auth:?}"
+        );
+        let (bad_auth, _) =
+            send_connect(&proxy, "127.0.0.1:443", Some("Basic d3Jvbmc6dG9rZW4=")).await;
+        assert!(
+            bad_auth.starts_with("HTTP/1.1 407 Proxy Authentication Required"),
+            "wrong auth must get 407: {bad_auth:?}"
+        );
     }
 
     #[tokio::test]
@@ -476,18 +687,26 @@ mod tests {
             "[::1]:443".into(),
             "[::ffff:169.254.169.254]:443".into(),
         ] {
-            let (head, _) = send_connect(proxy.local_addr(), &target).await;
+            let (head, mut stream) = send_connect(&proxy, &target, Some(proxy.auth_header())).await;
             assert!(
                 head.starts_with("HTTP/1.1 403 Forbidden"),
                 "{target}: expected 403, got {head:?}"
             );
+            let mut body = String::new();
+            let _ = stream.read_to_string(&mut body).await;
+            assert!(
+                !body.contains("10.0.0.5") && !body.contains("169.254.169.254"),
+                "403 body must not leak internal IP: {body:?}"
+            );
         }
 
-        // Plain HTTP GET proxy request is also refused.
+        // Plain HTTP GET proxy request (even authenticated) is refused with 403.
         let mut s = TcpStream::connect(proxy.local_addr()).await.unwrap();
-        s.write_all(b"GET http://169.254.169.254/latest/meta-data HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n")
-            .await
-            .unwrap();
+        let plain_req = format!(
+            "GET http://169.254.169.254/latest/meta-data HTTP/1.1\r\nHost: 169.254.169.254\r\nProxy-Authorization: {}\r\n\r\n",
+            proxy.auth_header()
+        );
+        s.write_all(plain_req.as_bytes()).await.unwrap();
         let mut buf = [0u8; 256];
         let n = s.read(&mut buf).await.unwrap();
         let resp = String::from_utf8_lossy(&buf[..n]);
@@ -532,20 +751,28 @@ mod tests {
         });
 
         let policy = EgressPolicy::restricted_default();
-        // Admission check sees the initial public IP and passes.
         validate_https_url_with_resolver("https://rebind.evil.test/o/r.git", &policy, &resolver)
             .await
             .expect("first lookup returns public IP");
 
-        // When git connects through EgressProxy, DNS rebinds to 127.0.0.1 -> blocked!
         let proxy = EgressProxy::start_with_resolver(policy, resolver)
             .await
             .unwrap();
-        let (head, _) =
-            send_connect(proxy.local_addr(), &format!("rebind.evil.test:{sink_port}")).await;
+        let (head, mut stream) = send_connect(
+            &proxy,
+            &format!("rebind.evil.test:{sink_port}"),
+            Some(proxy.auth_header()),
+        )
+        .await;
         assert!(
             head.starts_with("HTTP/1.1 403 Forbidden"),
             "DNS rebinding must be blocked at CONNECT: {head:?}"
+        );
+        let mut body = String::new();
+        let _ = stream.read_to_string(&mut body).await;
+        assert!(
+            !body.contains("127.0.0.1"),
+            "403 body must not leak resolved IP: {body:?}"
         );
         assert_eq!(accepted.load(Ordering::SeqCst), 0);
         sink_task.abort();
@@ -577,9 +804,11 @@ mod tests {
             })
         });
 
-        let allow =
-            EgressAllowlist::parse(Some("ghe.corp.internal,imds.corp.internal,169.254.0.0/16"))
-                .unwrap();
+        let allow = EgressAllowlist::parse(Some(&format!(
+            "ghe.corp.internal:{},imds.corp.internal,169.254.0.0/16",
+            echo_addr.port()
+        )))
+        .unwrap();
         let proxy = EgressProxy::start_with_resolver(
             EgressPolicy::restricted_with_allowlist(allow),
             resolver,
@@ -587,10 +816,19 @@ mod tests {
         .await
         .unwrap();
 
-        // Allow-listed private GHE tunnels cleanly end-to-end.
+        // Wrong port on allowlisted host:port is refused.
+        let (wrong_port, _) =
+            send_connect(&proxy, "ghe.corp.internal:443", Some(proxy.auth_header())).await;
+        assert!(
+            wrong_port.starts_with("HTTP/1.1 403 Forbidden"),
+            "wrong port must be blocked: {wrong_port:?}"
+        );
+
+        // Exact allow-listed host:port tunnels cleanly end-to-end.
         let (head, mut stream) = send_connect(
-            proxy.local_addr(),
+            &proxy,
             &format!("ghe.corp.internal:{}", echo_addr.port()),
+            Some(proxy.auth_header()),
         )
         .await;
         assert!(
@@ -604,11 +842,88 @@ mod tests {
 
         // Even though `imds.corp.internal` and `169.254.0.0/16` are in the allowlist,
         // cloud metadata 169.254.169.254 is STILL unconditionally blocked!
-        let (meta_head, _) = send_connect(proxy.local_addr(), "imds.corp.internal:443").await;
+        let (meta_head, _) =
+            send_connect(&proxy, "imds.corp.internal:443", Some(proxy.auth_header())).await;
         assert!(
             meta_head.starts_with("HTTP/1.1 403 Forbidden"),
             "cloud metadata must remain blocked: {meta_head:?}"
         );
         echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_enforces_concurrency_cap_and_aborts_active_tunnels_on_drop() {
+        let sink = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+        let _sink_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = sink.accept().await {
+                held.push(s);
+            }
+        });
+
+        let allow = EgressAllowlist::parse(Some("127.0.0.1")).unwrap();
+        let proxy = EgressProxy::start_with_options(
+            EgressPolicy::restricted_with_allowlist(allow),
+            system_resolver(),
+            1,
+        )
+        .await
+        .unwrap();
+        let auth = proxy.auth_header().to_owned();
+        let target = format!("127.0.0.1:{}", sink_addr.port());
+
+        // First tunnel fills the concurrency limit of 1.
+        let (h1, mut active_tunnel) = send_connect(&proxy, &target, Some(&auth)).await;
+        assert!(
+            h1.starts_with("HTTP/1.1 200 Connection Established"),
+            "{h1:?}"
+        );
+
+        // Second concurrent connection gets 503 Service Unavailable.
+        let (h2, _) = send_connect(&proxy, &target, Some(&auth)).await;
+        assert!(
+            h2.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "expected 503 at concurrency cap, got {h2:?}"
+        );
+
+        // Dropping the proxy immediately terminates the active tunnel.
+        drop(proxy);
+        let mut buf = [0u8; 16];
+        let read_res = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            active_tunnel.read(&mut buf),
+        )
+        .await
+        .expect("active tunnel must close promptly on proxy Drop");
+        assert!(
+            matches!(read_res, Ok(0) | Err(_)),
+            "expected EOF/error on dropped proxy tunnel, got {read_res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_canonical_ipv4_literals_are_blocked_by_url_validation() {
+        let policy = EgressPolicy::restricted_default();
+        let noop: ResolverFn = Arc::new(|_, _| {
+            Box::pin(async { Err(io::Error::new(io::ErrorKind::NotFound, "unused")) })
+        });
+        // Decimal, hex, octal, and shorthand IPv4 encodings of 127.0.0.1 and 169.254.169.254.
+        for raw in [
+            "https://2130706433/o/r.git",
+            "https://0x7f000001/o/r.git",
+            "https://0177.0.0.1/o/r.git",
+            "https://127.1/o/r.git",
+            "https://2852039166/latest/meta-data",
+            "https://0xa9fea9fe/latest/meta-data",
+        ] {
+            let err = validate_https_url_with_resolver(raw, &policy, &noop)
+                .await
+                .expect_err(&format!("{raw} must be blocked"));
+            assert!(
+                matches!(err, EgressUrlError::Blocked(_)),
+                "{raw}: expected Blocked, got {err:?}"
+            );
+        }
     }
 }

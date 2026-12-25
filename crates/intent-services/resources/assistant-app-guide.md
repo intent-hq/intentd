@@ -254,7 +254,10 @@ self-managed GitLab account in **Settings → Connections** or during onboarding
 device sign-in or a personal access token. With it connected, sharing can pin
 invitations to GitLab accounts and a guest can join with a GitLab identity; on hosts
 that support GitLab checkout, **Add GitLab repo → Clone** lists GitLab projects. An
-older connected daemon shows an update note instead of the GitLab setup.
+older connected daemon shows an update note instead of the GitLab setup. On a
+self-hosted orchestrator, private-network GitHub or GitLab clone targets are blocked by
+default until the operator allowlists their host or CIDR via `INTENTD_EGRESS_ALLOWLIST`
+(cloud metadata endpoints stay blocked even when allowlisted).
 
 <!-- Sources: packages/intentd/crates/intent-services/src/{capability,invite_ops}.rs; packages/cloudlands-fe/src/lib/components/modals/ShareWorkspaceDialog.svelte; packages/cloudlands-fe/src/store/renderer/slices/user-preferences/user-preferences-slice.ts; packages/cloudlands-fe/src/features/deeplink/main/invite-attempt.ts; packages/cloudlands-fe/src/main/invite-window.ts; packages/cloudlands-fe/src/main/intent-protocol-client.ts; packages/cloudlands-fe/src/features/invite-progress/invite-progress-service.ts; packages/cloudlands-fe/src/routes/(app)/+layout.svelte; packages/cloudlands-fe/src/lib/components/settings/GitLabAuthConnection.svelte; packages/cloudlands-fe/src/features/onboarding/steps/OnboardingForgeStep.svelte; packages/cloudlands-fe/src/features/collaboration-auth/renderer/CollaborationSignInModal.svelte. -->
 

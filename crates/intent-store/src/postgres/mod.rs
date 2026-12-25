@@ -156,8 +156,8 @@ pub use repo_store::{
 mod tenant_placement;
 pub use tenant_placement::{
     add_tenant_placement, clear_holder_hint, record_holder_hints, set_tenant_placement_status,
-    suspend_tenant_placement, tenant_placement, tenant_placements, PlacementKind, PlacementStatus,
-    TenantPlacement,
+    suspend_tenant_placement, tenant_placement, tenant_placement_kind, tenant_placements,
+    PlacementKind, PlacementStatus, TenantPlacement,
 };
 mod settings;
 mod specialists;

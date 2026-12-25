@@ -49,6 +49,7 @@ pub struct QualifiedRepositoryCache {
     source: NativeCheckoutSource,
     path: PathBuf,
     authority: Arc<dyn NativeCacheAuthority>,
+    egress_policy: intent_core::EgressPolicy,
 }
 
 /// Folder under the cache root that holds the qualified caches. Never an
@@ -102,7 +103,16 @@ impl QualifiedRepositoryCache {
             source,
             path: cache_root.join(QUALIFIED_DIR_NAME).join(name),
             authority,
+            egress_policy: intent_core::EgressPolicy::Unrestricted,
         })
+    }
+
+    /// Attach an [`intent_core::EgressPolicy`] enforced on all HTTPS clone/fetch
+    /// traffic executed by [`Self::ensure`].
+    #[must_use]
+    pub fn with_egress_policy(mut self, policy: intent_core::EgressPolicy) -> Self {
+        self.egress_policy = policy;
+        self
     }
 
     /// Warm/refresh an exact selection. No freshness or origin check skips the
@@ -119,6 +129,7 @@ impl QualifiedRepositoryCache {
         let path = self.path.clone();
         let source = self.source.clone();
         let authority = self.authority.clone();
+        let egress_policy = self.egress_policy.clone();
         super::with_cache_lock_blocking(&self.path, move || {
             current(authority.as_ref(), || ())?;
             let valid = git2::Repository::open(&path).ok().is_some_and(|repo| {
@@ -137,7 +148,13 @@ impl QualifiedRepositoryCache {
                 {
                     drop(repo);
                     super::emit(progress.as_ref(), CacheEnsureEvent::Step("fetch"));
-                    native_checkout::fetch_exact(&source, &path, &selection, credential.as_mut())?;
+                    native_checkout::fetch_exact_with_egress(
+                        &source,
+                        &path,
+                        &selection,
+                        credential.as_mut(),
+                        Some(&egress_policy),
+                    )?;
                 } else {
                     return Err(unavailable());
                 }
@@ -146,7 +163,13 @@ impl QualifiedRepositoryCache {
                     std::fs::create_dir_all(parent).map_err(|_| unavailable())?;
                 }
                 super::emit(progress.as_ref(), CacheEnsureEvent::Step("clone"));
-                native_checkout::clone_exact(&source, &path, &selection, credential.as_mut())?;
+                native_checkout::clone_exact_with_egress(
+                    &source,
+                    &path,
+                    &selection,
+                    credential.as_mut(),
+                    Some(&egress_policy),
+                )?;
             }
             current(authority.as_ref(), || super::mark_fresh(&path))?;
             Ok(())

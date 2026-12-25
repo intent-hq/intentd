@@ -23,7 +23,10 @@ struct Advertisement {
     default: Option<String>,
 }
 
-fn client() -> Result<Client> {
+fn client(
+    source: &NativeCheckoutSource,
+    egress_policy: Option<&intent_core::EgressPolicy>,
+) -> Result<Client> {
     let mut builder = Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
@@ -32,6 +35,46 @@ fn client() -> Result<Client> {
         .no_proxy()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(300));
+    if let Some(policy) = egress_policy.filter(|p| p.is_restricted()) {
+        let parsed = reqwest::Url::parse(source.url()).map_err(|_| unavailable())?;
+        if parsed.scheme() != "https" {
+            return Err(unavailable());
+        }
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        let raw_host = parsed
+            .host_str()
+            .filter(|h| !h.is_empty())
+            .ok_or_else(unavailable)?;
+        let unbracketed = raw_host.trim_start_matches('[').trim_end_matches(']');
+        let addrs: Vec<std::net::SocketAddr> =
+            if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+                vec![std::net::SocketAddr::new(ip, port)]
+            } else {
+                use std::net::ToSocketAddrs as _;
+                (unbracketed, port)
+                    .to_socket_addrs()
+                    .map_err(|_| unavailable())?
+                    .collect()
+            };
+        if addrs.is_empty() {
+            return Err(unavailable());
+        }
+        for addr in &addrs {
+            if let Err(reason) = policy.check_ip_port(Some(unbracketed), addr.ip(), Some(port)) {
+                tracing::warn!(
+                    host = %unbracketed,
+                    ip = %reason.ip(),
+                    port,
+                    category = reason.category(),
+                    "native checkout HTTP client blocked by egress policy"
+                );
+                return Err(Error::OrchestratorMode(format!(
+                    "repository checkout refused by orchestrator SSRF policy: {reason}"
+                )));
+            }
+        }
+        builder = builder.resolve_to_addrs(unbracketed, &addrs);
+    }
     // Scope platform trust to this native client. A reqwest feature would
     // silently alter unrelated clients through Cargo feature unification.
     for certificate in rustls_native_certs::load_native_certs().certs {
@@ -211,8 +254,9 @@ pub(super) fn fetch(
     branch: &str,
     expected: Option<&str>,
     credential: &mut dyn NativeCheckoutCredentials,
+    egress_policy: Option<&intent_core::EgressPolicy>,
 ) -> Result<NativeCheckoutSelection> {
-    let client = client()?;
+    let client = client(source, egress_policy)?;
     let advertisement = discover(&client, source, "git-upload-pack", credential)?;
     let oid = *advertisement.heads.get(branch).ok_or_else(unavailable)?;
     let selected = NativeCheckoutSelection::new(branch, &oid.to_string())?;
@@ -353,6 +397,7 @@ pub(super) fn push(
     branch: &str,
     force: bool,
     credential: &mut dyn NativeCheckoutCredentials,
+    egress_policy: Option<&intent_core::EgressPolicy>,
 ) -> Result<NativeCheckoutSelection> {
     let new = local_head(repo, branch)?;
     let selection = NativeCheckoutSelection::new(branch, &new.to_string())?;
@@ -362,7 +407,7 @@ pub(super) fn push(
         Err(error) if error.code() == git2::ErrorCode::NotFound => Some(None),
         Err(_) => None,
     };
-    let client = client()?;
+    let client = client(source, egress_policy)?;
     let advertised = discover(&client, source, "git-receive-pack", credential)?;
     if !advertised.capabilities.contains("report-status") {
         return Err(unavailable());

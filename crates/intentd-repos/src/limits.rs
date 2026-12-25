@@ -132,12 +132,13 @@ pub fn validate_clone_url_with_policy(
         .ok_or_else(|| ApiError::CloudManaged("clone URL has no host".into()))?;
     let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
     let host_unbracketed = host_lower.trim_start_matches('[').trim_end_matches(']');
+    let port = url.port_or_known_default().unwrap_or(443);
     let allowlist = policy.allowlist();
     let explicitly_allowlisted = allowlist.is_some_and(|a| {
-        a.allows_host(host_unbracketed)
+        a.allows_host_port(host_unbracketed, Some(port))
             || host_unbracketed
                 .parse::<IpAddr>()
-                .is_ok_and(|ip| a.allows_ip(ip))
+                .is_ok_and(|ip| a.allows_ip_port(ip, Some(port)))
     });
     if url.port().is_some_and(|p| p != 443) && !explicitly_allowlisted {
         return Err(ApiError::CloudManaged(
@@ -145,14 +146,14 @@ pub fn validate_clone_url_with_policy(
         ));
     }
     if (host_lower == "localhost" || host_lower.ends_with(".localhost"))
-        && !allowlist.is_some_and(|a| a.allows_host(&host_lower))
+        && !allowlist.is_some_and(|a| a.allows_host_port(&host_lower, Some(port)))
     {
         return Err(ApiError::CloudManaged(
             "loopback host is not allowed".into(),
         ));
     }
     if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
-        if let Err(reason) = policy.check_ip(Some(host_unbracketed), ip) {
+        if let Err(reason) = policy.check_ip_port(Some(host_unbracketed), ip, Some(port)) {
             return Err(ApiError::CloudManaged(reason.to_string()));
         }
     }

@@ -33,7 +33,7 @@ pub const REPOSITORY_SERVICE_GRANTS: &[&str] = &[
     "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE repository_pack",
     "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE repository_ref",
     "GRANT SELECT, INSERT, UPDATE ON TABLE quota_lock",
-    "GRANT SELECT (tenant, status) ON TABLE tenant_placement",
+    "GRANT SELECT (tenant, kind, status) ON TABLE tenant_placement",
     "GRANT SELECT (tenant_id, scope, lease_key, holder, lease_id, token, expires_at) \
      ON TABLE lease",
     "GRANT EXECUTE ON FUNCTION intent_lock_tenant_lease_share(text)",

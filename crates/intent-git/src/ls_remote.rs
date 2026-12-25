@@ -84,9 +84,43 @@ pub async fn ls_remote_branches(url: &str, token: Option<&str>) -> Result<Remote
     let owned_url = url.to_string();
     let token = token.map(str::to_owned);
     single_flight(url, move || {
-        ls_remote_blocking(&owned_url, token.as_deref())
+        ls_remote_blocking(&owned_url, token.as_deref(), None)
     })
     .await
+}
+
+/// [`ls_remote_branches`] with an explicit [`intent_core::EgressPolicy`]: when
+/// restricted, validates `url` with DNS and routes `git ls-remote` through an
+/// ephemeral [`crate::egress_proxy::EgressProxy`] with full git config/LFS
+/// isolation and redirects disabled.
+///
+/// # Errors
+///
+/// As [`ls_remote_branches`], plus egress policy or proxy bind errors.
+pub async fn ls_remote_branches_with_egress(
+    url: &str,
+    token: Option<&str>,
+    egress_policy: &intent_core::EgressPolicy,
+) -> Result<RemoteBranches> {
+    if !egress_policy.is_restricted() {
+        return ls_remote_branches(url, token).await;
+    }
+    crate::egress_proxy::validate_https_url_with_dns(url, egress_policy)
+        .await
+        .map_err(|e| Error::Internal(format!("egress policy refused ls-remote: {e}")))?;
+    let proxy = crate::egress_proxy::EgressProxy::start(egress_policy.clone())
+        .await
+        .map_err(|e| Error::Internal(format!("start git egress proxy: {e}")))?;
+    let proxy_url = proxy.proxy_url();
+    let owned_url = url.to_string();
+    let token = token.map(str::to_owned);
+    let result = tokio::task::spawn_blocking(move || {
+        ls_remote_blocking(&owned_url, token.as_deref(), Some(&proxy_url))
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("ls-remote task failed: {e}")))?;
+    drop(proxy);
+    result
 }
 
 /// Run `work` (one blocking ls-remote, one child process) on the blocking
@@ -170,9 +204,17 @@ fn flatten_internal(e: Error) -> String {
 }
 
 /// Blocking body of [`ls_remote_branches`].
-fn ls_remote_blocking(url: &str, token: Option<&str>) -> Result<RemoteBranches> {
-    run_ls_remote(&["--symref", "--", url, "HEAD", "refs/heads/*"], token)
-        .map(|out| parse_ls_remote(&out))
+fn ls_remote_blocking(
+    url: &str,
+    token: Option<&str>,
+    egress_proxy_url: Option<&str>,
+) -> Result<RemoteBranches> {
+    run_ls_remote(
+        &["--symref", "--", url, "HEAD", "refs/heads/*"],
+        token,
+        egress_proxy_url,
+    )
+    .map(|out| parse_ls_remote(&out))
 }
 
 /// The objects `url`'s branches and tags name (`git ls-remote`, annotated
@@ -183,7 +225,7 @@ fn ls_remote_blocking(url: &str, token: Option<&str>) -> Result<RemoteBranches> 
 /// Returns `Error::Internal` if `git` cannot be spawned, or the ls-remote
 /// fails or times out.
 pub fn ls_remote_objects_blocking(url: &str, token: Option<&str>) -> Result<Vec<git2::Oid>> {
-    let out = run_ls_remote(&["--", url, "refs/heads/*", "refs/tags/*"], token)?;
+    let out = run_ls_remote(&["--", url, "refs/heads/*", "refs/tags/*"], token, None)?;
     Ok(out
         .lines()
         .filter_map(|line| line.split('\t').next())
@@ -194,8 +236,15 @@ pub fn ls_remote_objects_blocking(url: &str, token: Option<&str>) -> Result<Vec<
 /// Run `git ls-remote <args>` and return its stdout: spawn, drain both pipes
 /// off-thread (an undrained pipe blocks the child forever), poll with a
 /// deadline kill.
-fn run_ls_remote(args: &[&str], token: Option<&str>) -> Result<String> {
+fn run_ls_remote(
+    args: &[&str],
+    token: Option<&str>,
+    egress_proxy_url: Option<&str>,
+) -> Result<String> {
     let mut cmd = crate::git_command();
+    if let Some(proxy_url) = egress_proxy_url {
+        crate::egress_proxy::EgressProxy::configure_std_command_with_url(&mut cmd, proxy_url);
+    }
     // Offer the resolved token as an extra github.com-scoped credential
     // helper, appended after any configured helpers (see `crate::auth`). The
     // helper reads the secret from the environment — argv carries no token.

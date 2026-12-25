@@ -26,7 +26,9 @@ use intentd_test_support::source_lint::{test_code_files, tokenize, workspace_roo
 /// Functions that clone, check out or initialize a repository on disk.
 const PRIMITIVES: &[&str] = &[
     "clone_exact",
+    "clone_exact_with_egress",
     "ensure_cached_repo",
+    "ensure_cached_repo_with_egress",
     "ensure_cached_repo_with_options",
     "ensure_cached_repo_with_progress",
     "initialize_repository_blocking",

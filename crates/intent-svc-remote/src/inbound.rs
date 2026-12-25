@@ -335,7 +335,11 @@ impl NodeInbound for ServicesInbound {
         token: Option<&'a str>,
     ) -> BoxFuture<'a, bool> {
         let host = self.services.repository_host();
-        Box::pin(async move { host.forge_fetch(repository, url, token).await })
+        let egress_policy = self.services.egress_policy();
+        Box::pin(async move {
+            host.forge_fetch_with_egress(repository, url, token, &egress_policy)
+                .await
+        })
     }
 
     fn follow_mirror(&self, checkout: &Path, head: git2::Oid) -> Result<()> {

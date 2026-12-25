@@ -90,10 +90,15 @@ fn private_blocked(addr: IpAddr) -> Error {
 }
 
 fn egress_blocked(reason: intent_core::egress::EgressBlockReason) -> Error {
+    tracing::warn!(
+        ip = %reason.ip(),
+        category = reason.category(),
+        "app.network.fetch blocked by egress policy"
+    );
     AppError::params(
         "private-network-blocked",
         reason.to_string(),
-        json!({ "address": reason.ip().to_string() }),
+        json!({ "reason": reason.category() }),
     )
     .into_error()
 }
@@ -359,11 +364,27 @@ fn check_scope(grant: &Scopes, url: &reqwest::Url, method: &str) -> Result<(), E
 fn check_egress_ip(
     host: Option<&str>,
     ip: IpAddr,
+    port: u16,
     allow_private: bool,
     egress_policy: &EgressPolicy,
 ) -> Result<(), Error> {
     if egress_policy.is_restricted() {
-        egress_policy.check_ip(host, ip).map_err(egress_blocked)?;
+        egress_policy
+            .check_ip_port(host, ip, Some(port))
+            .map_err(egress_blocked)?;
+        if !allow_private && is_blocked_ip(ip) {
+            tracing::warn!(
+                ip = %ip,
+                "app.network.fetch blocked: resolved address is on a private network without allowPrivateNet"
+            );
+            return Err(AppError::params(
+                "private-network-blocked",
+                "target resolved to a blocked network address",
+                json!({ "reason": "private-network" }),
+            )
+            .into_error());
+        }
+        return Ok(());
     }
     if !allow_private && is_blocked_ip(ip) {
         return Err(private_blocked(ip));
@@ -387,12 +408,12 @@ async fn checked_addrs(
     match url.host() {
         Some(url::Host::Ipv4(a)) => {
             let ip = IpAddr::V4(a);
-            check_egress_ip(Some(&a.to_string()), ip, allow_private, egress_policy)?;
+            check_egress_ip(Some(&a.to_string()), ip, port, allow_private, egress_policy)?;
             Ok(None)
         }
         Some(url::Host::Ipv6(a)) => {
             let ip = IpAddr::V6(a);
-            check_egress_ip(Some(&a.to_string()), ip, allow_private, egress_policy)?;
+            check_egress_ip(Some(&a.to_string()), ip, port, allow_private, egress_policy)?;
             Ok(None)
         }
         Some(url::Host::Domain(d)) => {
@@ -404,7 +425,7 @@ async fn checked_addrs(
                 return Err(network_error("DNS lookup returned no address"));
             }
             for addr in &addrs {
-                check_egress_ip(Some(d), addr.ip(), allow_private, egress_policy)?;
+                check_egress_ip(Some(d), addr.ip(), port, allow_private, egress_policy)?;
             }
             Ok(Some(addrs))
         }
@@ -731,16 +752,47 @@ mod tests {
                 "{u} under restricted policy: {restricted_err}"
             );
         }
-        // `localhost` resolves to loopback: refused after resolution.
+        // `localhost` resolves to loopback: refused after resolution, and under
+        // a restricted orchestrator policy the resolved IP must NOT leak in the
+        // error message or JSON `data`.
         let url = parse_url("http://localhost:9/").unwrap();
         assert!(checked_addrs(&url, false, &EgressPolicy::Unrestricted)
             .await
             .is_err());
+        let restricted_local_err = checked_addrs(&url, true, &EgressPolicy::restricted_default())
+            .await
+            .unwrap_err();
+        let err_str = restricted_local_err.to_string();
         assert!(
-            checked_addrs(&url, true, &EgressPolicy::restricted_default())
-                .await
-                .is_err()
+            !err_str.contains("127.0.0.1") && !err_str.contains("::1"),
+            "restricted refusal must not leak resolved internal IP: {err_str}"
         );
+        if let Error::App(app) = &restricted_local_err {
+            let data_str = app.data.to_string();
+            assert!(
+                !data_str.contains("127.0.0.1") && !data_str.contains("::1"),
+                "restricted refusal data must not leak resolved internal IP: {data_str}"
+            );
+            assert!(
+                app.data.get("address").is_none(),
+                "no address field: {}",
+                app.data
+            );
+        } else {
+            panic!("expected Error::App, got {restricted_local_err:?}");
+        }
+
+        // Port-scoped allowlist permits only the allowlisted port.
+        let allow_port = intent_core::EgressAllowlist::parse(Some("127.0.0.1:8443")).unwrap();
+        let port_policy = EgressPolicy::restricted_with_allowlist(allow_port);
+        let ok_port_url = parse_url("http://127.0.0.1:8443/").unwrap();
+        let bad_port_url = parse_url("http://127.0.0.1:9443/").unwrap();
+        assert!(checked_addrs(&ok_port_url, true, &port_policy)
+            .await
+            .is_ok());
+        assert!(checked_addrs(&bad_port_url, true, &port_policy)
+            .await
+            .is_err());
 
         // AWS IPv6 IMDS fd00:ec2::254 is blocked even with allowPrivateNet and wide CIDR.
         let imds_v6 = parse_url("http://[fd00:ec2::254]/latest/meta-data").unwrap();

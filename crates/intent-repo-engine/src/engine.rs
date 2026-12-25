@@ -10,7 +10,7 @@ use std::time::Duration;
 use intent_git::egress_proxy::{validate_https_url_with_dns, EgressPolicy, EgressProxy};
 use intent_git::node_git::ReceiveRefPolicy;
 use intent_object_store::packs::put_pack;
-use intent_object_store::{PutBody, TenantStore};
+use intent_object_store::{PutBody, TenantId, TenantStore};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
@@ -45,8 +45,20 @@ pub const DEFAULT_MAX_REPOS_PER_TENANT: u64 = 100;
 /// Default maximum stored pack bytes per tenant (20 GiB, A3d design §8).
 pub const DEFAULT_MAX_BYTES_PER_TENANT: u64 = 20 * 1024 * 1024 * 1024;
 
+/// Optional async resolver mapping a tenant id to its effective [`EgressPolicy`].
+///
+/// Multi-tenant services (`intentd-repos`, `intentd-server`) install a
+/// Postgres-backed resolver so cloud tenants (`TenantKind::Cloud`) always
+/// receive an empty allow-list even when `INTENTD_EGRESS_ALLOWLIST` is
+/// configured for self-hosted tenants.
+pub type TenantEgressPolicyResolver = Arc<
+    dyn Fn(&TenantId) -> std::pin::Pin<Box<dyn std::future::Future<Output = EgressPolicy> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Configuration for [`RepoEngine`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EngineConfig {
     pub cache_root: PathBuf,
     pub cache_budget_bytes: u64,
@@ -63,6 +75,30 @@ pub struct EngineConfig {
     /// `push` operations (defaults to blocking private, loopback, link-local,
     /// and cloud metadata addresses).
     pub egress_policy: EgressPolicy,
+    /// Optional per-tenant egress policy override (takes precedence over
+    /// `egress_policy` when set, e.g. to enforce Cloud empty-allowlist isolation).
+    pub tenant_egress_policy: Option<TenantEgressPolicyResolver>,
+}
+
+impl std::fmt::Debug for EngineConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineConfig")
+            .field("cache_root", &self.cache_root)
+            .field("cache_budget_bytes", &self.cache_budget_bytes)
+            .field("pre_receive_bin", &self.pre_receive_bin)
+            .field("clone_timeout", &self.clone_timeout)
+            .field("forge_timeout", &self.forge_timeout)
+            .field("fetch_coalesce_window", &self.fetch_coalesce_window)
+            .field("max_repos_per_tenant", &self.max_repos_per_tenant)
+            .field("max_bytes_per_tenant", &self.max_bytes_per_tenant)
+            .field(
+                "allow_file_protocol_for_tests",
+                &self.allow_file_protocol_for_tests,
+            )
+            .field("egress_policy", &self.egress_policy)
+            .field("tenant_egress_policy", &self.tenant_egress_policy.is_some())
+            .finish()
+    }
 }
 
 impl EngineConfig {
@@ -79,6 +115,7 @@ impl EngineConfig {
             max_bytes_per_tenant: Some(DEFAULT_MAX_BYTES_PER_TENANT),
             allow_file_protocol_for_tests: false,
             egress_policy: EgressPolicy::restricted_default(),
+            tenant_egress_policy: None,
         }
     }
 }
@@ -466,7 +503,9 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             .verify_lease(tenant.tenant(), req.tenant_lease_epoch)
             .await?;
         validate_remote_url(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
-        let egress_proxy = self.prepare_egress(&req.remote_url).await?;
+        let egress_proxy = self
+            .prepare_egress(tenant.tenant(), &req.remote_url)
+            .await?;
 
         let scratch = ScratchRepo::new_temp()?;
         let mirror_dir = scratch.path().join("mirror.git");
@@ -896,7 +935,9 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         token: Option<&Zeroizing<String>>,
     ) -> Result<FetchResult> {
         validate_remote_url(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
-        let egress_proxy = self.prepare_egress(&req.remote_url).await?;
+        let egress_proxy = self
+            .prepare_egress(tenant.tenant(), &req.remote_url)
+            .await?;
 
         let live_packs = self
             .ref_store
@@ -1067,7 +1108,9 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         token: Option<Zeroizing<String>>,
     ) -> Result<PushToForgeResult> {
         validate_remote_url(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
-        let egress_proxy = self.prepare_egress(&req.remote_url).await?;
+        let egress_proxy = self
+            .prepare_egress(tenant.tenant(), &req.remote_url)
+            .await?;
         validate_branch_name(&req.branch)?;
         if let ExpectedRemoteHead::Exact(expected) = &req.expected_remote_head {
             if !is_hex_oid(expected) {
@@ -1157,14 +1200,25 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         })
     }
 
-    async fn prepare_egress(&self, remote_url: &str) -> Result<Option<EgressProxy>> {
-        if self.config.allow_file_protocol_for_tests || !self.config.egress_policy.is_restricted() {
+    async fn prepare_egress(
+        &self,
+        tenant: &TenantId,
+        remote_url: &str,
+    ) -> Result<Option<EgressProxy>> {
+        if self.config.allow_file_protocol_for_tests {
             return Ok(None);
         }
-        validate_https_url_with_dns(remote_url, &self.config.egress_policy)
+        let policy = match &self.config.tenant_egress_policy {
+            Some(resolver) => resolver(tenant).await,
+            None => self.config.egress_policy.clone(),
+        };
+        if !policy.is_restricted() {
+            return Ok(None);
+        }
+        validate_https_url_with_dns(remote_url, &policy)
             .await
             .map_err(|e| EngineError::InvalidInput(format!("remote URL egress refused: {e}")))?;
-        let proxy = EgressProxy::start(self.config.egress_policy.clone()).await?;
+        let proxy = EgressProxy::start(policy).await?;
         Ok(Some(proxy))
     }
 }

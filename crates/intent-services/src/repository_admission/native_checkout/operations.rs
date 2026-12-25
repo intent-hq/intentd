@@ -201,14 +201,16 @@ impl Plan {
                             plan.current().await?;
                             let worktree = plan.path.clone();
                             let source = NativeCheckoutSource::https(plan.source.url())?;
+                            let egress_policy = services.egress_policy();
                             let outcome = tokio::task::spawn_blocking(move || {
                                 if let Some(force) = force {
-                                    intent_git::native_checkout::push_original(
+                                    intent_git::native_checkout::push_original_with_egress(
                                         &worktree,
                                         &source,
                                         &branch,
                                         force,
                                         &mut credential,
+                                        Some(&egress_policy),
                                     )
                                     .map(|selected| {
                                         Some(intent_git::push::PushOutcome {
@@ -217,11 +219,12 @@ impl Plan {
                                         })
                                     })
                                 } else {
-                                    intent_git::native_checkout::fetch_original(
+                                    intent_git::native_checkout::fetch_original_with_egress(
                                         &worktree,
                                         &source,
                                         &branch,
                                         &mut credential,
+                                        Some(&egress_policy),
                                     )?;
                                     Ok(None)
                                 }

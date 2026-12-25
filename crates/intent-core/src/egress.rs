@@ -28,16 +28,42 @@ pub const EGRESS_ALLOWLIST_ENV: &str = "INTENTD_EGRESS_ALLOWLIST";
 /// One parsed entry in [`EgressAllowlist`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EgressAllowEntry {
-    /// Exact lowercased hostname (trailing dot stripped), e.g. `ghe.corp.internal`.
-    Host(String),
+    /// Exact lowercased hostname (trailing dot stripped), e.g. `ghe.corp.internal`
+    /// or `ghe.corp.internal:8443`.
+    Host { host: String, port: Option<u16> },
     /// Wildcard domain suffix (`*.corp.internal` stored as `.corp.internal`).
     /// Matches subdomains like `a.corp.internal` and `a.b.corp.internal`, not
     /// bare `corp.internal`.
-    HostSuffix(String),
+    HostSuffix { suffix: String, port: Option<u16> },
     /// IPv4 network prefix (`network` already masked to `prefix` bits).
-    CidrV4 { network: u32, prefix: u8 },
+    CidrV4 {
+        network: u32,
+        prefix: u8,
+        port: Option<u16>,
+    },
     /// IPv6 network prefix (`network` already masked to `prefix` bits).
-    CidrV6 { network: u128, prefix: u8 },
+    CidrV6 {
+        network: u128,
+        prefix: u8,
+        port: Option<u16>,
+    },
+}
+
+fn parse_optional_port(raw_port: &str, raw_entry: &str) -> Result<u16, String> {
+    let port: u16 = raw_port
+        .parse()
+        .map_err(|_| format!("invalid port in entry {raw_entry:?}"))?;
+    if port == 0 {
+        return Err(format!("port 0 is not permitted in entry {raw_entry:?}"));
+    }
+    Ok(port)
+}
+
+fn port_matches(entry_port: Option<u16>, target_port: Option<u16>) -> bool {
+    match entry_port {
+        None => true,
+        Some(expected) => target_port == Some(expected),
+    }
 }
 
 impl EgressAllowEntry {
@@ -83,6 +109,7 @@ impl EgressAllowEntry {
                     Ok(Self::CidrV4 {
                         network: u32::from(v4) & mask,
                         prefix,
+                        port: None,
                     })
                 }
                 IpAddr::V6(v6) => {
@@ -95,40 +122,86 @@ impl EgressAllowEntry {
                     Ok(Self::CidrV6 {
                         network: u128::from(v6) & mask,
                         prefix,
+                        port: None,
                     })
                 }
             };
         }
 
-        // Bare IP address (IPv4 or IPv6, optional brackets for IPv6).
-        let unbracketed = token
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(token);
-        if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        // Bracketed IPv6 (`[::1]` or `[::1]:8443`).
+        if let Some(after_open) = token.strip_prefix('[') {
+            let Some((v6_str, rest)) = after_open.split_once(']') else {
+                return Err(format!(
+                    "invalid IPv6 entry {token:?}: missing closing bracket"
+                ));
+            };
+            let v6: Ipv6Addr = v6_str
+                .parse()
+                .map_err(|_| format!("invalid IPv6 address in entry {token:?}"))?;
+            let port = if rest.is_empty() {
+                None
+            } else if let Some(port_str) = rest.strip_prefix(':') {
+                Some(parse_optional_port(port_str, token)?)
+            } else {
+                return Err(format!(
+                    "invalid IPv6 entry {token:?}: unexpected trailing characters {rest:?}"
+                ));
+            };
+            return Ok(Self::CidrV6 {
+                network: u128::from(v6),
+                prefix: 128,
+                port,
+            });
+        }
+
+        // Unbracketed bare IP address (IPv4 or IPv6 without port).
+        if let Ok(ip) = token.parse::<IpAddr>() {
             return Ok(match ip {
                 IpAddr::V4(v4) => Self::CidrV4 {
                     network: u32::from(v4),
                     prefix: 32,
+                    port: None,
                 },
                 IpAddr::V6(v6) => Self::CidrV6 {
                     network: u128::from(v6),
                     prefix: 128,
+                    port: None,
                 },
             });
         }
 
-        // Reject host:port or stray brackets / colons on hostnames.
-        if token.contains(':') || token.contains('[') || token.contains(']') {
-            return Err(format!(
-                "invalid host entry {token:?}: ports and brackets are not permitted (use bare host or IP/CIDR)"
-            ));
+        // Reject stray brackets.
+        if token.contains('[') || token.contains(']') {
+            return Err(format!("invalid host entry {token:?}: unexpected brackets"));
         }
 
-        let lower = token.trim_end_matches('.').to_ascii_lowercase();
+        // Optional `:port` suffix for IPv4 or hostname / `*.domain`.
+        let (host_part, port) = if let Some((h, p)) = token.rsplit_once(':') {
+            if h.contains(':') {
+                return Err(format!(
+                    "invalid entry {token:?}: bracket IPv6 addresses when specifying a port"
+                ));
+            }
+            (h, Some(parse_optional_port(p, token)?))
+        } else {
+            (token, None)
+        };
+
+        if let Ok(v4) = host_part.parse::<Ipv4Addr>() {
+            return Ok(Self::CidrV4 {
+                network: u32::from(v4),
+                prefix: 32,
+                port,
+            });
+        }
+
+        let lower = host_part.trim_end_matches('.').to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix("*.") {
             validate_hostname(rest, token)?;
-            return Ok(Self::HostSuffix(format!(".{rest}")));
+            return Ok(Self::HostSuffix {
+                suffix: format!(".{rest}"),
+                port,
+            });
         }
         if lower.contains('*') {
             return Err(format!(
@@ -136,31 +209,56 @@ impl EgressAllowEntry {
             ));
         }
         validate_hostname(&lower, token)?;
-        Ok(Self::Host(lower))
+        Ok(Self::Host { host: lower, port })
     }
 
-    fn matches_host(&self, host_lower: &str) -> bool {
+    fn matches_host(&self, host_lower: &str, target_port: Option<u16>) -> bool {
         match self {
-            Self::Host(h) => host_lower == h,
-            Self::HostSuffix(suffix) => {
-                host_lower.len() > suffix.len() && host_lower.ends_with(suffix)
+            Self::Host { host, port } => host_lower == host && port_matches(*port, target_port),
+            Self::HostSuffix { suffix, port } => {
+                host_lower.len() > suffix.len()
+                    && host_lower.ends_with(suffix)
+                    && port_matches(*port, target_port)
             }
             Self::CidrV4 { .. } | Self::CidrV6 { .. } => false,
         }
     }
 
-    fn matches_ip(&self, ip: IpAddr) -> bool {
+    fn matches_ip(&self, ip: IpAddr, target_port: Option<u16>) -> bool {
         match (self, ip) {
-            (Self::CidrV4 { network, prefix }, IpAddr::V4(v4)) => {
-                (u32::from(v4) & ipv4_mask(*prefix)) == *network
+            (
+                Self::CidrV4 {
+                    network,
+                    prefix,
+                    port,
+                },
+                IpAddr::V4(v4),
+            ) => {
+                (u32::from(v4) & ipv4_mask(*prefix)) == *network && port_matches(*port, target_port)
             }
-            (Self::CidrV4 { network, prefix }, IpAddr::V6(v6)) => {
+            (
+                Self::CidrV4 {
+                    network,
+                    prefix,
+                    port,
+                },
+                IpAddr::V6(v6),
+            ) => {
                 // Match IPv4-mapped IPv6 (`::ffff:a.b.c.d`) against IPv4 CIDRs.
                 v6.to_ipv4_mapped()
                     .is_some_and(|v4| (u32::from(v4) & ipv4_mask(*prefix)) == *network)
+                    && port_matches(*port, target_port)
             }
-            (Self::CidrV6 { network, prefix }, IpAddr::V6(v6)) => {
+            (
+                Self::CidrV6 {
+                    network,
+                    prefix,
+                    port,
+                },
+                IpAddr::V6(v6),
+            ) => {
                 (u128::from(v6) & ipv6_mask(*prefix)) == *network
+                    && port_matches(*port, target_port)
             }
             _ => false,
         }
@@ -223,7 +321,9 @@ impl EgressAllowlist {
         for part in raw.split(',') {
             let trimmed = part.trim();
             if trimmed.is_empty() {
-                continue;
+                return Err(format!(
+                    "{EGRESS_ALLOWLIST_ENV}: empty comma-separated entry in {raw:?}"
+                ));
             }
             let entry = EgressAllowEntry::parse(trimmed)
                 .map_err(|e| format!("{EGRESS_ALLOWLIST_ENV}: {e}"))?;
@@ -250,25 +350,42 @@ impl EgressAllowlist {
         self.entries.len()
     }
 
-    /// Whether `host` matches an exact or `*.domain` host entry.
+    /// Whether `host` matches an exact or `*.domain` host entry (without port constraint).
+    ///
+    /// IP literals never match host or host-suffix entries; they must match an
+    /// explicit IP/CIDR rule via [`Self::allows_ip`] or [`Self::allows_ip_port`].
     #[must_use]
     pub fn allows_host(&self, host: &str) -> bool {
+        self.allows_host_port(host, None)
+    }
+
+    /// Whether `(host, port)` matches an exact or `*.domain` host entry.
+    #[must_use]
+    pub fn allows_host_port(&self, host: &str, port: Option<u16>) -> bool {
         let normalized = host
             .trim()
             .trim_start_matches('[')
             .trim_end_matches(']')
             .trim_end_matches('.')
             .to_ascii_lowercase();
-        if normalized.is_empty() {
+        if normalized.is_empty() || normalized.parse::<IpAddr>().is_ok() {
             return false;
         }
-        self.entries.iter().any(|e| e.matches_host(&normalized))
+        self.entries
+            .iter()
+            .any(|e| e.matches_host(&normalized, port))
     }
 
-    /// Whether `ip` matches a configured IPv4 or IPv6 CIDR/address entry.
+    /// Whether `ip` matches a configured IPv4 or IPv6 CIDR/address entry (without port constraint).
     #[must_use]
     pub fn allows_ip(&self, ip: IpAddr) -> bool {
-        self.entries.iter().any(|e| e.matches_ip(ip))
+        self.allows_ip_port(ip, None)
+    }
+
+    /// Whether `(ip, port)` matches a configured IPv4 or IPv6 CIDR/address entry.
+    #[must_use]
+    pub fn allows_ip_port(&self, ip: IpAddr, port: Option<u16>) -> bool {
+        self.entries.iter().any(|e| e.matches_ip(ip, port))
     }
 }
 
@@ -286,7 +403,8 @@ pub enum EgressBlockReason {
 }
 
 impl EgressBlockReason {
-    /// The offending IP address.
+    /// The offending IP address — **for server-side structured logs only**;
+    /// never include resolved internal IPs in client-facing error messages.
     #[must_use]
     pub const fn ip(self) -> IpAddr {
         match self {
@@ -295,19 +413,31 @@ impl EgressBlockReason {
             }
         }
     }
+
+    /// Machine-readable refusal category safe to return to callers.
+    #[must_use]
+    pub const fn category(self) -> &'static str {
+        match self {
+            Self::CloudMetadata(_) => "cloud-metadata",
+            Self::UnspecifiedOrSpecial(_) => "special-use",
+            Self::PrivateNetwork(_) => "private-network",
+        }
+    }
 }
 
 impl fmt::Display for EgressBlockReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Deliberately omit the resolved IP address so client-facing errors
+        // cannot be used as an internal DNS enumeration oracle.
         match self {
-            Self::CloudMetadata(ip) => {
-                write!(f, "the address {ip} is a blocked cloud metadata endpoint")
+            Self::CloudMetadata(_) => {
+                write!(f, "target resolves to a blocked cloud metadata endpoint")
             }
-            Self::UnspecifiedOrSpecial(ip) => {
-                write!(f, "the address {ip} is on a blocked special-use network")
+            Self::UnspecifiedOrSpecial(_) => {
+                write!(f, "target resolves to a blocked special-use network")
             }
-            Self::PrivateNetwork(ip) => {
-                write!(f, "the address {ip} is on a blocked network")
+            Self::PrivateNetwork(_) => {
+                write!(f, "target resolves to a blocked private network")
             }
         }
     }
@@ -381,11 +511,25 @@ impl EgressPolicy {
     }
 
     /// Check whether `ip` (optionally resolved from `host`) is permitted under
-    /// this egress policy.
+    /// this egress policy (port-agnostic; matches only port-unrestricted entries).
     ///
     /// # Errors
     /// Returns [`EgressBlockReason`] when the address is disallowed.
     pub fn check_ip(&self, host: Option<&str>, ip: IpAddr) -> Result<(), EgressBlockReason> {
+        self.check_ip_port(host, ip, None)
+    }
+
+    /// Check whether `(ip, port)` (optionally resolved from `host`) is permitted
+    /// under this egress policy.
+    ///
+    /// # Errors
+    /// Returns [`EgressBlockReason`] when the address is disallowed.
+    pub fn check_ip_port(
+        &self,
+        host: Option<&str>,
+        ip: IpAddr,
+        port: Option<u16>,
+    ) -> Result<(), EgressBlockReason> {
         let Self::Restricted { allowlist } = self else {
             return Ok(());
         };
@@ -399,11 +543,51 @@ impl EgressPolicy {
         if is_unallowlistable_special_ip(ip) {
             return Err(EgressBlockReason::UnspecifiedOrSpecial(ip));
         }
-        if allowlist.allows_ip(ip) || host.is_some_and(|h| allowlist.allows_host(h)) {
+        if allowlist.allows_ip_port(ip, port)
+            || host.is_some_and(|h| allowlist.allows_host_port(h, port))
+        {
             return Ok(());
         }
         Err(EgressBlockReason::PrivateNetwork(ip))
     }
+}
+
+/// Generate a per-proxy random token (256-bit `UUIDv4`) and its expected
+/// `Basic <base64("intent:<token>")>` `Proxy-Authorization` header value.
+#[must_use]
+pub fn random_proxy_basic_auth() -> (String, String) {
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let raw = format!("intent:{token}");
+    let header = format!("Basic {}", encode_base64(raw.as_bytes()));
+    (token, header)
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 /// Extract an IPv4 address embedded inside an IPv6 transition representation:
@@ -701,7 +885,11 @@ mod tests {
 
         for bad in [
             "https://ghe.corp.internal",
-            "ghe.corp.internal:8443",
+            "ghe.corp.internal:0",
+            "ghe.corp.internal:notaport",
+            "[fd00::1]:0",
+            "[fd00::1]:99999",
+            "[fd00::1]:",
             "ghe.corp.internal/org/repo",
             "10.0.0.0/33",
             "fd00::/129",
@@ -710,9 +898,103 @@ mod tests {
             "*.",
             "a.*.corp.net",
             "-bad.corp.net",
+            "10.0.0.1,,10.0.0.2",
+            ",10.0.0.1",
+            "10.0.0.1,",
         ] {
             let err = EgressAllowlist::parse(Some(bad)).unwrap_err();
             assert!(err.contains(EGRESS_ALLOWLIST_ENV), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn host_port_allowlist_and_ip_literal_suffix_isolation() {
+        let allow = EgressAllowlist::parse(Some(
+            "ghe.corp.internal:8443,*.git.internal:9443,10.20.0.5:8443,[fd12::5]:8443,*.1",
+        ))
+        .unwrap();
+        let policy = EgressPolicy::restricted_with_allowlist(allow.clone());
+
+        // Host+port only matches the specified port.
+        assert!(policy
+            .check_ip_port(
+                Some("ghe.corp.internal"),
+                "10.99.0.1".parse().unwrap(),
+                Some(8443)
+            )
+            .is_ok());
+        assert!(policy
+            .check_ip_port(
+                Some("ghe.corp.internal"),
+                "10.99.0.1".parse().unwrap(),
+                Some(443)
+            )
+            .is_err());
+
+        // Wildcard+port matches subdomains only on that port.
+        assert!(policy
+            .check_ip_port(
+                Some("a.git.internal"),
+                "10.99.0.1".parse().unwrap(),
+                Some(9443)
+            )
+            .is_ok());
+        assert!(policy
+            .check_ip_port(
+                Some("a.git.internal"),
+                "10.99.0.1".parse().unwrap(),
+                Some(443)
+            )
+            .is_err());
+
+        // IPv4/IPv6 with explicit port only matches that port.
+        assert!(policy
+            .check_ip_port(None, "10.20.0.5".parse().unwrap(), Some(8443))
+            .is_ok());
+        assert!(policy
+            .check_ip_port(None, "10.20.0.5".parse().unwrap(), Some(22))
+            .is_err());
+        assert!(policy
+            .check_ip_port(None, "fd12::5".parse().unwrap(), Some(8443))
+            .is_ok());
+        assert!(policy
+            .check_ip_port(None, "fd12::5".parse().unwrap(), Some(443))
+            .is_err());
+
+        // IP literals MUST NEVER match `HostSuffix` rules like `*.1`.
+        assert!(!allow.allows_host("127.0.0.1"));
+        assert!(!allow.allows_host("10.0.0.1"));
+        assert!(policy
+            .check_ip_port(Some("127.0.0.1"), "127.0.0.1".parse().unwrap(), Some(443))
+            .is_err());
+    }
+
+    #[test]
+    fn block_reason_display_never_leaks_internal_ip() {
+        let cases = [
+            (
+                EgressBlockReason::CloudMetadata("169.254.169.254".parse().unwrap()),
+                "169.254.169.254",
+                "cloud-metadata",
+            ),
+            (
+                EgressBlockReason::PrivateNetwork("10.42.17.99".parse().unwrap()),
+                "10.42.17.99",
+                "private-network",
+            ),
+            (
+                EgressBlockReason::UnspecifiedOrSpecial("0.0.0.0".parse().unwrap()),
+                "0.0.0.0",
+                "special-use",
+            ),
+        ];
+        for (reason, raw_ip, category) in cases {
+            assert_eq!(reason.category(), category);
+            let rendered = reason.to_string();
+            assert!(
+                !rendered.contains(raw_ip),
+                "display must not leak resolved IP {raw_ip}: {rendered}"
+            );
         }
     }
 
