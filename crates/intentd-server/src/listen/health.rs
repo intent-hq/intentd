@@ -170,10 +170,10 @@ async fn handle_request(
         }
         (&Method::GET | &Method::HEAD, "/metrics") => {
             source.metrics().record_metrics_endpoint();
-            let snap = source.metrics_snapshot().await;
             let body = if is_head {
                 Bytes::new()
             } else {
+                let snap = source.metrics_snapshot().await;
                 Bytes::from(source.metrics().render_prometheus(&snap))
             };
             let mut resp = Response::new(Full::new(body));

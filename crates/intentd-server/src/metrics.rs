@@ -18,7 +18,7 @@ pub struct ServerMetricsSnapshot {
     pub ready: bool,
     /// `"connected"`, `"disconnected"`, or `"not_used"`.
     pub nats_state: &'static str,
-    /// `Some("ok")`, `Some("unhealthy")`, or `None` when object storage is not installed.
+    /// `Some("ok")`, `Some("degraded")`, or `None` when object storage is not installed.
     pub object_storage_health: Option<&'static str>,
     pub tokio_alive_tasks: usize,
 }
@@ -205,7 +205,7 @@ impl ServerMetrics {
         if let Some(health) = snap.object_storage_health {
             let _ = writeln!(
                 out,
-                "# HELP intentd_server_object_storage_ok Whether the configured object storage backend is healthy (1 = ok, 0 = unhealthy)."
+                "# HELP intentd_server_object_storage_ok Whether the configured object storage backend is healthy (1 = ok, 0 = degraded)."
             );
             let _ = writeln!(out, "# TYPE intentd_server_object_storage_ok gauge");
             let _ = writeln!(

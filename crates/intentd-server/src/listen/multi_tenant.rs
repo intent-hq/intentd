@@ -459,6 +459,10 @@ struct SharedRouterState {
     /// `GET /ready` succeeds with no tenant mounted (a dynamic server, which
     /// takes clients for whatever it claims next).
     ready_without_tenants: std::sync::atomic::AtomicBool,
+    /// Set on graceful shutdown (SIGTERM/SIGINT) so `/ready` and `/readyz`
+    /// immediately return `503 {"status":"draining"}` while `/health` and
+    /// `/healthz` stay `200` until the process exits.
+    draining: std::sync::atomic::AtomicBool,
     /// Lock-free Prometheus counters served on `GET /metrics`.
     metrics: ServerMetrics,
 }
@@ -520,8 +524,12 @@ impl SharedRouterState {
         for addr in self.public_bound_addresses() {
             slot.ws.add_bound_address(addr);
         }
+        let prev = map.insert(tenant, slot);
         self.metrics.record_tenant_mount();
-        map.insert(tenant, slot)
+        if prev.is_some() {
+            self.metrics.record_tenant_unmount();
+        }
+        prev
     }
 
     fn tenant_role_counts(&self) -> (usize, usize, usize, usize) {
@@ -567,6 +575,7 @@ impl SharedRouterState {
     async fn evaluate_ready_parts(
         &self,
     ) -> (bool, &'static str, String, usize, Option<&'static str>) {
+        let draining = self.draining.load(std::sync::atomic::Ordering::Acquire);
         let (tenants, _, _) = self.health_counts();
         let tenants = if self
             .ready_without_tenants
@@ -579,8 +588,8 @@ impl SharedRouterState {
         // A process holding a tenant lease is never made unready for NATS: it
         // serves its own tenants' events without NATS, and taking the holder out
         // of rotation would blackhole them (today's holder-sticky routing sends
-        // every client there).
-        let nats_unready = if self.holds_tenant_lease() {
+        // every client there). Skip the async NATS probe when already draining.
+        let nats_unready = if draining || self.holds_tenant_lease() {
             false
         } else {
             match self.nats_readiness() {
@@ -593,7 +602,7 @@ impl SharedRouterState {
         let migrating = crate::startup_migration::migrating_tenants_count();
         #[cfg(not(feature = "postgres"))]
         let migrating = 0;
-        let (status, body) = ready_response(tenants, migrating, nats_unready, obj_health);
+        let (status, body) = ready_response(draining, tenants, migrating, nats_unready, obj_health);
         let is_ready = status == "200 OK";
         (is_ready, status, body, migrating, obj_health)
     }
@@ -784,6 +793,7 @@ impl MultiTenantListener {
             nats_readiness: RwLock::new(None),
             peer_drain: PeerLinkDrain::default(),
             ready_without_tenants: std::sync::atomic::AtomicBool::new(false),
+            draining: std::sync::atomic::AtomicBool::new(false),
             metrics: ServerMetrics::new(),
         });
 
@@ -907,6 +917,15 @@ impl MultiTenantListener {
         self.shared
             .ready_without_tenants
             .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Mark this server as draining for graceful shutdown so `/ready` and
+    /// `/readyz` immediately report `503 {"status":"draining"}` (and
+    /// `intentd_server_ready 0`) while `/health` and `/healthz` remain `200`.
+    pub fn mark_draining(&self) {
+        self.shared
+            .draining
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Mount (or replace) `mount.tenant` on this listener.
@@ -1656,13 +1675,17 @@ async fn write_health<W: AsyncWrite + Unpin>(
 /// once at least one tenant is mounted. In static mode the listener starts
 /// after all configured tenants finish opening/migrating.
 fn ready_response(
+    draining: bool,
     tenants: usize,
     migrating: usize,
     nats_unready: bool,
     obj_health: Option<&'static str>,
 ) -> (&'static str, String) {
     let mut fields = Vec::with_capacity(4);
-    let status = if tenants > 0 && nats_unready {
+    let status = if draining {
+        fields.push("\"status\":\"draining\"".to_owned());
+        "503 Service Unavailable"
+    } else if tenants > 0 && nats_unready {
         fields.push("\"status\":\"degraded\"".to_owned());
         fields.push("\"nats\":\"disconnected\"".to_owned());
         if migrating > 0 {
@@ -1735,6 +1758,7 @@ mod tests {
             nats_readiness: RwLock::new(None),
             peer_drain: PeerLinkDrain::default(),
             ready_without_tenants: std::sync::atomic::AtomicBool::new(false),
+            draining: std::sync::atomic::AtomicBool::new(false),
             metrics: ServerMetrics::new(),
         };
 
@@ -1804,6 +1828,7 @@ mod tests {
             nats_readiness: RwLock::new(None),
             peer_drain: PeerLinkDrain::default(),
             ready_without_tenants: std::sync::atomic::AtomicBool::new(false),
+            draining: std::sync::atomic::AtomicBool::new(false),
             metrics: ServerMetrics::new(),
         };
         assert_eq!(
@@ -1820,28 +1845,42 @@ mod tests {
     #[test]
     fn ready_response_reports_migrating_only_as_503_when_no_tenants_mounted() {
         assert_eq!(
-            ready_response(0, 1, false, Some("ok")),
+            ready_response(true, 2, 0, false, Some("ok")),
+            (
+                "503 Service Unavailable",
+                "{\"status\":\"draining\",\"objectStorage\":\"ok\"}".to_owned()
+            )
+        );
+        assert_eq!(
+            ready_response(true, 2, 0, false, None),
+            (
+                "503 Service Unavailable",
+                "{\"status\":\"draining\"}".to_owned()
+            )
+        );
+        assert_eq!(
+            ready_response(false, 0, 1, false, Some("ok")),
             (
                 "503 Service Unavailable",
                 "{\"status\":\"migrating\",\"tenants\":0,\"migratingTenants\":1,\"objectStorage\":\"ok\"}".to_owned()
             )
         );
         assert_eq!(
-            ready_response(2, 1, false, Some("ok")),
+            ready_response(false, 2, 1, false, Some("ok")),
             (
                 "200 OK",
                 "{\"status\":\"ready\",\"migratingTenants\":1,\"objectStorage\":\"ok\"}".to_owned()
             )
         );
         assert_eq!(
-            ready_response(2, 0, false, Some("ok")),
+            ready_response(false, 2, 0, false, Some("ok")),
             (
                 "200 OK",
                 "{\"status\":\"ready\",\"objectStorage\":\"ok\"}".to_owned()
             )
         );
         assert_eq!(
-            ready_response(0, 0, false, None),
+            ready_response(false, 0, 0, false, None),
             (
                 "503 Service Unavailable",
                 "{\"status\":\"starting\"}".to_owned()

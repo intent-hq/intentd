@@ -126,9 +126,6 @@ pub(crate) async fn serve<S: std::future::Future<Output = ()>>(
     )
     .await?;
     let _ = peer_drain.set(listeners.peer_link_drain());
-    // A dynamic server takes clients for whatever it claims next: ready
-    // with no tenant, so a scale-out's new server joins the rotation.
-    listeners.set_ready_without_tenants();
 
     let build_commit = intent_transport::build_commit().unwrap_or("");
     let registering = ServerProcessKeeper::register_and_spawn_with_health(
@@ -145,6 +142,7 @@ pub(crate) async fn serve<S: std::future::Future<Output = ()>>(
     let keeper = tokio::select! {
         keeper = registering => keeper,
         () = &mut shutdown => {
+            listeners.mark_draining();
             cluster_reverse.stop_all().await;
             listeners.stop().await;
             return Ok(ExitCode::SUCCESS);
@@ -153,6 +151,7 @@ pub(crate) async fn serve<S: std::future::Future<Output = ()>>(
     let keeper = match keeper {
         Ok(keeper) => keeper,
         Err(error) => {
+            listeners.mark_draining();
             cluster_reverse.stop_all().await;
             listeners.stop().await;
             return Err(format!("register server_process: {error}"));
@@ -160,6 +159,10 @@ pub(crate) async fn serve<S: std::future::Future<Output = ()>>(
     };
     let registration = keeper.registration().clone();
     let mut keeper = Some(keeper);
+    // A dynamic server takes clients for whatever it claims next: ready
+    // once registered in `server_process`, so a scale-out's new server joins
+    // the rotation only after Postgres registration succeeds.
+    listeners.set_ready_without_tenants();
     tracing::info!(
         instance = %instance,
         internal_addr = %internal_addr,
@@ -246,6 +249,8 @@ pub(crate) async fn serve<S: std::future::Future<Output = ()>>(
         let stopping = tokio::select! {
             () = &mut pass => false,
             () = &mut shutdown => {
+                // Immediately flip `/ready` to 503 draining while any in-flight claim finishes.
+                listeners.mark_draining();
                 // The pass claims nothing more; the claim in flight gets a
                 // short grace.
                 halt.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -260,7 +265,10 @@ pub(crate) async fn serve<S: std::future::Future<Output = ()>>(
         }
     }
 
-    // Drain: peers stop ranking this server, then see its hints name no
+    // Drain: flip readiness to 503 immediately so kubelet removes the pod from
+    // rotation before placement drain, deregistration, and listener shutdown.
+    listeners.mark_draining();
+    // Peers stop ranking this server, then see its hints name no
     // live server once it deregisters, and claim each tenant once its lease
     // is released.
     tracing::info!(

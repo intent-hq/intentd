@@ -300,7 +300,7 @@ async fn dedicated_health_listener_serves_probes_and_metrics_and_blocks_wss_and_
             tenant: "cloud-co",
             services: &cl_svc,
             bus: &cl_bus,
-            reverse: cl_rev,
+            reverse: cl_rev.clone(),
             connections: &cl_conns,
             router_fingerprint: None,
         })
@@ -446,7 +446,36 @@ async fn dedicated_health_listener_serves_probes_and_metrics_and_blocks_wss_and_
         m1.body
     );
 
-    // 6. Unmount one tenant and verify gauges & unmount counter update.
+    // 6. Replacing an already-mounted tenant records both mount and unmount so
+    // `mounts - unmounts == mounted`, and unmounting decrements cleanly.
+    listener
+        .mount_tenant(TenantMount {
+            tenant: "cloud-co",
+            services: &cl_svc,
+            bus: &cl_bus,
+            reverse: cl_rev,
+            connections: &cl_conns,
+            router_fingerprint: None,
+        })
+        .await
+        .expect("replace cloud tenant");
+    let m_rep = plain_http(health_port, "GET", "/metrics").await;
+    assert_eq!(
+        metric_value(
+            &m_rep.body,
+            r#"intentd_server_tenants_mounted{role="owner"}"#
+        ),
+        2
+    );
+    assert_eq!(
+        metric_value(&m_rep.body, "intentd_server_tenant_mounts_total"),
+        3
+    );
+    assert_eq!(
+        metric_value(&m_rep.body, "intentd_server_tenant_unmounts_total"),
+        1
+    );
+
     listener.unmount_tenant("cloud-co").await;
     let m2 = plain_http(health_port, "GET", "/metrics").await;
     assert_eq!(
@@ -455,8 +484,30 @@ async fn dedicated_health_listener_serves_probes_and_metrics_and_blocks_wss_and_
     );
     assert_eq!(
         metric_value(&m2.body, "intentd_server_tenant_unmounts_total"),
-        1
+        2
     );
+
+    // 7. Marking draining flips /ready and /readyz to 503 {"status":"draining"}
+    // and intentd_server_ready to 0 while /health and /healthz stay 200.
+    listener.mark_draining();
+    for path in ["/ready", "/readyz"] {
+        let resp = plain_http(health_port, "GET", path).await;
+        assert_eq!(resp.status_code, 503, "GET {path} while draining");
+        let json: Value = serde_json::from_str(&resp.body).unwrap();
+        assert_eq!(json["status"], "draining");
+    }
+    for path in ["/health", "/healthz"] {
+        let resp = plain_http(health_port, "GET", path).await;
+        assert_eq!(
+            resp.status_code, 200,
+            "GET {path} must stay 200 while draining"
+        );
+        let json: Value = serde_json::from_str(&resp.body).unwrap();
+        assert_eq!(json["status"], "ok");
+    }
+    let m3 = plain_http(health_port, "GET", "/metrics").await;
+    assert_eq!(m3.status_code, 200);
+    assert_eq!(metric_value(&m3.body, "intentd_server_ready"), 0);
 
     listener.stop().await;
 }
