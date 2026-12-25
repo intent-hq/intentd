@@ -1411,6 +1411,13 @@ async fn write_health<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Build the `GET /ready` HTTP status line and JSON body.
+///
+/// Note: in dynamic placement mode the HTTP listener binds before tenants are
+/// claimed, so `/ready` serves `503 {"status":"migrating","tenants":0,"migratingTenants":N}`
+/// during initial start-up migrations and `200 {"status":"ready","migratingTenants":N}`
+/// once at least one tenant is mounted. In static mode the listener starts
+/// after all configured tenants finish opening/migrating.
 fn ready_response(
     tenants: usize,
     migrating: usize,
@@ -1433,7 +1440,8 @@ fn ready_response(
         "200 OK"
     } else if migrating > 0 {
         fields.push("\"status\":\"migrating\"".to_owned());
-        fields.push(format!("\"tenants\":{migrating}"));
+        fields.push("\"tenants\":0".to_owned());
+        fields.push(format!("\"migratingTenants\":{migrating}"));
         "503 Service Unavailable"
     } else {
         fields.push("\"status\":\"starting\"".to_owned());
@@ -1599,7 +1607,7 @@ mod tests {
             ready_response(0, 1, false, Some("ok")),
             (
                 "503 Service Unavailable",
-                "{\"status\":\"migrating\",\"tenants\":1,\"objectStorage\":\"ok\"}".to_owned()
+                "{\"status\":\"migrating\",\"tenants\":0,\"migratingTenants\":1,\"objectStorage\":\"ok\"}".to_owned()
             )
         );
         assert_eq!(

@@ -827,6 +827,26 @@ impl PgStore {
         Ok(updated)
     }
 
+    async fn clear_retired_workspace_paths(&self, workspace_id: &WorkspaceId) -> Result<bool> {
+        let retired = crate::enum_to_db(&intent_core::WorkspaceStatus::Retired)?;
+        let mut tx = self.begin_write().await?;
+        let updated = sqlx::query(
+            "UPDATE workspace \
+             SET repository_path = NULL, worktree_path = NULL \
+             WHERE tenant_id = $1 AND id = $2 AND status = $3 AND repo_id IS NULL",
+        )
+        .bind(self.tenant())
+        .bind(&workspace_id.0)
+        .bind(retired)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected()
+            > 0;
+        tx.commit().await.map_err(db)?;
+        Ok(updated)
+    }
+
     async fn reconcile_object_usage(&self, app_bundle_bytes: u64) -> Result<u64> {
         let mut tx = self.begin_write().await?;
         let attachments_bytes: i64 = sqlx::query_scalar(
@@ -1335,6 +1355,16 @@ impl TenantObjectStore {
         self.store
             .attach_workspace_repo_and_clear_paths(workspace_id, repo_id)
             .await
+    }
+
+    /// Clear dead legacy `repository_path` and `worktree_path` columns on a
+    /// `Retired` workspace whose checkout was already removed on disk (keeping
+    /// `repo_id = NULL`), in one fenced write transaction under `tenant_writer`.
+    ///
+    /// # Errors
+    /// `Error::NotOwner` when fenced; `Error::Internal` on database error.
+    pub async fn clear_retired_workspace_paths(&self, workspace_id: &WorkspaceId) -> Result<bool> {
+        self.store.clear_retired_workspace_paths(workspace_id).await
     }
 
     /// Recompute exact `tenant_object_usage.bytes` from the committed

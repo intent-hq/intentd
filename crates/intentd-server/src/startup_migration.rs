@@ -30,11 +30,13 @@
 //!   module with one call site in `serve::try_serve_tenant_with`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use futures_util::StreamExt as _;
 use intent_core::tenant_fence::TenantFence;
 use intent_core::{Error, GitRemoteUrl, RepoRef, Result, Workspace, WorkspaceId, WorkspaceStatus};
 use intent_object_store::packs::{pack_key, PackKind};
@@ -49,7 +51,8 @@ use intent_repo_engine::{
     PostgresRefStore, RefExpectation, RefStore as _, RefUpdate,
 };
 use intent_store::postgres::{
-    NoteAssetRecord, PgPool, RepositoryStore, ScriptOutputSnapshotRecord, TenantObjectStore,
+    NoteAssetRecord, PgPool, RepositoryStore, ScriptOutputSnapshotRecord, SnapshotPointerMove,
+    TenantObjectStore,
 };
 use intent_store::{AttachmentRecord, Store};
 use sha2::Digest as _;
@@ -153,9 +156,10 @@ fn chief_attachments_dir(dir: &Path) -> PathBuf {
     dir.join("chief-cwd").join(".intent").join("attachments")
 }
 
-fn workspace_has_legacy_paths(ws: &Workspace) -> bool {
+pub(crate) fn workspace_has_legacy_paths(ws: &Workspace) -> bool {
     let non_empty = |opt: Option<&str>| opt.map(str::trim).is_some_and(|p| !p.is_empty());
     ws.status != WorkspaceStatus::Deleted
+        && !ws.plain_folder
         && ws.repo_id.is_none()
         && (non_empty(ws.repository_path.as_deref()) || non_empty(ws.worktree_path.as_deref()))
 }
@@ -169,10 +173,39 @@ fn check_fenced(tenant: &str, fence: &TenantFence) -> Result<()> {
     Ok(())
 }
 
-fn sha256_bytes(bytes: &[u8]) -> ([u8; 32], String) {
-    let digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
-    let hex = hex_sha256(digest);
-    (digest, hex)
+/// Stream-hash an on-disk file in `spawn_blocking` using a fixed 64 KiB buffer
+/// so large attachments, bundles, and Git packfiles never load whole payloads
+/// into RAM or block Tokio worker threads.
+async fn hash_file_streaming(path: PathBuf) -> Result<(u64, [u8; 32], String)> {
+    tokio::task::spawn_blocking(move || {
+        let mut file = std::fs::File::open(&path)
+            .map_err(|e| Error::Internal(format!("open {} for hashing: {e}", path.display())))?;
+        let mut hasher = sha2::Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            let n = file.read(&mut buf).map_err(|e| {
+                Error::Internal(format!("read {} for hashing: {e}", path.display()))
+            })?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            total = total.saturating_add(n as u64);
+        }
+        let digest: [u8; 32] = hasher.finalize().into();
+        let hex = hex_sha256(digest);
+        Ok((total, digest, hex))
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("stream-hash worker join error: {e}")))?
+}
+
+async fn canonicalize_best_effort(path: PathBuf) -> Option<PathBuf> {
+    tokio::task::spawn_blocking(move || intent_core::canonicalize(&path).ok())
+        .await
+        .ok()
+        .flatten()
 }
 
 fn validate_single_segment(seg: &str, label: &str) -> Result<()> {
@@ -357,6 +390,7 @@ pub async fn migrate_tenant_on_startup(params: MigrationParams<'_>) -> Result<Mi
         report.workspaces_migrated = migrate_hub_repos(
             tenant,
             params.pool,
+            params.store,
             params.dir,
             params.scratch,
             params.lease_epoch,
@@ -418,6 +452,9 @@ pub async fn migrate_tenant_on_startup(params: MigrationParams<'_>) -> Result<Mi
             )));
         }
     }
+
+    // Re-check fence immediately before deleting any legacy directory.
+    check_fenced(tenant, params.fence)?;
 
     // Remove legacy directories inside `<tenant_dir>` only.
     if params.migrate_a7 {
@@ -542,9 +579,15 @@ async fn maybe_stamp_marker_if_fully_clean(
 
 fn workspace_worktree_path(ws: &Workspace) -> Option<PathBuf> {
     ws.worktree_path
-        .as_ref()
-        .or(ws.repository_path.as_ref())
-        .filter(|p| !p.trim().is_empty())
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            ws.repository_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+        })
         .map(PathBuf::from)
 }
 
@@ -569,60 +612,83 @@ fn resolve_attachment_path(root: &Path, stored_path: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
-/// Idempotently upload `bytes` to `key` with `PutCondition::IfNoneMatchAny`.
-/// On `PreconditionFailed`, confirms the existing object has identical size
-/// and SHA-256 (failing closed on content mismatch).
-async fn put_idempotent(
+/// Confirm an existing object at `key` has exact `expected_size` and
+/// `expected_sha256`, streaming chunks when the backend omits `meta.sha256`.
+async fn verify_stored_object(
     tenant_store: &TenantStore,
     key: &ObjectKey,
-    bytes: Vec<u8>,
+    expected_size: u64,
+    expected_sha256: [u8; 32],
+) -> Result<()> {
+    let meta = tenant_store
+        .head(key)
+        .await
+        .map_err(|e| Error::Internal(format!("verify stored object {key}: {e}")))?;
+    if meta.size != expected_size {
+        return Err(Error::Internal(format!(
+            "object {key} exists with different size (expected {expected_size} bytes, found {} bytes)",
+            meta.size
+        )));
+    }
+    let actual_sha256 = if let Some(sha) = meta.sha256 {
+        sha
+    } else {
+        let mut resp = tenant_store.get(key, None).await.map_err(|e| {
+            Error::Internal(format!(
+                "stream stored object {key} for digest verification: {e}"
+            ))
+        })?;
+        let mut hasher = sha2::Sha256::new();
+        let mut streamed: u64 = 0;
+        while let Some(chunk) = resp.body.next().await {
+            let chunk = chunk.map_err(|e| {
+                Error::Internal(format!(
+                    "read chunk of stored object {key} for digest verification: {e}"
+                ))
+            })?;
+            hasher.update(&chunk);
+            streamed = streamed.saturating_add(chunk.len() as u64);
+        }
+        if streamed != expected_size {
+            return Err(Error::Internal(format!(
+                "object {key} streamed {streamed} bytes, expected {expected_size}"
+            )));
+        }
+        hasher.finalize().into()
+    };
+    if actual_sha256 != expected_sha256 {
+        return Err(Error::Internal(format!(
+            "object {key} already exists with different content (expected {}, found {})",
+            hex_sha256(expected_sha256),
+            hex_sha256(actual_sha256)
+        )));
+    }
+    Ok(())
+}
+
+/// Idempotently stream-upload on-disk `path` to `key` with
+/// `PutCondition::IfNoneMatchAny`. On `PreconditionFailed`, confirms the
+/// existing object has identical size and SHA-256 (failing closed on mismatch).
+async fn put_file_idempotent(
+    tenant_store: &TenantStore,
+    key: &ObjectKey,
+    path: &Path,
+    size: u64,
     expected_sha256: [u8; 32],
 ) -> Result<u64> {
-    let size = bytes.len() as u64;
     match tenant_store
         .put(
             key,
-            PutBody::from_bytes(bytes),
-            PutOptions::default().if_none_match_any(),
+            PutBody::from_file(path.to_path_buf()),
+            PutOptions::default()
+                .with_content_length(size)
+                .if_none_match_any(),
         )
         .await
     {
         Ok(_) => Ok(size),
         Err(ObjectStoreError::PreconditionFailed { .. }) => {
-            let meta = tenant_store.head(key).await.map_err(|e| {
-                Error::Internal(format!(
-                    "verify already-uploaded object {key} after precondition failure: {e}"
-                ))
-            })?;
-            let actual_sha256 = if let Some(sha) = meta.sha256 {
-                sha
-            } else {
-                let existing = tenant_store
-                    .get(key, None)
-                    .await
-                    .map_err(|e| {
-                        Error::Internal(format!(
-                            "read already-uploaded object {key} for digest verification: {e}"
-                        ))
-                    })?
-                    .collect_bytes()
-                    .await
-                    .map_err(|e| {
-                        Error::Internal(format!(
-                            "collect already-uploaded object {key} for digest verification: {e}"
-                        ))
-                    })?;
-                sha256_bytes(&existing).0
-            };
-            if meta.size != size || actual_sha256 != expected_sha256 {
-                return Err(Error::Internal(format!(
-                    "object {key} already exists with different content (expected {} bytes / {}, found {} bytes / {})",
-                    size,
-                    hex_sha256(expected_sha256),
-                    meta.size,
-                    hex_sha256(actual_sha256)
-                )));
-            }
+            verify_stored_object(tenant_store, key, size, expected_sha256).await?;
             Ok(size)
         }
         Err(err) => Err(Error::Internal(format!("upload object {key}: {err}"))),
@@ -681,22 +747,16 @@ async fn migrate_attachments(
                 src.display()
             )));
         }
-        let bytes = tokio::fs::read(&src).await.map_err(|e| {
-            Error::Internal(format!(
-                "tenant {tenant}: read legacy attachment {}: {e}",
-                src.display()
-            ))
-        })?;
-        let (digest, sha_hex) = sha256_bytes(&bytes);
-        let size_i64 = i64::try_from(bytes.len())
-            .map_err(|_| Error::Internal("attachment size overflow".into()))?;
+        let (size, digest, sha_hex) = hash_file_streaming(src.clone()).await?;
+        let size_i64 =
+            i64::try_from(size).map_err(|_| Error::Internal("attachment size overflow".into()))?;
         let key = tenant_store
             .key(
                 ObjectKind::Attachments,
                 &[att.workspace_id.as_str(), &att.id],
             )
             .map_err(|e| Error::Internal(format!("build attachment object key: {e}")))?;
-        put_idempotent(tenant_store, &key, bytes, digest).await?;
+        put_file_idempotent(tenant_store, &key, &src, size, digest).await?;
         obj_store
             .set_attachment_object_pointer(&att.id, key.as_str(), &sha_hex, size_i64)
             .await?;
@@ -705,38 +765,38 @@ async fn migrate_attachments(
     Ok(migrated)
 }
 
-async fn verify_no_stray_chief_attachments(
+async fn verify_no_stray_attachments_in_dir(
     tenant: &str,
     store: &Store,
-    dir: &Path,
-    chief_att_dir: &Path,
+    ws_id: &WorkspaceId,
+    root: &Path,
+    att_dir: &Path,
 ) -> Result<()> {
-    let mut rd = match tokio::fs::read_dir(chief_att_dir).await {
+    let mut rd = match tokio::fs::read_dir(att_dir).await {
         Ok(rd) => rd,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => {
             return Err(Error::Internal(format!(
                 "inspect legacy storage directory {}: {err}",
-                chief_att_dir.display()
+                att_dir.display()
             )));
         }
     };
-    // Allow every file referenced by any `__chief__` attachment row in Postgres
+    // Allow every file referenced by any attachment row for `ws_id` in Postgres
     // (including rows migrated during an earlier interrupted run before cleanup).
-    let chief_root = dir.join("chief-cwd");
-    let mut known_chief_files: HashSet<PathBuf> = HashSet::new();
-    for att in store.list_attachments(&WorkspaceId::chief()).await? {
-        if let Ok(resolved) = resolve_attachment_path(&chief_root, &att.stored_path) {
-            if let Ok(canon) = intent_core::canonicalize(&resolved) {
-                known_chief_files.insert(canon);
+    let mut known_files: HashSet<PathBuf> = HashSet::new();
+    for att in store.list_attachments(ws_id).await? {
+        if let Ok(resolved) = resolve_attachment_path(root, &att.stored_path) {
+            if let Some(canon) = canonicalize_best_effort(resolved.clone()).await {
+                known_files.insert(canon);
             }
-            known_chief_files.insert(resolved);
+            known_files.insert(resolved);
         }
     }
     while let Some(entry) = rd.next_entry().await.map_err(|e| {
         Error::Internal(format!(
             "read legacy storage directory {}: {e}",
-            chief_att_dir.display()
+            att_dir.display()
         ))
     })? {
         let name = entry.file_name();
@@ -744,21 +804,36 @@ async fn verify_no_stray_chief_attachments(
             continue;
         }
         let path = entry.path();
-        let canon = intent_core::canonicalize(&path).ok();
-        let is_known = known_chief_files.contains(&path)
-            || canon
-                .as_ref()
-                .is_some_and(|c| known_chief_files.contains(c));
+        let canon = canonicalize_best_effort(path.clone()).await;
+        let is_known =
+            known_files.contains(&path) || canon.as_ref().is_some_and(|c| known_files.contains(c));
         if !is_known {
             return Err(Error::Internal(format!(
                 "tenant {tenant}: non-empty {} contains unreferenced legacy entry {}; \
                  set {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy to keep serving on-disk storage",
-                chief_att_dir.display(),
+                att_dir.display(),
                 path.display()
             )));
         }
     }
     Ok(())
+}
+
+async fn verify_no_stray_chief_attachments(
+    tenant: &str,
+    store: &Store,
+    dir: &Path,
+    chief_att_dir: &Path,
+) -> Result<()> {
+    let chief_root = dir.join("chief-cwd");
+    verify_no_stray_attachments_in_dir(
+        tenant,
+        store,
+        &WorkspaceId::chief(),
+        &chief_root,
+        chief_att_dir,
+    )
+    .await
 }
 
 async fn migrate_note_assets(
@@ -835,16 +910,10 @@ async fn migrate_note_assets(
         let ws_id = WorkspaceId::from_string(ws_name.clone());
         for (asset_id, asset_path) in files {
             check_fenced(tenant, fence)?;
-            let bytes = tokio::fs::read(&asset_path).await.map_err(|e| {
-                Error::Internal(format!(
-                    "read legacy note asset {}: {e}",
-                    asset_path.display()
-                ))
-            })?;
-            let (digest, sha_hex) = sha256_bytes(&bytes);
-            let size_i64 = i64::try_from(bytes.len())
-                .map_err(|_| Error::Internal("asset size overflow".into()))?;
-            let sidecar = read_legacy_asset_sidecar(&ws_path, &asset_id);
+            let (size, digest, sha_hex) = hash_file_streaming(asset_path.clone()).await?;
+            let size_i64 =
+                i64::try_from(size).map_err(|_| Error::Internal("asset size overflow".into()))?;
+            let sidecar = read_legacy_asset_sidecar(&ws_path, &asset_id).await;
             let mime_type = sidecar
                 .mime_type
                 .unwrap_or_else(|| mime_from_extension(&asset_id));
@@ -853,7 +922,7 @@ async fn migrate_note_assets(
             let key = tenant_store
                 .key(ObjectKind::NoteAssets, &[&ws_name, &asset_id])
                 .map_err(|e| Error::Internal(format!("build note asset object key: {e}")))?;
-            put_idempotent(tenant_store, &key, bytes, digest).await?;
+            put_file_idempotent(tenant_store, &key, &asset_path, size, digest).await?;
 
             let record = NoteAssetRecord {
                 workspace_id: ws_id.clone(),
@@ -894,15 +963,15 @@ struct LegacyAssetSidecar {
     created_at: Option<String>,
 }
 
-fn read_legacy_asset_sidecar(dir: &Path, asset_id: &str) -> LegacyAssetSidecar {
+async fn read_legacy_asset_sidecar(dir: &Path, asset_id: &str) -> LegacyAssetSidecar {
     let meta_path = dir.join(format!("{asset_id}.meta.json"));
-    let Ok(meta) = std::fs::symlink_metadata(&meta_path) else {
+    let Ok(meta) = tokio::fs::symlink_metadata(&meta_path).await else {
         return LegacyAssetSidecar::default();
     };
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return LegacyAssetSidecar::default();
     }
-    let Ok(raw) = std::fs::read_to_string(&meta_path) else {
+    let Ok(raw) = tokio::fs::read_to_string(&meta_path).await else {
         return LegacyAssetSidecar::default();
     };
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -956,7 +1025,19 @@ async fn migrate_app_bundles(
     app_records: &[String],
     app_object_sizes: &mut HashMap<(String, String, String), u64>,
 ) -> Result<usize> {
-    // Reject unexpected non-directory entries directly under `<tenant_dir>/apps/`.
+    let installed_app_ids: HashSet<String> = app_records
+        .iter()
+        .filter_map(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .filter_map(|v| {
+            v.get("id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .collect();
+
+    // Reject unexpected non-directory entries or directories for unknown app IDs
+    // directly under `<tenant_dir>/apps/`.
     match tokio::fs::read_dir(apps_dir).await {
         Ok(mut rd) => {
             while let Some(entry) = rd.next_entry().await.map_err(|e| {
@@ -972,6 +1053,15 @@ async fn migrate_app_bundles(
                 if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
                     return Err(Error::Internal(format!(
                         "tenant {tenant}: non-empty {} contains unexpected non-directory entry {}; \
+                         set {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy to keep serving on-disk storage",
+                        apps_dir.display(),
+                        path.display()
+                    )));
+                }
+                let app_dir_name = entry.file_name().to_string_lossy().into_owned();
+                if !installed_app_ids.contains(&app_dir_name) {
+                    return Err(Error::Internal(format!(
+                        "tenant {tenant}: non-empty {} contains unreferenced app directory {}; \
                          set {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy to keep serving on-disk storage",
                         apps_dir.display(),
                         path.display()
@@ -1032,14 +1122,16 @@ async fn migrate_app_bundles(
             .map_or_else(intent_core::now_iso, ToOwned::to_owned);
 
         let bundle_dir = apps_dir.join(&app_id).join(&hash_hex);
-        let collected = collect_bundle_dir_files(&bundle_dir).map_err(|e| {
-            Error::Internal(format!(
-                "tenant {tenant}: installed app {app_id} lacks bundleFiles and legacy bundle dir \
-                 {} is missing or unreadable: {e}; run migration on the host with legacy disk \
-                 data or set {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy",
-                bundle_dir.display()
-            ))
-        })?;
+        let collected = collect_bundle_dir_files(bundle_dir.clone())
+            .await
+            .map_err(|e| {
+                Error::Internal(format!(
+                    "tenant {tenant}: installed app {app_id} lacks bundleFiles and legacy bundle dir \
+                     {} is missing or unreadable: {e}; run migration on the host with legacy disk \
+                     data or set {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy",
+                    bundle_dir.display()
+                ))
+            })?;
         if collected.is_empty() {
             return Err(Error::Internal(format!(
                 "tenant {tenant}: installed app {app_id} lacks bundleFiles and legacy bundle dir \
@@ -1049,20 +1141,24 @@ async fn migrate_app_bundles(
         }
 
         let mut bundle_files_map: BTreeMap<String, String> = BTreeMap::new();
-        let mut unique_uploads: BTreeMap<String, ([u8; 32], Vec<u8>)> = BTreeMap::new();
-        for (rel_path, bytes) in collected {
-            let (digest, sha_hex) = sha256_bytes(&bytes);
+        let mut unique_uploads: BTreeMap<String, ([u8; 32], u64, PathBuf)> = BTreeMap::new();
+        for (rel_path, file_path) in collected {
+            check_fenced(tenant, fence)?;
+            let (size, digest, sha_hex) = hash_file_streaming(file_path.clone()).await?;
             bundle_files_map.insert(rel_path, sha_hex.clone());
-            unique_uploads.entry(sha_hex).or_insert((digest, bytes));
+            unique_uploads
+                .entry(sha_hex)
+                .or_insert((digest, size, file_path));
         }
 
-        for (sha_hex, (digest, bytes)) in unique_uploads {
+        for (sha_hex, (digest, size, file_path)) in unique_uploads {
             check_fenced(tenant, fence)?;
             let key = tenant_store
                 .key(ObjectKind::Apps, &[&app_id, &hash_hex, &sha_hex])
                 .map_err(|e| Error::Internal(format!("build app bundle object key: {e}")))?;
-            let size = put_idempotent(tenant_store, &key, bytes, digest).await?;
-            app_object_sizes.insert((app_id.clone(), hash_hex.clone(), sha_hex), size);
+            let uploaded_size =
+                put_file_idempotent(tenant_store, &key, &file_path, size, digest).await?;
+            app_object_sizes.insert((app_id.clone(), hash_hex.clone(), sha_hex), uploaded_size);
         }
 
         let obj = val.as_object_mut().ok_or_else(|| {
@@ -1085,50 +1181,53 @@ async fn migrate_app_bundles(
     Ok(migrated)
 }
 
-fn collect_bundle_dir_files(root: &Path) -> Result<Vec<(String, Vec<u8>)>> {
-    let root_meta = std::fs::symlink_metadata(root)
-        .map_err(|e| Error::Internal(format!("stat {}: {e}", root.display())))?;
-    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
-        return Err(Error::Internal(format!(
-            "{} is not a directory",
-            root.display()
-        )));
-    }
-    let mut out = Vec::new();
-    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, prefix)) = stack.pop() {
-        let entries = std::fs::read_dir(&dir)
-            .map_err(|e| Error::Internal(format!("read_dir {}: {e}", dir.display())))?;
-        for entry in entries {
-            let entry = entry
-                .map_err(|e| Error::Internal(format!("read_dir entry {}: {e}", dir.display())))?;
-            let path = entry.path();
-            let meta = std::fs::symlink_metadata(&path)
-                .map_err(|e| Error::Internal(format!("stat {}: {e}", path.display())))?;
-            if meta.file_type().is_symlink() {
-                return Err(Error::Internal(format!(
-                    "symlink not permitted in app bundle: {}",
-                    path.display()
-                )));
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            validate_single_segment(&name, "app bundle path")?;
-            let rel = if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            };
-            if meta.file_type().is_dir() {
-                stack.push((path, rel));
-            } else if meta.file_type().is_file() {
-                let bytes = std::fs::read(&path)
-                    .map_err(|e| Error::Internal(format!("read {}: {e}", path.display())))?;
-                out.push((rel, bytes));
+async fn collect_bundle_dir_files(root: PathBuf) -> Result<Vec<(String, PathBuf)>> {
+    tokio::task::spawn_blocking(move || {
+        let root_meta = std::fs::symlink_metadata(&root)
+            .map_err(|e| Error::Internal(format!("stat {}: {e}", root.display())))?;
+        if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+            return Err(Error::Internal(format!(
+                "{} is not a directory",
+                root.display()
+            )));
+        }
+        let mut out = Vec::new();
+        let mut stack: Vec<(PathBuf, String)> = vec![(root, String::new())];
+        while let Some((dir, prefix)) = stack.pop() {
+            let entries = std::fs::read_dir(&dir)
+                .map_err(|e| Error::Internal(format!("read_dir {}: {e}", dir.display())))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    Error::Internal(format!("read_dir entry {}: {e}", dir.display()))
+                })?;
+                let path = entry.path();
+                let meta = std::fs::symlink_metadata(&path)
+                    .map_err(|e| Error::Internal(format!("stat {}: {e}", path.display())))?;
+                if meta.file_type().is_symlink() {
+                    return Err(Error::Internal(format!(
+                        "symlink not permitted in app bundle: {}",
+                        path.display()
+                    )));
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                validate_single_segment(&name, "app bundle path")?;
+                let rel = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                if meta.file_type().is_dir() {
+                    stack.push((path, rel));
+                } else if meta.file_type().is_file() {
+                    out.push((rel, path));
+                }
             }
         }
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(out)
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("collect app bundle worker join error: {e}")))?
 }
 
 /// Exact inverse of `intent_svc_runtime::script_output_store::encode_segment`.
@@ -1297,6 +1396,9 @@ async fn migrate_script_outputs(
 
             for (run_id, log_path) in logs {
                 check_fenced(tenant, fence)?;
+                let (local_size, digest, _sha_hex) = hash_file_streaming(log_path.clone()).await?;
+                let row_bytes = i64::try_from(local_size)
+                    .map_err(|_| Error::Internal("script output size overflow".into()))?;
                 let ws_s3 = encode_s3_segment(&ws_id_str);
                 let script_s3 = encode_s3_segment(&script_id);
                 let run_s3 = encode_s3_segment(&run_id);
@@ -1313,33 +1415,23 @@ async fn migrate_script_outputs(
                     .get_script_output_snapshot(&ws_id, &script_id, &run_id)
                     .await?
                 {
-                    if existing.seq >= 1 {
-                        let existing_seg = format!("{}.log", existing.seq);
-                        let existing_key = tenant_store
-                            .key(
-                                ObjectKind::ScriptOutput,
-                                &[&ws_s3, &script_s3, &run_s3, &existing_seg],
-                            )
-                            .map_err(|e| {
-                                Error::Internal(format!("build existing script output key: {e}"))
-                            })?;
-                        if tenant_store.head(&existing_key).await.is_ok() {
-                            migrated += 1;
-                            continue;
-                        }
-                    }
+                    verify_existing_script_snapshot(
+                        tenant,
+                        tenant_store,
+                        &ws_s3,
+                        &script_s3,
+                        &run_s3,
+                        &existing,
+                        local_size,
+                        row_bytes,
+                        digest,
+                    )
+                    .await?;
+                    migrated += 1;
+                    continue;
                 }
 
-                let bytes = tokio::fs::read(&log_path).await.map_err(|e| {
-                    Error::Internal(format!(
-                        "read legacy script output {}: {e}",
-                        log_path.display()
-                    ))
-                })?;
-                let (digest, _sha_hex) = sha256_bytes(&bytes);
-                let row_bytes = i64::try_from(bytes.len())
-                    .map_err(|_| Error::Internal("script output size overflow".into()))?;
-                put_idempotent(tenant_store, &key, bytes, digest).await?;
+                put_file_idempotent(tenant_store, &key, &log_path, local_size, digest).await?;
 
                 let record = ScriptOutputSnapshotRecord {
                     workspace_id: ws_id.clone(),
@@ -1350,12 +1442,83 @@ async fn migrate_script_outputs(
                     object_key: key.as_str().to_owned(),
                     updated_at: intent_core::now_iso(),
                 };
-                let _ = obj_store.move_script_output_snapshot(&record).await?;
+                match obj_store.move_script_output_snapshot(&record).await? {
+                    SnapshotPointerMove::Inserted | SnapshotPointerMove::Moved { .. } => {}
+                    SnapshotPointerMove::Stale { current } => {
+                        verify_existing_script_snapshot(
+                            tenant,
+                            tenant_store,
+                            &ws_s3,
+                            &script_s3,
+                            &run_s3,
+                            &current,
+                            local_size,
+                            row_bytes,
+                            digest,
+                        )
+                        .await?;
+                    }
+                }
                 migrated += 1;
             }
         }
     }
     Ok(migrated)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verifies an existing script_output_snapshot row against local bytes and object store"
+)]
+async fn verify_existing_script_snapshot(
+    tenant: &str,
+    tenant_store: &TenantStore,
+    ws_s3: &str,
+    script_s3: &str,
+    run_s3: &str,
+    existing: &ScriptOutputSnapshotRecord,
+    local_size: u64,
+    row_bytes: i64,
+    local_digest: [u8; 32],
+) -> Result<()> {
+    if existing.seq < 1 {
+        return Err(Error::Internal(format!(
+            "tenant {tenant}: existing script_output_snapshot for {}/{}/{} has invalid seq {}; \
+             refusing to delete local log; set {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy",
+            existing.workspace_id, existing.script_id, existing.run_id, existing.seq
+        )));
+    }
+    let existing_seg = format!("{}.log", existing.seq);
+    let expected_key = tenant_store
+        .key(
+            ObjectKind::ScriptOutput,
+            &[ws_s3, script_s3, run_s3, &existing_seg],
+        )
+        .map_err(|e| Error::Internal(format!("build existing script output key: {e}")))?;
+    if existing.object_key != expected_key.as_str() || existing.bytes != row_bytes {
+        return Err(Error::Internal(format!(
+            "tenant {tenant}: existing script_output_snapshot for {}/{}/{} does not match local \
+             legacy log (db key={:?} bytes={}, expected key={:?} bytes={}); refusing to delete \
+             local log; set {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy",
+            existing.workspace_id,
+            existing.script_id,
+            existing.run_id,
+            existing.object_key,
+            existing.bytes,
+            expected_key.as_str(),
+            row_bytes
+        )));
+    }
+    verify_stored_object(tenant_store, &expected_key, local_size, local_digest)
+        .await
+        .map_err(|e| {
+            Error::Internal(format!(
+                "tenant {tenant}: existing script_output_snapshot object for {}/{}/{} failed \
+                 verification ({e}); refusing to delete local log; set \
+                 {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy",
+                existing.workspace_id, existing.script_id, existing.run_id
+            ))
+        })
 }
 
 async fn verify_no_stray_workspace_dirs(
@@ -1374,9 +1537,41 @@ async fn verify_no_stray_workspace_dirs(
         }
     };
 
+    // Fail closed if any non-Deleted plain-folder workspace stores files inside
+    // `<tenant_dir>/workspaces/` so Stage 7 never deletes non-git user data.
+    for ws in all_workspaces {
+        if ws.status == WorkspaceStatus::Deleted || !ws.plain_folder {
+            continue;
+        }
+        for candidate in [ws.worktree_path.as_deref(), ws.repository_path.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            let path = Path::new(candidate);
+            if path.starts_with(workspaces_dir) && dir_is_non_empty(path).await? {
+                return Err(Error::Internal(format!(
+                    "tenant {tenant}: plain-folder workspace {} has on-disk files in {} that \
+                     cannot be migrated to git object storage; set \
+                     {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy to keep serving on-disk storage",
+                    ws.id,
+                    path.display()
+                )));
+            }
+        }
+    }
+
     let mut allowed_top_names: HashSet<String> = HashSet::new();
     allowed_top_names.insert(".repo-cache".to_owned());
+    // Legacy non-hydrated clones live under `<tenant_dir>/workspaces/clones/<target>`.
+    // Allow `clones` so a crash after repo Tx 2 clears workspace paths can still
+    // retry cleanly instead of tripping the stray-directory check.
+    allowed_top_names.insert("clones".to_owned());
     for ws in all_workspaces {
+        if ws.plain_folder && ws.status != WorkspaceStatus::Deleted {
+            continue;
+        }
         allowed_top_names.insert(ws.id.0.clone());
         for candidate in [ws.worktree_path.as_deref(), ws.repository_path.as_deref()]
             .into_iter()
@@ -1542,12 +1737,82 @@ async fn derive_repo_identity(
 
 struct PackedMigrationPack {
     pack_sha: String,
-    pack_bytes: Vec<u8>,
-    idx_bytes: Vec<u8>,
+    pack_path: PathBuf,
+    idx_path: PathBuf,
+    pack_size: u64,
+    idx_size: u64,
     pack_sha256: [u8; 32],
     idx_sha256: [u8; 32],
     bytes: i64,
     objects: i64,
+}
+
+async fn check_workspace_clean_for_migration(
+    tenant: &str,
+    store: &Store,
+    ws: &Workspace,
+    repo_dir: &Path,
+    empty_hooks_dir: &Path,
+) -> Result<()> {
+    let mut bare_cmd = sanitized_git(empty_hooks_dir);
+    bare_cmd
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["rev-parse", "--is-bare-repository"]);
+    let is_bare = run_git_output(bare_cmd, None)
+        .await
+        .ok()
+        .is_some_and(|s| s.trim() == "true");
+    if is_bare {
+        return Ok(());
+    }
+
+    let mut status_cmd = sanitized_git(empty_hooks_dir);
+    status_cmd.arg("-C").arg(repo_dir).args([
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--",
+        ".",
+        ":!.intent/attachments",
+    ]);
+    let status_out = run_git_output(status_cmd, None).await.map_err(|e| {
+        Error::Internal(format!(
+            "tenant {tenant}: inspect working tree status of workspace {} ({}): {e}; \
+             set {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy to keep serving on-disk storage",
+            ws.id,
+            repo_dir.display()
+        ))
+    })?;
+    if !status_out.trim().is_empty() {
+        let preview = status_out.lines().take(5).collect::<Vec<_>>().join(", ");
+        return Err(Error::Internal(format!(
+            "tenant {tenant}: workspace {} ({}) has uncommitted or untracked changes ({preview}); \
+             refusing to migrate and delete legacy worktree; commit/stash changes or set \
+             {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy to keep serving on-disk storage",
+            ws.id,
+            repo_dir.display()
+        )));
+    }
+    let ws_att_dir = repo_dir.join(".intent").join("attachments");
+    verify_no_stray_attachments_in_dir(tenant, store, &ws.id, repo_dir, &ws_att_dir).await?;
+    Ok(())
+}
+
+async fn is_git_ancestor(
+    repo_dir: &Path,
+    ancestor_oid: &str,
+    descendant_oid: &str,
+    empty_hooks_dir: &Path,
+) -> bool {
+    let mut cmd = sanitized_git(empty_hooks_dir);
+    cmd.arg("-C")
+        .arg(repo_dir)
+        .args(["merge-base", "--is-ancestor", ancestor_oid, descendant_oid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.status().await.is_ok_and(|s| s.success())
 }
 
 async fn pack_legacy_repo(
@@ -1603,27 +1868,26 @@ async fn pack_legacy_repo(
 
     let pack_path = scratch_dir.join(format!("pack-{pack_sha}.pack"));
     let idx_path = scratch_dir.join(format!("pack-{pack_sha}.idx"));
+    let count_path = pack_path.clone();
     let objects = i64::from(
-        read_pack_object_count(&pack_path)
+        tokio::task::spawn_blocking(move || read_pack_object_count(&count_path))
+            .await
+            .map_err(|e| Error::Internal(format!("pack count worker join error: {e}")))?
             .map_err(|e| Error::Internal(format!("read migrated pack object count: {e}")))?,
     );
-    let pack_bytes = tokio::fs::read(&pack_path)
-        .await
-        .map_err(|e| Error::Internal(format!("read migrated pack {}: {e}", pack_path.display())))?;
-    let idx_bytes = tokio::fs::read(&idx_path)
-        .await
-        .map_err(|e| Error::Internal(format!("read migrated idx {}: {e}", idx_path.display())))?;
-    let bytes = i64::try_from(pack_bytes.len().saturating_add(idx_bytes.len()))
+    let (pack_size, pack_sha256, _) = hash_file_streaming(pack_path.clone()).await?;
+    let (idx_size, idx_sha256, _) = hash_file_streaming(idx_path.clone()).await?;
+    let bytes = i64::try_from(pack_size.saturating_add(idx_size))
         .map_err(|_| Error::Internal("migrated pack size overflow".into()))?;
-    let (pack_sha256, _) = sha256_bytes(&pack_bytes);
-    let (idx_sha256, _) = sha256_bytes(&idx_bytes);
 
     Ok((
         refs,
         Some(PackedMigrationPack {
             pack_sha,
-            pack_bytes,
-            idx_bytes,
+            pack_path,
+            idx_path,
+            pack_size,
+            idx_size,
             pack_sha256,
             idx_sha256,
             bytes,
@@ -1641,27 +1905,37 @@ async fn upload_migration_pack(
         .map_err(|e| Error::Internal(format!("build repo pack key: {e}")))?;
     let i_key = pack_key(tenant_store, repo_id, &pack.pack_sha, PackKind::Idx)
         .map_err(|e| Error::Internal(format!("build repo idx key: {e}")))?;
-    put_idempotent(
+    put_file_idempotent(
         tenant_store,
         &p_key,
-        pack.pack_bytes.clone(),
+        &pack.pack_path,
+        pack.pack_size,
         pack.pack_sha256,
     )
     .await?;
-    put_idempotent(
+    put_file_idempotent(
         tenant_store,
         &i_key,
-        pack.idx_bytes.clone(),
+        &pack.idx_path,
+        pack.idx_size,
         pack.idx_sha256,
     )
     .await?;
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "merges sibling workspace refs and pack into a shared repository without losing commits"
+)]
 async fn merge_into_existing_repo(
+    tenant: &str,
     ref_store: &PostgresRefStore,
     tenant_store: &TenantStore,
     repo_id: &str,
+    ws_id: &WorkspaceId,
+    repo_dir: &Path,
+    empty_hooks_dir: &Path,
     lease_epoch: i64,
     refs: &[(String, String)],
     pack: Option<&PackedMigrationPack>,
@@ -1690,18 +1964,74 @@ async fn merge_into_existing_repo(
         .list_refs_by_prefix(obj_tenant, repo_id, "")
         .await
         .map_err(|e| Error::Internal(format!("list existing refs for {repo_id}: {e}")))?;
-    let existing_names: HashSet<&str> = existing_refs.iter().map(|r| r.name.as_str()).collect();
-    let missing_updates: Vec<RefUpdate> = refs
-        .iter()
-        .filter(|(name, _)| !existing_names.contains(name.as_str()))
-        .map(|(name, oid)| RefUpdate {
-            name: name.clone(),
-            expected: RefExpectation::Absent,
-            new_target: Some(oid.clone()),
-        })
+    let existing_map: HashMap<String, String> = existing_refs
+        .into_iter()
+        .map(|r| (r.name, r.target))
         .collect();
+    let mut planned_targets: HashMap<String, String> = existing_map.clone();
+    let mut ref_updates: Vec<RefUpdate> = Vec::new();
 
-    if !missing_updates.is_empty() || !new_packs.is_empty() {
+    for (name, incoming_oid) in refs {
+        if let Some(existing_oid) = existing_map.get(name) {
+            if existing_oid == incoming_oid {
+                continue;
+            }
+            if name.starts_with("refs/intent/ws/") {
+                return Err(Error::Internal(format!(
+                    "tenant {tenant}: conflicting workspace ref {name} while merging workspace \
+                     {ws_id} into repository {repo_id} (existing {existing_oid}, incoming \
+                     {incoming_oid}); set {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy"
+                )));
+            }
+            if is_git_ancestor(repo_dir, existing_oid, incoming_oid, empty_hooks_dir).await {
+                planned_targets.insert(name.clone(), incoming_oid.clone());
+                ref_updates.push(RefUpdate {
+                    name: name.clone(),
+                    expected: RefExpectation::Exact(existing_oid.clone()),
+                    new_target: Some(incoming_oid.clone()),
+                });
+            } else {
+                // Divergent sibling ref (or unknown ancestry): keep the existing
+                // ref untouched and preserve this workspace's target under a
+                // deterministic workspace-scoped ref so no commit is ever lost.
+                let preserved = format!("refs/intent/ws/{}/migrated/{name}", ws_id.0);
+                if let Some(prev) = planned_targets.get(&preserved) {
+                    if prev == incoming_oid {
+                        continue;
+                    }
+                    return Err(Error::Internal(format!(
+                        "tenant {tenant}: conflicting preserved ref {preserved} while merging \
+                         workspace {ws_id} into repository {repo_id} (existing {prev}, incoming \
+                         {incoming_oid}); set {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy"
+                    )));
+                }
+                planned_targets.insert(preserved.clone(), incoming_oid.clone());
+                ref_updates.push(RefUpdate {
+                    name: preserved,
+                    expected: RefExpectation::Absent,
+                    new_target: Some(incoming_oid.clone()),
+                });
+            }
+        } else {
+            if let Some(prev) = planned_targets.get(name) {
+                if prev == incoming_oid {
+                    continue;
+                }
+                return Err(Error::Internal(format!(
+                    "tenant {tenant}: duplicate conflicting ref {name} while migrating workspace \
+                     {ws_id}; set {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy"
+                )));
+            }
+            planned_targets.insert(name.clone(), incoming_oid.clone());
+            ref_updates.push(RefUpdate {
+                name: name.clone(),
+                expected: RefExpectation::Absent,
+                new_target: Some(incoming_oid.clone()),
+            });
+        }
+    }
+
+    if !ref_updates.is_empty() || !new_packs.is_empty() {
         match ref_store
             .commit_push(
                 obj_tenant,
@@ -1709,7 +2039,7 @@ async fn merge_into_existing_repo(
                 lease_epoch,
                 &new_packs,
                 None,
-                &missing_updates,
+                &ref_updates,
             )
             .await
             .map_err(|e| {
@@ -1731,6 +2061,11 @@ async fn merge_into_existing_repo(
     Ok(())
 }
 
+enum WorkspaceMigrationPlan<'a> {
+    RetiredDeadPath(&'a Workspace),
+    LiveRepo(&'a Workspace, PathBuf),
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "migrates legacy hub repositories under tenant lease in two fenced transactions"
@@ -1738,6 +2073,7 @@ async fn merge_into_existing_repo(
 async fn migrate_hub_repos(
     tenant: &str,
     pool: &PgPool,
+    store: &Store,
     dir: &Path,
     scratch: &Path,
     lease_epoch: i64,
@@ -1749,137 +2085,225 @@ async fn migrate_hub_repos(
     if unmigrated_workspaces.is_empty() {
         return Ok(0);
     }
-    if !crate::repos::InProcessReposTransport::git_available() {
-        return Err(Error::Internal(format!(
-            "tenant {tenant}: {} workspace(s) require legacy git repository migration, but `git` \
-             is not on PATH; run migration on a host with git and legacy disk data or set \
-             {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy",
-            unmigrated_workspaces.len()
-        )));
+
+    // Pre-pass 1: separate `Retired` workspaces whose checkouts were already
+    // deleted by retirement from workspaces with live on-disk checkouts.
+    let mut plans: Vec<WorkspaceMigrationPlan<'_>> =
+        Vec::with_capacity(unmigrated_workspaces.len());
+    let mut has_live_repos = false;
+    for ws in unmigrated_workspaces {
+        check_fenced(tenant, fence)?;
+        let mut candidate = workspace_worktree_path(ws)
+            .unwrap_or_else(|| dir.join("workspaces").join(ws.id.as_str()));
+        if ws.status == WorkspaceStatus::Retired {
+            let exists = tokio::fs::try_exists(&candidate).await.map_err(|e| {
+                Error::Internal(format!(
+                    "tenant {tenant}: inspect retired workspace {} path {}: {e}",
+                    ws.id,
+                    candidate.display()
+                ))
+            })?;
+            if !exists {
+                let fallback_repo = ws
+                    .repository_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| p != &candidate);
+                let fallback_exists = match fallback_repo {
+                    Some(ref repo_path) => tokio::fs::try_exists(repo_path).await.map_err(|e| {
+                        Error::Internal(format!(
+                            "tenant {tenant}: inspect retired workspace {} repository_path {}: {e}",
+                            ws.id,
+                            repo_path.display()
+                        ))
+                    })?,
+                    None => false,
+                };
+                if let (Some(repo_path), true) = (fallback_repo, fallback_exists) {
+                    candidate = repo_path;
+                } else {
+                    plans.push(WorkspaceMigrationPlan::RetiredDeadPath(ws));
+                    continue;
+                }
+            }
+        }
+        has_live_repos = true;
+        plans.push(WorkspaceMigrationPlan::LiveRepo(ws, candidate));
     }
 
     let migrate_scratch = scratch.join("migrate-repos");
-    tokio::fs::create_dir_all(&migrate_scratch)
-        .await
-        .map_err(|e| {
-            Error::Internal(format!(
-                "create repo migration scratch {}: {e}",
-                migrate_scratch.display()
-            ))
-        })?;
-    let empty_hooks_dir = ensure_empty_hooks_dir(&migrate_scratch)
-        .map_err(|e| Error::Internal(format!("create empty git hooks dir: {e}")))?;
+    let empty_hooks_dir = if has_live_repos {
+        if !crate::repos::InProcessReposTransport::git_available() {
+            return Err(Error::Internal(format!(
+                "tenant {tenant}: {} workspace(s) require legacy git repository migration, but `git` \
+                 is not on PATH; run migration on a host with git and legacy disk data or set \
+                 {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy",
+                unmigrated_workspaces.len()
+            )));
+        }
+        tokio::fs::create_dir_all(&migrate_scratch)
+            .await
+            .map_err(|e| {
+                Error::Internal(format!(
+                    "create repo migration scratch {}: {e}",
+                    migrate_scratch.display()
+                ))
+            })?;
+        Some(
+            ensure_empty_hooks_dir(&migrate_scratch)
+                .map_err(|e| Error::Internal(format!("create empty git hooks dir: {e}")))?,
+        )
+    } else {
+        None
+    };
+
+    // Pre-pass 2: validate EVERY live checkout exists and is clean (no staged,
+    // unstaged, untracked, or unreferenced attachment files) BEFORE mutating
+    // Postgres or uploading packs so a dirty workspace fails closed cleanly.
+    if let Some(hooks_dir) = empty_hooks_dir.as_deref() {
+        for plan in &plans {
+            let WorkspaceMigrationPlan::LiveRepo(ws, candidate) = plan else {
+                continue;
+            };
+            check_fenced(tenant, fence)?;
+            let mut verify_cmd = sanitized_git(hooks_dir);
+            verify_cmd
+                .arg("-C")
+                .arg(candidate)
+                .args(["rev-parse", "--git-common-dir"]);
+            if run_git_output(verify_cmd, None).await.is_err() {
+                return Err(Error::Internal(format!(
+                    "tenant {tenant}: workspace {} has repo_id IS NULL and legacy git repository \
+                     {} is missing or unreadable on this host; run migration on the host with \
+                     legacy disk data or set {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy",
+                    ws.id,
+                    candidate.display()
+                )));
+            }
+            check_workspace_clean_for_migration(tenant, store, ws, candidate, hooks_dir).await?;
+        }
+    }
 
     let ref_store = PostgresRefStore::new(RepositoryStore::new(pool.clone()));
     let obj_tenant = tenant_store.tenant();
     let mut migrated = 0usize;
 
-    for ws in unmigrated_workspaces {
+    for plan in plans {
         check_fenced(tenant, fence)?;
-        let candidate = workspace_worktree_path(ws)
-            .unwrap_or_else(|| dir.join("workspaces").join(ws.id.as_str()));
+        let (ws, candidate) = match plan {
+            WorkspaceMigrationPlan::RetiredDeadPath(ws) => {
+                let _ = obj_store.clear_retired_workspace_paths(&ws.id).await?;
+                migrated += 1;
+                continue;
+            }
+            WorkspaceMigrationPlan::LiveRepo(ws, candidate) => (ws, candidate),
+        };
+        let hooks_dir = empty_hooks_dir.as_deref().ok_or_else(|| {
+            Error::Internal("missing empty hooks dir for live repo migration".into())
+        })?;
 
-        // Verify source exists on disk and is a valid git repository.
-        let mut verify_cmd = sanitized_git(&empty_hooks_dir);
-        verify_cmd
-            .arg("-C")
-            .arg(&candidate)
-            .args(["rev-parse", "--git-common-dir"]);
-        if run_git_output(verify_cmd, None).await.is_err() {
-            return Err(Error::Internal(format!(
-                "tenant {tenant}: workspace {} has repo_id IS NULL and legacy git repository {} \
-                 is missing or unreadable on this host; run migration on the host with legacy \
-                 disk data or set {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy",
-                ws.id,
-                candidate.display()
-            )));
-        }
-
-        let identity = derive_repo_identity(&candidate, ws, &empty_hooks_dir).await;
+        let identity = derive_repo_identity(&candidate, ws, hooks_dir).await;
         let ws_pack_scratch =
             migrate_scratch.join(format!("pack-{}", uuid::Uuid::new_v4().simple()));
-        let (refs, pack) = pack_legacy_repo(&candidate, &ws_pack_scratch, &empty_hooks_dir).await?;
-        let _ = tokio::fs::remove_dir_all(&ws_pack_scratch).await;
+        let (refs, pack) = pack_legacy_repo(&candidate, &ws_pack_scratch, hooks_dir).await?;
 
-        // Tx 1: commit repository + pack + refs via PostgresRefStore under `lease_epoch`.
-        let repo_id = if let Some(existing) = ref_store
-            .get_repository_by_hub_key(obj_tenant, &identity.hub_key)
-            .await
-            .map_err(|e| Error::Internal(format!("lookup repo by hub_key: {e}")))?
-        {
-            merge_into_existing_repo(
-                &ref_store,
-                tenant_store,
-                &existing.repo_id,
-                lease_epoch,
-                &refs,
-                pack.as_ref(),
-            )
-            .await?;
-            existing.repo_id
-        } else {
-            let new_repo_id = uuid::Uuid::new_v4().to_string();
-            if let Some(ref p) = pack {
-                upload_migration_pack(tenant_store, &new_repo_id, p).await?;
-            }
-            let pack_rows: Vec<NewRepositoryPack> = pack
-                .as_ref()
-                .map(|p| NewRepositoryPack {
-                    pack_sha: p.pack_sha.clone(),
-                    bytes: p.bytes,
-                    objects: p.objects,
-                    generation: 0,
-                })
-                .into_iter()
-                .collect();
-            let ensure = EnsureRepository {
-                repo_id: new_repo_id.clone(),
-                provider: identity.provider,
-                host: identity.host,
-                owner: identity.owner,
-                name: identity.name,
-                hub_key: identity.hub_key,
-                remote_url: identity.remote_url,
-                default_branch: identity.default_branch,
-            };
-            match ref_store
-                .create_repository_with_initial_state(
-                    obj_tenant,
-                    &ensure,
-                    None,
-                    lease_epoch,
-                    &pack_rows,
-                    None,
-                    &refs,
-                )
+        // Tx 1: stream-upload pack from `ws_pack_scratch` and commit repository
+        // + pack + refs via PostgresRefStore under `lease_epoch`. Keep the
+        // scratch pack files on disk until Tx 1 completes.
+        let tx1_result: Result<String> = async {
+            if let Some(existing) = ref_store
+                .get_repository_by_hub_key(obj_tenant, &identity.hub_key)
                 .await
-                .map_err(|e| Error::Internal(format!("create migrated repository: {e}")))?
+                .map_err(|e| Error::Internal(format!("lookup repo by hub_key: {e}")))?
             {
-                CreateRepoWithStateOutcome::Created(rec) => rec.repo_id,
-                CreateRepoWithStateOutcome::Existing(existing) => {
-                    merge_into_existing_repo(
-                        &ref_store,
-                        tenant_store,
-                        &existing.repo_id,
+                merge_into_existing_repo(
+                    tenant,
+                    &ref_store,
+                    tenant_store,
+                    &existing.repo_id,
+                    &ws.id,
+                    &candidate,
+                    hooks_dir,
+                    lease_epoch,
+                    &refs,
+                    pack.as_ref(),
+                )
+                .await?;
+                Ok(existing.repo_id)
+            } else {
+                let new_repo_id = uuid::Uuid::new_v4().to_string();
+                if let Some(ref p) = pack {
+                    upload_migration_pack(tenant_store, &new_repo_id, p).await?;
+                }
+                let pack_rows: Vec<NewRepositoryPack> = pack
+                    .as_ref()
+                    .map(|p| NewRepositoryPack {
+                        pack_sha: p.pack_sha.clone(),
+                        bytes: p.bytes,
+                        objects: p.objects,
+                        generation: 0,
+                    })
+                    .into_iter()
+                    .collect();
+                let ensure = EnsureRepository {
+                    repo_id: new_repo_id.clone(),
+                    provider: identity.provider,
+                    host: identity.host,
+                    owner: identity.owner,
+                    name: identity.name,
+                    hub_key: identity.hub_key,
+                    remote_url: identity.remote_url,
+                    default_branch: identity.default_branch,
+                };
+                match ref_store
+                    .create_repository_with_initial_state(
+                        obj_tenant,
+                        &ensure,
+                        None,
                         lease_epoch,
+                        &pack_rows,
+                        None,
                         &refs,
-                        pack.as_ref(),
                     )
-                    .await?;
-                    existing.repo_id
-                }
-                CreateRepoWithStateOutcome::RepoQuotaExceeded { active_repos } => {
-                    return Err(Error::Internal(format!(
-                        "unexpected repo quota exceeded ({active_repos}) during migration"
-                    )));
-                }
-                CreateRepoWithStateOutcome::ByteQuotaExceeded { used_bytes } => {
-                    return Err(Error::Internal(format!(
-                        "unexpected byte quota exceeded ({used_bytes}) during migration"
-                    )));
+                    .await
+                    .map_err(|e| Error::Internal(format!("create migrated repository: {e}")))?
+                {
+                    CreateRepoWithStateOutcome::Created(rec) => Ok(rec.repo_id),
+                    CreateRepoWithStateOutcome::Existing(existing) => {
+                        merge_into_existing_repo(
+                            tenant,
+                            &ref_store,
+                            tenant_store,
+                            &existing.repo_id,
+                            &ws.id,
+                            &candidate,
+                            hooks_dir,
+                            lease_epoch,
+                            &refs,
+                            pack.as_ref(),
+                        )
+                        .await?;
+                        Ok(existing.repo_id)
+                    }
+                    CreateRepoWithStateOutcome::RepoQuotaExceeded { active_repos } => {
+                        Err(Error::Internal(format!(
+                            "unexpected repo quota exceeded ({active_repos}) during migration"
+                        )))
+                    }
+                    CreateRepoWithStateOutcome::ByteQuotaExceeded { used_bytes } => {
+                        Err(Error::Internal(format!(
+                            "unexpected byte quota exceeded ({used_bytes}) during migration"
+                        )))
+                    }
                 }
             }
-        };
+        }
+        .await;
+
+        let _ = tokio::fs::remove_dir_all(&ws_pack_scratch).await;
+        let repo_id = tx1_result?;
 
         // Tx 2: update `workspace.repo_id` and clear `repository_path` /
         // `worktree_path` through `Store::begin_write()` under `tenant_writer`.
@@ -1890,7 +2314,9 @@ async fn migrate_hub_repos(
         migrated += 1;
     }
 
-    let _ = tokio::fs::remove_dir_all(&migrate_scratch).await;
+    if has_live_repos {
+        let _ = tokio::fs::remove_dir_all(&migrate_scratch).await;
+    }
     Ok(migrated)
 }
 
@@ -1954,4 +2380,52 @@ async fn remove_dir_if_exists(path: &Path) -> Result<()> {
 
 async fn prune_empty_dir(path: &Path) {
     let _ = tokio::fs::remove_dir(path).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_worktree_path_falls_back_when_worktree_is_empty_or_whitespace() {
+        let ws = Workspace {
+            id: WorkspaceId::from_string("ws-empty-wt".to_owned()),
+            worktree_path: Some("   ".to_owned()),
+            repository_path: Some("/data/workspaces/ws-empty-wt/repo".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            workspace_worktree_path(&ws),
+            Some(PathBuf::from("/data/workspaces/ws-empty-wt/repo"))
+        );
+        assert!(workspace_has_legacy_paths(&ws));
+
+        let empty_wt = Workspace {
+            worktree_path: Some(String::new()),
+            repository_path: Some("/data/workspaces/ws-empty-wt/repo".to_owned()),
+            ..ws.clone()
+        };
+        assert_eq!(
+            workspace_worktree_path(&empty_wt),
+            Some(PathBuf::from("/data/workspaces/ws-empty-wt/repo"))
+        );
+
+        let plain = Workspace {
+            plain_folder: true,
+            ..ws.clone()
+        };
+        assert!(!workspace_has_legacy_paths(&plain));
+
+        let deleted = Workspace {
+            status: WorkspaceStatus::Deleted,
+            ..ws.clone()
+        };
+        assert!(!workspace_has_legacy_paths(&deleted));
+
+        let retired = Workspace {
+            status: WorkspaceStatus::Retired,
+            ..ws
+        };
+        assert!(workspace_has_legacy_paths(&retired));
+    }
 }

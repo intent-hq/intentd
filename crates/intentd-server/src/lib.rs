@@ -280,6 +280,15 @@ pub const REPLICA_ENV: &str = "INTENTD_SERVER_REPLICA";
 /// still open, so a replica claims it at once), `0`/`false` or unset closes
 /// it (`Closing`, then `Closed`, which stops its replicas). Read once at
 /// start ([`handoff_from_env`]).
+///
+/// Setting `HANDOFF_ENV=1` marks the server as multi-replica: in default
+/// `object` storage mode it refuses the implicit pod-local
+/// `<data_dir>/objects` fallback and in-process repo engine, requiring an
+/// explicit shared object store (`INTENTD_OBJECTS_S3_BUCKET` or
+/// `INTENTD_OBJECTS_FS_DIR`) and `INTENTD_REPOS_URL` (or
+/// `INTENTD_ORCHESTRATOR_STORAGE_MODE=legacy`). Single-server deployments do
+/// not need `HANDOFF_ENV=1` because default `StopMode::Close` already releases
+/// leases cleanly on `SIGTERM`.
 pub const HANDOFF_ENV: &str = "INTENTD_SERVER_HANDOFF";
 
 /// What a stop does with each tenant it stopped cleanly ([`HANDOFF_ENV`]).

@@ -52,13 +52,15 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
-use intent_core::{Error, TenantKind, Workspace, WorkspaceId};
+use intent_core::{Error, TenantKind, Workspace, WorkspaceId, WorkspaceStatus};
 use intent_object_store::{ObjectKind, PutBody, PutOptions, TenantId as ObjTenantId, TenantStore};
 use intent_repo_engine::{EnsureRepository, NewRepositoryPack, PostgresRefStore, RefStore as _};
 use intent_services::jobs::JobHandler as _;
 use intent_services::object_storage_jobs::{ObjectOrphanSweepJob, DEFAULT_ORPHAN_MIN_AGE};
 use intent_services::retention::TenantSweepTiming;
-use intent_store::postgres::{self as pg, SecretKeyring, TenantObjectStore, LEASE_TTL};
+use intent_store::postgres::{
+    self as pg, ScriptOutputSnapshotRecord, SecretKeyring, TenantObjectStore, LEASE_TTL,
+};
 use intent_store::{AttachmentRecord, OrchestratorOnly};
 use intentd_server::listen::{INSECURE_ENV, SOCKET_ENV, TLS_DIR_ENV, WS_PORT_ENV};
 use intentd_server::object_storage::{
@@ -1538,5 +1540,1062 @@ async fn two_process_default_object_mode_migrates_on_startup_and_survives_sigkil
         .unwrap();
     assert_eq!(got_script.as_deref(), Some(script_bytes.as_slice()));
     verify_served.drain(None).await;
+    common::drop_isolated_db(&db_url, pool).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dirty_worktree_staged_unstaged_and_untracked_fails_closed_preserving_disk() {
+    let Some((db_url, pool)) = common::fresh_isolated_db().await else {
+        return;
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let fs_backend = Arc::new(ObjectStorageBackend::from_fs_dir(
+        tmp.path().join("fs-objects"),
+        ObjectStorageLimits::default(),
+    ));
+    let repos_transport = make_transport(pool.clone(), &fs_backend, data_dir.join("repos-cache"));
+    let tenant = format!("t-mig-dirty-{}", run_id());
+    let t_dir = intentd_server::tenant_dir(&data_dir, &tenant);
+
+    let ws = WorkspaceId::from_string(format!("ws-dirty-{}", run_id()));
+    let ws_repo = t_dir.join("workspaces").join(&ws.0).join("app");
+    std::fs::create_dir_all(&ws_repo).unwrap();
+    git(&ws_repo, &["init", "-q", "-b", "main"]);
+    git(
+        &ws_repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/dirty-check.git",
+        ],
+    );
+    std::fs::write(ws_repo.join("tracked.txt"), b"clean v1\n").unwrap();
+    git(&ws_repo, &["add", "tracked.txt"]);
+    git(&ws_repo, &["commit", "-q", "-m", "initial"]);
+
+    let mut legacy = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &tenant,
+        &data_dir,
+        "srv-dirty-seed",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let now = intent_core::now_iso();
+    legacy
+        .services()
+        .store()
+        .insert_workspace(&Workspace {
+            id: ws.clone(),
+            title: "Dirty".into(),
+            repository_path: Some(ws_repo.to_string_lossy().into_owned()),
+            worktree_path: Some(ws_repo.to_string_lossy().into_owned()),
+            branch: "main".into(),
+            created_at: now.clone(),
+            updated_at: now,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    legacy.drain(None).await;
+    legacy.fence().fire("seed done");
+    legacy.stopped().await;
+    assert!(legacy.lease().release().await.unwrap());
+
+    // 1. Untracked file must fail closed and preserve source directory.
+    let untracked_file = ws_repo.join("wip-untracked.txt");
+    std::fs::write(&untracked_file, b"do not lose me").unwrap();
+    let err_untracked = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &tenant,
+        &data_dir,
+        "srv-dirty-1",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        Some(Arc::clone(&repos_transport)),
+        Some(Arc::clone(&fs_backend)),
+    )
+    .await
+    .err()
+    .expect("untracked file must fail closed");
+    assert!(
+        err_untracked
+            .to_string()
+            .contains("uncommitted or untracked")
+            && err_untracked
+                .to_string()
+                .contains(ORCHESTRATOR_STORAGE_MODE_ENV),
+        "unexpected error: {err_untracked}"
+    );
+    assert!(untracked_file.exists(), "untracked file must be preserved");
+    std::fs::remove_file(&untracked_file).unwrap();
+
+    // 2. Unstaged modification to tracked file must fail closed.
+    std::fs::write(ws_repo.join("tracked.txt"), b"unstaged edit\n").unwrap();
+    let err_unstaged = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &tenant,
+        &data_dir,
+        "srv-dirty-2",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        Some(Arc::clone(&repos_transport)),
+        Some(Arc::clone(&fs_backend)),
+    )
+    .await
+    .err()
+    .expect("unstaged edit must fail closed");
+    assert!(
+        err_unstaged
+            .to_string()
+            .contains("uncommitted or untracked"),
+        "unexpected error: {err_unstaged}"
+    );
+    assert_eq!(
+        std::fs::read(ws_repo.join("tracked.txt")).unwrap(),
+        b"unstaged edit\n"
+    );
+    std::fs::write(ws_repo.join("tracked.txt"), b"clean v1\n").unwrap();
+
+    // 3. Staged (index-only) change must fail closed.
+    let staged_file = ws_repo.join("staged.txt");
+    std::fs::write(&staged_file, b"staged content\n").unwrap();
+    git(&ws_repo, &["add", "staged.txt"]);
+    let err_staged = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &tenant,
+        &data_dir,
+        "srv-dirty-3",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        Some(Arc::clone(&repos_transport)),
+        Some(Arc::clone(&fs_backend)),
+    )
+    .await
+    .err()
+    .expect("staged file must fail closed");
+    assert!(
+        err_staged.to_string().contains("uncommitted or untracked"),
+        "unexpected error: {err_staged}"
+    );
+    assert!(staged_file.exists(), "staged file must be preserved");
+
+    // 4. Unreferenced stray file inside `.intent/attachments/` must also fail closed.
+    git(&ws_repo, &["commit", "-q", "-m", "commit staged"]);
+    let stray_att = ws_repo.join(".intent/attachments/unreferenced.bin");
+    std::fs::create_dir_all(stray_att.parent().unwrap()).unwrap();
+    std::fs::write(&stray_att, b"stray").unwrap();
+    let err_stray_att = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &tenant,
+        &data_dir,
+        "srv-dirty-4",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        Some(Arc::clone(&repos_transport)),
+        Some(Arc::clone(&fs_backend)),
+    )
+    .await
+    .err()
+    .expect("unreferenced workspace attachment file must fail closed");
+    assert!(
+        err_stray_att
+            .to_string()
+            .contains("unreferenced legacy entry"),
+        "unexpected error: {err_stray_att}"
+    );
+    assert!(stray_att.exists());
+    std::fs::remove_file(&stray_att).unwrap();
+
+    // 5. Once clean, migration succeeds immediately.
+    let migrated = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &tenant,
+        &data_dir,
+        "srv-dirty-ok",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        Some(repos_transport),
+        Some(fs_backend),
+    )
+    .await
+    .expect("clean worktree must migrate");
+    assert!(migrated
+        .services()
+        .store()
+        .get_workspace(&ws)
+        .await
+        .unwrap()
+        .repo_id
+        .is_some());
+    migrated.drain(None).await;
+    common::drop_isolated_db(&db_url, pool).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sibling_divergent_and_fast_forward_refs_and_conflicting_ws_ref() {
+    let Some((db_url, pool)) = common::fresh_isolated_db().await else {
+        return;
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let fs_backend = Arc::new(ObjectStorageBackend::from_fs_dir(
+        tmp.path().join("fs-objects"),
+        ObjectStorageLimits::default(),
+    ));
+    let repos_transport = make_transport(pool.clone(), &fs_backend, data_dir.join("repos-cache"));
+    let tenant = format!("t-mig-siblings-{}", run_id());
+    let t_dir = intentd_server::tenant_dir(&data_dir, &tenant);
+
+    // Build a shared base repo, then clone 3 sibling checkouts with the SAME origin:
+    // - ws1: `refs/heads/main` -> first_commit
+    // - ws2: `refs/heads/main` -> diverged_commit (diverged from first_commit!)
+    // - ws3: `refs/heads/main` -> fast_forward_commit (fast-forward descendant of first_commit!)
+    let seed_bare = tmp.path().join("origin.git");
+    std::fs::create_dir_all(&seed_bare).unwrap();
+    git(&seed_bare, &["init", "--bare", "-q", "-b", "main"]);
+
+    let ws1 = WorkspaceId::from_string(format!("ws-sib-1-{}", run_id()));
+    let ws2 = WorkspaceId::from_string(format!("ws-sib-2-{}", run_id()));
+    let ws3 = WorkspaceId::from_string(format!("ws-sib-3-{}", run_id()));
+
+    let repo1 = t_dir.join("workspaces").join(&ws1.0).join("shared");
+    std::fs::create_dir_all(&repo1).unwrap();
+    git(&repo1, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo1.join("base.txt"), b"base\n").unwrap();
+    git(&repo1, &["add", "base.txt"]);
+    git(&repo1, &["commit", "-q", "-m", "base"]);
+    git(
+        &repo1,
+        &["remote", "add", "origin", seed_bare.to_str().unwrap()],
+    );
+    git(&repo1, &["push", "-q", "origin", "main"]);
+
+    let repo2 = t_dir.join("workspaces").join(&ws2.0).join("shared");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            seed_bare.to_str().unwrap(),
+            repo2.to_str().unwrap(),
+        ],
+    );
+
+    // Advance ws1 on main -> first_commit.
+    std::fs::write(repo1.join("a.txt"), b"commit a\n").unwrap();
+    git(&repo1, &["add", "a.txt"]);
+    git(&repo1, &["commit", "-q", "-m", "commit a"]);
+    let first_commit = git(&repo1, &["rev-parse", "HEAD"]);
+
+    // Clone ws3 FROM ws1 so fast_forward_commit is a strict fast-forward descendant of first_commit.
+    let repo3 = t_dir.join("workspaces").join(&ws3.0).join("shared");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            repo1.to_str().unwrap(),
+            repo3.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(repo3.join("ff.txt"), b"commit ff\n").unwrap();
+    git(&repo3, &["add", "ff.txt"]);
+    git(&repo3, &["commit", "-q", "-m", "commit ff"]);
+    let fast_forward_commit = git(&repo3, &["rev-parse", "HEAD"]);
+
+    // Advance ws2 independently on main -> diverged_commit (diverged from first_commit AND fast_forward_commit!).
+    std::fs::write(repo2.join("b.txt"), b"commit b\n").unwrap();
+    git(&repo2, &["add", "b.txt"]);
+    git(&repo2, &["commit", "-q", "-m", "commit b"]);
+    let diverged_commit = git(&repo2, &["rev-parse", "HEAD"]);
+
+    // Give all 3 checkouts the exact same GitHub origin so they merge into ONE repo_id.
+    for r in [&repo1, &repo2, &repo3] {
+        git(
+            r,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/acme/shared-conflict.git",
+            ],
+        );
+    }
+
+    let mut legacy = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &tenant,
+        &data_dir,
+        "srv-sib-seed",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    for (idx, (ws, path)) in [(&ws1, &repo1), (&ws2, &repo2), (&ws3, &repo3)]
+        .into_iter()
+        .enumerate()
+    {
+        let ts = format!("2026-01-01T00:00:0{idx}Z");
+        legacy
+            .services()
+            .store()
+            .insert_workspace(&Workspace {
+                id: ws.clone(),
+                title: format!("Sibling {idx}"),
+                repository_path: Some(path.to_string_lossy().into_owned()),
+                worktree_path: Some(path.to_string_lossy().into_owned()),
+                branch: "main".into(),
+                created_at: ts.clone(),
+                updated_at: ts,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    legacy.drain(None).await;
+    legacy.fence().fire("seed siblings");
+    legacy.stopped().await;
+    assert!(legacy.lease().release().await.unwrap());
+
+    let migrated = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &tenant,
+        &data_dir,
+        "srv-sib-mig",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        Some(Arc::clone(&repos_transport)),
+        Some(Arc::clone(&fs_backend)),
+    )
+    .await
+    .expect("sibling migration must preserve diverged and fast-forward commits");
+
+    let svc = migrated.services();
+    let r1 = svc
+        .store()
+        .get_workspace(&ws1)
+        .await
+        .unwrap()
+        .repo_id
+        .unwrap();
+    let r2 = svc
+        .store()
+        .get_workspace(&ws2)
+        .await
+        .unwrap()
+        .repo_id
+        .unwrap();
+    let r3 = svc
+        .store()
+        .get_workspace(&ws3)
+        .await
+        .unwrap()
+        .repo_id
+        .unwrap();
+    assert_eq!(r1, r2);
+    assert_eq!(r1, r3);
+
+    let ref_store = PostgresRefStore::new(pg::RepositoryStore::new(pool.clone()));
+    let obj_tenant = ObjTenantId::from_postgres_tenant(&tenant).unwrap();
+    let refs = ref_store
+        .list_refs_by_prefix(&obj_tenant, &r1, "")
+        .await
+        .unwrap();
+    let ref_map: std::collections::HashMap<String, String> =
+        refs.into_iter().map(|r| (r.name, r.target)).collect();
+
+    // `refs/heads/main` fast-forwarded from first_commit -> fast_forward_commit, AND ws2's
+    // diverged `diverged_commit` is durably preserved under `refs/intent/ws/<ws2>/migrated/refs/heads/main`!
+    assert_eq!(
+        ref_map.get("refs/heads/main").map(String::as_str),
+        Some(fast_forward_commit.as_str())
+    );
+    let preserved_b_ref = format!("refs/intent/ws/{}/migrated/refs/heads/main", ws2.0);
+    assert_eq!(
+        ref_map.get(&preserved_b_ref).map(String::as_str),
+        Some(diverged_commit.as_str()),
+        "diverged sibling commit must be preserved: {ref_map:?}"
+    );
+
+    // Confirm first_commit, diverged_commit, AND fast_forward_commit are all readable after `workspaces/` deletion!
+    let repo_host_path = intent_git::node_git::cloud_repo_path(&r1);
+    let git_storage = svc.repository_host().git_storage();
+    let first_oid = git2::Oid::from_str(&first_commit).unwrap();
+    let diverged_oid = git2::Oid::from_str(&diverged_commit).unwrap();
+    let fast_forward_oid = git2::Oid::from_str(&fast_forward_commit).unwrap();
+    let preserved_ref_clone = preserved_b_ref.clone();
+    let (got_ff, got_diverged, first_found) = tokio::task::spawn_blocking(move || {
+        let repo = git_storage.open(&repo_host_path).unwrap();
+        let ff = repo.find_commit_ref("refs/heads/main").unwrap();
+        let div = repo.find_commit_ref(&preserved_ref_clone).unwrap();
+        let has_first = repo.find_commit(first_oid).is_ok();
+        (ff, div, has_first)
+    })
+    .await
+    .unwrap();
+    assert_eq!(got_ff, Some(fast_forward_oid));
+    assert_eq!(got_diverged, Some(diverged_oid));
+    assert!(
+        first_found,
+        "first_commit must remain reachable via fast_forward_commit"
+    );
+    migrated.drain(None).await;
+
+    // Case C: conflicting `refs/intent/ws/*` across siblings MUST fail closed!
+    let conflict_tenant = format!("t-mig-wsref-conflict-{}", run_id());
+    let conflict_data_dir = tmp.path().join("conflict-data");
+    let conflict_tenant_dir = intentd_server::tenant_dir(&conflict_data_dir, &conflict_tenant);
+    let cw1 = WorkspaceId::from_string(format!("ws-c1-{}", run_id()));
+    let cw2 = WorkspaceId::from_string(format!("ws-c2-{}", run_id()));
+    let cr1 = conflict_tenant_dir
+        .join("workspaces")
+        .join(&cw1.0)
+        .join("r");
+    let cr2 = conflict_tenant_dir
+        .join("workspaces")
+        .join(&cw2.0)
+        .join("r");
+    for (r, msg) in [(&cr1, "one"), (&cr2, "two")] {
+        std::fs::create_dir_all(r).unwrap();
+        git(r, &["init", "-q", "-b", "main"]);
+        git(
+            r,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/wsref-conflict.git",
+            ],
+        );
+        std::fs::write(r.join("x.txt"), msg.as_bytes()).unwrap();
+        git(r, &["add", "x.txt"]);
+        git(r, &["commit", "-q", "-m", msg]);
+        let sha = git(r, &["rev-parse", "HEAD"]);
+        git(r, &["update-ref", "refs/intent/ws/shared/home/head", &sha]);
+    }
+    let mut c_legacy = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &conflict_tenant,
+        &conflict_data_dir,
+        "srv-c-seed",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    for (idx, (ws, path)) in [(&cw1, &cr1), (&cw2, &cr2)].into_iter().enumerate() {
+        let ts = format!("2026-01-01T00:00:0{idx}Z");
+        c_legacy
+            .services()
+            .store()
+            .insert_workspace(&Workspace {
+                id: ws.clone(),
+                title: format!("C{idx}"),
+                repository_path: Some(path.to_string_lossy().into_owned()),
+                worktree_path: Some(path.to_string_lossy().into_owned()),
+                branch: "main".into(),
+                created_at: ts.clone(),
+                updated_at: ts,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    c_legacy.drain(None).await;
+    c_legacy.fence().fire("seed conflict");
+    c_legacy.stopped().await;
+    assert!(c_legacy.lease().release().await.unwrap());
+
+    let c_err = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &conflict_tenant,
+        &conflict_data_dir,
+        "srv-c-mig",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        Some(repos_transport),
+        Some(fs_backend),
+    )
+    .await
+    .err()
+    .expect("conflicting refs/intent/ws/* must fail closed");
+    assert!(
+        c_err.to_string().contains("conflicting workspace ref"),
+        "unexpected error: {c_err}"
+    );
+    assert!(
+        cr2.exists(),
+        "source workspaces must stay intact when ref conflict fails closed"
+    );
+
+    common::drop_isolated_db(&db_url, pool).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retired_workspaces_plain_folders_clones_and_downgrade_reupgrade() {
+    let Some((db_url, pool)) = common::fresh_isolated_db().await else {
+        return;
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let fs_backend = Arc::new(ObjectStorageBackend::from_fs_dir(
+        tmp.path().join("fs-objects"),
+        ObjectStorageLimits::default(),
+    ));
+    let repos_transport = make_transport(pool.clone(), &fs_backend, data_dir.join("repos-cache"));
+    let tenant = format!("t-mig-edge-{}", run_id());
+    let t_dir = intentd_server::tenant_dir(&data_dir, &tenant);
+
+    // 1. Seed:
+    // - Retired workspace whose checkout was ALREADY removed (matches retire.rs!).
+    // - Retired workspace whose checkout is STILL on disk.
+    // - Active workspace with `worktree_path = Some("")` and `repository_path = Some(repo)`.
+    // - Plain-folder workspace outside `<tenant_dir>/workspaces`.
+    // - Leftover `workspaces/clones/stale-clone` directory (crash-retry case).
+    let ws_ret_gone = WorkspaceId::from_string(format!("ws-ret-gone-{}", run_id()));
+    let ws_ret_disk = WorkspaceId::from_string(format!("ws-ret-disk-{}", run_id()));
+    let ws_empty_wt = WorkspaceId::from_string(format!("ws-empty-wt-{}", run_id()));
+    let ws_plain_ext = WorkspaceId::from_string(format!("ws-plain-ext-{}", run_id()));
+
+    let ret_disk_repo = t_dir.join("workspaces").join(&ws_ret_disk.0).join("old");
+    let empty_wt_repo = t_dir.join("workspaces").join(&ws_empty_wt.0).join("repo");
+    for (r, slug) in [
+        (&ret_disk_repo, "acme/ret-disk"),
+        (&empty_wt_repo, "acme/empty-wt"),
+    ] {
+        std::fs::create_dir_all(r).unwrap();
+        git(r, &["init", "-q", "-b", "main"]);
+        git(
+            r,
+            &[
+                "remote",
+                "add",
+                "origin",
+                &format!("https://github.com/{slug}.git"),
+            ],
+        );
+        std::fs::write(r.join("f.txt"), slug.as_bytes()).unwrap();
+        git(r, &["add", "f.txt"]);
+        git(r, &["commit", "-q", "-m", "init"]);
+    }
+    let ext_plain_dir = tmp.path().join("external-plain-folder");
+    std::fs::create_dir_all(&ext_plain_dir).unwrap();
+    std::fs::write(ext_plain_dir.join("notes.txt"), b"external").unwrap();
+
+    // Leftover `workspaces/clones/` dir (as if a workspace under `workspaces/clones/` crashed after Tx 2).
+    let clones_leftover = t_dir.join("workspaces/clones/already-migrated");
+    std::fs::create_dir_all(&clones_leftover).unwrap();
+    std::fs::write(clones_leftover.join("leftover"), b"ok").unwrap();
+
+    let mut legacy = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &tenant,
+        &data_dir,
+        "srv-edge-seed",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let now = intent_core::now_iso();
+    legacy
+        .services()
+        .store()
+        .insert_workspace(&Workspace {
+            id: ws_ret_gone.clone(),
+            title: "Retired Gone".into(),
+            status: WorkspaceStatus::Retired,
+            repository_path: Some(
+                t_dir
+                    .join("workspaces")
+                    .join(&ws_ret_gone.0)
+                    .join("deleted-by-retire")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            worktree_path: Some(
+                t_dir
+                    .join("workspaces")
+                    .join(&ws_ret_gone.0)
+                    .join("deleted-by-retire")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            branch: "main".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    legacy
+        .services()
+        .store()
+        .insert_workspace(&Workspace {
+            id: ws_ret_disk.clone(),
+            title: "Retired On Disk".into(),
+            status: WorkspaceStatus::Retired,
+            repository_path: Some(ret_disk_repo.to_string_lossy().into_owned()),
+            worktree_path: Some(ret_disk_repo.to_string_lossy().into_owned()),
+            branch: "main".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    legacy
+        .services()
+        .store()
+        .insert_workspace(&Workspace {
+            id: ws_empty_wt.clone(),
+            title: "Empty Worktree Path".into(),
+            repository_path: Some(empty_wt_repo.to_string_lossy().into_owned()),
+            worktree_path: Some(String::new()),
+            branch: "main".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    legacy
+        .services()
+        .store()
+        .insert_workspace(&Workspace {
+            id: ws_plain_ext.clone(),
+            title: "External Plain Folder".into(),
+            plain_folder: true,
+            repository_path: Some(ext_plain_dir.to_string_lossy().into_owned()),
+            worktree_path: Some(ext_plain_dir.to_string_lossy().into_owned()),
+            branch: "main".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    legacy.drain(None).await;
+    legacy.fence().fire("seed edge");
+    legacy.stopped().await;
+    assert!(legacy.lease().release().await.unwrap());
+
+    // Upgrade to object mode: MUST succeed cleanly!
+    let mut migrated = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &tenant,
+        &data_dir,
+        "srv-edge-mig",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        Some(Arc::clone(&repos_transport)),
+        Some(Arc::clone(&fs_backend)),
+    )
+    .await
+    .expect(
+        "retired, empty worktree_path, external plain_folder, and clones/ must migrate cleanly",
+    );
+
+    let svc = migrated.services();
+    let r_gone = svc.store().get_workspace(&ws_ret_gone).await.unwrap();
+    assert_eq!(r_gone.repo_id, None);
+    assert_eq!(r_gone.repository_path, None);
+    assert_eq!(r_gone.worktree_path, None);
+
+    let r_disk = svc.store().get_workspace(&ws_ret_disk).await.unwrap();
+    assert!(r_disk.repo_id.is_some());
+    assert_eq!(r_disk.repository_path, None);
+    assert_eq!(r_disk.worktree_path, None);
+
+    let r_empty = svc.store().get_workspace(&ws_empty_wt).await.unwrap();
+    assert!(r_empty.repo_id.is_some());
+    assert_eq!(r_empty.repository_path, None);
+    assert_eq!(r_empty.worktree_path, None);
+
+    assert!(
+        ext_plain_dir.join("notes.txt").exists(),
+        "external plain folder untouched"
+    );
+    assert!(collect_tenant_stray_files(&data_dir, &tenant).is_empty());
+    assert_eq!(
+        svc.store()
+            .get_setting(MIGRATION_VERSION_SETTING_KEY)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(MIGRATION_VERSION_CURRENT)
+    );
+
+    migrated.drain(None).await;
+    migrated.fence().fire("test downgrade");
+    migrated.stopped().await;
+    assert!(migrated.lease().release().await.unwrap());
+
+    // 2. Downgrade to legacy mode: MUST clear `storage.objectMigrationVersion`
+    // so new legacy data written while downgraded is migrated on re-upgrade!
+    let mut downgraded = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &tenant,
+        &data_dir,
+        "srv-edge-downgrade",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        None,
+        None,
+    )
+    .await
+    .expect("downgrade to legacy must succeed");
+    assert_eq!(
+        downgraded
+            .services()
+            .store()
+            .get_setting(MIGRATION_VERSION_SETTING_KEY)
+            .await
+            .unwrap(),
+        None,
+        "legacy open must clear migration marker for safe downgrade-then-upgrade"
+    );
+    let new_att_bytes = b"written while downgraded to legacy";
+    let chief_att_dir = t_dir.join("chief-cwd/.intent/attachments");
+    std::fs::create_dir_all(&chief_att_dir).unwrap();
+    std::fs::write(chief_att_dir.join("after-downgrade.txt"), new_att_bytes).unwrap();
+    downgraded
+        .services()
+        .store()
+        .insert_attachment(&AttachmentRecord {
+            id: "att-after-downgrade".into(),
+            workspace_id: WorkspaceId::chief(),
+            file_name: "after-downgrade.txt".into(),
+            mime_type: Some("text/plain".into()),
+            size: i64::try_from(new_att_bytes.len()).unwrap(),
+            uploaded_at: now,
+            stored_path: ".intent/attachments/after-downgrade.txt".into(),
+            object_key: None,
+            sha256: None,
+        })
+        .await
+        .unwrap();
+    downgraded.drain(None).await;
+    downgraded.fence().fire("re-upgrade");
+    downgraded.stopped().await;
+    assert!(downgraded.lease().release().await.unwrap());
+
+    let reupgraded = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &tenant,
+        &data_dir,
+        "srv-edge-reupgrade",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        Some(repos_transport),
+        Some(fs_backend),
+    )
+    .await
+    .expect("re-upgrade after downgrade must migrate new legacy attachment");
+    let att_row = reupgraded
+        .services()
+        .store()
+        .get_attachment("att-after-downgrade")
+        .await
+        .unwrap();
+    assert!(att_row.object_key.is_some());
+    let got_bytes = reupgraded
+        .services()
+        .attachment_blobs()
+        .read_range(&WorkspaceId::chief(), None, &att_row, 1024, None)
+        .await
+        .unwrap();
+    assert_eq!(got_bytes.bytes, new_att_bytes);
+    reupgraded.drain(None).await;
+
+    common::drop_isolated_db(&db_url, pool).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn script_output_mismatch_stale_row_stray_app_and_internal_plain_folder_fail_closed() {
+    let Some((db_url, pool)) = common::fresh_isolated_db().await else {
+        return;
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fs_backend = Arc::new(ObjectStorageBackend::from_fs_dir(
+        tmp.path().join("fs-objects"),
+        ObjectStorageLimits::default(),
+    ));
+
+    // Case A & B: existing script_output_snapshot row whose object is missing
+    // (stale row hazard) OR has mismatched content must fail closed and preserve `.log`!
+    let tenant = format!("t-mig-script-fail-{}", run_id());
+    let data_dir = tmp.path().join("data-script");
+    let t_dir = intentd_server::tenant_dir(&data_dir, &tenant);
+    let ws = WorkspaceId::from_string(format!("ws-scr-{}", run_id()));
+    let log_dir = t_dir.join("script-output").join(&ws.0).join("sc1");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log_path = log_dir.join("r1.log");
+    let local_bytes = b"real local script output\n";
+    std::fs::write(&log_path, local_bytes).unwrap();
+
+    let mut legacy = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &tenant,
+        &data_dir,
+        "srv-scr-seed",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let obj_tenant = ObjTenantId::from_postgres_tenant(&tenant).unwrap();
+    let tenant_store = TenantStore::new(fs_backend.object_store(), obj_tenant);
+    let expected_key = tenant_store
+        .key(ObjectKind::ScriptOutput, &[&ws.0, "sc1", "r1", "1.log"])
+        .unwrap();
+    let obj_store = TenantObjectStore::new(legacy.services().store()).unwrap();
+    // Seed a `seq = 1` row pointing to an object that DOES NOT EXIST in FsObjectStore.
+    obj_store
+        .move_script_output_snapshot(&ScriptOutputSnapshotRecord {
+            workspace_id: ws.clone(),
+            script_id: "sc1".into(),
+            run_id: "r1".into(),
+            seq: 1,
+            bytes: i64::try_from(local_bytes.len()).unwrap(),
+            object_key: expected_key.as_str().to_owned(),
+            updated_at: intent_core::now_iso(),
+        })
+        .await
+        .unwrap();
+    legacy.drain(None).await;
+    legacy.fence().fire("seed stale snapshot");
+    legacy.stopped().await;
+    assert!(legacy.lease().release().await.unwrap());
+
+    let missing_err = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &tenant,
+        &data_dir,
+        "srv-scr-missing",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        None,
+        Some(Arc::clone(&fs_backend)),
+    )
+    .await
+    .err()
+    .expect("existing script_output_snapshot pointing to missing object must fail closed");
+    assert!(
+        missing_err
+            .to_string()
+            .contains("refusing to delete local log"),
+        "unexpected error: {missing_err}"
+    );
+    assert!(
+        log_path.exists(),
+        "local .log must NOT be deleted on failure"
+    );
+
+    // Upload WRONG content of the SAME byte length at `expected_key`: MUST still fail closed!
+    let wrong_bytes = b"XXXX local script output\n";
+    assert_eq!(wrong_bytes.len(), local_bytes.len());
+    tenant_store
+        .put(
+            &expected_key,
+            PutBody::from_bytes(wrong_bytes.to_vec()),
+            PutOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mismatch_err = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &tenant,
+        &data_dir,
+        "srv-scr-mismatch",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        None,
+        Some(Arc::clone(&fs_backend)),
+    )
+    .await
+    .err()
+    .expect("script_output_snapshot with mismatched content digest must fail closed");
+    assert!(
+        mismatch_err
+            .to_string()
+            .contains("refusing to delete local log"),
+        "unexpected error: {mismatch_err}"
+    );
+    assert!(
+        log_path.exists(),
+        "local .log must NOT be deleted on digest mismatch"
+    );
+
+    // Case C: unreferenced stray directory under `<tenant_dir>/apps/` must fail closed.
+    let app_tenant = format!("t-mig-app-stray-{}", run_id());
+    let app_data = tmp.path().join("data-app-stray");
+    let stray_app_dir = intentd_server::tenant_dir(&app_data, &app_tenant).join("apps/unknown-app");
+    std::fs::create_dir_all(&stray_app_dir).unwrap();
+    std::fs::write(stray_app_dir.join("data.txt"), b"keep").unwrap();
+    let app_err = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &app_tenant,
+        &app_data,
+        "srv-app-stray",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        None,
+        Some(Arc::clone(&fs_backend)),
+    )
+    .await
+    .err()
+    .expect("unreferenced app directory must fail closed");
+    assert!(
+        app_err.to_string().contains("unreferenced app directory"),
+        "unexpected error: {app_err}"
+    );
+    assert!(stray_app_dir.join("data.txt").exists());
+
+    // Case D: plain-folder workspace with files INSIDE `<tenant_dir>/workspaces/` must fail closed.
+    let plain_tenant = format!("t-mig-plain-in-{}", run_id());
+    let plain_data = tmp.path().join("data-plain");
+    let plain_t_dir = intentd_server::tenant_dir(&plain_data, &plain_tenant);
+    let plain_ws = WorkspaceId::from_string(format!("ws-plain-in-{}", run_id()));
+    let plain_ws_dir = plain_t_dir.join("workspaces").join(&plain_ws.0);
+    std::fs::create_dir_all(&plain_ws_dir).unwrap();
+    std::fs::write(plain_ws_dir.join("user.txt"), b"precious").unwrap();
+    let mut plain_legacy = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &plain_tenant,
+        &plain_data,
+        "srv-plain-seed",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let now = intent_core::now_iso();
+    plain_legacy
+        .services()
+        .store()
+        .insert_workspace(&Workspace {
+            id: plain_ws.clone(),
+            title: "Internal Plain".into(),
+            plain_folder: true,
+            repository_path: Some(plain_ws_dir.to_string_lossy().into_owned()),
+            worktree_path: Some(plain_ws_dir.to_string_lossy().into_owned()),
+            branch: "main".into(),
+            created_at: now.clone(),
+            updated_at: now,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    plain_legacy.drain(None).await;
+    plain_legacy.fence().fire("seed plain");
+    plain_legacy.stopped().await;
+    assert!(plain_legacy.lease().release().await.unwrap());
+
+    let repos_transport = make_transport(pool.clone(), &fs_backend, plain_data.join("repos-cache"));
+    let plain_err = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &plain_tenant,
+        &plain_data,
+        "srv-plain-mig",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        Some(repos_transport),
+        Some(fs_backend),
+    )
+    .await
+    .err()
+    .expect("plain-folder workspace with files inside workspaces/ must fail closed");
+    assert!(
+        plain_err.to_string().contains("plain-folder workspace"),
+        "unexpected error: {plain_err}"
+    );
+    assert!(
+        plain_ws_dir.join("user.txt").exists(),
+        "plain-folder user files must NOT be deleted"
+    );
+
     common::drop_isolated_db(&db_url, pool).await;
 }

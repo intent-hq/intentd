@@ -816,6 +816,10 @@ async fn serve(
 
     // One shared client listener for every tenant served by this process
     // (owners and replicas alike), selecting tenant per connection.
+    // Note: in static mode the HTTP/ready listener binds after all configured
+    // tenants open (and any start-up storage migration completes), so a single
+    // tenant failure fails fast before serving traffic. Dynamic placement mode
+    // binds `/ready` before claiming tenants and isolates per-tenant failures.
     #[cfg(unix)]
     let (listeners, mut cluster_reverse) = {
         let default_tenant = raw.is_none().then(|| DEFAULT_TENANT.to_owned());

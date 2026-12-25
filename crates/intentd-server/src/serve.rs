@@ -573,15 +573,9 @@ async fn check_legacy_storage_preflight(
                 include_retired: true,
             })
             .await?;
-        let has_non_empty = |opt: Option<&str>| opt.map(str::trim).is_some_and(|p| !p.is_empty());
         let unmigrated_rows = workspaces
             .iter()
-            .filter(|ws| {
-                ws.status != intent_core::WorkspaceStatus::Deleted
-                    && ws.repo_id.is_none()
-                    && (has_non_empty(ws.repository_path.as_deref())
-                        || has_non_empty(ws.worktree_path.as_deref()))
-            })
+            .filter(|ws| crate::startup_migration::workspace_has_legacy_paths(ws))
             .count();
         if unmigrated_rows > 0 {
             findings.push(format!(
@@ -727,28 +721,50 @@ async fn try_serve_tenant_with(
     if local_mirror {
         crate::process::probe_cow(dir.join("workspaces"));
     }
-    if !kind.is_cloud() && (!local_mirror || object_backed) {
-        or_give_back!(
-            crate::startup_migration::migrate_tenant_on_startup(
-                crate::startup_migration::MigrationParams {
-                    pool: &pool_for_repos,
-                    store: &store,
-                    dir: &dir,
-                    scratch: &scratch,
-                    tenant,
-                    lease_epoch: epoch,
-                    fence: &fence,
-                    migrate_repos: !local_mirror,
-                    migrate_a7: object_backed,
-                    object_storage: object_storage.as_ref(),
-                }
-            )
-            .await
-        );
-        or_give_back!(
-            check_legacy_storage_preflight(&store, &dir, tenant, !local_mirror, object_backed)
+    if !kind.is_cloud() {
+        if !local_mirror || object_backed {
+            let report = or_give_back!(
+                crate::startup_migration::migrate_tenant_on_startup(
+                    crate::startup_migration::MigrationParams {
+                        pool: &pool_for_repos,
+                        store: &store,
+                        dir: &dir,
+                        scratch: &scratch,
+                        tenant,
+                        lease_epoch: epoch,
+                        fence: &fence,
+                        migrate_repos: !local_mirror,
+                        migrate_a7: object_backed,
+                        object_storage: object_storage.as_ref(),
+                    }
+                )
                 .await
-        );
+            );
+            // Skip redundant table scans when the O(1) marker + empty-dirs fast
+            // path already proved the tenant clean (R25).
+            if !report.fast_path {
+                or_give_back!(
+                    check_legacy_storage_preflight(
+                        &store,
+                        &dir,
+                        tenant,
+                        !local_mirror,
+                        object_backed
+                    )
+                    .await
+                );
+            }
+        }
+        // Any legacy-mode open (repos or A7) can create new legacy rows/files
+        // on disk: clear the O(1) migration marker so a subsequent upgrade to
+        // `object` mode runs migration + preflight in full instead of skipping.
+        if local_mirror || !object_backed {
+            or_give_back!(
+                store
+                    .delete_setting(crate::startup_migration::MIGRATION_VERSION_SETTING_KEY)
+                    .await
+            );
+        }
     }
     let bus = or_give_back!(crate::tenant_bus(&store, tenant).await);
     let reverse = Arc::new(PrimaryReverseRegistry::new());
