@@ -554,7 +554,7 @@ async fn serve(
     .await?;
     #[cfg(unix)]
     intentd_server::repos::install_from_env(|name| std::env::var(name).ok())?;
-    let multi_replica = dynamic || replica || forwarding;
+    let multi_replica = dynamic || replica || forwarding || mode == StopMode::Handoff;
     intentd_server::object_storage::install_orchestrator_storage_mode(storage_mode)?;
     if let Some(obj_cfg) = object_storage_cfg {
         let backend =
@@ -585,7 +585,7 @@ async fn serve(
     // In-process repository engine for single-host self-hosted orchestrators
     // (dev, CI, single-server) when `INTENTD_REPOS_URL` is unset and storage
     // mode is `object`. Multi-replica / container / EKS modes (`PLACEMENT=dynamic`,
-    // `REPLICA=1`, `FORWARDING=1`) always use the repository service
+    // `REPLICA=1`, `FORWARDING=1`, `HANDOFF=1`) always use the repository service
     // (`INTENTD_REPOS_URL`) so distroless server images never require `git` on
     // PATH and never fall back to pod-local `<data_dir>/objects`. A bare
     // distroless container without `git` and without an explicit
@@ -816,6 +816,10 @@ async fn serve(
 
     // One shared client listener for every tenant served by this process
     // (owners and replicas alike), selecting tenant per connection.
+    // Note: in static mode the HTTP/ready listener binds after all configured
+    // tenants open (and any start-up storage migration completes), so a single
+    // tenant failure fails fast before serving traffic. Dynamic placement mode
+    // binds `/ready` before claiming tenants and isolates per-tenant failures.
     #[cfg(unix)]
     let (listeners, mut cluster_reverse) = {
         let default_tenant = raw.is_none().then(|| DEFAULT_TENANT.to_owned());

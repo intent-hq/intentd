@@ -22,7 +22,7 @@ pub(crate) const REPO_CONFIG_REL_PATH: &str = ".intent/config.json";
 
 /// Default `.gitignore` content for `.intent/` (FE `REPO_INTENT_GITIGNORE`).
 /// Excludes everything except `config.json` and the `.gitignore` itself.
-const REPO_INTENT_GITIGNORE: &str = "# Intent workspace config directory
+pub const REPO_INTENT_GITIGNORE: &str = "# Intent workspace config directory
 # Only config.json is tracked in git — everything else is local
 *
 !.gitignore

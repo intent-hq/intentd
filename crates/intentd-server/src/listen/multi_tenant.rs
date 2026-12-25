@@ -1411,6 +1411,48 @@ async fn write_health<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Build the `GET /ready` HTTP status line and JSON body.
+///
+/// Note: in dynamic placement mode the HTTP listener binds before tenants are
+/// claimed, so `/ready` serves `503 {"status":"migrating","tenants":0,"migratingTenants":N}`
+/// during initial start-up migrations and `200 {"status":"ready","migratingTenants":N}`
+/// once at least one tenant is mounted. In static mode the listener starts
+/// after all configured tenants finish opening/migrating.
+fn ready_response(
+    tenants: usize,
+    migrating: usize,
+    nats_unready: bool,
+    obj_health: Option<&'static str>,
+) -> (&'static str, String) {
+    let mut fields = Vec::with_capacity(4);
+    let status = if tenants > 0 && nats_unready {
+        fields.push("\"status\":\"degraded\"".to_owned());
+        fields.push("\"nats\":\"disconnected\"".to_owned());
+        if migrating > 0 {
+            fields.push(format!("\"migratingTenants\":{migrating}"));
+        }
+        "503 Service Unavailable"
+    } else if tenants > 0 {
+        fields.push("\"status\":\"ready\"".to_owned());
+        if migrating > 0 {
+            fields.push(format!("\"migratingTenants\":{migrating}"));
+        }
+        "200 OK"
+    } else if migrating > 0 {
+        fields.push("\"status\":\"migrating\"".to_owned());
+        fields.push("\"tenants\":0".to_owned());
+        fields.push(format!("\"migratingTenants\":{migrating}"));
+        "503 Service Unavailable"
+    } else {
+        fields.push("\"status\":\"starting\"".to_owned());
+        "503 Service Unavailable"
+    };
+    if let Some(h) = obj_health {
+        fields.push(format!("\"objectStorage\":\"{h}\""));
+    }
+    (status, format!("{{{}}}", fields.join(",")))
+}
+
 async fn write_ready<W: AsyncWrite + Unpin>(
     stream: &mut W,
     shared: &SharedRouterState,
@@ -1437,33 +1479,11 @@ async fn write_ready<W: AsyncWrite + Unpin>(
         }
     };
     let obj_health = crate::object_storage::ready_object_storage_health();
-    let (status, body) = if tenants > 0 && nats_unready {
-        (
-            "503 Service Unavailable",
-            match obj_health {
-                Some(h) => format!(
-                    "{{\"status\":\"degraded\",\"nats\":\"disconnected\",\"objectStorage\":\"{h}\"}}"
-                ),
-                None => "{\"status\":\"degraded\",\"nats\":\"disconnected\"}".to_owned(),
-            },
-        )
-    } else if tenants > 0 {
-        (
-            "200 OK",
-            match obj_health {
-                Some(h) => format!("{{\"status\":\"ready\",\"objectStorage\":\"{h}\"}}"),
-                None => "{\"status\":\"ready\"}".to_owned(),
-            },
-        )
-    } else {
-        (
-            "503 Service Unavailable",
-            match obj_health {
-                Some(h) => format!("{{\"status\":\"starting\",\"objectStorage\":\"{h}\"}}"),
-                None => "{\"status\":\"starting\"}".to_owned(),
-            },
-        )
-    };
+    #[cfg(feature = "postgres")]
+    let migrating = crate::startup_migration::migrating_tenants_count();
+    #[cfg(not(feature = "postgres"))]
+    let migrating = 0;
+    let (status, body) = ready_response(tenants, migrating, nats_unready, obj_health);
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -1579,5 +1599,37 @@ mod tests {
             .ready_without_tenants
             .store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(ready_status(&shared).await, "HTTP/1.1 200 OK");
+    }
+
+    #[test]
+    fn ready_response_reports_migrating_only_as_503_when_no_tenants_mounted() {
+        assert_eq!(
+            ready_response(0, 1, false, Some("ok")),
+            (
+                "503 Service Unavailable",
+                "{\"status\":\"migrating\",\"tenants\":0,\"migratingTenants\":1,\"objectStorage\":\"ok\"}".to_owned()
+            )
+        );
+        assert_eq!(
+            ready_response(2, 1, false, Some("ok")),
+            (
+                "200 OK",
+                "{\"status\":\"ready\",\"migratingTenants\":1,\"objectStorage\":\"ok\"}".to_owned()
+            )
+        );
+        assert_eq!(
+            ready_response(2, 0, false, Some("ok")),
+            (
+                "200 OK",
+                "{\"status\":\"ready\",\"objectStorage\":\"ok\"}".to_owned()
+            )
+        );
+        assert_eq!(
+            ready_response(0, 0, false, None),
+            (
+                "503 Service Unavailable",
+                "{\"status\":\"starting\"}".to_owned()
+            )
+        );
     }
 }
