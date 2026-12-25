@@ -1572,7 +1572,7 @@ async fn dirty_worktree_staged_unstaged_and_untracked_fails_closed_preserving_di
             "https://github.com/acme/dirty-check.git",
         ],
     );
-    std::fs::write(ws_repo.join(".gitignore"), b".env\nignored-data/\n").unwrap();
+    std::fs::write(ws_repo.join(".gitignore"), b".env\nignored-data/\n*.ign\n").unwrap();
     std::fs::write(ws_repo.join("tracked.txt"), b"clean v1\n").unwrap();
     git(&ws_repo, &["add", ".gitignore", "tracked.txt"]);
     git(&ws_repo, &["commit", "-q", "-m", "initial"]);
@@ -1774,9 +1774,14 @@ async fn dirty_worktree_staged_unstaged_and_untracked_fails_closed_preserving_di
 
     let ignored_env = ws_repo.join(".env");
     let ignored_db = ws_repo.join("ignored-data/local.db");
-    std::fs::create_dir_all(ignored_db.parent().unwrap()).unwrap();
+    let ignored_nested = ws_repo.join("ignored-data/nested/extra.db");
+    std::fs::create_dir_all(ignored_nested.parent().unwrap()).unwrap();
     std::fs::write(&ignored_env, b"API_SECRET=keep-me\n").unwrap();
     std::fs::write(&ignored_db, b"sqlite-data").unwrap();
+    std::fs::write(&ignored_nested, b"nested-data").unwrap();
+    for idx in 1..=5 {
+        std::fs::write(ws_repo.join(format!("extra-{idx}.ign")), b"ign").unwrap();
+    }
     let err_ignored = serve_tenant_with_kind_and_transports(
         pool.clone(),
         &tenant,
@@ -1793,13 +1798,14 @@ async fn dirty_worktree_staged_unstaged_and_untracked_fails_closed_preserving_di
     .await
     .err()
     .expect("ignored user files in worktree must fail closed");
+    let err_ignored_msg = err_ignored.to_string();
     assert!(
-        err_ignored.to_string().contains("ignored local files")
-            && err_ignored.to_string().contains(".env")
-            && err_ignored
-                .to_string()
-                .contains(ORCHESTRATOR_STORAGE_MODE_ENV),
-        "unexpected error: {err_ignored}"
+        err_ignored_msg.contains("ignored local files")
+            && err_ignored_msg.contains(".env")
+            && err_ignored_msg.contains("(+2 more)")
+            && !err_ignored_msg.contains("ignored-data/local.db")
+            && err_ignored_msg.contains(ORCHESTRATOR_STORAGE_MODE_ENV),
+        "unexpected error: {err_ignored_msg}"
     );
     assert_eq!(
         std::fs::read(&ignored_env).unwrap(),
@@ -1819,10 +1825,38 @@ async fn dirty_worktree_staged_unstaged_and_untracked_fails_closed_preserving_di
         "hoisted repo pre-pass must fail before committing any A7 attachment pointers"
     );
     std::fs::remove_file(&ignored_env).unwrap();
+    for idx in 1..=5 {
+        std::fs::remove_file(ws_repo.join(format!("extra-{idx}.ign"))).unwrap();
+    }
+    // Verify collapsed directory entry appears cleanly when it is the sole ignored item.
+    let err_ignored_dir = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &tenant,
+        &data_dir,
+        "srv-dirty-5b",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        Some(Arc::clone(&repos_transport)),
+        Some(Arc::clone(&fs_backend)),
+    )
+    .await
+    .err()
+    .expect("ignored directory must fail closed");
+    let err_ignored_dir_msg = err_ignored_dir.to_string();
+    assert!(
+        err_ignored_dir_msg.contains("ignored-data/")
+            && !err_ignored_dir_msg.contains("ignored-data/local.db"),
+        "expected collapsed directory entry without per-file enumeration, got: {err_ignored_dir_msg}"
+    );
     std::fs::remove_dir_all(ws_repo.join("ignored-data")).unwrap();
 
     // 6. Customized `.intent/.gitignore` MUST fail closed; verbatim daemon
-    // boilerplate `.intent/.gitignore` MUST migrate cleanly!
+    // boilerplate `.intent/.gitignore` MUST migrate cleanly (even when root
+    // `.gitignore` ignores `.intent/` wholesale, while `.intent/extra.txt`
+    // still fails closed).
     let intent_gitignore = ws_repo.join(".intent/.gitignore");
     std::fs::create_dir_all(intent_gitignore.parent().unwrap()).unwrap();
     std::fs::write(&intent_gitignore, b"# custom user rule\nsecret.txt\n").unwrap();
@@ -1850,12 +1884,47 @@ async fn dirty_worktree_staged_unstaged_and_untracked_fails_closed_preserving_di
     );
     assert!(intent_gitignore.exists());
 
-    // Replace with verbatim daemon boilerplate `.intent/.gitignore`: MUST migrate!
+    // Replace with verbatim daemon boilerplate `.intent/.gitignore`, add
+    // `.intent/` to root `.gitignore`, and verify an extra ignored file inside
+    // `.intent/` still fails closed before removing it to confirm clean migration.
     std::fs::write(
         &intent_gitignore,
         intent_services::repo_config::REPO_INTENT_GITIGNORE,
     )
     .unwrap();
+    std::fs::write(
+        ws_repo.join(".gitignore"),
+        b".env\nignored-data/\n*.ign\n.intent/\n",
+    )
+    .unwrap();
+    git(&ws_repo, &["add", ".gitignore"]);
+    git(&ws_repo, &["commit", "-q", "-m", "ignore .intent"]);
+    let intent_extra = ws_repo.join(".intent/extra-local.txt");
+    std::fs::write(&intent_extra, b"keep").unwrap();
+    let err_intent_extra = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &tenant,
+        &data_dir,
+        "srv-dirty-6b",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        Some(Arc::clone(&repos_transport)),
+        Some(Arc::clone(&fs_backend)),
+    )
+    .await
+    .err()
+    .expect("extra ignored file inside .intent/ must fail closed");
+    assert!(
+        err_intent_extra
+            .to_string()
+            .contains(".intent/extra-local.txt"),
+        "unexpected error: {err_intent_extra}"
+    );
+    std::fs::remove_file(&intent_extra).unwrap();
+
     let migrated = serve_tenant_with_kind_and_transports(
         pool.clone(),
         &tenant,

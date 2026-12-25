@@ -1772,12 +1772,30 @@ async fn is_daemon_boilerplate_intent_gitignore(repo_dir: &Path) -> bool {
     let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
         return false;
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    let expected = intent_services::repo_config::REPO_INTENT_GITIGNORE.as_bytes();
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || meta.len() != expected.len() as u64
+    {
         return false;
     }
     tokio::fs::read(&path)
         .await
-        .is_ok_and(|bytes| bytes == intent_services::repo_config::REPO_INTENT_GITIGNORE.as_bytes())
+        .is_ok_and(|bytes| bytes == expected)
+}
+
+fn format_entry_preview<S: AsRef<str>>(entries: &[S], limit: usize) -> String {
+    let head = entries
+        .iter()
+        .take(limit)
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if entries.len() > limit {
+        format!("{head} (+{} more)", entries.len() - limit)
+    } else {
+        head
+    }
 }
 
 async fn check_workspace_clean_for_migration(
@@ -1819,6 +1837,8 @@ async fn check_workspace_clean_for_migration(
         ))
     })?;
 
+    // Pass `--directory` so ignored subtrees like `node_modules/` or `target/`
+    // collapse to a single entry instead of enumerating every file inside.
     let mut ignored_cmd = sanitized_git(empty_hooks_dir);
     ignored_cmd.arg("-C").arg(repo_dir).args([
         "ls-files",
@@ -1826,6 +1846,7 @@ async fn check_workspace_clean_for_migration(
         "--others",
         "--ignored",
         "--exclude-standard",
+        "--directory",
         "--",
         ".",
         ":!.intent/attachments",
@@ -1839,8 +1860,54 @@ async fn check_workspace_clean_for_migration(
         ))
     })?;
 
+    let mut raw_ignored: Vec<String> = Vec::new();
+    for entry in ignored_out.split('\0').filter(|entry| !entry.is_empty()) {
+        if entry == ".intent/attachments/" || entry == ".intent/attachments" {
+            continue;
+        }
+        if entry == ".intent/" {
+            // If `.gitignore` ignores `.intent/` wholesale, `--directory`
+            // collapses it into `.intent/` before pathspec excludes
+            // `.intent/attachments`. Inspect `.intent/` directly so daemon
+            // attachments and verbatim `.intent/.gitignore` do not trip false
+            // positives while any other ignored file in `.intent/` still fails.
+            let mut intent_ignored_cmd = sanitized_git(empty_hooks_dir);
+            intent_ignored_cmd.arg("-C").arg(repo_dir).args([
+                "ls-files",
+                "-z",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--",
+                ".intent",
+                ":!.intent/attachments",
+            ]);
+            let intent_out = run_git_output(intent_ignored_cmd, None)
+                .await
+                .map_err(|e| {
+                    Error::Internal(format!(
+                        "tenant {tenant}: inspect ignored files under .intent of workspace {} ({}): \
+                         {e}; set {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy to keep serving on-disk \
+                         storage",
+                        ws.id,
+                        repo_dir.display()
+                    ))
+                })?;
+            raw_ignored.extend(
+                intent_out
+                    .split('\0')
+                    .filter(|sub| !sub.is_empty())
+                    .map(str::to_owned),
+            );
+            continue;
+        }
+        raw_ignored.push(entry.to_owned());
+    }
+
     let boilerplate_gitignore = if status_out.contains(".intent/.gitignore")
-        || ignored_out.contains(".intent/.gitignore")
+        || raw_ignored
+            .iter()
+            .any(|entry| entry == ".intent/.gitignore")
     {
         is_daemon_boilerplate_intent_gitignore(repo_dir).await
     } else {
@@ -1853,12 +1920,7 @@ async fn check_workspace_clean_for_migration(
         .filter(|entry| !(boilerplate_gitignore && *entry == "?? .intent/.gitignore"))
         .collect();
     if !dirty_entries.is_empty() {
-        let preview = dirty_entries
-            .iter()
-            .take(5)
-            .copied()
-            .collect::<Vec<_>>()
-            .join(", ");
+        let preview = format_entry_preview(&dirty_entries, 5);
         return Err(Error::Internal(format!(
             "tenant {tenant}: workspace {} ({}) has uncommitted or untracked changes ({preview}); \
              refusing to migrate and delete legacy worktree; commit/stash changes or set \
@@ -1868,18 +1930,13 @@ async fn check_workspace_clean_for_migration(
         )));
     }
 
-    let ignored_entries: Vec<&str> = ignored_out
-        .split('\0')
-        .filter(|entry| !entry.is_empty())
+    let ignored_entries: Vec<&str> = raw_ignored
+        .iter()
+        .map(String::as_str)
         .filter(|entry| !(boilerplate_gitignore && *entry == ".intent/.gitignore"))
         .collect();
     if !ignored_entries.is_empty() {
-        let preview = ignored_entries
-            .iter()
-            .take(5)
-            .copied()
-            .collect::<Vec<_>>()
-            .join(", ");
+        let preview = format_entry_preview(&ignored_entries, 5);
         return Err(Error::Internal(format!(
             "tenant {tenant}: workspace {} ({}) has ignored local files ({preview}) that are not \
              stored in git; refusing to migrate and delete legacy worktree; back up/remove them \
