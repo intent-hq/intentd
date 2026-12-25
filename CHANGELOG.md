@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.554] - 2026-12-25
+
+### 🚀 Features
+
+- *(server)* Add one-off start-up storage migration and default self-hosted orchestrators to object mode ([#4734](https://github.com/intent-hq/intentd/pull/4734))
+
+
 ## [0.11.553] - 2026-12-25
 
 ### 🚀 Features
