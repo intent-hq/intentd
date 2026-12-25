@@ -46,6 +46,7 @@ pub mod forward;
 pub mod listen;
 #[cfg(feature = "postgres")]
 mod mcp;
+pub mod metrics;
 pub mod nats_ready;
 pub mod object_storage;
 pub mod placement;

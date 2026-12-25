@@ -867,6 +867,10 @@ async fn serve(
         let registered = tokio::select! {
             res = &mut registering => Some(res),
             () = &mut shutdown => {
+                #[cfg(unix)]
+                if let Some(listeners) = &listeners {
+                    listeners.mark_draining();
+                }
                 tracing::info!("stopping every tenant during process registration");
                 if let Ok(Ok(keeper)) = tokio::time::timeout(DEREGISTER_BUDGET, registering).await {
                     let mut keeper = Some(keeper);
@@ -911,6 +915,10 @@ async fn serve(
 
     loop {
         if served.is_empty() && replicas.is_empty() {
+            #[cfg(unix)]
+            if let Some(listeners) = &listeners {
+                listeners.mark_draining();
+            }
             deregister_process(&mut process_keeper).await;
             #[cfg(unix)]
             {
@@ -974,6 +982,10 @@ async fn serve(
                         reclaim = &mut claiming => Some(reclaim),
                         () = &mut shutdown => {
                             stopping = true;
+                            #[cfg(unix)]
+                            if let Some(listeners) = &listeners {
+                                listeners.mark_draining();
+                            }
                             tracing::info!(tenant, "stopping every tenant during a claim");
                             tokio::time::timeout(OPEN_GRACE, claiming).await.ok()
                         }
@@ -1062,6 +1074,10 @@ async fn serve(
                     }
                 }
                 if stopping {
+                    #[cfg(unix)]
+                    if let Some(listeners) = &listeners {
+                        listeners.mark_draining();
+                    }
                     deregister_process(&mut process_keeper).await;
                     #[cfg(unix)]
                     {
@@ -1074,6 +1090,10 @@ async fn serve(
                 }
             }
             () = &mut shutdown => {
+                #[cfg(unix)]
+                if let Some(listeners) = &listeners {
+                    listeners.mark_draining();
+                }
                 deregister_process(&mut process_keeper).await;
                 tracing::info!("stopping every tenant");
                 #[cfg(unix)]

@@ -38,7 +38,7 @@ bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 git2 = { workspace = true }
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http2"] }
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 intent-app = { workspace = true }
 intent-cloud-auth = { path = "../intent-cloud-auth", version = "0.0.0" }

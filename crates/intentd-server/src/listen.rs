@@ -962,6 +962,8 @@ fn tenant_guest_limits(
 
 mod guest_seats;
 pub use guest_seats::{StoreGuestSeats, GUEST_SEAT_TTL};
+pub mod health;
+pub use health::{parse_health_listen, ProbeResponse, ServerProbeSource, HEALTH_LISTEN_ENV};
 mod multi_tenant;
 pub use multi_tenant::{
     InternalMtlsConfig, MultiTenantListenConfig, MultiTenantListener, PublicRouterConfig,

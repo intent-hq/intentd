@@ -84,6 +84,7 @@ fn listen_config(
             peer_ca_pem: None,
         }),
         forwarding_enabled,
+        health_listen: None,
     }
 }
 
