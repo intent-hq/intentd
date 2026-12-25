@@ -93,7 +93,7 @@ pub mod storage;
 pub mod tailcat;
 pub mod tenant_fence;
 pub mod tenant_kind;
-pub use tenant_kind::{TenantKind, CLOUD_MANAGED_CODE};
+pub use tenant_kind::{HostCatalogPolicy, HostIsolationPolicy, TenantKind, CLOUD_MANAGED_CODE};
 pub mod test_isolation;
 pub mod text_field_page;
 pub mod tilde;

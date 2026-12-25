@@ -67,7 +67,7 @@ pub(crate) struct SkillMetadata {
     #[serde(skip)]
     pub mcp_servers: Vec<String>,
     /// Where the skill was found. Not on the wire (`scope` says project or
-    /// user); [`for_tenant`] reads it.
+    /// user); [`for_catalog`] reads it.
     #[serde(skip)]
     pub origin: SkillOrigin,
 }
@@ -131,9 +131,10 @@ struct CacheEntry {
     load_promise: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
-/// Global discovery cache keyed by normalized workspace path
-static DISCOVERY_CACHE: std::sync::LazyLock<Mutex<HashMap<String, CacheEntry>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Global discovery cache keyed by normalized workspace path and host-catalog policy
+static DISCOVERY_CACHE: std::sync::LazyLock<
+    Mutex<HashMap<(String, intent_core::HostCatalogPolicy), CacheEntry>>,
+> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 static SKILL_IO_LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 /// Upper bound on remembered collisions, so a pathological skill tree cannot
@@ -189,17 +190,18 @@ fn record_collision(name: &str, kept: &str, shadowed: &str) -> CollisionReport {
         .record(key)
 }
 
-/// The skills a `kind` tenant may see. The user tiers and the plugin folder
-/// are the daemon process's own, so on a multi-tenant server every tenant
-/// would share them: a cloud tenant reads none of them and keeps only its
-/// project skills and the ones Intent ships (monorepo
-/// `docs/protocol/methods/agent-aux.md` §5.34, "Cloud tenants"). A
-/// self-hosted tenant's list is unchanged.
-pub(crate) fn for_tenant(
-    kind: intent_core::TenantKind,
+/// The skills a daemon with `policy` may see. The user tiers and the plugin
+/// folder are the daemon process's own, so on a multi-tenant or orchestrator
+/// server every tenant would share them: [`HostCatalogPolicy::TenantIsolated`]
+/// (cloud tenants and self-hosted orchestrators) reads none of them and keeps
+/// only project skills and the ones Intent ships (monorepo
+/// `docs/protocol/methods/agent-aux.md` §5.34). Desktop
+/// ([`HostCatalogPolicy::HostLocal`]) keeps every tier.
+pub(crate) fn for_catalog(
+    policy: intent_core::HostCatalogPolicy,
     skills: Vec<SkillMetadata>,
 ) -> Vec<SkillMetadata> {
-    if !kind.is_cloud() {
+    if !policy.is_isolated() {
         return skills;
     }
     skills
@@ -208,37 +210,68 @@ pub(crate) fn for_tenant(
         .collect()
 }
 
-/// Public API: discover skills for a workspace
+/// Public API: discover skills for a workspace under `policy`.
+pub(crate) async fn discover_skills_for_catalog(
+    workspace_path: &str,
+    policy: intent_core::HostCatalogPolicy,
+) -> Vec<SkillMetadata> {
+    let payload = load_skills_payload(workspace_path, policy).await;
+    for_catalog(policy, payload.skills)
+}
+
+#[cfg(test)]
 pub(crate) async fn discover_skills(workspace_path: &str) -> Vec<SkillMetadata> {
-    let payload = load_skills_payload(workspace_path).await;
-    payload.skills.clone()
+    discover_skills_for_catalog(workspace_path, intent_core::HostCatalogPolicy::HostLocal).await
 }
 
 /// Fresh bounded discovery for callers already running in a blocking pool.
 /// Shares parsing/precedence with the async catalog and never enters its cache.
+#[cfg(test)]
 pub(crate) fn discover_skills_sync(
     workspace_path: Option<&Path>,
     home_override: Option<PathBuf>,
 ) -> Vec<SkillMetadata> {
+    discover_skills_sync_for_catalog(
+        workspace_path,
+        home_override,
+        intent_core::HostCatalogPolicy::HostLocal,
+    )
+}
+
+/// Fresh bounded discovery for callers already running in a blocking pool,
+/// honoring `policy` so [`HostCatalogPolicy::TenantIsolated`] never scans the
+/// server process's `$HOME` user tiers or plugin folder.
+pub(crate) fn discover_skills_sync_for_catalog(
+    workspace_path: Option<&Path>,
+    home_override: Option<PathBuf>,
+    policy: intent_core::HostCatalogPolicy,
+) -> Vec<SkillMetadata> {
     let workspace = workspace_path.and_then(|path| intent_core::canonicalize(path).ok());
     let workspace = workspace.as_ref().map(|path| path.to_string_lossy());
-    scan_skills_sync(workspace.as_deref(), home_override).skills
+    let skills = scan_skills_sync_with_policy(workspace.as_deref(), home_override, policy).skills;
+    for_catalog(policy, skills)
 }
 
 /// Filesystem events are authoritative even when size and mtime were restored.
 /// Keep an in-flight scan's dirty flag so it cannot overwrite this invalidation.
 pub(crate) fn invalidate_skills_cache(workspace_path: &Path) {
     let key = normalize_workspace_path(&workspace_path.to_string_lossy());
+    let base = key.as_deref().unwrap_or(NO_WORKSPACE_CACHE_KEY);
     let mut cache = DISCOVERY_CACHE.lock().unwrap();
-    if let Some(entry) = cache.get_mut(key.as_deref().unwrap_or(NO_WORKSPACE_CACHE_KEY)) {
-        entry.dirty = true;
+    for policy in [
+        intent_core::HostCatalogPolicy::HostLocal,
+        intent_core::HostCatalogPolicy::TenantIsolated,
+    ] {
+        if let Some(entry) = cache.get_mut(&(base.to_owned(), policy)) {
+            entry.dirty = true;
+        }
     }
 }
 
 /// Discovery on a remote agent's machine (node-link.md § Skills on the
 /// machine): user roots under `home` (the daemon's own `CLAUDE_CONFIG_DIR`
 /// as for local agents), then project roots in `checkout`. Name-sorted.
-/// Fresh and blocking, like [`discover_skills_sync`].
+/// Fresh and blocking, like [`discover_skills_sync_for_catalog`].
 #[must_use]
 pub fn discover_on_machine(
     checkout: Option<&Path>,
@@ -246,7 +279,12 @@ pub fn discover_on_machine(
 ) -> Vec<intent_core::node_link::MachineSkill> {
     let checkout = checkout.and_then(|path| intent_core::canonicalize(path).ok());
     let checkout = checkout.as_ref().map(|path| path.to_string_lossy());
-    let mut skills = scan_skills_sync(checkout.as_deref(), home).skills;
+    let mut skills = scan_skills_sync_with_policy(
+        checkout.as_deref(),
+        home,
+        intent_core::HostCatalogPolicy::HostLocal,
+    )
+    .skills;
     skills.sort_by(|a, b| a.name.cmp(&b.name));
     skills
         .into_iter()
@@ -308,35 +346,44 @@ pub(crate) fn claude_config_dir(home: &Path) -> PathBuf {
 
 /// The skills a prompt's skills block lists (cached discovery); the
 /// session's harness version builds the block from them.
-pub(crate) async fn discover_skills_for_prompt(workspace_path: &str) -> Vec<SkillMetadata> {
-    load_skills_payload(workspace_path).await.skills.clone()
+pub(crate) async fn discover_skills_for_prompt(
+    workspace_path: &str,
+    policy: intent_core::HostCatalogPolicy,
+) -> Vec<SkillMetadata> {
+    for_catalog(
+        policy,
+        load_skills_payload(workspace_path, policy).await.skills,
+    )
 }
 
 /// Public API: check if skills have changed and return new list if they have.
 /// Returns (skills, changed) where changed=true if the skill set differs from cache.
-/// A `tenant` cloud tenant compares and gets only the skills it may see
-/// ([`for_tenant`]), so a change in the server's user tiers or plugin folder is no change.
+/// Under [`HostCatalogPolicy::TenantIsolated`], compares and returns only project
+/// and bundled skills ([`for_catalog`]), never scanning or observing server `$HOME`.
 pub(crate) async fn check_skills_changed(
     workspace_path: &str,
-    tenant: intent_core::TenantKind,
+    policy: intent_core::HostCatalogPolicy,
 ) -> (Vec<SkillMetadata>, bool) {
     let normalized = normalize_workspace_path(workspace_path);
-    let cache_key = normalized
-        .as_deref()
-        .unwrap_or(NO_WORKSPACE_CACHE_KEY)
-        .to_string();
+    let cache_key = (
+        normalized
+            .as_deref()
+            .unwrap_or(NO_WORKSPACE_CACHE_KEY)
+            .to_string(),
+        policy,
+    );
 
     // Get old skills from cache if present
     let old_skills = {
         let cache = DISCOVERY_CACHE.lock().unwrap();
         cache
             .get(&cache_key)
-            .map(|e| for_tenant(tenant, e.payload.skills.clone()))
+            .map(|e| for_catalog(policy, e.payload.skills.clone()))
     };
 
     // Get current skills (will refresh cache if needed)
-    let payload = load_skills_payload(workspace_path).await;
-    let new_skills = for_tenant(tenant, payload.skills.clone());
+    let payload = load_skills_payload(workspace_path, policy).await;
+    let new_skills = for_catalog(policy, payload.skills.clone());
 
     // Metadata and alias locations are observable catalog changes too.
     let changed = old_skills.map_or(!new_skills.is_empty(), |old| old != new_skills);
@@ -360,36 +407,39 @@ fn normalize_workspace_path(workspace_path: &str) -> Option<String> {
 fn get_scan_targets(
     workspace_path: Option<&str>,
     home_override: Option<PathBuf>,
+    policy: intent_core::HostCatalogPolicy,
 ) -> Vec<ScanTarget> {
     let mut targets = Vec::new();
 
-    // Unit tests ignore ambient configuration. Production callers may supply
-    // their resolved home while still honoring the daemon's Claude config.
-    let use_config_env = !cfg!(test);
-    #[cfg(test)]
-    let home = home_override;
-    #[cfg(not(test))]
-    let home = home_override.or_else(home_dir);
-    let claude = if use_config_env {
-        std::env::var_os("CLAUDE_CONFIG_DIR")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| home.as_ref().map(|home| home.join(".claude")))
-    } else {
-        home.as_ref().map(|home| home.join(".claude"))
-    };
-    for (root, precedence) in [
-        (home.as_ref().map(|home| home.join(".agents/skills")), 1),
-        (claude.map(|root| root.join("skills")), 2),
-        (home.as_ref().map(|home| home.join(".augment/skills")), 3),
-        (home.as_ref().map(|home| home.join(".intent/skills")), 4),
-    ] {
-        if let Some(root) = root {
-            targets.push(ScanTarget {
-                root,
-                precedence,
-                scope: "user".to_string(),
-            });
+    if !policy.is_isolated() {
+        // Unit tests ignore ambient configuration. Production callers may supply
+        // their resolved home while still honoring the daemon's Claude config.
+        let use_config_env = !cfg!(test);
+        #[cfg(test)]
+        let home = home_override;
+        #[cfg(not(test))]
+        let home = home_override.or_else(home_dir);
+        let claude = if use_config_env {
+            std::env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| home.as_ref().map(|home| home.join(".claude")))
+        } else {
+            home.as_ref().map(|home| home.join(".claude"))
+        };
+        for (root, precedence) in [
+            (home.as_ref().map(|home| home.join(".agents/skills")), 1),
+            (claude.map(|root| root.join("skills")), 2),
+            (home.as_ref().map(|home| home.join(".augment/skills")), 3),
+            (home.as_ref().map(|home| home.join(".intent/skills")), 4),
+        ] {
+            if let Some(root) = root {
+                targets.push(ScanTarget {
+                    root,
+                    precedence,
+                    scope: "user".to_string(),
+                });
+            }
         }
     }
 
@@ -421,20 +471,25 @@ fn get_scan_targets(
 }
 
 /// Load skills payload with caching and concurrent-load coalescing
-async fn load_skills_payload(workspace_path: &str) -> CachePayload {
-    load_skills_payload_with_home(workspace_path, None).await
+async fn load_skills_payload(
+    workspace_path: &str,
+    policy: intent_core::HostCatalogPolicy,
+) -> CachePayload {
+    load_skills_payload_with_home(workspace_path, None, policy).await
 }
 
 /// Internal: load skills payload with optional home directory override (for tests)
 async fn load_skills_payload_with_home(
     workspace_path: &str,
     home_override: Option<PathBuf>,
+    policy: intent_core::HostCatalogPolicy,
 ) -> CachePayload {
     let normalized = normalize_workspace_path(workspace_path);
-    let cache_key = normalized
+    let base_key = normalized
         .as_deref()
         .unwrap_or(NO_WORKSPACE_CACHE_KEY)
         .to_string();
+    let cache_key = (base_key.clone(), policy);
 
     loop {
         let (should_wait, should_check_fingerprints, fingerprints) = {
@@ -501,8 +556,9 @@ async fn load_skills_payload_with_home(
         }
 
         #[cfg(test)]
-        record_scan(&cache_key);
-        let result = scan_skills_with_home(normalized.as_deref(), home_override.clone()).await;
+        record_scan(&base_key);
+        let result =
+            scan_skills_with_home(normalized.as_deref(), home_override.clone(), policy).await;
 
         let invalidated = {
             let mut cache = DISCOVERY_CACHE.lock().unwrap();
@@ -593,6 +649,7 @@ pub(crate) fn scan_count(workspace_path: &Path) -> usize {
 async fn scan_skills_with_home(
     workspace_path: Option<&str>,
     home_override: Option<PathBuf>,
+    policy: intent_core::HostCatalogPolicy,
 ) -> CachePayload {
     let workspace_path = workspace_path.map(str::to_owned);
     let permit = SKILL_IO_LIMIT
@@ -601,14 +658,18 @@ async fn scan_skills_with_home(
         .expect("skills I/O limiter closed");
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        scan_skills_sync(workspace_path.as_deref(), home_override)
+        scan_skills_sync_with_policy(workspace_path.as_deref(), home_override, policy)
     })
     .await
     .expect("skills discovery worker panicked")
 }
 
 /// Internal: scan skills with optional home directory override (for tests)
-fn scan_skills_sync(workspace_path: Option<&str>, home_override: Option<PathBuf>) -> CachePayload {
+fn scan_skills_sync_with_policy(
+    workspace_path: Option<&str>,
+    home_override: Option<PathBuf>,
+    policy: intent_core::HostCatalogPolicy,
+) -> CachePayload {
     let mut observed_paths = std::collections::HashSet::new();
     let mut discovered_by_name = BTreeMap::new();
     let mut scan_state = ScanState::default();
@@ -628,7 +689,7 @@ fn scan_skills_sync(workspace_path: Option<&str>, home_override: Option<PathBuf>
         .filter(|_| !cfg!(test))
         .map(crate::plugins::PluginPaths::bundled_skills_dir);
     // Visit the winning tier first so canonical deduplication cannot erase it.
-    for target in get_scan_targets(workspace_path, home_override)
+    for target in get_scan_targets(workspace_path, home_override, policy)
         .into_iter()
         .rev()
     {
@@ -698,13 +759,15 @@ fn scan_skills_sync(workspace_path: Option<&str>, home_override: Option<PathBuf>
         }
     }
 
-    if let Some(paths) = plugin_paths {
-        add_plugin_skills(
-            &paths,
-            &mut discovered_by_name,
-            &mut observed_paths,
-            &mut scan_state,
-        );
+    if !policy.is_isolated() {
+        if let Some(paths) = plugin_paths {
+            add_plugin_skills(
+                &paths,
+                &mut discovered_by_name,
+                &mut observed_paths,
+                &mut scan_state,
+            );
+        }
     }
 
     if let Some(root) = &bundled_root {
@@ -753,8 +816,11 @@ fn scan_skills_sync(workspace_path: Option<&str>, home_override: Option<PathBuf>
 
 /// Link parents and targets need supplemental watches even inside ordinary
 /// tiers, whose filename filters can exclude the target. The scan bounds them.
-pub(crate) async fn linked_skill_watch_directories(workspace_path: &str) -> Vec<PathBuf> {
-    let payload = load_skills_payload(workspace_path).await;
+pub(crate) async fn linked_skill_watch_directories(
+    workspace_path: &str,
+    policy: intent_core::HostCatalogPolicy,
+) -> Vec<PathBuf> {
+    let payload = load_skills_payload(workspace_path, policy).await;
     if workspace_path.is_empty() {
         payload.watch_directories
     } else {
@@ -1548,13 +1614,23 @@ mod tests {
 
     // Test helper: discover skills with explicit home dir (no env mutation)
     async fn discover_skills_test(workspace_path: &str, home_dir: PathBuf) -> Vec<SkillMetadata> {
-        let payload = load_skills_payload_with_home(workspace_path, Some(home_dir)).await;
+        let payload = load_skills_payload_with_home(
+            workspace_path,
+            Some(home_dir),
+            intent_core::HostCatalogPolicy::HostLocal,
+        )
+        .await;
         payload.skills
     }
 
     // Test helper: format catalog with explicit home dir (no env mutation)
     async fn format_catalog_test(workspace_path: &str, home_dir: PathBuf) -> String {
-        let payload = load_skills_payload_with_home(workspace_path, Some(home_dir)).await;
+        let payload = load_skills_payload_with_home(
+            workspace_path,
+            Some(home_dir),
+            intent_core::HostCatalogPolicy::HostLocal,
+        )
+        .await;
         build_skills_catalog(&payload.skills)
     }
 
@@ -1570,13 +1646,21 @@ mod tests {
     /// skills installed there) stays out of test-assembled prompts.
     #[test]
     fn test_scan_targets_without_home_override_skip_user_scope() {
-        let targets = get_scan_targets(Some("/tmp/ws"), None);
+        let targets = get_scan_targets(
+            Some("/tmp/ws"),
+            None,
+            intent_core::HostCatalogPolicy::HostLocal,
+        );
         assert!(
             targets.iter().all(|t| t.scope == "project"),
             "no user-scope scan targets without an explicit home override"
         );
 
-        let with_home = get_scan_targets(Some("/tmp/ws"), Some(PathBuf::from("/tmp/home")));
+        let with_home = get_scan_targets(
+            Some("/tmp/ws"),
+            Some(PathBuf::from("/tmp/home")),
+            intent_core::HostCatalogPolicy::HostLocal,
+        );
         assert!(with_home.iter().any(|t| t.scope == "user"));
     }
 
@@ -1584,7 +1668,12 @@ mod tests {
     async fn test_repo_less_scan_uses_only_user_skills_with_existing_precedence() {
         let root = crate::test_support::test_tempdir("repo-less-skills-");
         let home = root.path().join("home");
-        let empty = scan_skills_with_home(None, Some(home.clone())).await;
+        let empty = scan_skills_with_home(
+            None,
+            Some(home.clone()),
+            intent_core::HostCatalogPolicy::HostLocal,
+        )
+        .await;
         assert!(empty.skills.is_empty());
         assert!(
             !home.exists(),
@@ -1598,7 +1687,12 @@ mod tests {
             )
             .await;
         }
-        let user = scan_skills_with_home(None, Some(home.clone())).await;
+        let user = scan_skills_with_home(
+            None,
+            Some(home.clone()),
+            intent_core::HostCatalogPolicy::HostLocal,
+        )
+        .await;
         assert_eq!(user.skills.len(), 1);
         assert_eq!(user.skills[0].scope, "user");
         assert_eq!(user.skills[0].description, "override");
@@ -1609,7 +1703,12 @@ mod tests {
             &build_skill_content("name: shared\ndescription: project", "Body"),
         )
         .await;
-        let configured = scan_skills_with_home(Some(&project.to_string_lossy()), Some(home)).await;
+        let configured = scan_skills_with_home(
+            Some(&project.to_string_lossy()),
+            Some(home),
+            intent_core::HostCatalogPolicy::HostLocal,
+        )
+        .await;
         assert_eq!(configured.skills.len(), 1);
         assert_eq!(configured.skills[0].scope, "project");
         assert_eq!(configured.skills[0].description, "project");
@@ -1840,7 +1939,11 @@ mod tests {
         let _guard = warnings.install();
         let workspace = workspace_path.to_string_lossy().into_owned();
         for _ in 0..3 {
-            let payload = scan_skills_sync(Some(&workspace), Some(home_dir.clone()));
+            let payload = scan_skills_sync_with_policy(
+                Some(&workspace),
+                Some(home_dir.clone()),
+                intent_core::HostCatalogPolicy::HostLocal,
+            );
             assert_eq!(payload.skills.len(), 1, "the collision still resolves");
         }
         let reported = warnings.containing("noisy-skill");

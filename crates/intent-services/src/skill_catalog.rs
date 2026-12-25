@@ -33,10 +33,11 @@ pub(crate) struct SkillEnvironment {
     /// The MCP servers Intent knows, keyed by their `mcp__<name>__` tool
     /// prefix. `None` when unknown: no skill is hidden for its MCP servers.
     mcp_servers: Option<BTreeMap<String, McpServerState>>,
-    /// The tenant the agent belongs to: a cloud tenant's agents list no
-    /// skill from the daemon process's user tiers or plugin folder
-    /// ([`crate::skills::for_tenant`]).
-    tenant: intent_core::TenantKind,
+    /// Host-catalog isolation policy: under [`HostCatalogPolicy::TenantIsolated`]
+    /// (cloud tenants and self-hosted orchestrators), agents list no skill from
+    /// the daemon process's `$HOME` user tiers or plugin folder
+    /// ([`crate::skills::for_catalog`]).
+    host_catalog: intent_core::HostCatalogPolicy,
 }
 
 impl SkillEnvironment {
@@ -60,20 +61,23 @@ impl SkillEnvironment {
         Self {
             names,
             mcp_servers,
-            tenant: intent_core::TenantKind::SelfHosted,
+            host_catalog: intent_core::HostCatalogPolicy::HostLocal,
         }
     }
 
-    /// For an agent of a `tenant` tenant (default self-hosted).
+    /// Set the host-catalog isolation policy (default [`HostCatalogPolicy::HostLocal`]).
     #[must_use]
-    pub(crate) fn with_tenant(mut self, tenant: intent_core::TenantKind) -> Self {
-        self.tenant = tenant;
+    pub(crate) fn with_host_catalog(
+        mut self,
+        host_catalog: intent_core::HostCatalogPolicy,
+    ) -> Self {
+        self.host_catalog = host_catalog;
         self
     }
 
-    /// The tenant the agent belongs to.
-    pub(crate) fn tenant(&self) -> intent_core::TenantKind {
-        self.tenant
+    /// The host-catalog isolation policy for this agent's daemon/tenant.
+    pub(crate) fn host_catalog(&self) -> intent_core::HostCatalogPolicy {
+        self.host_catalog
     }
 
     /// Marks servers the provider loads from its own config as enabled: the

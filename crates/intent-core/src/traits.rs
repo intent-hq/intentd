@@ -121,6 +121,16 @@ pub trait WorkspaceApi: Send + Sync {
         crate::TenantKind::SelfHosted
     }
 
+    /// Whether this `WorkspaceApi` isolates server `$HOME` plugin and user-skill
+    /// catalogs and watchers ([`crate::HostCatalogPolicy`]).
+    ///
+    /// Returns [`crate::HostCatalogPolicy::TenantIsolated`] for both cloud
+    /// tenants and self-hosted orchestrators (`intentd-server`), and
+    /// [`crate::HostCatalogPolicy::HostLocal`] for the desktop daemon.
+    fn host_catalog_policy(&self) -> crate::HostCatalogPolicy {
+        crate::HostCatalogPolicy::for_daemon(self.tenant_kind(), false)
+    }
+
     /// Whether this `WorkspaceApi` serves its tenant as a replica (stage D,
     /// orchestrator replica mode): another instance holds the tenant lease,
     /// and this one runs none of the tenant's owner work. Fixed for the

@@ -662,20 +662,21 @@ impl PluginPaths {
         Self::from_env().or_else(|| Self::home().map(|home| Self::new(home.join(".intent"))))
     }
 
-    /// The user plugin folder a `kind` tenant reads: [`Self::user`] for a
-    /// self-hosted tenant, none for a cloud tenant. The folder is the daemon
-    /// process's own, so on a multi-tenant server every tenant would share
-    /// it (monorepo `docs/protocol/methods/plugins.md` "Cloud tenants").
-    pub(crate) fn for_tenant(kind: intent_core::TenantKind) -> Option<Self> {
-        Self::for_tenant_from(kind, Self::user())
+    /// The user plugin folder a daemon with `policy` reads: [`Self::user`] for
+    /// [`HostCatalogPolicy::HostLocal`] (desktop), none for
+    /// [`HostCatalogPolicy::TenantIsolated`] (cloud tenants and self-hosted
+    /// orchestrators). The folder is the daemon process's own, so on a server
+    /// every tenant would share it (monorepo `docs/protocol/methods/plugins.md`).
+    pub(crate) fn for_catalog(policy: intent_core::HostCatalogPolicy) -> Option<Self> {
+        Self::for_catalog_from(policy, Self::user())
     }
 
-    /// [`Self::for_tenant`] with the user folder given.
-    pub(crate) fn for_tenant_from(
-        kind: intent_core::TenantKind,
+    /// [`Self::for_catalog`] with the user folder given.
+    pub(crate) fn for_catalog_from(
+        policy: intent_core::HostCatalogPolicy,
         user: Option<Self>,
     ) -> Option<Self> {
-        user.filter(|_| !kind.is_cloud())
+        user.filter(|_| !policy.is_isolated())
     }
 
     pub(crate) fn home() -> Option<PathBuf> {

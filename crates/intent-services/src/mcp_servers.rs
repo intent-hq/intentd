@@ -305,17 +305,18 @@ pub(crate) async fn read_configs(secrets: &AsyncSecretStore) -> Map<String, Valu
 /// never persisted; a user server keeps its name when a plugin server clashes.
 /// A plugin server listed in `disabled` (`mcp.disabledServers`) reads as
 /// `enabled: false`, the way a switched-off user server does.
-/// A cloud tenant reads no plugin: the folder is the daemon process's own,
-/// shared by every tenant it serves ([`crate::plugins::PluginPaths::for_tenant`]).
+/// Under [`HostCatalogPolicy::TenantIsolated`] (cloud tenants and self-hosted
+/// orchestrators), no plugin is read: the folder is the daemon process's own,
+/// shared by every tenant it serves ([`crate::plugins::PluginPaths::for_catalog`]).
 pub(crate) async fn read_all_configs(
     secrets: &AsyncSecretStore,
     disabled: &[String],
-    tenant: intent_core::TenantKind,
+    policy: intent_core::HostCatalogPolicy,
 ) -> Map<String, Value> {
     read_all_configs_from(
         secrets,
         disabled,
-        crate::plugins::PluginPaths::for_tenant(tenant),
+        crate::plugins::PluginPaths::for_catalog(policy),
     )
     .await
 }
@@ -1193,10 +1194,10 @@ pub(crate) fn same_origin(a: &str, b: &str) -> bool {
 /// exists (§5.22.2 OAuth-injection guard).
 pub(crate) async fn config_url(
     secrets: &AsyncSecretStore,
-    tenant: intent_core::TenantKind,
+    policy: intent_core::HostCatalogPolicy,
     server_id: &str,
 ) -> Option<String> {
-    read_all_configs(secrets, &[], tenant)
+    read_all_configs(secrets, &[], policy)
         .await
         .get(server_id)?
         .get("url")
@@ -1676,8 +1677,10 @@ pub(crate) struct McpServersService<'a> {
     secrets: &'a AsyncSecretStore,
     hub: &'a McpHub,
     store: Option<&'a Store>,
-    /// A cloud tenant gets no plugin servers ([`read_all_configs`]).
-    tenant: intent_core::TenantKind,
+    /// Under [`HostCatalogPolicy::TenantIsolated`] (cloud tenants and
+    /// self-hosted orchestrators), no plugin servers are read
+    /// ([`read_all_configs`]).
+    host_catalog: intent_core::HostCatalogPolicy,
 }
 
 impl<'a> McpServersService<'a> {
@@ -1692,14 +1695,17 @@ impl<'a> McpServersService<'a> {
             secrets,
             hub,
             store,
-            tenant: intent_core::TenantKind::SelfHosted,
+            host_catalog: intent_core::HostCatalogPolicy::HostLocal,
         }
     }
 
-    /// Serve a `tenant` tenant (default self-hosted).
+    /// Set the host-catalog isolation policy (default [`HostCatalogPolicy::HostLocal`]).
     #[must_use]
-    pub(crate) fn with_tenant(mut self, tenant: intent_core::TenantKind) -> Self {
-        self.tenant = tenant;
+    pub(crate) fn with_host_catalog(
+        mut self,
+        host_catalog: intent_core::HostCatalogPolicy,
+    ) -> Self {
+        self.host_catalog = host_catalog;
         self
     }
 
@@ -1725,7 +1731,7 @@ impl<'a> McpServersService<'a> {
         read_all_configs(
             self.secrets,
             &disabled_servers(&self.effective()),
-            self.tenant,
+            self.host_catalog,
         )
         .await
         .remove(server_id)
@@ -1772,7 +1778,7 @@ impl<'a> McpServersService<'a> {
         let configs = read_all_configs(
             self.secrets,
             &disabled_servers(&self.effective()),
-            self.tenant,
+            self.host_catalog,
         )
         .await;
         let mut servers: Vec<Value> = configs.values().map(redact_config).collect();
@@ -1954,7 +1960,7 @@ impl<'a> McpServersService<'a> {
         let ids: Vec<String> = read_all_configs(
             self.secrets,
             &disabled_servers(&self.effective()),
-            self.tenant,
+            self.host_catalog,
         )
         .await
         .keys()
@@ -2001,7 +2007,7 @@ impl<'a> McpServersService<'a> {
         let config = read_all_configs(
             self.secrets,
             &disabled_servers(&self.effective()),
-            self.tenant,
+            self.host_catalog,
         )
         .await
         .remove(id)?;
@@ -2024,7 +2030,7 @@ impl<'a> McpServersService<'a> {
         let configs = read_all_configs(
             self.secrets,
             &disabled_servers(&self.effective()),
-            self.tenant,
+            self.host_catalog,
         )
         .await;
         let mut ids: Vec<&String> = tracked
@@ -2229,7 +2235,7 @@ impl<'a> McpServersService<'a> {
         let configs = read_all_configs(
             self.secrets,
             &disabled_servers(&self.effective()),
-            self.tenant,
+            self.host_catalog,
         )
         .await;
         let mut servers: Vec<Value> = configs

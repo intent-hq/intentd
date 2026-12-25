@@ -1678,10 +1678,11 @@ pub(crate) struct SpecialistsService {
     /// [`Self::with_embedded`] keeps it that way (session pins never restore
     /// the shipped bundle behind a startup-pinned replacement).
     base_replaced: bool,
-    /// A cloud tenant sees no skill from the daemon process's user tiers or
-    /// plugin folder ([`crate::skills::for_tenant`]), so such a skill a
-    /// specialist requires is missing for it.
-    tenant: intent_core::TenantKind,
+    /// Under [`HostCatalogPolicy::TenantIsolated`] (cloud tenants and
+    /// self-hosted orchestrators), no skill is read from the daemon process's
+    /// `$HOME` user tiers or plugin folder ([`crate::skills::for_catalog`]), so
+    /// such a skill a specialist requires is missing.
+    host_catalog: intent_core::HostCatalogPolicy,
 }
 
 impl SpecialistsService {
@@ -1707,7 +1708,7 @@ impl SpecialistsService {
             // session's pinned bundle via [`Self::with_embedded`] (H2).
             embedded: crate::harness::latest_entry().doctrine.specialists,
             base_replaced: false,
-            tenant: intent_core::TenantKind::SelfHosted,
+            host_catalog: intent_core::HostCatalogPolicy::HostLocal,
         }
     }
 
@@ -1725,7 +1726,7 @@ impl SpecialistsService {
             bundled_dir: Some(dir),
             embedded: EMPTY_BUNDLE,
             base_replaced: true,
-            tenant: intent_core::TenantKind::SelfHosted,
+            host_catalog: intent_core::HostCatalogPolicy::HostLocal,
         }
     }
 
@@ -1745,10 +1746,13 @@ impl SpecialistsService {
         self
     }
 
-    /// Serve a `tenant` tenant (default self-hosted).
+    /// Set the host-catalog isolation policy (default [`HostCatalogPolicy::HostLocal`]).
     #[must_use]
-    pub(crate) fn with_tenant(mut self, tenant: intent_core::TenantKind) -> Self {
-        self.tenant = tenant;
+    pub(crate) fn with_host_catalog(
+        mut self,
+        host_catalog: intent_core::HostCatalogPolicy,
+    ) -> Self {
+        self.host_catalog = host_catalog;
         self
     }
 
@@ -2282,9 +2286,10 @@ impl SpecialistsService {
             return;
         }
         let home = self.user_tier.home_for_skills();
-        let available = crate::skills::for_tenant(
-            self.tenant,
-            crate::skills::discover_skills_sync(workspace_path, home),
+        let available = crate::skills::discover_skills_sync_for_catalog(
+            workspace_path,
+            home,
+            self.host_catalog,
         )
         .into_iter()
         .map(|skill| skill.name)
@@ -2972,19 +2977,19 @@ mod tests {
         )
         .unwrap();
         let user_dir = home.path().join(".intent/specialists");
-        let missing = |tenant: intent_core::TenantKind| {
+        let missing = |policy: intent_core::HostCatalogPolicy| {
             let mut definitions = std::collections::BTreeMap::from([(
                 "reviewer".to_string(),
                 json!({ "requiredSkills": ["acme:review"] }),
             )]);
             SpecialistsService::new(Some(user_dir.clone()), Some(user_dir.clone()))
-                .with_tenant(tenant)
+                .with_host_catalog(policy)
                 .annotate_missing_skills(&mut definitions, None);
             definitions["reviewer"].get("missingSkills").cloned()
         };
-        assert_eq!(missing(intent_core::TenantKind::SelfHosted), None);
+        assert_eq!(missing(intent_core::HostCatalogPolicy::HostLocal), None);
         assert_eq!(
-            missing(intent_core::TenantKind::Cloud),
+            missing(intent_core::HostCatalogPolicy::TenantIsolated),
             Some(json!(["acme:review"]))
         );
     }

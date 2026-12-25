@@ -118,7 +118,11 @@ impl Services {
         let Some(path) = crate::git_ops::worktree_path(&ws) else {
             return Ok(Vec::new());
         };
-        let skills = crate::skills::discover_skills(&path.to_string_lossy()).await;
+        let skills = crate::skills::discover_skills_for_catalog(
+            &path.to_string_lossy(),
+            self.host_catalog_policy(),
+        )
+        .await;
         Ok(skills
             .into_iter()
             .filter(|skill| skill.scope == "project")

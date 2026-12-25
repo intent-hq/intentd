@@ -142,6 +142,10 @@ impl WorkspaceApi for HeadCheckouts {
         WorkspaceApi::tenant_kind(&self.services)
     }
 
+    fn host_catalog_policy(&self) -> intent_core::HostCatalogPolicy {
+        WorkspaceApi::host_catalog_policy(&self.services)
+    }
+
     fn specialists_user_dir(&self) -> Option<std::path::PathBuf> {
         WorkspaceApi::specialists_user_dir(&self.services)
     }
@@ -354,6 +358,69 @@ mod tests {
         assert_eq!(
             snap.active_streams, 0,
             "cloud tenant created OS inotify streams: {snap:?}"
+        );
+        registry.shutdown().await;
+        refresher.shutdown().await;
+    }
+
+    /// Head's watchers must also forward `HostCatalogPolicy` so self-hosted
+    /// orchestrators (where `tenant_kind == SelfHosted` and `orchestrator_mode == true`)
+    /// never watch the server host's `$HOME` skill or plugin directories.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn head_forwards_self_hosted_orchestrator_host_catalog_policy_and_registers_zero_host_watches(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = intent_store::Store::open(&dir.path().join("state.db"))
+            .await
+            .unwrap();
+        let user_store = Arc::new(intent_services::UserSpecialistsStore::in_memory());
+        let services = Services::new(store)
+            .with_orchestrator_mode(true)
+            .with_tenant_kind(intent_core::TenantKind::SelfHosted)
+            .with_user_specialists_store(user_store);
+        let checkouts = HeadCheckouts::new(services.clone());
+        assert_eq!(
+            WorkspaceApi::tenant_kind(&checkouts),
+            intent_core::TenantKind::SelfHosted
+        );
+        assert_eq!(
+            WorkspaceApi::host_catalog_policy(&checkouts),
+            intent_core::HostCatalogPolicy::TenantIsolated
+        );
+
+        let api: Arc<dyn WorkspaceApi> = Arc::new(checkouts);
+        let bus = EventBus::new(services.store().clone());
+        let refresher = Arc::new(GitStatusRefresher::start_with_presence(
+            bus.clone(),
+            api.clone(),
+            services.git_status_cache(),
+            services.worktree_presence(),
+        ));
+        let hub = intent_services::SharedWatchHub::new();
+        let health = WatchHealth::default();
+        let registry = intent_core::spawn_daemon({
+            let hub = Arc::clone(&hub);
+            let refresher = Arc::clone(&refresher);
+            let health = health.clone();
+            let presence = services.worktree_presence();
+            async move {
+                WatcherRegistry::start_with_health(&hub, bus, api, refresher, &health, presence)
+                    .await
+            }
+        })
+        .await
+        .expect("spawn watcher registry");
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let snap = health.snapshot().expect("watch health attached");
+        assert_eq!(
+            snap.total_roots, 0,
+            "self-hosted orchestrator tenant registered host filesystem watches: {snap:?}"
+        );
+        assert_eq!(
+            snap.active_streams, 0,
+            "self-hosted orchestrator tenant created OS inotify streams: {snap:?}"
         );
         registry.shutdown().await;
         refresher.shutdown().await;

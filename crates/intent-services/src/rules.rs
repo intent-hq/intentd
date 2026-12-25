@@ -866,10 +866,11 @@ async fn assemble_system_prompt_layers(
     // skills only, as `skill.list` does.
     if let (Some(ws), Some(environment)) = (workspace, skills) {
         let repo_path = crate::git_ops::worktree_path(ws).unwrap_or_default();
-        let skills = crate::skills::for_tenant(
-            environment.tenant(),
-            crate::skills::discover_skills_for_prompt(&repo_path.to_string_lossy()).await,
-        );
+        let skills = crate::skills::discover_skills_for_prompt(
+            &repo_path.to_string_lossy(),
+            environment.host_catalog(),
+        )
+        .await;
         match (entry.context.skills_block)(&crate::harness::SkillsBlockInputs {
             skills: &skills,
             environment,
