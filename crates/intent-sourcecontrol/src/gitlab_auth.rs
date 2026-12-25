@@ -357,7 +357,26 @@ pub async fn refresh_grant(
     client_id: &str,
     store: FileSecretStore,
 ) -> Result<GitlabGrant> {
-    refresh_grant_inner(host, client_id, store, None, None).await
+    refresh_grant_with_egress(
+        host,
+        client_id,
+        store,
+        &intent_core::EgressPolicy::Unrestricted,
+    )
+    .await
+}
+
+/// [`refresh_grant`] enforcing `egress_policy` (DNS-pinned, `.no_proxy()`, no redirects).
+///
+/// # Errors
+/// As [`refresh_grant`].
+pub async fn refresh_grant_with_egress(
+    host: &GitlabHost,
+    client_id: &str,
+    store: FileSecretStore,
+    egress_policy: &intent_core::EgressPolicy,
+) -> Result<GitlabGrant> {
+    refresh_grant_inner(host, client_id, store, None, None, egress_policy).await
 }
 
 /// Exchange exactly `refresh_token` (the caller's read of the stored one),
@@ -372,7 +391,36 @@ pub async fn refresh_grant_with_operand(
     store: FileSecretStore,
     refresh_token: SecretString,
 ) -> Result<GitlabGrant> {
-    refresh_grant_inner(host, client_id, store, None, Some(refresh_token)).await
+    refresh_grant_with_operand_and_egress(
+        host,
+        client_id,
+        store,
+        refresh_token,
+        &intent_core::EgressPolicy::Unrestricted,
+    )
+    .await
+}
+
+/// [`refresh_grant_with_operand`] enforcing `egress_policy`.
+///
+/// # Errors
+/// As [`refresh_grant_with_operand`].
+pub async fn refresh_grant_with_operand_and_egress(
+    host: &GitlabHost,
+    client_id: &str,
+    store: FileSecretStore,
+    refresh_token: SecretString,
+    egress_policy: &intent_core::EgressPolicy,
+) -> Result<GitlabGrant> {
+    refresh_grant_inner(
+        host,
+        client_id,
+        store,
+        None,
+        Some(refresh_token),
+        egress_policy,
+    )
+    .await
 }
 
 /// Exchange the exact operand attested by the original repository owner.
@@ -387,7 +435,38 @@ pub async fn refresh_grant_observed(
     observer: std::sync::Arc<dyn GitlabWriteObserver>,
     refresh_token: SecretString,
 ) -> Result<GitlabGrant> {
-    refresh_grant_inner(host, client_id, store, Some(observer), Some(refresh_token)).await
+    refresh_grant_observed_with_egress(
+        host,
+        client_id,
+        store,
+        observer,
+        refresh_token,
+        &intent_core::EgressPolicy::Unrestricted,
+    )
+    .await
+}
+
+/// [`refresh_grant_observed`] enforcing `egress_policy`.
+///
+/// # Errors
+/// As [`refresh_grant_observed`].
+pub async fn refresh_grant_observed_with_egress(
+    host: &GitlabHost,
+    client_id: &str,
+    store: FileSecretStore,
+    observer: std::sync::Arc<dyn GitlabWriteObserver>,
+    refresh_token: SecretString,
+    egress_policy: &intent_core::EgressPolicy,
+) -> Result<GitlabGrant> {
+    refresh_grant_inner(
+        host,
+        client_id,
+        store,
+        Some(observer),
+        Some(refresh_token),
+        egress_policy,
+    )
+    .await
 }
 
 /// Refresh and persist through the original owner for standalone engine callers.
@@ -415,6 +494,7 @@ async fn refresh_grant_inner(
     store: FileSecretStore,
     observer: Option<std::sync::Arc<dyn GitlabWriteObserver>>,
     refresh_operand: Option<SecretString>,
+    egress_policy: &intent_core::EgressPolicy,
 ) -> Result<GitlabGrant> {
     let client_id = client_id.trim();
     if client_id.is_empty() {
@@ -460,9 +540,10 @@ async fn refresh_grant_inner(
     if let Some(observer) = &observer {
         observer.before_write()?;
     }
-    let client = http_client()?;
+    let token_url = format!("{}/oauth/token", host.base_url());
+    let client = http_client_for_url(&token_url, egress_policy).await?;
     let response = client
-        .post(format!("{}/oauth/token", host.base_url()))
+        .post(token_url)
         .form(&[
             ("client_id", client_id),
             ("refresh_token", refresh_token.expose_secret()),
@@ -546,6 +627,26 @@ pub(crate) fn http_client() -> Result<reqwest::Client> {
         .user_agent(concat!("intentd/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| Error::Config(format!("gitlab http client: {e}")))
+}
+
+/// Build an outbound GitLab HTTP client targeting `url`, enforcing
+/// `egress_policy` (DNS-pinned, `.no_proxy()`, no redirects) when restricted.
+pub(crate) async fn http_client_for_url(
+    url: &str,
+    egress_policy: &intent_core::EgressPolicy,
+) -> Result<reqwest::Client> {
+    if !egress_policy.is_restricted() {
+        return http_client();
+    }
+    crate::egress_http::build_pinned_client(
+        url,
+        egress_policy,
+        Some(CONNECT_TIMEOUT),
+        READ_WRITE_TIMEOUT,
+        Some(concat!("intentd/", env!("CARGO_PKG_VERSION"))),
+    )
+    .await
+    .map_err(|e| Error::Config(format!("gitlab http client: {e}")))
 }
 
 /// Transport failures. reqwest's messages carry the URL (never headers or
@@ -679,8 +780,25 @@ impl GitlabGrant {
     /// # Errors
     /// Returns the provider's auth, scope, transport or decode error.
     pub async fn verify(&self, host: &GitlabHost) -> Result<(GitlabUser, Option<Vec<String>>)> {
-        let (user, scopes) =
-            validate_pat_with_scopes(host, self.access_token.expose_secret()).await?;
+        self.verify_with_egress(host, &intent_core::EgressPolicy::Unrestricted)
+            .await
+    }
+
+    /// [`Self::verify`] enforcing `egress_policy`.
+    ///
+    /// # Errors
+    /// As [`Self::verify`].
+    pub async fn verify_with_egress(
+        &self,
+        host: &GitlabHost,
+        egress_policy: &intent_core::EgressPolicy,
+    ) -> Result<(GitlabUser, Option<Vec<String>>)> {
+        let (user, scopes) = validate_pat_with_scopes_and_egress(
+            host,
+            self.access_token.expose_secret(),
+            egress_policy,
+        )
+        .await?;
         Ok((user, scopes.or_else(|| self.scopes.clone())))
     }
 
@@ -729,6 +847,7 @@ pub struct GitlabDeviceFlow {
     device_code: SecretString,
     interval: u64,
     store: FileSecretStore,
+    egress_policy: intent_core::EgressPolicy,
 }
 
 impl std::fmt::Debug for GitlabDeviceFlow {
@@ -775,6 +894,27 @@ pub async fn start_device_grant_with_store(
     client_id: &str,
     store: FileSecretStore,
 ) -> Result<(GitlabDeviceAuthorization, GitlabDeviceFlow)> {
+    start_device_grant_with_store_and_egress(
+        host,
+        client_id,
+        store,
+        intent_core::EgressPolicy::Unrestricted,
+    )
+    .await
+}
+
+/// [`start_device_grant_with_store`] enforcing `egress_policy` on both the
+/// initial `/oauth/authorize_device` request and every subsequent
+/// `/oauth/token` poll.
+///
+/// # Errors
+/// As [`start_device_grant_with_store`].
+pub async fn start_device_grant_with_store_and_egress(
+    host: &GitlabHost,
+    client_id: &str,
+    store: FileSecretStore,
+    egress_policy: intent_core::EgressPolicy,
+) -> Result<(GitlabDeviceAuthorization, GitlabDeviceFlow)> {
     let client_id = client_id.trim();
     if client_id.is_empty() {
         return Err(Error::Config(
@@ -783,10 +923,11 @@ pub async fn start_device_grant_with_store(
                 .to_string(),
         ));
     }
-    let client = http_client()?;
+    let auth_url = format!("{}/oauth/authorize_device", host.base_url());
+    let client = http_client_for_url(&auth_url, &egress_policy).await?;
     let scope = DEVICE_GRANT_SCOPES.join(" ");
     let response = client
-        .post(format!("{}/oauth/authorize_device", host.base_url()))
+        .post(auth_url)
         .form(&[("client_id", client_id), ("scope", scope.as_str())])
         .send()
         .await
@@ -828,6 +969,7 @@ pub async fn start_device_grant_with_store(
         device_code: SecretString::from(codes.device_code),
         interval: codes.interval,
         store,
+        egress_policy,
     };
     Ok((auth, flow))
 }
@@ -890,8 +1032,13 @@ impl GitlabDeviceFlow {
     pub async fn exchange_once(&mut self) -> Result<GitlabExchange> {
         // Doorkeeper reports pending/slow_down/expired/denied as an `error`
         // code on an HTTP 400 body, so classify the body regardless of status.
-        let response = self
-            .client
+        let pinned_client = if self.egress_policy.is_restricted() {
+            Some(http_client_for_url(&self.token_url, &self.egress_policy).await?)
+        } else {
+            None
+        };
+        let active_client = pinned_client.as_ref().unwrap_or(&self.client);
+        let response = active_client
             .post(&self.token_url)
             .form(&[
                 ("client_id", self.client_id.expose_secret()),
@@ -1035,7 +1182,19 @@ pub struct GitlabUser {
 /// Returns [`Error::Auth`] for a 401/403 (rejected token) or a confirmed
 /// missing `api` scope; [`Error::Api`] / [`Error::Decode`] for other failures.
 pub async fn validate_pat(host: &GitlabHost, token: &str) -> Result<GitlabUser> {
-    validate_pat_with_scopes(host, token)
+    validate_pat_with_egress(host, token, &intent_core::EgressPolicy::Unrestricted).await
+}
+
+/// [`validate_pat`] enforcing `egress_policy`.
+///
+/// # Errors
+/// As [`validate_pat`].
+pub async fn validate_pat_with_egress(
+    host: &GitlabHost,
+    token: &str,
+    egress_policy: &intent_core::EgressPolicy,
+) -> Result<GitlabUser> {
+    validate_pat_with_scopes_and_egress(host, token, egress_policy)
         .await
         .map(|(user, _)| user)
 }
@@ -1048,14 +1207,27 @@ pub async fn validate_pat_with_scopes(
     host: &GitlabHost,
     token: &str,
 ) -> Result<(GitlabUser, Option<Vec<String>>)> {
+    validate_pat_with_scopes_and_egress(host, token, &intent_core::EgressPolicy::Unrestricted).await
+}
+
+/// [`validate_pat_with_scopes`] enforcing `egress_policy` (DNS-pinned, `.no_proxy()`, no redirects).
+///
+/// # Errors
+/// As [`validate_pat_with_scopes`].
+pub async fn validate_pat_with_scopes_and_egress(
+    host: &GitlabHost,
+    token: &str,
+    egress_policy: &intent_core::EgressPolicy,
+) -> Result<(GitlabUser, Option<Vec<String>>)> {
     let token = token.trim();
     if token.is_empty() {
         return Err(Error::Auth("gitlab token is empty".to_string()));
     }
-    let client = http_client()?;
     let api = host.api_base();
+    let user_url = format!("{api}/user");
+    let client = http_client_for_url(&user_url, egress_policy).await?;
     let response = client
-        .get(format!("{api}/user"))
+        .get(user_url)
         .bearer_auth(token)
         .send()
         .await
@@ -1120,11 +1292,29 @@ pub async fn lookup_user_by_username(
     token: Option<&str>,
     username: &str,
 ) -> Result<GitlabUser> {
-    let client = http_client()?;
+    lookup_user_by_username_with_egress(
+        host,
+        token,
+        username,
+        &intent_core::EgressPolicy::Unrestricted,
+    )
+    .await
+}
+
+/// [`lookup_user_by_username`] enforcing `egress_policy` (DNS-pinned, `.no_proxy()`, no redirects).
+///
+/// # Errors
+/// As [`lookup_user_by_username`].
+pub async fn lookup_user_by_username_with_egress(
+    host: &GitlabHost,
+    token: Option<&str>,
+    username: &str,
+    egress_policy: &intent_core::EgressPolicy,
+) -> Result<GitlabUser> {
     let api = host.api_base();
-    let mut request = client
-        .get(format!("{api}/users"))
-        .query(&[("username", username)]);
+    let users_url = format!("{api}/users");
+    let client = http_client_for_url(&users_url, egress_policy).await?;
+    let mut request = client.get(users_url).query(&[("username", username)]);
     if let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) {
         request = request.bearer_auth(token);
     }

@@ -214,6 +214,7 @@ pub struct GitLabSourceControl {
     rate_limit: RwLock<RateLimitStatus>,
     pagination_scope: String,
     clock: WallClock,
+    egress_policy: intent_core::EgressPolicy,
 }
 
 impl GitLabSourceControl {
@@ -241,7 +242,16 @@ impl GitLabSourceControl {
             rate_limit: RwLock::default(),
             pagination_scope: String::new(),
             clock: Arc::new(SystemTime::now),
+            egress_policy: intent_core::EgressPolicy::Unrestricted,
         })
+    }
+
+    /// Enforce `egress_policy` (DNS-pinned, `.no_proxy()`, no redirects) on
+    /// every outbound GitLab API request.
+    #[must_use]
+    pub fn with_egress_policy(mut self, egress_policy: intent_core::EgressPolicy) -> Self {
+        self.egress_policy = egress_policy;
+        self
     }
 
     /// Bind cursors to an original connection/caller capture. Correlation only;

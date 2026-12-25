@@ -46,6 +46,7 @@ struct ProxyConnector {
     direct: HttpConnector,
     to_proxy: hyper_rustls::HttpsConnector<HttpConnector>,
     proxies: Arc<Matcher>,
+    egress_policy: intent_core::EgressPolicy,
 }
 
 impl Service<Uri> for ProxyConnector {
@@ -57,10 +58,28 @@ impl Service<Uri> for ProxyConnector {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<std::result::Result<(), BoxError>> {
+        if self.egress_policy.is_restricted() {
+            return Poll::Ready(Ok(()));
+        }
         self.direct.poll_ready(cx).map_err(Into::into)
     }
 
     fn call(&mut self, dst: Uri) -> Self::Future {
+        if self.egress_policy.is_restricted() {
+            let policy = self.egress_policy.clone();
+            return Box::pin(async move {
+                // Restricted orchestrator / cloud policy: never consult ambient
+                // proxy env vars, resolve DNS once, validate every IP against
+                // EgressPolicy (including redirect hops), and dial the validated
+                // SocketAddr list directly so DNS rebinding cannot occur.
+                let addrs = crate::egress_http::resolve_and_check_uri(&dst, &policy)
+                    .await
+                    .map_err(|msg| -> BoxError { std::io::Error::other(msg).into() })?;
+                let stream = tokio::net::TcpStream::connect(&addrs[..]).await?;
+                let _ = stream.set_nodelay(true);
+                Ok::<_, BoxError>(MaybeHttpsStream::Http(TokioIo::new(stream)))
+            });
+        }
         let Some(proxy) = self.proxies.intercept(&dst) else {
             let connecting = self.direct.call(dst);
             return Box::pin(async move {
@@ -179,6 +198,7 @@ fn proxied_pool(
     connect_timeout: std::time::Duration,
     read_write_timeout: std::time::Duration,
     proxies: Matcher,
+    egress_policy: intent_core::EgressPolicy,
 ) -> Result<Pool> {
     let mut direct = HttpConnector::new();
     direct.enforce_http(false);
@@ -192,6 +212,7 @@ fn proxied_pool(
         direct: direct.clone(),
         to_proxy: tls()?.wrap_connector(direct),
         proxies: Arc::new(proxies),
+        egress_policy,
     });
     let mut connector = hyper_timeout::TimeoutConnector::new(connector);
     connector.set_connect_timeout(Some(connect_timeout));
@@ -204,12 +225,16 @@ fn proxied_pool(
 /// production): the shared proxy-aware pool, `Accept: application/json` as
 /// octocrab's `authenticate_as_device` requires, and octocrab's default
 /// retries and redirect following.
-pub(crate) fn login_client(base: &str) -> Result<octocrab::Octocrab> {
+pub(crate) fn login_client_with_egress(
+    base: &str,
+    egress_policy: intent_core::EgressPolicy,
+) -> Result<octocrab::Octocrab> {
     login_client_with(
         base,
         CONNECT_TIMEOUT,
         READ_WRITE_TIMEOUT,
         Matcher::from_env(),
+        egress_policy,
     )
 }
 
@@ -218,11 +243,12 @@ fn login_client_with(
     connect_timeout: std::time::Duration,
     read_write_timeout: std::time::Duration,
     proxies: Matcher,
+    egress_policy: intent_core::EgressPolicy,
 ) -> Result<octocrab::Octocrab> {
     let base: Uri = base
         .parse()
         .map_err(|e| Error::Config(format!("invalid github login base uri: {e}")))?;
-    let pool = proxied_pool(connect_timeout, read_write_timeout, proxies)?;
+    let pool = proxied_pool(connect_timeout, read_write_timeout, proxies, egress_policy)?;
     let retry = tower::retry::Retry::new(RetryConfig::Simple(3), pool);
     let redirects = redirect_layer().layer(retry);
     let headers = ExtraHeadersLayer::new(Arc::new(vec![
@@ -251,13 +277,23 @@ pub(crate) struct Transport {
 }
 
 impl Transport {
+    #[cfg(test)]
     pub fn new(token: Option<&str>, base: Option<&str>) -> Result<Self> {
+        Self::new_with_egress(token, base, intent_core::EgressPolicy::Unrestricted)
+    }
+
+    pub fn new_with_egress(
+        token: Option<&str>,
+        base: Option<&str>,
+        egress_policy: intent_core::EgressPolicy,
+    ) -> Result<Self> {
         Self::with_timeouts(
             token,
             base,
             CONNECT_TIMEOUT,
             READ_WRITE_TIMEOUT,
             Matcher::from_env(),
+            egress_policy,
         )
     }
 
@@ -267,6 +303,7 @@ impl Transport {
         connect_timeout: std::time::Duration,
         read_write_timeout: std::time::Duration,
         proxies: Matcher,
+        egress_policy: intent_core::EgressPolicy,
     ) -> Result<Self> {
         let base: Uri = base
             .unwrap_or("https://api.github.com")
@@ -277,7 +314,7 @@ impl Transport {
             .transpose()
             .map_err(|_| Error::Config("invalid github credential header".into()))?;
         Ok(Self {
-            pool: proxied_pool(connect_timeout, read_write_timeout, proxies)?,
+            pool: proxied_pool(connect_timeout, read_write_timeout, proxies, egress_policy)?,
             base,
             auth,
         })
@@ -765,6 +802,7 @@ mod tests {
             Duration::from_secs(1),
             Duration::from_millis(25),
             Matcher::builder().build(),
+            intent_core::EgressPolicy::Unrestricted,
         )
         .unwrap();
         let traffic = Traffic::default();
@@ -810,6 +848,7 @@ mod tests {
             Duration::from_secs(1),
             Duration::from_millis(50),
             Matcher::builder().build(),
+            intent_core::EgressPolicy::Unrestricted,
         )
         .unwrap();
         let traffic = Traffic::default();
@@ -914,6 +953,7 @@ mod tests {
             CONNECT_TIMEOUT,
             READ_WRITE_TIMEOUT,
             matcher(),
+            intent_core::EgressPolicy::Unrestricted,
         )
         .unwrap();
         let listed: serde_json::Value = tokio::time::timeout(
@@ -933,6 +973,7 @@ mod tests {
             CONNECT_TIMEOUT,
             READ_WRITE_TIMEOUT,
             matcher(),
+            intent_core::EgressPolicy::Unrestricted,
         )
         .unwrap();
         let result = tokio::time::timeout(
@@ -967,6 +1008,7 @@ mod tests {
                 CONNECT_TIMEOUT,
                 READ_WRITE_TIMEOUT,
                 Matcher::builder().all(proxy_uri).build(),
+                intent_core::EgressPolicy::Unrestricted,
             )
             .unwrap();
             transport
@@ -1106,6 +1148,7 @@ mod tests {
             CONNECT_TIMEOUT,
             READ_WRITE_TIMEOUT,
             matcher(),
+            intent_core::EgressPolicy::Unrestricted,
         )
         .unwrap();
         let codes =
@@ -1126,6 +1169,7 @@ mod tests {
             CONNECT_TIMEOUT,
             READ_WRITE_TIMEOUT,
             matcher(),
+            intent_core::EgressPolicy::Unrestricted,
         )
         .unwrap();
         let call = tokio::spawn(async move {
@@ -1151,5 +1195,73 @@ mod tests {
         );
         let failed = tokio::time::timeout(budget, call).await.unwrap().unwrap();
         assert!(failed, "the proxy refused the tunnel");
+    }
+
+    #[tokio::test]
+    async fn restricted_transport_blocks_loopback_redirects_and_ignores_ambient_proxy() {
+        use intent_core::{EgressAllowlist, EgressPolicy};
+        use tokio::io::AsyncWriteExt as _;
+
+        // 1. Sink listener that must never receive a connection on blocked direct/redirect/proxy paths.
+        let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+        let sink_hits = Arc::new(AtomicUsize::new(0));
+        let sink_hits_c = Arc::clone(&sink_hits);
+        let sink_task = tokio::spawn(async move {
+            while sink.accept().await.is_ok() {
+                sink_hits_c.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        // 2. Direct loopback blocked even when an ambient proxy Matcher is configured.
+        let proxy_matcher = Matcher::builder()
+            .all(format!("http://{sink_addr}"))
+            .build();
+        let blocked = Transport::with_timeouts(
+            Some("tok"),
+            Some(&format!("http://{sink_addr}")),
+            CONNECT_TIMEOUT,
+            READ_WRITE_TIMEOUT,
+            proxy_matcher,
+            EgressPolicy::restricted_default(),
+        )
+        .unwrap();
+        assert!(blocked.client(false, None)._get("/user").await.is_err());
+        assert_eq!(
+            sink_hits.load(Ordering::SeqCst),
+            0,
+            "restricted transport must not dial blocked target or ambient proxy"
+        );
+
+        // 3. Redirect from an allowlisted loopback port to a non-allowlisted loopback port is refused.
+        let redirector = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redirector.local_addr().unwrap();
+        let target_url = format!("http://{sink_addr}/secret");
+        let redir_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = redirector.accept().await {
+                let _ = request(&mut sock).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let allow_only_redir =
+            EgressAllowlist::parse(Some(&format!("127.0.0.1:{}", redir_addr.port()))).unwrap();
+        let transport = Transport::new_with_egress(
+            Some("tok"),
+            Some(&format!("http://{redir_addr}")),
+            EgressPolicy::restricted_with_allowlist(allow_only_redir),
+        )
+        .unwrap();
+        assert!(transport.client(false, None)._get("/user").await.is_err());
+        assert_eq!(
+            sink_hits.load(Ordering::SeqCst),
+            0,
+            "redirect hop to non-allowlisted loopback port must never connect"
+        );
+
+        redir_task.abort();
+        sink_task.abort();
     }
 }

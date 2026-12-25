@@ -720,6 +720,7 @@ impl crate::Services {
                 &host,
             );
             let original_settings = registry.snapshot().effective.source_control.gitlab.clone();
+            let egress_policy = self.egress_policy();
             let result = super::super::try_refresh(
                 &host,
                 client_id.as_deref(),
@@ -727,6 +728,7 @@ impl crate::Services {
                 &self.secrets,
                 &guard,
                 write.clone(),
+                &egress_policy,
             )
             .await;
             // Persistence timeout is distinct from completion: join its exact
@@ -922,9 +924,14 @@ impl crate::Services {
             Err(_) => return Err(unavailable()),
         };
         let fingerprint = material.fingerprint(&write.owner.evidence);
-        let user = intent_sourcecontrol::gitlab_auth::validate_pat(host, token)
-            .await
-            .map_err(crate::pr_ops::map_sc_err)?;
+        let egress_policy = self.egress_policy();
+        let user = intent_sourcecontrol::gitlab_auth::validate_pat_with_egress(
+            host,
+            token,
+            &egress_policy,
+        )
+        .await
+        .map_err(crate::pr_ops::map_sc_err)?;
         let after = load_material(store.clone(), lease)
             .await
             .map_err(|_| unavailable())?;

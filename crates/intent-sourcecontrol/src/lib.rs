@@ -14,6 +14,7 @@ pub mod account_search;
 pub mod branch_rules_cache;
 pub mod cache_scope;
 pub mod device_flow;
+pub mod egress_http;
 pub mod error;
 pub mod gh_sync;
 pub mod github;

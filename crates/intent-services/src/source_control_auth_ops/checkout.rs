@@ -32,6 +32,7 @@ pub(crate) struct GitlabCheckoutConnection {
     reader: Arc<dyn RepositorySecretReader>,
     authority: Arc<dyn CheckoutAuthority>,
     cursor_scope: String,
+    egress_policy: intent_core::EgressPolicy,
 }
 
 /// Credential-free observation captured before the caller's first await. It is
@@ -39,6 +40,7 @@ pub(crate) struct GitlabCheckoutConnection {
 pub(crate) struct GitlabCheckoutCapture {
     original: Arc<RepositorySettledConnection>,
     reader: Arc<dyn RepositorySecretReader>,
+    egress_policy: intent_core::EgressPolicy,
 }
 
 fn local(error: RepositoryCredentialError) -> Error {
@@ -50,6 +52,7 @@ impl crate::Services {
         Ok(GitlabCheckoutCapture {
             original: Arc::new(self.gitlab_repository_settled_connection().map_err(local)?),
             reader: self.gitlab_repository_secret_reader().map_err(local)?,
+            egress_policy: self.egress_policy(),
         })
     }
 
@@ -74,6 +77,7 @@ impl GitlabCheckoutCapture {
             reader: self.reader,
             authority,
             cursor_scope: uuid::Uuid::new_v4().to_string(),
+            egress_policy: self.egress_policy,
         });
         result.with_project(
             None,
@@ -94,6 +98,7 @@ impl GitlabCheckoutConnection {
             reader: self.reader.clone(),
             authority,
             cursor_scope: self.cursor_scope.clone(),
+            egress_policy: self.egress_policy.clone(),
         })
     }
 
@@ -141,6 +146,7 @@ impl GitlabCheckoutConnection {
     pub(crate) fn provider(self: &Arc<Self>) -> intent_sourcecontrol::Result<GitLabSourceControl> {
         Ok(
             GitLabSourceControl::new(self.original.descriptor().clone(), self.clone())?
+                .with_egress_policy(self.egress_policy.clone())
                 .with_pagination_scope(self.cursor_scope.clone()),
         )
     }

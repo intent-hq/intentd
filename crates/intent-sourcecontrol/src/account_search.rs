@@ -21,6 +21,25 @@ struct Account {
 /// # Errors
 /// Returns provider auth/rate/transport/decode errors without treating them as no hits.
 pub async fn github(api_base: Option<&str>, query: &str, limit: u8) -> Result<Vec<UserIdentity>> {
+    github_with_egress(
+        api_base,
+        query,
+        limit,
+        &intent_core::EgressPolicy::Unrestricted,
+    )
+    .await
+}
+
+/// [`github`] enforcing `egress_policy` (DNS-pinned, `.no_proxy()`, no redirects).
+///
+/// # Errors
+/// As [`github`].
+pub async fn github_with_egress(
+    api_base: Option<&str>,
+    query: &str,
+    limit: u8,
+    egress_policy: &intent_core::EgressPolicy,
+) -> Result<Vec<UserIdentity>> {
     let base = api_base
         .unwrap_or("https://api.github.com")
         .trim_end_matches('/');
@@ -32,6 +51,7 @@ pub async fn github(api_base: Option<&str>, query: &str, limit: u8) -> Result<Ve
         &query,
         limit,
         true,
+        egress_policy,
     )
     .await
 }
@@ -48,6 +68,27 @@ pub async fn gitlab(
     query: &str,
     limit: u8,
 ) -> Result<Vec<UserIdentity>> {
+    gitlab_with_egress(
+        host,
+        token,
+        query,
+        limit,
+        &intent_core::EgressPolicy::Unrestricted,
+    )
+    .await
+}
+
+/// [`gitlab`] enforcing `egress_policy` (DNS-pinned, `.no_proxy()`, no redirects).
+///
+/// # Errors
+/// As [`gitlab`].
+pub async fn gitlab_with_egress(
+    host: &GitlabHost,
+    token: Option<&str>,
+    query: &str,
+    limit: u8,
+    egress_policy: &intent_core::EgressPolicy,
+) -> Result<Vec<UserIdentity>> {
     search(
         &format!("{}/users", host.api_base()),
         token,
@@ -55,6 +96,7 @@ pub async fn gitlab(
         query,
         limit,
         false,
+        egress_policy,
     )
     .await
 }
@@ -66,14 +108,17 @@ async fn search(
     query: &str,
     limit: u8,
     github: bool,
+    egress_policy: &intent_core::EgressPolicy,
 ) -> Result<Vec<UserIdentity>> {
-    let client = reqwest::Client::builder()
-        .connect_timeout(crate::github::CONNECT_TIMEOUT)
-        .timeout(crate::github::READ_WRITE_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("intentd/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| Error::Config(format!("account search client: {e}")))?;
+    let client = crate::egress_http::build_pinned_client(
+        url,
+        egress_policy,
+        Some(crate::github::CONNECT_TIMEOUT),
+        crate::github::READ_WRITE_TIMEOUT,
+        Some(concat!("intentd/", env!("CARGO_PKG_VERSION"))),
+    )
+    .await
+    .map_err(|e| Error::Config(format!("account search client: {e}")))?;
     let limit = limit.clamp(1, 10);
     let mut request = client.get(url).query(&[
         (key, query),

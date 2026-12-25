@@ -5,6 +5,7 @@ impl RepositoryConnectionDirectory {
         Self {
             epoch: Uuid::new_v4(),
             daemon_id,
+            egress_policy: std::sync::RwLock::new(intent_core::EgressPolicy::Unrestricted),
             native_contexts: crate::repository_admission::lifecycle::native_allocation::NativeContextRetirements::default(),
             #[cfg(test)]
             provider_clock: Mutex::new(None),
@@ -22,6 +23,20 @@ impl RepositoryConnectionDirectory {
                 backoff_until: None,
             }),
         }
+    }
+
+    pub(crate) fn set_egress_policy(&self, policy: intent_core::EgressPolicy) {
+        *self
+            .egress_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    pub(crate) fn egress_policy(&self) -> intent_core::EgressPolicy {
+        self.egress_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Test-only: resolve GitLab quota deadlines against `clock`.

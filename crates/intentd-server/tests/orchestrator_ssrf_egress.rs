@@ -385,3 +385,165 @@ async fn server_binary_validates_egress_allowlist_and_in_process_repos_enforces_
         "SSRF refusal must not echo resolved IP: {cloud_err}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn orchestrator_http_clients_and_settings_enforce_egress_policy() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Spin up a local loopback HTTP listener to verify 0 hits when blocked.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits_task = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            hits_task.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"ssrf-test","version":"1"}}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let sh_default =
+        sqlite_orchestrator(dir.path(), "http-sh-default", TenantKind::SelfHosted, None).await;
+    let allow_spec = format!("{addr},10.20.0.5:8443,169.254.0.0/16");
+    let sh_allow = sqlite_orchestrator(
+        dir.path(),
+        "http-sh-allow",
+        TenantKind::SelfHosted,
+        Some(&allow_spec),
+    )
+    .await;
+    let cloud = sqlite_orchestrator(
+        dir.path(),
+        "http-cloud",
+        TenantKind::Cloud,
+        Some(&allow_spec),
+    )
+    .await;
+
+    let loopback_mcp = format!("http://{addr}/mcp");
+
+    intent_core::with_caller(intent_core::Caller::Daemon, async {
+        // 1. mcp.testConnection refuses loopback on default self-hosted orchestrator (0 hits).
+        let res = sh_default
+            .mcp_test_connection(loopback_mcp.clone(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(res["status"], "error", "expected blocked mcp.testConnection: {res}");
+        assert!(
+            !res["errorMessage"].as_str().unwrap_or("").contains("127.0.0.1"),
+            "must not echo IP: {res}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 2. Cloud tenant also refuses loopback even when allowlist includes it.
+        let cloud_res = cloud
+            .mcp_test_connection(loopback_mcp.clone(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            cloud_res["status"], "error",
+            "cloud tenant must ignore allowlist for mcp.testConnection: {cloud_res}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 3. Self-hosted orchestrator with allowlisted loopback:port succeeds.
+        let ok_res = sh_allow
+            .mcp_test_connection(loopback_mcp.clone(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            ok_res["status"], "connected",
+            "allowlisted mcp.testConnection must succeed: {ok_res}"
+        );
+        assert!(hits.load(Ordering::SeqCst) >= 1);
+
+        // 4. settings.update refuses private/loopback/metadata sourceControl base URLs.
+        for (path, val) in [
+            ("sourceControl.github.apiBaseUrl", "https://169.254.169.254/latest"),
+            ("sourceControl.github.apiBaseUrl", "https://10.0.0.5/api/v3"),
+            ("sourceControl.github.apiBaseUrl", "https://127.0.0.1:8443/api/v3"),
+            ("sourceControl.github.apiBaseUrl", "https://localhost/api/v3"),
+            ("sourceControl.gitlab.instanceBaseUrl", "https://10.0.0.5"),
+            ("sourceControl.gitlab.apiBaseUrl", "https://169.254.169.254"),
+            ("sourceControl.gitlab.host", "10.0.0.5"),
+            ("sourceControl.gitlab.host", "localhost:8443"),
+        ] {
+            let err = sh_default
+                .settings_update(serde_json::json!([{ "path": path, "value": val }]))
+                .await
+                .expect_err(&format!("{path}={val} must be refused on default orchestrator"));
+            assert!(
+                matches!(err, Error::OrchestratorMode(_)),
+                "{path}={val}: expected OrchestratorMode, got {err:?}"
+            );
+        }
+
+        // 5. Metadata remains hard-blocked in settings.update even when 169.254.0.0/16 is allowlisted.
+        let meta_err = sh_allow
+            .settings_update(serde_json::json!([
+                { "path": "sourceControl.github.apiBaseUrl", "value": "https://169.254.169.254/api/v3" }
+            ]))
+            .await
+            .expect_err("metadata must remain blocked even with 169.254.0.0/16 allowlisted");
+        assert!(
+            matches!(meta_err, Error::OrchestratorMode(_)),
+            "expected OrchestratorMode, got {meta_err:?}"
+        );
+
+        // 6. Allowlisted private forge URL succeeds on SelfHosted orchestrator,
+        //    but is refused on Cloud tenant with Error::CloudManaged.
+        sh_allow
+            .settings_update(serde_json::json!([
+                { "path": "sourceControl.github.apiBaseUrl", "value": "https://10.20.0.5:8443/api/v3" }
+            ]))
+            .await
+            .expect("allowlisted private GitHub Enterprise URL must be admitted");
+
+        let cloud_settings_err = cloud
+            .settings_update(serde_json::json!([
+                { "path": "sourceControl.github.apiBaseUrl", "value": "https://10.20.0.5:8443/api/v3" }
+            ]))
+            .await
+            .expect_err("cloud tenant must ignore allowlist in settings.update");
+        assert!(
+            matches!(cloud_settings_err, Error::CloudManaged(_)),
+            "expected CloudManaged, got {cloud_settings_err:?}"
+        );
+
+        // 7. sourceControl.connect (GitLab PAT) against private IP is refused at admission.
+        let before_hits = hits.load(Ordering::SeqCst);
+        let gl_err = sh_default
+            .source_control_connect(
+                "gitlab".into(),
+                Some(format!("{addr}")),
+                Some("pat".into()),
+                Some("glpat-test".into()),
+            )
+            .await
+            .expect_err("GitLab PAT connect to loopback must be refused on default orchestrator");
+        assert!(
+            matches!(gl_err, Error::OrchestratorMode(_)),
+            "expected OrchestratorMode for GitLab connect SSRF, got {gl_err:?}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            before_hits,
+            "refused GitLab connect must not touch the loopback listener"
+        );
+    })
+    .await;
+
+    server.abort();
+}

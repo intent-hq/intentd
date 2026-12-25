@@ -108,6 +108,14 @@ pub struct SourceControlSettings {
     /// provider).
     #[serde(default)]
     pub gitlab: GitlabSettings,
+    /// Daemon/orchestrator SSRF egress policy applied to outbound forge HTTP
+    /// clients (not persisted in settings JSON).
+    #[serde(skip, default = "default_egress_policy")]
+    pub egress_policy: intent_core::EgressPolicy,
+}
+
+fn default_egress_policy() -> intent_core::EgressPolicy {
+    intent_core::EgressPolicy::Unrestricted
 }
 
 impl Default for SourceControlSettings {
@@ -116,6 +124,7 @@ impl Default for SourceControlSettings {
             active_provider: "github".to_string(),
             github: GithubSettings::default(),
             gitlab: GitlabSettings::default(),
+            egress_policy: intent_core::EgressPolicy::Unrestricted,
         }
     }
 }
@@ -140,9 +149,10 @@ impl SourceControlRegistry {
         match settings.active_provider.as_str() {
             "github" => {
                 let generation = crate::cache_scope::generation();
-                let gh = GitHubSourceControl::new(
+                let gh = GitHubSourceControl::new_with_egress(
                     &resolve_github_token(&settings.github, secrets).await?,
                     settings.github.api_base_url.as_deref(),
+                    settings.egress_policy.clone(),
                 )?;
                 if generation != crate::cache_scope::generation() {
                     return Err(Error::Auth(

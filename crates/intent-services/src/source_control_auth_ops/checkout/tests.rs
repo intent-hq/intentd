@@ -645,6 +645,7 @@ async fn checkout_project_denial_during_original_read_refuses_final_http_admissi
         reader: reader.clone(),
         authority: original.authority.clone(),
         cursor_scope: original.cursor_scope.clone(),
+        egress_policy: original.egress_policy.clone(),
     });
     let provider = pending.provider().unwrap();
     let call = provider.get_repo("group", "project");

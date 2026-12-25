@@ -425,11 +425,23 @@ impl Services {
                 }
             }
             Target::Gitlab { host } => {
-                let mut lookup = gitlab_auth::lookup_user_by_username(&host, None, login).await;
+                let egress_policy = self.egress_policy();
+                let mut lookup = gitlab_auth::lookup_user_by_username_with_egress(
+                    &host,
+                    None,
+                    login,
+                    &egress_policy,
+                )
+                .await;
                 if matches!(lookup, Err(intent_sourcecontrol::Error::Auth(_))) {
                     if let Some(token) = self.own_gitlab_token(&host).await {
-                        lookup =
-                            gitlab_auth::lookup_user_by_username(&host, Some(&token), login).await;
+                        lookup = gitlab_auth::lookup_user_by_username_with_egress(
+                            &host,
+                            Some(&token),
+                            login,
+                            &egress_policy,
+                        )
+                        .await;
                     }
                 }
                 match lookup {
@@ -476,9 +488,14 @@ impl Services {
         if let Some(sc) = self.source_control.clone() {
             return Ok(sc);
         }
-        pr_ops::default_forge_registry(self.github_api_base_uri.as_deref(), &self.secret_source())
-            .await
-            .map_err(pr_ops::map_sc_err)
+        let egress_policy = self.egress_policy();
+        pr_ops::default_forge_registry(
+            self.github_api_base_uri.as_deref(),
+            &self.secret_source(),
+            &egress_policy,
+        )
+        .await
+        .map_err(pr_ops::map_sc_err)
     }
 
     /// Public identity reads must work independently of repository credentials.
@@ -488,8 +505,11 @@ impl Services {
         }
         let api_base = resolve_api_base_uri(self.github_api_base_uri.as_deref());
         Ok(Arc::new(
-            intent_sourcecontrol::GitHubSourceControl::anonymous(api_base.as_deref())
-                .map_err(pr_ops::map_sc_err)?,
+            intent_sourcecontrol::GitHubSourceControl::anonymous_with_egress(
+                api_base.as_deref(),
+                self.egress_policy(),
+            )
+            .map_err(pr_ops::map_sc_err)?,
         ))
     }
 
@@ -1223,7 +1243,11 @@ impl Services {
                 // the host that has a connection to it; one that has none
                 // gets the typed `identity-unverifiable` refusal.
                 let own_token = self.own_gitlab_token(&host).await;
-                let snippet = match proof_provider.verify(proof_id, own_token.as_deref()).await {
+                let egress_policy = self.egress_policy();
+                let snippet = match proof_provider
+                    .verify_with_egress(proof_id, own_token.as_deref(), &egress_policy)
+                    .await
+                {
                     Ok(view) => view,
                     // An unknown snippet, or one served malformed, can never
                     // establish the claimed identity: the nonce stays spent.

@@ -199,6 +199,7 @@ pub(crate) struct RepositoryConnectionDirectory {
     epoch: Uuid,
     daemon_id: String,
     state: Mutex<State>,
+    egress_policy: std::sync::RwLock<intent_core::EgressPolicy>,
     pub(crate) native_contexts:
         crate::repository_admission::lifecycle::native_allocation::NativeContextRetirements,
     /// Test-only wall clock for every GitLab client this directory builds, so

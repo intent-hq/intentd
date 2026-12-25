@@ -18,7 +18,9 @@ use std::sync::Arc;
 
 use intent_core::events::SOURCE_CONTROL_AUTH_CHANGED;
 use intent_core::{now_iso, Error, FileSecretStore, IdentityProofErrorKind, Result, WorkspaceId};
-use intent_sourcecontrol::gitlab_auth::{stored_credential, validate_pat, GitlabWriteObserver};
+use intent_sourcecontrol::gitlab_auth::{
+    stored_credential, validate_pat_with_egress, GitlabWriteObserver,
+};
 use intent_sourcecontrol::gitlab_token::SECRET_ACCOUNT as GITLAB_SECRET_ACCOUNT;
 use intent_sourcecontrol::identity_proof::provider::{CreatedProof, ProofProvider};
 use intent_sourcecontrol::ExposeSecret as _;
@@ -314,6 +316,7 @@ pub(crate) async fn run_gitlab_poll_loop(
     mut flow: GitlabDeviceFlow,
     deadline: Instant,
     write: Option<Arc<RepositoryWrite>>,
+    egress_policy: intent_core::EgressPolicy,
 ) {
     let host = target.host().to_string();
     let mut consecutive_errors: u32 = 0;
@@ -358,7 +361,7 @@ pub(crate) async fn run_gitlab_poll_loop(
                     if write.check_prepared_connect().is_err() {
                         break FlowPhase::Error;
                     }
-                    let user = match grant.verify(&target).await {
+                    let user = match grant.verify_with_egress(&target, &egress_policy).await {
                         Ok((user, _)) => user,
                         Err(error) => {
                             tracing::warn!(%error, host, "gitlab device account verification failed");
@@ -741,6 +744,7 @@ async fn refresh_stored_credential_if_needed(
     gate: &GitlabCredentialGate,
     mut guard: GitlabCredentialGuard,
     retained: &probe_owner::RetainedGate,
+    egress_policy: &intent_core::EgressPolicy,
 ) -> Result<(Option<(StoredCredential, bool)>, GitlabCredentialGuard)> {
     if !gate
         .original_source_current(host, store, &guard, None)
@@ -763,6 +767,7 @@ async fn refresh_stored_credential_if_needed(
             secrets,
             &guard,
             write.clone(),
+            egress_policy,
         )
         .await;
         // Failed refresh deletion uses the same original mutation. Its event
@@ -860,6 +865,7 @@ async fn probe_gitlab_owned(
     gate: &GitlabCredentialGate,
     bus: Option<&EventBus>,
     host_credentials: bool,
+    egress_policy: &intent_core::EgressPolicy,
 ) -> Result<ProbeOutcome> {
     if let Some(reason) =
         secrets.forge_quarantine_reason(crate::settings::ForgeCredentialGroup::Gitlab)
@@ -890,6 +896,7 @@ async fn probe_gitlab_owned(
             gate,
             credential_guard,
             retained,
+            egress_policy,
         )
         .await?;
         let Some((credential, refreshed)) = refreshed_credential else {
@@ -913,7 +920,7 @@ async fn probe_gitlab_owned(
         (token, method, refreshed, receipt)
     };
     retained.lock().unwrap().take();
-    let response = validate_pat(host, &token).await;
+    let response = validate_pat_with_egress(host, &token, egress_policy).await;
     {
         let guard = gate.lock().await;
         if !bound()
@@ -972,6 +979,7 @@ async fn probe_gitlab_owned(
                 secrets,
                 &credential_guard,
                 write.clone(),
+                egress_policy,
             )
             .await;
             let deletion = if matches!(&result, Err(RefreshFailure::Unrecoverable)) {
@@ -1032,7 +1040,7 @@ async fn probe_gitlab_owned(
         (token, method, retry_receipt)
     };
     retained.lock().unwrap().take();
-    let response = validate_pat(host, &token).await;
+    let response = validate_pat_with_egress(host, &token, egress_policy).await;
     {
         let guard = gate.lock().await;
         if !bound()
@@ -1107,14 +1115,22 @@ async fn try_refresh(
     secrets: &crate::settings::AsyncSecretStore,
     guard: &GitlabCredentialGuard,
     write: Option<Arc<RepositoryWrite>>,
+    egress_policy: &intent_core::EgressPolicy,
 ) -> std::result::Result<(), RefreshFailure> {
     let Some(leases) = guard.refresh_leases() else {
-        return refresh_under_lease(host, client_id, store, secrets, guard, write).await;
+        return refresh_under_lease(host, client_id, store, secrets, guard, write, egress_policy)
+            .await;
     };
     let lease = take_refresh_lease(leases, host).await?;
     let result = lease
         .guard_writes(refresh_under_lease(
-            host, client_id, store, secrets, guard, write,
+            host,
+            client_id,
+            store,
+            secrets,
+            guard,
+            write,
+            egress_policy,
         ))
         .await;
     lease.release(leases).await;
@@ -1182,6 +1198,7 @@ async fn refresh_under_lease(
     secrets: &crate::settings::AsyncSecretStore,
     guard: &GitlabCredentialGuard,
     write: Option<Arc<RepositoryWrite>>,
+    egress_policy: &intent_core::EgressPolicy,
 ) -> std::result::Result<(), RefreshFailure> {
     // The pair's version: the refresh token stored now, under the lease.
     let store_before = store.clone();
@@ -1237,7 +1254,7 @@ async fn refresh_under_lease(
     let result = if let Some(write) = &write {
         // The exchange can rotate upstream state, so retirement precedes it.
         write.begin().map_err(RefreshFailure::Local)?;
-        intent_sourcecontrol::gitlab_auth::refresh_grant_observed(
+        intent_sourcecontrol::gitlab_auth::refresh_grant_observed_with_egress(
             host,
             client_id,
             store,
@@ -1245,14 +1262,16 @@ async fn refresh_under_lease(
             refresh_operand.ok_or(RefreshFailure::Local(
                 intent_sourcecontrol::Error::AdmissionRetired,
             ))?,
+            egress_policy,
         )
         .await
     } else if let Some(token) = &before {
-        intent_sourcecontrol::gitlab_auth::refresh_grant_with_operand(
+        intent_sourcecontrol::gitlab_auth::refresh_grant_with_operand_and_egress(
             host,
             client_id,
             store,
             intent_sourcecontrol::SecretString::from(token.clone()),
+            egress_policy,
         )
         .await
     } else {
@@ -1610,8 +1629,9 @@ impl crate::Services {
         let target = self.resolve_source_control_target(provider, host)?;
         let proof = self.proof_provider(&target);
         let token = self.stored_proof_token(&target).await?;
+        let egress_policy = self.egress_policy();
         let created = proof
-            .create(&token, &nonce, &host_label)
+            .create_with_egress(&token, &nonce, &host_label, &egress_policy)
             .await
             .map_err(|e| github_auth_ops::map_identity_proof_err_for(kind, e))?;
         Ok((proof, created))
@@ -1641,8 +1661,9 @@ impl crate::Services {
             }));
         }
         let token = self.stored_proof_token(&target).await?;
+        let egress_policy = self.egress_policy();
         proof
-            .delete(&token, proof_id)
+            .delete_with_egress(&token, proof_id, &egress_policy)
             .await
             .map_err(|e| github_auth_ops::map_identity_proof_err_for(kind, e))
     }
@@ -1703,6 +1724,21 @@ impl crate::Services {
         mut host: GitlabHost,
         token: String,
     ) -> Result<Value> {
+        let egress_policy = self.egress_policy();
+        if egress_policy.is_restricted() {
+            intent_sourcecontrol::egress_http::validate_admission_url(
+                host.base_url(),
+                &egress_policy,
+            )
+            .await
+            .map_err(|e| self.refuse_egress_url("sourceControl.connect", e))?;
+            intent_sourcecontrol::egress_http::validate_admission_url(
+                &host.api_base(),
+                &egress_policy,
+            )
+            .await
+            .map_err(|e| self.refuse_egress_url("sourceControl.connect", e))?;
+        }
         let write = self
             .gitlab_credential_gate
             .prepare_connect(self.settings_registry.as_deref(), &mut host)?;
@@ -1711,7 +1747,7 @@ impl crate::Services {
                 Some((host.logical_base_url().into(), Arc::downgrade(write)));
         }
         let result = async {
-            let validated = validate_pat(&host, &token).await;
+            let validated = validate_pat_with_egress(&host, &token, &egress_policy).await;
             if let Some(write) = &write {
                 write.check_preflight().map_err(crate::pr_ops::map_sc_err)?;
             }
@@ -1921,6 +1957,21 @@ impl crate::Services {
     /// is live, replaces a terminal / other-host slot, and spawns the poll
     /// loop. A host that cannot run the grant → `device-grant-unsupported`.
     pub(crate) async fn gitlab_connect_device(&self, mut host: GitlabHost) -> Result<Value> {
+        let egress_policy = self.egress_policy();
+        if egress_policy.is_restricted() {
+            intent_sourcecontrol::egress_http::validate_admission_url(
+                host.base_url(),
+                &egress_policy,
+            )
+            .await
+            .map_err(|e| self.refuse_egress_url("sourceControl.connect", e))?;
+            intent_sourcecontrol::egress_http::validate_admission_url(
+                &host.api_base(),
+                &egress_policy,
+            )
+            .await
+            .map_err(|e| self.refuse_egress_url("sourceControl.connect", e))?;
+        }
         let authority = host.host().to_string();
         let unsupported = || Error::DeviceGrantUnsupported {
             provider: Provider::Gitlab.as_wire().to_string(),
@@ -1954,10 +2005,11 @@ impl crate::Services {
             });
             (flow_id, client_id, write)
         };
-        let started = intent_sourcecontrol::gitlab_auth::start_device_grant_with_store(
+        let started = intent_sourcecontrol::gitlab_auth::start_device_grant_with_store_and_egress(
             &host,
             &client_id,
             (*self.gitlab_secret_store).clone(),
+            egress_policy.clone(),
         )
         .await;
         let mut guard = self.gitlab_auth.lock().await;
@@ -2015,6 +2067,7 @@ impl crate::Services {
                 flow,
                 deadline,
                 write,
+                egress_policy,
             ))
             .ok_or_else(|| Error::Internal("daemon is shutting down".into()))?;
         let slot = FlowSlot {

@@ -58,11 +58,20 @@ static REFRESH_FAILED_AT: LazyLock<Mutex<HashMap<String, Instant>>> =
 /// state lives in module statics because instances are per-call.
 pub(crate) struct McpOauthService<'a> {
     store: &'a Store,
+    egress_policy: intent_core::EgressPolicy,
 }
 
 impl<'a> McpOauthService<'a> {
     pub(crate) fn new(store: &'a Store) -> Self {
-        Self { store }
+        Self {
+            store,
+            egress_policy: intent_core::EgressPolicy::Unrestricted,
+        }
+    }
+
+    pub(crate) fn with_egress_policy(mut self, egress_policy: intent_core::EgressPolicy) -> Self {
+        self.egress_policy = egress_policy;
+        self
     }
 
     /// Ensure `server_id` is a non-empty string; empty ids never round-trip
@@ -206,7 +215,7 @@ impl<'a> McpOauthService<'a> {
         if in_failure_cooldown(server_id) {
             return bag;
         }
-        match run_refresh(&params).await {
+        match run_refresh(&params, &self.egress_policy).await {
             Ok(resp) => {
                 REFRESH_FAILED_AT.lock().unwrap().remove(server_id);
                 let merged = merge_refresh_response(&bag, &resp);
@@ -419,12 +428,18 @@ impl RefreshParams {
 /// body (guaranteed to carry a non-empty `access_token`) or an error string
 /// that never contains credential material — only the endpoint URL/status can
 /// appear in it.
-async fn run_refresh(params: &RefreshParams) -> std::result::Result<Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(REFRESH_HTTP_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| format!("http client build failed: {e}"))?;
+async fn run_refresh(
+    params: &RefreshParams,
+    egress_policy: &intent_core::EgressPolicy,
+) -> std::result::Result<Value, String> {
+    let client = intent_sourcecontrol::egress_http::build_pinned_client(
+        &params.token_endpoint,
+        egress_policy,
+        None,
+        REFRESH_HTTP_TIMEOUT,
+        None,
+    )
+    .await?;
     let mut form: Vec<(&str, &str)> = vec![
         ("grant_type", "refresh_token"),
         ("refresh_token", params.refresh_token.as_str()),
@@ -1193,5 +1208,60 @@ mod tests {
             expires_at >= before_ms + 3_500_000,
             "stringified expires_in must still recompute expires_at, got {expires_at}"
         );
+    }
+
+    #[tokio::test]
+    async fn egress_policy_blocks_loopback_token_refresh_and_honors_allowlist() {
+        let (_tmp, store) = open().await;
+        let body = r#"{"access_token":"refreshed-token","expires_in":3600}"#;
+        let resp: &'static str = Box::leak(ok_token_response(body).into_boxed_str());
+        let ep = token_endpoint(resp, 0).await;
+
+        // 1. Restricted default policy must block loopback token_endpoint with 0 HTTP hits
+        //    and fail-soft to the stored access token.
+        let blocked_id = unique_id("ssrf-blocked");
+        let blocked_svc = McpOauthService::new(&store)
+            .with_egress_policy(intent_core::EgressPolicy::restricted_default());
+        blocked_svc
+            .set(
+                &blocked_id,
+                refreshable_bag(&ep.url, json!(now_secs() - 100)),
+            )
+            .await
+            .unwrap();
+        let hdr = blocked_svc.authorization_header(&blocked_id).await.unwrap();
+        assert_eq!(hdr.as_deref(), Some("Bearer old-token"));
+        assert_eq!(
+            ep.hits.load(Ordering::SeqCst),
+            0,
+            "restricted egress policy must block loopback OAuth token refresh before connecting"
+        );
+
+        // 2. Allowlisted loopback host:port succeeds and refreshes the token.
+        let host_port = ep
+            .url
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+        let allow = intent_core::EgressAllowlist::parse(Some(host_port)).unwrap();
+        let allowed_policy = intent_core::EgressPolicy::for_daemon(
+            intent_core::TenantKind::SelfHosted,
+            true,
+            &allow,
+        );
+        let allowed_id = unique_id("ssrf-allowed");
+        let allowed_svc = McpOauthService::new(&store).with_egress_policy(allowed_policy);
+        allowed_svc
+            .set(
+                &allowed_id,
+                refreshable_bag(&ep.url, json!(now_secs() - 100)),
+            )
+            .await
+            .unwrap();
+        let hdr = allowed_svc.authorization_header(&allowed_id).await.unwrap();
+        assert_eq!(hdr.as_deref(), Some("Bearer refreshed-token"));
+        assert_eq!(ep.hits.load(Ordering::SeqCst), 1);
     }
 }

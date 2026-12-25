@@ -120,11 +120,36 @@ impl ProofProvider {
     ///
     /// As the provider's create.
     pub async fn create(&self, token: &str, nonce: &str, host_label: &str) -> Result<CreatedProof> {
+        self.create_with_egress(
+            token,
+            nonce,
+            host_label,
+            &intent_core::EgressPolicy::Unrestricted,
+        )
+        .await
+    }
+
+    /// [`Self::create`] enforcing `egress_policy`.
+    ///
+    /// # Errors
+    /// As [`Self::create`].
+    pub async fn create_with_egress(
+        &self,
+        token: &str,
+        nonce: &str,
+        host_label: &str,
+        egress_policy: &intent_core::EgressPolicy,
+    ) -> Result<CreatedProof> {
         match self {
             Self::Github { api_base_url } => {
-                let gist =
-                    super::create_proof_gist(token, api_base_url.as_deref(), nonce, host_label)
-                        .await?;
+                let gist = super::create_proof_gist_with_egress(
+                    token,
+                    api_base_url.as_deref(),
+                    nonce,
+                    host_label,
+                    egress_policy.clone(),
+                )
+                .await?;
                 Ok(CreatedProof {
                     proof_id: gist.gist_id,
                     owner: ProofOwner {
@@ -135,7 +160,14 @@ impl ProofProvider {
                 })
             }
             Self::Gitlab { host } => {
-                let snippet = gitlab::create_proof_snippet(host, token, nonce, host_label).await?;
+                let snippet = gitlab::create_proof_snippet_with_egress(
+                    host,
+                    token,
+                    nonce,
+                    host_label,
+                    egress_policy,
+                )
+                .await?;
                 Ok(CreatedProof {
                     proof_id: snippet.snippet_id,
                     owner: ProofOwner {
@@ -157,11 +189,33 @@ impl ProofProvider {
     ///
     /// As the provider's delete.
     pub async fn delete(&self, token: &str, proof_id: &str) -> Result<()> {
+        self.delete_with_egress(token, proof_id, &intent_core::EgressPolicy::Unrestricted)
+            .await
+    }
+
+    /// [`Self::delete`] enforcing `egress_policy`.
+    ///
+    /// # Errors
+    /// As [`Self::delete`].
+    pub async fn delete_with_egress(
+        &self,
+        token: &str,
+        proof_id: &str,
+        egress_policy: &intent_core::EgressPolicy,
+    ) -> Result<()> {
         match self {
             Self::Github { api_base_url } => {
-                super::delete_proof_gist(token, api_base_url.as_deref(), proof_id).await
+                super::delete_proof_gist_with_egress(
+                    token,
+                    api_base_url.as_deref(),
+                    proof_id,
+                    egress_policy.clone(),
+                )
+                .await
             }
-            Self::Gitlab { host } => gitlab::delete_proof_snippet(host, token, proof_id).await,
+            Self::Gitlab { host } => {
+                gitlab::delete_proof_snippet_with_egress(host, token, proof_id, egress_policy).await
+            }
         }
     }
 
@@ -179,11 +233,36 @@ impl ProofProvider {
     /// serve the snippet to this host; [`IdentityProofError::Unreachable`] on
     /// transport failure; `Other(Decode)` for a proof that names no owner.
     pub async fn verify(&self, proof_id: &str, own_token: Option<&str>) -> Result<ProofView> {
+        self.verify_with_egress(
+            proof_id,
+            own_token,
+            &intent_core::EgressPolicy::Unrestricted,
+        )
+        .await
+    }
+
+    /// [`Self::verify`] enforcing `egress_policy`.
+    ///
+    /// # Errors
+    /// As [`Self::verify`].
+    pub async fn verify_with_egress(
+        &self,
+        proof_id: &str,
+        own_token: Option<&str>,
+        egress_policy: &intent_core::EgressPolicy,
+    ) -> Result<ProofView> {
         match self {
             Self::Github { api_base_url } => {
                 let sc = match own_token {
-                    Some(token) => GitHubSourceControl::new(token, api_base_url.as_deref()),
-                    None => GitHubSourceControl::anonymous(api_base_url.as_deref()),
+                    Some(token) => GitHubSourceControl::new_with_egress(
+                        token,
+                        api_base_url.as_deref(),
+                        egress_policy.clone(),
+                    ),
+                    None => GitHubSourceControl::anonymous_with_egress(
+                        api_base_url.as_deref(),
+                        egress_policy.clone(),
+                    ),
                 }?;
                 match sc.get_proof_gist(proof_id).await {
                     Ok(view) => Ok(view.into()),
@@ -194,9 +273,11 @@ impl ProofProvider {
                     Err(e) => Err(e.into()),
                 }
             }
-            Self::Gitlab { host } => gitlab::verify_proof_snippet(host, proof_id, own_token)
-                .await
-                .map(Into::into),
+            Self::Gitlab { host } => {
+                gitlab::verify_proof_snippet_with_egress(host, proof_id, own_token, egress_policy)
+                    .await
+                    .map(Into::into)
+            }
         }
     }
 }

@@ -435,6 +435,9 @@ struct HubInner {
     background_stop: tokio::sync::watch::Sender<bool>,
     /// Set on an orchestrator: stdio servers are refused ([`STDIO_REFUSED`]).
     stdio_refused: AtomicBool,
+    /// Outbound HTTP SSRF egress policy for remote MCP probes, tool calls, and
+    /// OAuth token refreshes.
+    egress_policy: std::sync::RwLock<intent_core::EgressPolicy>,
     #[cfg(test)]
     before_reap: Mutex<Option<Arc<crate::CompletionClassifyPark>>>,
 }
@@ -474,6 +477,7 @@ impl McpHub {
                 next_generation: AtomicU64::new(1),
                 background_stop: tokio::sync::watch::channel(false).0,
                 stdio_refused: AtomicBool::new(false),
+                egress_policy: std::sync::RwLock::new(intent_core::EgressPolicy::Unrestricted),
                 #[cfg(test)]
                 before_reap: Mutex::new(None),
             }),
@@ -503,6 +507,26 @@ impl McpHub {
 
     fn stdio_refused(&self) -> bool {
         self.inner.stdio_refused.load(Ordering::Relaxed)
+    }
+
+    /// Update the outbound HTTP SSRF egress policy enforced by this hub for
+    /// remote MCP probes, tool calls, and OAuth token refreshes.
+    pub fn set_egress_policy(&self, policy: intent_core::EgressPolicy) {
+        *self
+            .inner
+            .egress_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    /// Current outbound HTTP SSRF egress policy enforced by this hub.
+    #[must_use]
+    pub fn egress_policy(&self) -> intent_core::EgressPolicy {
+        self.inner
+            .egress_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn next_generation(&self) -> u64 {
@@ -954,7 +978,9 @@ impl McpHub {
                 generation,
             } => {
                 let headers = self.remote_headers(server_id, &config).await;
-                let session = http_tool_session(&url, &headers, method, params, timeout);
+                let egress_policy = self.egress_policy();
+                let session =
+                    http_tool_session(&url, &headers, method, params, timeout, &egress_policy);
                 let outcome = tokio::time::timeout(timeout, session)
                     .await
                     .map_err(|_| Error::Internal(format!("mcp {method} timed out")))?;
@@ -983,6 +1009,7 @@ impl McpHub {
             return headers;
         };
         match McpOauthService::new(store)
+            .with_egress_policy(self.egress_policy())
             .authorization_header(server_id)
             .await
         {
@@ -1000,7 +1027,8 @@ impl McpHub {
     /// Probe a remote config and shape the result as its lifecycle status.
     async fn remote_probe_status(&self, id: &str, config: &Value) -> Value {
         let headers = self.remote_headers(id, config).await;
-        match probe_remote(config, &headers).await {
+        let egress_policy = self.egress_policy();
+        match probe_remote(config, &headers, &egress_policy).await {
             Ok(tool_count) => {
                 status_value(id, "running", None, tool_count, None, Some(now_millis()))
             }
@@ -1146,7 +1174,11 @@ async fn ping(conn: &Connection) -> bool {
 /// The whole probe is bounded by [`PROBE_TIMEOUT`] on top of the per-request
 /// [`HANDSHAKE_TIMEOUT`]. Redirects are never followed: configured headers may
 /// carry credentials that reqwest would forward to a cross-host redirect.
-async fn probe_remote(config: &Value, headers: &[(String, String)]) -> Result<Option<u64>> {
+async fn probe_remote(
+    config: &Value,
+    headers: &[(String, String)],
+    egress_policy: &intent_core::EgressPolicy,
+) -> Result<Option<u64>> {
     let transport = config
         .get("transport")
         .and_then(Value::as_str)
@@ -1157,11 +1189,15 @@ async fn probe_remote(config: &Value, headers: &[(String, String)]) -> Result<Op
         .filter(|s| !s.is_empty())
         .ok_or_else(|| Error::InvalidParams(format!("{transport} server requires a url")))?
         .to_string();
-    let client = reqwest::Client::builder()
-        .timeout(HANDSHAKE_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| Error::Internal(format!("http client init failed: {e}")))?;
+    let client = intent_sourcecontrol::egress_http::build_pinned_client(
+        &url,
+        egress_policy,
+        None,
+        HANDSHAKE_TIMEOUT,
+        None,
+    )
+    .await
+    .map_err(Error::Internal)?;
     let probe = async move {
         match transport {
             "sse" => probe_sse(&client, &url, headers).await.map(|()| None),
@@ -1236,14 +1272,28 @@ pub(crate) fn header_pairs(headers: Option<&Value>) -> Vec<(String, String)> {
 /// `error` with no `statusCode`. The response body is never read — only the
 /// HTTP status matters — and redirects are never followed (headers may carry
 /// credentials that would otherwise be forwarded cross-host).
+#[cfg(test)]
 pub(crate) async fn test_connection(url: &str, headers: &[(String, String)]) -> Value {
-    let client = match reqwest::Client::builder()
-        .timeout(HANDSHAKE_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    test_connection_with_egress(url, headers, &intent_core::EgressPolicy::Unrestricted).await
+}
+
+/// [`test_connection`] enforcing `egress_policy` (DNS-pinned, `.no_proxy()`, no redirects).
+pub(crate) async fn test_connection_with_egress(
+    url: &str,
+    headers: &[(String, String)],
+    egress_policy: &intent_core::EgressPolicy,
+) -> Value {
+    let client = match intent_sourcecontrol::egress_http::build_pinned_client(
+        url,
+        egress_policy,
+        None,
+        HANDSHAKE_TIMEOUT,
+        None,
+    )
+    .await
     {
         Ok(c) => c,
-        Err(e) => return connection_error_value(&format!("http client init failed: {e}")),
+        Err(msg) => return connection_error_value(&msg),
     };
     test_connection_with(&client, url, headers).await
 }
@@ -1417,12 +1467,17 @@ async fn http_tool_session(
     method: &str,
     params: Value,
     timeout: Duration,
+    egress_policy: &intent_core::EgressPolicy,
 ) -> Result<Value> {
-    let client = reqwest::Client::builder()
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| Error::Internal(format!("http client init failed: {e}")))?;
+    let client = intent_sourcecontrol::egress_http::build_pinned_client(
+        url,
+        egress_policy,
+        None,
+        timeout,
+        None,
+    )
+    .await
+    .map_err(Error::Internal)?;
     let init = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -5357,6 +5412,7 @@ for line in sys.stdin:
             "tools/call",
             json!({}),
             Duration::from_millis(200),
+            &intent_core::EgressPolicy::Unrestricted,
         )
         .await
         .unwrap_err();
@@ -5411,5 +5467,88 @@ for line in sys.stdin:
         assert!(!msg.contains("hunter2"), "password leaked: {msg}");
         assert!(!msg.contains("tok123"), "query token leaked: {msg}");
         assert!(msg.contains("unreachable from daemon host"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn egress_policy_blocks_loopback_and_honors_allowlist_for_remote_mcp() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/mcp");
+        let hits_task = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_task.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"test","version":"1"}}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let restricted = intent_core::EgressPolicy::restricted_default();
+        // 1. test_connection_with_egress blocks loopback with 0 hits and no IP echo.
+        let res = test_connection_with_egress(&url, &[], &restricted).await;
+        assert_eq!(res["status"], "error", "expected refusal: {res}");
+        let err_msg = res["errorMessage"].as_str().unwrap_or("");
+        assert!(
+            !err_msg.contains("127.0.0.1"),
+            "must not echo IP: {err_msg}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 2. http_tool_session blocks loopback with 0 hits.
+        let err = http_tool_session(
+            &url,
+            &[],
+            "tools/list",
+            json!({}),
+            Duration::from_secs(2),
+            &restricted,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !err.to_string().contains("127.0.0.1"),
+            "must not echo IP: {err}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 3. McpHub::call_tool blocks loopback when set_egress_policy is restricted.
+        let h = remote_hub("r-ssrf", "http", &url, json!({}));
+        h.set_egress_policy(restricted);
+        let hub_err = h
+            .call_tool("r-ssrf", "t", json!({}), None)
+            .await
+            .unwrap_err();
+        assert!(
+            !hub_err.to_string().contains("127.0.0.1"),
+            "must not echo IP: {hub_err}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 4. Operator allowlist for exact 127.0.0.1:<port> permits the connection.
+        let allow = intent_core::EgressAllowlist::parse(Some(&format!("{addr}"))).unwrap();
+        let allowed_policy = intent_core::EgressPolicy::for_daemon(
+            intent_core::TenantKind::SelfHosted,
+            true,
+            &allow,
+        );
+        let allowed_res = test_connection_with_egress(&url, &[], &allowed_policy).await;
+        assert_eq!(
+            allowed_res["status"], "connected",
+            "allowlisted endpoint must connect: {allowed_res}"
+        );
+        assert!(hits.load(Ordering::SeqCst) >= 1);
+        server.abort();
     }
 }

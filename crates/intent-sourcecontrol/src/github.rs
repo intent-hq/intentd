@@ -118,8 +118,26 @@ impl GitHubSourceControl {
     ///
     /// Returns an error if the octocrab client cannot be built (e.g. an invalid `api_base_url`).
     pub fn new(token: &str, api_base_url: Option<&str>) -> Result<Self> {
+        Self::new_with_egress(token, api_base_url, intent_core::EgressPolicy::Unrestricted)
+    }
+
+    /// Build a client from a personal token enforcing `egress_policy` on every
+    /// outbound request and redirect hop (no ambient proxy bypass, DNS-pinned).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the octocrab client cannot be built (e.g. an invalid `api_base_url`).
+    pub fn new_with_egress(
+        token: &str,
+        api_base_url: Option<&str>,
+        egress_policy: intent_core::EgressPolicy,
+    ) -> Result<Self> {
         Ok(Self {
-            transport: crate::github_transport::Transport::new(Some(token), api_base_url)?,
+            transport: crate::github_transport::Transport::new_with_egress(
+                Some(token),
+                api_base_url,
+                egress_policy,
+            )?,
             cache_scope: github_cache_scope(Some(token), api_base_url)?,
         })
     }
@@ -151,8 +169,26 @@ impl GitHubSourceControl {
     /// Returns an error if the octocrab client cannot be built (e.g. an
     /// invalid `api_base_url`).
     pub fn anonymous(api_base_url: Option<&str>) -> Result<Self> {
+        Self::anonymous_with_egress(api_base_url, intent_core::EgressPolicy::Unrestricted)
+    }
+
+    /// Build an unauthenticated client enforcing `egress_policy` on every
+    /// outbound request and redirect hop.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the octocrab client cannot be built (e.g. an
+    /// invalid `api_base_url`).
+    pub fn anonymous_with_egress(
+        api_base_url: Option<&str>,
+        egress_policy: intent_core::EgressPolicy,
+    ) -> Result<Self> {
         Ok(Self {
-            transport: crate::github_transport::Transport::new(None, api_base_url)?,
+            transport: crate::github_transport::Transport::new_with_egress(
+                None,
+                api_base_url,
+                egress_policy,
+            )?,
             cache_scope: github_cache_scope(None, api_base_url)?,
         })
     }

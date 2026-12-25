@@ -10,10 +10,19 @@ impl Services {
         query: &str,
         limit: u8,
     ) -> intent_sourcecontrol::Result<Vec<intent_sourcecontrol::UserIdentity>> {
-        let mut users = account_search::gitlab(host, None, query, limit).await;
+        let egress_policy = self.egress_policy();
+        let mut users =
+            account_search::gitlab_with_egress(host, None, query, limit, &egress_policy).await;
         if matches!(users, Err(intent_sourcecontrol::Error::Auth(_))) {
             if let Some(token) = self.own_gitlab_token(host).await {
-                users = account_search::gitlab(host, Some(&token), query, limit).await;
+                users = account_search::gitlab_with_egress(
+                    host,
+                    Some(&token),
+                    query,
+                    limit,
+                    &egress_policy,
+                )
+                .await;
             }
         }
         users
@@ -53,9 +62,16 @@ impl Services {
         let (host, users) = match target {
             Target::Github => {
                 let api_base = resolve_api_base_uri(self.github_api_base_uri.as_deref());
+                let egress_policy = self.egress_policy();
                 (
                     "github.com".to_string(),
-                    account_search::github(api_base.as_deref(), query, limit).await,
+                    account_search::github_with_egress(
+                        api_base.as_deref(),
+                        query,
+                        limit,
+                        &egress_policy,
+                    )
+                    .await,
                 )
             }
             Target::Gitlab { host } => {
