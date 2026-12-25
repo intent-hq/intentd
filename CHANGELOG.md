@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.556] - 2026-12-25
+
+### 🚀 Features
+
+- *(server)* Isolate self-hosted orchestrators from server $HOME catalogs and watches ([#4739](https://github.com/intent-hq/intentd/pull/4739))
+
+
 ## [0.11.555] - 2026-12-25
 
 ### 🧪 Testing
