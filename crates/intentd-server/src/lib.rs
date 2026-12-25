@@ -62,6 +62,8 @@ pub mod settings;
 #[cfg(feature = "postgres")]
 pub mod specialists;
 #[cfg(feature = "postgres")]
+pub mod startup_migration;
+#[cfg(feature = "postgres")]
 mod tenant_watch;
 
 pub use forward::{

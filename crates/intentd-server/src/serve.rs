@@ -551,39 +551,9 @@ fn uses_object_backed_storage(
             == Some(crate::object_storage::OrchestratorStorageMode::Object)
 }
 
-async fn dir_is_non_empty(path: &Path) -> Result<bool> {
-    let mut entries = match tokio::fs::read_dir(path).await {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => {
-            return Err(Error::Internal(format!(
-                "inspect legacy storage directory {}: {err}",
-                path.display()
-            )));
-        }
-    };
-    match entries.next_entry().await {
-        Ok(Some(_)) => Ok(true),
-        Ok(None) => Ok(false),
-        Err(err) => Err(Error::Internal(format!(
-            "read legacy storage directory {}: {err}",
-            path.display()
-        ))),
-    }
-}
-
-fn app_record_missing_bundle_files(record_json: &str) -> bool {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(record_json) else {
-        return true;
-    };
-    val.get("bundleFiles")
-        .and_then(serde_json::Value::as_object)
-        .is_none_or(serde_json::Map::is_empty)
-}
-
 /// Preflight guard for `TenantKind::SelfHosted` tenants opening in object mode:
 /// refuse to open if legacy on-disk repositories or A7 files/rows exist so
-/// existing data is never silently hidden before migration (R22, R23).
+/// existing data is never silently hidden (R22, R23).
 async fn check_legacy_storage_preflight(
     store: &Store,
     dir: &Path,
@@ -594,7 +564,7 @@ async fn check_legacy_storage_preflight(
     let mut findings = Vec::new();
     if check_repos {
         let workspaces_dir = dir.join("workspaces");
-        if dir_is_non_empty(&workspaces_dir).await? {
+        if crate::startup_migration::dir_is_non_empty(&workspaces_dir).await? {
             findings.push(format!("non-empty {}", workspaces_dir.display()));
         }
         let workspaces = store
@@ -626,7 +596,7 @@ async fn check_legacy_storage_preflight(
             dir.join("script-output"),
             chief_cwd_root(dir).join(".intent").join("attachments"),
         ] {
-            if dir_is_non_empty(&legacy_dir).await? {
+            if crate::startup_migration::dir_is_non_empty(&legacy_dir).await? {
                 findings.push(format!("non-empty {}", legacy_dir.display()));
             }
         }
@@ -640,7 +610,7 @@ async fn check_legacy_storage_preflight(
         let app_records = store.list_app_records().await?;
         let unmigrated_apps = app_records
             .iter()
-            .filter(|json| app_record_missing_bundle_files(json))
+            .filter(|json| crate::startup_migration::app_record_missing_bundle_files(json))
             .count();
         if unmigrated_apps > 0 {
             findings.push(format!(
@@ -758,6 +728,23 @@ async fn try_serve_tenant_with(
         crate::process::probe_cow(dir.join("workspaces"));
     }
     if !kind.is_cloud() && (!local_mirror || object_backed) {
+        or_give_back!(
+            crate::startup_migration::migrate_tenant_on_startup(
+                crate::startup_migration::MigrationParams {
+                    pool: &pool_for_repos,
+                    store: &store,
+                    dir: &dir,
+                    scratch: &scratch,
+                    tenant,
+                    lease_epoch: epoch,
+                    fence: &fence,
+                    migrate_repos: !local_mirror,
+                    migrate_a7: object_backed,
+                    object_storage: object_storage.as_ref(),
+                }
+            )
+            .await
+        );
         or_give_back!(
             check_legacy_storage_preflight(&store, &dir, tenant, !local_mirror, object_backed)
                 .await

@@ -21,6 +21,7 @@ use sqlx::postgres::PgRow;
 use sqlx::Row;
 
 use super::{db, PgStore, WriteTx};
+use crate::attachment_repo::AttachmentRecord;
 
 /// One row in `note_assets`: S3 object pointer and metadata for a note asset,
 /// workspace status image, or published remote-agent artifact (A7 §3.2, §4).
@@ -740,6 +741,142 @@ impl PgStore {
         tx.commit().await.map_err(db)?;
         Ok(u64::try_from(count).unwrap_or(0))
     }
+
+    async fn list_unmigrated_attachments(&self) -> Result<Vec<AttachmentRecord>> {
+        let mut tx = self.begin().await?;
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, file_name, mime_type, size, uploaded_at, stored_path, \
+             object_key, sha256 \
+             FROM attachments \
+             WHERE tenant_id = $1 AND object_key IS NULL \
+             ORDER BY workspace_id COLLATE \"C\", id COLLATE \"C\"",
+        )
+        .bind(self.tenant())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(rows
+            .iter()
+            .map(|row| AttachmentRecord {
+                id: row.get("id"),
+                workspace_id: WorkspaceId(row.get("workspace_id")),
+                file_name: row.get("file_name"),
+                mime_type: row.get("mime_type"),
+                size: row.get("size"),
+                uploaded_at: row.get("uploaded_at"),
+                stored_path: row.get("stored_path"),
+                object_key: row.get("object_key"),
+                sha256: row.get("sha256"),
+            })
+            .collect())
+    }
+
+    async fn set_attachment_object_pointer(
+        &self,
+        attachment_id: &str,
+        object_key: &str,
+        sha256: &str,
+        size: i64,
+    ) -> Result<bool> {
+        if size < 0 {
+            return Err(Error::InvalidParams(format!(
+                "attachment size must be non-negative, got {size}"
+            )));
+        }
+        let mut tx = self.begin_write().await?;
+        let updated = sqlx::query(
+            "UPDATE attachments \
+             SET object_key = $3, sha256 = $4, size = $5 \
+             WHERE tenant_id = $1 AND id = $2 AND object_key IS NULL",
+        )
+        .bind(self.tenant())
+        .bind(attachment_id)
+        .bind(object_key)
+        .bind(sha256)
+        .bind(size)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected()
+            > 0;
+        tx.commit().await.map_err(db)?;
+        Ok(updated)
+    }
+
+    async fn attach_workspace_repo_and_clear_paths(
+        &self,
+        workspace_id: &WorkspaceId,
+        repo_id: &str,
+    ) -> Result<bool> {
+        let mut tx = self.begin_write().await?;
+        let updated = sqlx::query(
+            "UPDATE workspace \
+             SET repo_id = $3, repository_path = NULL, worktree_path = NULL \
+             WHERE tenant_id = $1 AND id = $2 AND repo_id IS NULL",
+        )
+        .bind(self.tenant())
+        .bind(&workspace_id.0)
+        .bind(repo_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected()
+            > 0;
+        tx.commit().await.map_err(db)?;
+        Ok(updated)
+    }
+
+    async fn reconcile_object_usage(&self, app_bundle_bytes: u64) -> Result<u64> {
+        let mut tx = self.begin_write().await?;
+        let attachments_bytes: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(size), 0)::bigint \
+             FROM attachments \
+             WHERE tenant_id = $1 AND object_key IS NOT NULL",
+        )
+        .bind(self.tenant())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        let note_assets_bytes: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(size), 0)::bigint \
+             FROM note_assets \
+             WHERE tenant_id = $1",
+        )
+        .bind(self.tenant())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        let script_output_bytes: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(bytes), 0)::bigint \
+             FROM script_output_snapshot \
+             WHERE tenant_id = $1",
+        )
+        .bind(self.tenant())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+
+        let total = non_negative_u64(attachments_bytes, "attachments.size")?
+            .saturating_add(non_negative_u64(note_assets_bytes, "note_assets.size")?)
+            .saturating_add(non_negative_u64(
+                script_output_bytes,
+                "script_output_snapshot.bytes",
+            )?)
+            .saturating_add(app_bundle_bytes);
+        let total_i64 = checked_i64(total, "tenant_object_usage.bytes")?;
+        sqlx::query(
+            "INSERT INTO tenant_object_usage (tenant_id, bytes) VALUES ($1, $2) \
+             ON CONFLICT (tenant_id) DO UPDATE SET bytes = excluded.bytes",
+        )
+        .bind(self.tenant())
+        .bind(total_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(total)
+    }
 }
 
 /// Canonical object-store tenant key segment for a Postgres `tenant_id`,
@@ -1155,6 +1292,60 @@ impl TenantObjectStore {
     /// Propagates database errors.
     pub async fn count_unmigrated_attachments(&self) -> Result<u64> {
         self.store.count_unmigrated_attachments().await
+    }
+
+    /// List all legacy attachment rows (`object_key IS NULL`) for this tenant,
+    /// ordered deterministically by `(workspace_id, id)`.
+    ///
+    /// # Errors
+    /// Propagates database errors.
+    pub async fn list_unmigrated_attachments(&self) -> Result<Vec<AttachmentRecord>> {
+        self.store.list_unmigrated_attachments().await
+    }
+
+    /// Commit an uploaded attachment object pointer (`object_key`, `sha256`,
+    /// `size`) on the fenced write path when `object_key IS NULL`.
+    ///
+    /// # Errors
+    /// `Error::InvalidParams` when `size < 0`; `Error::NotOwner` when fenced;
+    /// `Error::Internal` on database error.
+    pub async fn set_attachment_object_pointer(
+        &self,
+        attachment_id: &str,
+        object_key: &str,
+        sha256: &str,
+        size: i64,
+    ) -> Result<bool> {
+        self.store
+            .set_attachment_object_pointer(attachment_id, object_key, sha256, size)
+            .await
+    }
+
+    /// Attach a migrated repository (`repo_id`) to `workspace_id` and clear its
+    /// legacy on-disk `repository_path` and `worktree_path` columns in one
+    /// fenced write transaction under `tenant_writer`.
+    ///
+    /// # Errors
+    /// `Error::NotOwner` when fenced; `Error::Internal` on database error.
+    pub async fn attach_workspace_repo_and_clear_paths(
+        &self,
+        workspace_id: &WorkspaceId,
+        repo_id: &str,
+    ) -> Result<bool> {
+        self.store
+            .attach_workspace_repo_and_clear_paths(workspace_id, repo_id)
+            .await
+    }
+
+    /// Recompute exact `tenant_object_usage.bytes` from the committed
+    /// `attachments`, `note_assets`, and `script_output_snapshot` pointer rows
+    /// plus `app_bundle_bytes` in one fenced write transaction.
+    ///
+    /// # Errors
+    /// `Error::InvalidParams` on overflow; `Error::NotOwner` when fenced;
+    /// `Error::Internal` on database error.
+    pub async fn reconcile_object_usage(&self, app_bundle_bytes: u64) -> Result<u64> {
+        self.store.reconcile_object_usage(app_bundle_bytes).await
     }
 }
 

@@ -77,31 +77,31 @@ pub const STAGING_BUDGET_BYTES_ENV: &str = "INTENTD_OBJECTS_STAGING_BUDGET_BYTES
 /// (never used for `TenantKind::Cloud`).
 pub const FS_DIR_ENV: &str = "INTENTD_OBJECTS_FS_DIR";
 /// Storage mode for self-hosted orchestrator tenants: `"legacy"` (default until
-/// one-off start-up migration ships) or `"object"` (opt-in to the shared object
-/// store + Postgres metadata path).
+/// Storage mode for self-hosted orchestrators (`TenantKind::SelfHosted`):
+/// `"object"` (default: shared object store + Postgres metadata, with one-off
+/// start-up migration for legacy tenants) or `"legacy"` (escape hatch keeping
+/// on-disk hub repositories and local A7 directories).
 pub const ORCHESTRATOR_STORAGE_MODE_ENV: &str = "INTENTD_ORCHESTRATOR_STORAGE_MODE";
 
 /// Storage mode selected for `TenantKind::SelfHosted` orchestrator tenants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrchestratorStorageMode {
-    /// Use the shared object store + Postgres metadata path (opt-in until
-    /// start-up migration ships, then default).
+    /// Use the shared object store + Postgres metadata path (default).
     Object,
     /// Legacy on-disk hub repositories under `<tenant_dir>/workspaces`
-    /// (default until start-up migration ships so existing orchestrator
-    /// tenants upgrade safely).
+    /// (explicit escape hatch via `INTENTD_ORCHESTRATOR_STORAGE_MODE=legacy`).
     Legacy,
 }
 
 impl OrchestratorStorageMode {
-    /// Parse [`ORCHESTRATOR_STORAGE_MODE_ENV`] (`"legacy"` or unset -> `Legacy`,
-    /// `"object"` -> `Object`).
+    /// Parse [`ORCHESTRATOR_STORAGE_MODE_ENV`] (`"object"` or unset -> `Object`,
+    /// `"legacy"` -> `Legacy`).
     ///
     /// # Errors
     /// Returns a human-readable error for any unrecognized value.
     pub fn from_env(get: impl Fn(&str) -> Option<String>) -> std::result::Result<Self, String> {
         match non_empty(&get, ORCHESTRATOR_STORAGE_MODE_ENV) {
-            None => Ok(Self::Legacy),
+            None => Ok(Self::Object),
             Some(raw) => match raw.to_ascii_lowercase().as_str() {
                 "object" => Ok(Self::Object),
                 "legacy" => Ok(Self::Legacy),
@@ -886,7 +886,7 @@ fn map_store_error(backend: &ObjectStorageBackend, err: ObjectStoreError, op: &s
 }
 
 #[cfg(feature = "postgres")]
-fn hex_sha256(digest: [u8; 32]) -> String {
+pub(crate) fn hex_sha256(digest: [u8; 32]) -> String {
     use std::fmt::Write as _;
     let mut hex = String::with_capacity(64);
     for b in digest {
@@ -2397,7 +2397,7 @@ fn format_utc_rfc3339(time: SystemTime) -> String {
 /// `intent-object-store` `validate_segment`-safe ASCII segment (`[A-Za-z0-9_-]`,
 /// <= 255 bytes).
 #[cfg(feature = "postgres")]
-fn encode_s3_segment(raw: &str) -> String {
+pub(crate) fn encode_s3_segment(raw: &str) -> String {
     use sha2::Digest as _;
     use std::fmt::Write as _;
 
@@ -3405,7 +3405,7 @@ mod config_tests {
         let empty: HashMap<&str, &str> = HashMap::new();
         assert_eq!(
             OrchestratorStorageMode::from_env(|k| empty.get(k).map(|v| (*v).to_owned())).unwrap(),
-            OrchestratorStorageMode::Legacy
+            OrchestratorStorageMode::Object
         );
 
         for (raw, expected) in [
