@@ -1309,6 +1309,7 @@ fn tenant_services(
         .with_models_cache_dir(&scratch)
         .with_provider_profiles_store(provider_profiles)
         .with_orchestrator_mode(true)
+        .with_orchestrator_allow_head_execution(crate::orchestrator_allow_head_execution())
         .with_tenant_kind(kind);
     let object_backed_storage = uses_object_backed_storage(kind, object_storage.as_ref());
     if object_backed_storage {

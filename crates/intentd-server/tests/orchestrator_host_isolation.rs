@@ -339,7 +339,7 @@ async fn two_self_hosted_orchestrator_tenants_isolate_host_home_plugins_skills_w
     // 1. Typed HostIsolationPolicy & HostCatalogPolicy checks on both tenants.
     let expected_policy = HostIsolationPolicy {
         catalog: HostCatalogPolicy::TenantIsolated,
-        allow_head_execution: true,
+        allow_head_execution: false,
         allow_host_credentials: false,
     };
     assert_eq!(svc_a.host_isolation_policy(), expected_policy);

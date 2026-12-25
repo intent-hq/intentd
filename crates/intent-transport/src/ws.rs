@@ -50,7 +50,8 @@ use crate::conn::{self, ConnSubs};
 use crate::connection_set::ConnectionHook;
 use crate::context::Caller;
 use crate::http_head::{
-    parse_upgrade_head, read_request_head, reject, reject_retry_after, ParsedUpgradeHead,
+    parse_upgrade_head, read_request_head, reject, reject_retry_after, reject_with_body,
+    ParsedUpgradeHead,
 };
 use crate::lifecycle::{StartState, DEFAULT_PORT, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT};
 use crate::reverse::{PrimaryReverseRegistry, ReverseChannel, ReverseTransport};
@@ -477,6 +478,13 @@ pub struct WsOptions {
     /// included). The ready services' `WorkspaceApi::tenant_kind` turns the
     /// same gates on. `SelfHosted` by default.
     pub tenant_kind: intent_core::TenantKind,
+    /// Whether this listener allows `/tunnel` to pod loopback on the host.
+    /// Defaults to [`intent_core::HeadExecutionPolicy::Allowed`] for desktop
+    /// `intentd`; orchestrators (`intentd-server` and `intentd serve --orchestrator`)
+    /// set this from [`intent_core::HostIsolationPolicy::allow_head_execution`]
+    /// (`Refused` by default unless `INTENTD_ORCHESTRATOR_ALLOW_HEAD_EXECUTION=1`;
+    /// always `Refused` for `TenantKind::Cloud`).
+    pub head_execution: intent_core::HeadExecutionPolicy,
     /// Test-only seam: when set, a closing connection's loop parks after it
     /// has left the reverse registry and before the rest of its cleanup runs,
     /// until the watched value becomes `true`. Lets a test hold that window
@@ -510,6 +518,7 @@ impl Default for WsOptions {
             guest_limits: SharedGuestLimits::default(),
             origin_policy: OriginPolicy::default(),
             tenant_kind: intent_core::TenantKind::SelfHosted,
+            head_execution: intent_core::HeadExecutionPolicy::Allowed,
             cleanup_gate: None,
             heartbeat_gate: None,
             recovery_bulk_gate: None,
@@ -610,6 +619,8 @@ pub(crate) struct WsInner {
     pub origin_policy: OriginPolicy,
     /// [`WsOptions::tenant_kind`].
     pub tenant_kind: intent_core::TenantKind,
+    /// [`WsOptions::head_execution`].
+    pub head_execution: intent_core::HeadExecutionPolicy,
     /// Resolved connection locality for this listener (§5.14): `true` = local,
     /// `false` = remote. TCP/WSS defaults to remote unless forced via
     /// `WsOptions::locality_override`.
@@ -859,6 +870,7 @@ impl WsApiServer {
             auth_enabled: options.auth_enabled,
             origin_policy: options.origin_policy,
             tenant_kind: options.tenant_kind,
+            head_execution: options.head_execution,
             // The WSS transport is remote by default; an override forces it
             // local/remote (§5.14).
             locality_is_local: crate::host::resolve_is_local(false, options.locality_override),
@@ -914,6 +926,7 @@ impl WsApiServer {
             auth_enabled: false,
             origin_policy: options.origin_policy,
             tenant_kind: options.tenant_kind,
+            head_execution: options.head_execution,
             locality_is_local: crate::host::resolve_is_local(false, options.locality_override),
             bind_addresses: options.bind_addresses.clone(),
             bound: Mutex::new(Vec::new()),
@@ -961,6 +974,7 @@ impl WsApiServer {
             auth_enabled: tls.is_some() && options.auth_enabled,
             origin_policy: options.origin_policy,
             tenant_kind: options.tenant_kind,
+            head_execution: options.head_execution,
             locality_is_local: crate::host::resolve_is_local(false, options.locality_override),
             bind_addresses: options.bind_addresses.clone(),
             bound: Mutex::new(Vec::new()),
@@ -1947,18 +1961,21 @@ impl WsInner {
         // bootstrap/ordinary split below must see the same dispatch, or
         // startup finishing between two reads would let a refused path take
         // an ordinary connection.
-        let (ready, node_mode, cloud_api) = match self.dispatch.ready() {
+        let (ready, node_mode, cloud_api, api_allow_head_execution) = match self.dispatch.ready() {
             Some(ready) => (
                 true,
                 ready.api.node_mode(),
                 ready.api.tenant_kind().is_cloud(),
+                ready.api.host_isolation_policy().allow_head_execution,
             ),
-            None => (false, false, false),
+            None => (false, false, false, true),
         };
         // A cloud tenant (monorepo cloud accounts design §6.8) is known from
         // the listener's options before startup finishes, and from the ready
         // services after.
         let cloud = self.tenant_kind.is_cloud() || cloud_api;
+        let allow_head_execution =
+            !cloud && self.head_execution.is_allowed() && api_allow_head_execution;
         // Node mode serves only `NODE_MODE_HTTP_PATHS` (health, the JSON-RPC
         // socket and the executor link); the guest invite endpoint and the
         // preview tunnel belong to the orchestration node mode turns off. One
@@ -1997,6 +2014,18 @@ impl WsInner {
                 Some(_) => return reject(&mut stream, 403, "Forbidden").await,
                 None => {}
             }
+        }
+        // Self-hosted orchestrators refuse `/tunnel` to pod loopback by default
+        // unless `INTENTD_ORCHESTRATOR_ALLOW_HEAD_EXECUTION=1` is explicitly
+        // enabled for single-host deployments.
+        if path == "/tunnel" && !allow_head_execution {
+            return reject_with_body(
+                &mut stream,
+                403,
+                "Forbidden",
+                intent_core::TUNNEL_ORCHESTRATOR_REFUSAL_BODY,
+            )
+            .await;
         }
         // §5.3 upgrade gate (shared by `/ws`, `/tunnel` and `/invite`):
         // enable flag, origin allow-list, then bearer token.

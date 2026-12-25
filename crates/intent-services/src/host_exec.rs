@@ -121,6 +121,11 @@ pub enum HostExecErrorKind {
     /// [`intent_core::Error::CloudManaged`]; `data` carries
     /// `{ code: "cloud-managed", detail }`.
     CloudManaged,
+    /// A self-hosted orchestrator refuses pod-local execution by default
+    /// unless `INTENTD_ORCHESTRATOR_ALLOW_HEAD_EXECUTION=1` is set. It maps
+    /// to [`intent_core::Error::OrchestratorMode`]; `data` carries
+    /// `{ code: "orchestrator-mode", detail }`.
+    OrchestratorMode,
 }
 
 impl HostExecError {
@@ -136,6 +141,21 @@ impl HostExecError {
             })),
             message: format!("Managed by Intent cloud: {detail}"),
             kind: HostExecErrorKind::CloudManaged,
+        }
+    }
+
+    /// `what` is refused on a self-hosted orchestrator whose head execution
+    /// opt-in is disabled: `-32003`, `data.code: "orchestrator-mode"`.
+    pub(crate) fn orchestrator_mode(what: &str) -> Self {
+        let detail = intent_core::orchestrator_head_execution_refusal_message(what);
+        Self {
+            code: -32003,
+            data: Some(serde_json::json!({
+                "code": "orchestrator-mode",
+                "detail": detail,
+            })),
+            message: format!("Not available on an orchestrator: {detail}"),
+            kind: HostExecErrorKind::OrchestratorMode,
         }
     }
 
@@ -529,9 +549,13 @@ async fn prepare(
 ) -> Result<Option<PathBuf>, HostExecError> {
     // Every local `host.exec` (wire, agent binding, hooks) prepares here,
     // after any route to a machine home: a cloud tenant runs nothing on the
-    // server host.
+    // server host, and a self-hosted orchestrator refuses pod-local execution
+    // unless `INTENTD_ORCHESTRATOR_ALLOW_HEAD_EXECUTION=1` is set.
     if api.tenant_kind().is_cloud() {
         return Err(HostExecError::cloud_managed("host.exec"));
+    }
+    if !api.host_isolation_policy().allow_head_execution {
+        return Err(HostExecError::orchestrator_mode("host.exec"));
     }
     policy
         .evaluate(&args.command, &args.args)
@@ -893,6 +917,15 @@ pub(crate) fn domain_err(e: HostExecError) -> intent_core::Error {
                 .and_then(Value::as_str)
                 .map_or_else(|| e.message.clone(), str::to_owned);
             return intent_core::Error::CloudManaged(detail);
+        }
+        HostExecErrorKind::OrchestratorMode => {
+            let detail = e
+                .data
+                .as_ref()
+                .and_then(|data| data.get("detail"))
+                .and_then(Value::as_str)
+                .map_or_else(|| e.message.clone(), str::to_owned);
+            return intent_core::Error::OrchestratorMode(detail);
         }
         HostExecErrorKind::Failure => {}
     }

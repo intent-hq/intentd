@@ -2294,9 +2294,20 @@ async fn cmd_serve_owned(
             "node mode: orchestration off, serving the node-mode method list"
         );
     }
+    let orchestrator_allow_head_execution = if orchestrator_mode {
+        intent_core::parse_orchestrator_allow_head_execution(
+            std::env::var(intent_core::ORCHESTRATOR_ALLOW_HEAD_EXECUTION_ENV)
+                .ok()
+                .as_deref(),
+        )
+        .map_err(anyhow::Error::msg)?
+    } else {
+        false
+    };
     if orchestrator_mode {
         tracing::info!(
             flag = mode_flag.is_some(),
+            allow_head_execution = orchestrator_allow_head_execution,
             "orchestrator mode: agents run only on other machines"
         );
     }
@@ -2309,6 +2320,14 @@ async fn cmd_serve_owned(
     // honored across relaunches). Env (INTENTD_TCP_PORT) takes precedence
     // over persisted settings for the port.
     let mut ws_options = ws_options_from_env();
+    ws_options.head_execution = intent_core::HeadExecutionPolicy::from_allowed(
+        intent_core::HostIsolationPolicy::for_daemon_with_head_execution(
+            intent_core::TenantKind::SelfHosted,
+            orchestrator_mode,
+            orchestrator_allow_head_execution,
+        )
+        .allow_head_execution,
+    );
     ws_options.locality_override = locality_override;
     // Preserve the configured bind set. Invalid settings fail startup rather
     // than substituting a different endpoint for the protected bootstrap.
@@ -2616,7 +2635,8 @@ async fn cmd_serve_owned(
         .with_settings_registry(settings_registry.clone())
         .with_hooks_max_per_agent(config.hooks_max_per_agent)
         .with_node_mode(node_mode)
-        .with_orchestrator_mode(orchestrator_mode);
+        .with_orchestrator_mode(orchestrator_mode)
+        .with_orchestrator_allow_head_execution(orchestrator_allow_head_execution);
     intent_services::skills::follow_settings(&settings_registry);
     // Terminal ids stay unique across restarts, so clients never graft an
     // earlier boot's output onto a new terminal that reuses its id.

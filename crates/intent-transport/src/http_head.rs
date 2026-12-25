@@ -226,6 +226,30 @@ where
     Ok(())
 }
 
+/// Write a minimal `HTTP/1.1 <code> <reason>` rejection with a plain-text body
+/// and close the stream.
+///
+/// # Errors
+/// Returns an I/O error if writing or flushing the rejection response fails.
+pub async fn reject_with_body<W>(
+    stream: &mut W,
+    code: u16,
+    reason: &str,
+    body: &str,
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let response = format!(
+        "HTTP/1.1 {code} {reason}\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.flush().await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
 /// Trim a header value to a non-empty UTF-8 string, or `None`.
 #[must_use]
 pub fn header_str(value: &[u8]) -> Option<String> {

@@ -408,9 +408,13 @@ pub async fn start_stream(
     args: HostExecStreamArgs,
 ) -> Result<String, HostExecError> {
     // After any route to a machine home: a cloud tenant runs nothing on the
-    // server host.
+    // server host, and a self-hosted orchestrator refuses pod-local execution
+    // unless `INTENTD_ORCHESTRATOR_ALLOW_HEAD_EXECUTION=1` is set.
     if api.tenant_kind().is_cloud() {
         return Err(HostExecError::cloud_managed("host.execStream"));
+    }
+    if !api.host_isolation_policy().allow_head_execution {
+        return Err(HostExecError::orchestrator_mode("host.execStream"));
     }
     if registry().inner.lock().expect("registry poisoned").closed {
         return Err(HostExecError {

@@ -121,6 +121,20 @@ pub trait WorkspaceApi: Send + Sync {
         crate::TenantKind::SelfHosted
     }
 
+    /// Typed host-isolation policy for this `WorkspaceApi`
+    /// ([`crate::HostIsolationPolicy`]).
+    ///
+    /// Defaults to [`crate::HostIsolationPolicy::for_daemon`] based on
+    /// [`Self::tenant_kind`] and [`Self::daemon_mode`]; `Services` and server
+    /// wrappers override this to carry an explicit single-host orchestrator
+    /// `INTENTD_ORCHESTRATOR_ALLOW_HEAD_EXECUTION` opt-in.
+    fn host_isolation_policy(&self) -> crate::HostIsolationPolicy {
+        crate::HostIsolationPolicy::for_daemon(
+            self.tenant_kind(),
+            self.daemon_mode() == crate::settings_file::DaemonMode::Orchestrator,
+        )
+    }
+
     /// Whether this `WorkspaceApi` isolates server `$HOME` plugin and user-skill
     /// catalogs and watchers ([`crate::HostCatalogPolicy`]).
     ///
@@ -128,10 +142,7 @@ pub trait WorkspaceApi: Send + Sync {
     /// tenants and self-hosted orchestrators (`intentd-server`), and
     /// [`crate::HostCatalogPolicy::HostLocal`] for the desktop daemon.
     fn host_catalog_policy(&self) -> crate::HostCatalogPolicy {
-        crate::HostCatalogPolicy::for_daemon(
-            self.tenant_kind(),
-            self.daemon_mode() == crate::settings_file::DaemonMode::Orchestrator,
-        )
+        self.host_isolation_policy().catalog
     }
 
     /// Whether this `WorkspaceApi` serves its tenant as a replica (stage D,
