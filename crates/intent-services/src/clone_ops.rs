@@ -230,10 +230,15 @@ pub(crate) struct CloneJob {
     /// submodule work trees. Set by the `workspace.create` explicit-`clonePath`
     /// arm; the standalone `git.clone` RPC keeps its historical plain clone.
     pub recurse_submodules: bool,
-    /// Clone with `http.followRedirects=false`: set for a cloud tenant's
-    /// server-side clone so an untrusted URL cannot redirect to another host
+    /// Clone with `http.followRedirects=false`: set for orchestrator/cloud
+    /// server-side clones so an untrusted URL cannot redirect to another host
     /// (monorepo cloud accounts design §6.8).
     pub no_redirects: bool,
+    /// Optional restricted [`intent_core::EgressPolicy`]: when `Some` and
+    /// restricted, spawns an ephemeral loopback
+    /// [`intent_git::egress_proxy::EgressProxy`] for the clone so `git` cannot
+    /// bypass SSRF checks via DNS rebinding or redirects.
+    pub egress_policy: Option<intent_core::EgressPolicy>,
 }
 
 /// Streaming clone on the current task, returning the classified outcome.
@@ -384,6 +389,7 @@ async fn run_clone(job: CloneJob) -> std::result::Result<(), CloneFailure> {
         progress,
         recurse_submodules,
         no_redirects,
+        egress_policy,
     } = job;
     let ws = workspace_id.unwrap_or_else(|| WorkspaceId::from_string(String::new()));
     let sink = match progress {
@@ -407,6 +413,21 @@ async fn run_clone(job: CloneJob) -> std::result::Result<(), CloneFailure> {
         }
     }
 
+    let egress_proxy = match egress_policy.filter(intent_core::EgressPolicy::is_restricted) {
+        Some(policy) => match intent_git::egress_proxy::EgressProxy::start(policy).await {
+            Ok(proxy) => Some(proxy),
+            Err(e) => {
+                let msg = format!("git egress proxy failed: {e}");
+                sink.done(false, Some(&msg), None).await;
+                return Err(CloneFailure {
+                    category: None,
+                    detail: msg,
+                });
+            }
+        },
+        None => None,
+    };
+
     let inherited_config_parameters =
         std::env::var(intent_git::auth::GIT_CONFIG_PARAMETERS_ENV).ok();
     let mut cmd = build_clone_command(
@@ -415,8 +436,11 @@ async fn run_clone(job: CloneJob) -> std::result::Result<(), CloneFailure> {
         token.as_deref(),
         inherited_config_parameters.as_deref(),
         recurse_submodules,
-        no_redirects,
+        no_redirects || egress_proxy.is_some(),
     );
+    if let Some(proxy) = &egress_proxy {
+        proxy.configure_tokio_command(&mut cmd);
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

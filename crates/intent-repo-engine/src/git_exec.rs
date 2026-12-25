@@ -69,6 +69,8 @@ pub fn forge_git(
         "-c",
         "protocol.https.allow=always",
         "-c",
+        "http.followRedirects=false",
+        "-c",
         "transfer.fsckObjects=true",
         "-c",
         "fetch.fsckObjects=true",

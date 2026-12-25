@@ -87,15 +87,33 @@ pub fn check_repo_size(reported_size_bytes: u64, limit_bytes: u64) -> Result<(),
     Ok(())
 }
 
-/// Validate a clone / remote URL against A3b and A3d §8 rules:
+/// Validate a clone / remote URL against A3b and A3d §8 rules using the
+/// default restricted egress policy:
 /// - `https://` scheme only
 /// - no embedded credentials (`user:pass@`)
-/// - no loopback, private, link-local, or unspecified IP addresses, nor `localhost`
+/// - no loopback, private, link-local, metadata, or special-use IP addresses
 /// - host must match `allowed_hosts` (for cloud v1: `github.com`)
 ///
 /// # Errors
 /// Returns [`ApiError::CloudManaged`] on any policy violation.
 pub fn validate_clone_url(raw: &str, allowed_hosts: &[String]) -> Result<(), ApiError> {
+    validate_clone_url_with_policy(
+        raw,
+        allowed_hosts,
+        &intent_git::egress_proxy::EgressPolicy::restricted_default(),
+    )
+}
+
+/// Validate a clone / remote URL against `allowed_hosts` and an operator
+/// [`intent_git::egress_proxy::EgressPolicy`].
+///
+/// # Errors
+/// Returns [`ApiError::CloudManaged`] on any policy violation.
+pub fn validate_clone_url_with_policy(
+    raw: &str,
+    allowed_hosts: &[String],
+    policy: &intent_git::egress_proxy::EgressPolicy,
+) -> Result<(), ApiError> {
     let url =
         Url::parse(raw).map_err(|e| ApiError::CloudManaged(format!("invalid clone URL: {e}")))?;
     if url.scheme() != "https" {
@@ -103,11 +121,6 @@ pub fn validate_clone_url(raw: &str, allowed_hosts: &[String]) -> Result<(), Api
             "clone URL scheme '{}' is not allowed; only https is permitted",
             url.scheme()
         )));
-    }
-    if url.port().is_some_and(|p| p != 443) {
-        return Err(ApiError::CloudManaged(
-            "non-standard port is not allowed in clone URL".into(),
-        ));
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(ApiError::CloudManaged(
@@ -118,55 +131,39 @@ pub fn validate_clone_url(raw: &str, allowed_hosts: &[String]) -> Result<(), Api
         .host_str()
         .ok_or_else(|| ApiError::CloudManaged("clone URL has no host".into()))?;
     let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if host_lower == "localhost" || host_lower.ends_with(".localhost") {
+    let host_unbracketed = host_lower.trim_start_matches('[').trim_end_matches(']');
+    let allowlist = policy.allowlist();
+    let explicitly_allowlisted = allowlist.is_some_and(|a| {
+        a.allows_host(host_unbracketed)
+            || host_unbracketed
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| a.allows_ip(ip))
+    });
+    if url.port().is_some_and(|p| p != 443) && !explicitly_allowlisted {
+        return Err(ApiError::CloudManaged(
+            "non-standard port is not allowed in clone URL".into(),
+        ));
+    }
+    if (host_lower == "localhost" || host_lower.ends_with(".localhost"))
+        && !allowlist.is_some_and(|a| a.allows_host(&host_lower))
+    {
         return Err(ApiError::CloudManaged(
             "loopback host is not allowed".into(),
         ));
     }
-    if let Ok(ip) = host_lower
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .parse::<IpAddr>()
-    {
-        if is_disallowed_ip(ip) {
-            return Err(ApiError::CloudManaged(
-                "private, loopback, or link-local IP is not allowed".into(),
-            ));
+    if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+        if let Err(reason) = policy.check_ip(Some(host_unbracketed), ip) {
+            return Err(ApiError::CloudManaged(reason.to_string()));
         }
     }
-    if !allowed_hosts
-        .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(&host_lower))
+    if !explicitly_allowlisted
+        && !allowed_hosts
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&host_lower))
     {
         return Err(ApiError::CloudManaged(format!(
-            "clone host '{host_lower}' is not permitted for cloud tenants"
+            "clone host '{host_lower}' is not permitted"
         )));
     }
     Ok(())
-}
-
-fn is_disallowed_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                // Carrier-grade NAT 100.64.0.0/10
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                // Unique local fc00::/7 or link-local fe80::/10
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-                || v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| is_disallowed_ip(IpAddr::V4(v4)))
-        }
-    }
 }

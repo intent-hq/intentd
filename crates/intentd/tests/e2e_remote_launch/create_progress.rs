@@ -5,8 +5,8 @@
 //! submodules before recording the home, and reporting the start of the
 //! first agent on its machine as its own `agent` step.
 
+use super::https_git::LocalHttpsGitServer;
 use super::*;
-use crate::common::submodule_repo::SubmoduleRepo;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_orchestrator_create_streams_its_clone_progress() {
@@ -17,7 +17,28 @@ async fn an_orchestrator_create_streams_its_clone_progress() {
         return;
     }
     let scratch = common::test_tempdir_in("/tmp", "itd-orch-progress-");
-    let source = SubmoduleRepo::create(scratch.path());
+    let https_git = LocalHttpsGitServer::start(scratch.path()).await;
+    let sub_src = scratch.path().join("child-repo");
+    std::fs::create_dir_all(&sub_src).unwrap();
+    git(&sub_src, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(sub_src.join("inner.txt"), "inner\n").unwrap();
+    git(&sub_src, &["add", "inner.txt"]);
+    git(&sub_src, &["commit", "--quiet", "-m", "inner seed"]);
+    let sub_url = https_git.publish_bare(&sub_src, "acme/child.git");
+
+    let super_src = scratch.path().join("source-repo");
+    std::fs::create_dir_all(&super_src).unwrap();
+    git(&super_src, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(super_src.join("tracked.txt"), "seed\n").unwrap();
+    git(&super_src, &["add", "tracked.txt"]);
+    git(&super_src, &["commit", "--quiet", "-m", "seed"]);
+    https_git.git_with_ca(
+        &super_src,
+        &["submodule", "add", "--quiet", &sub_url, "sub"],
+    );
+    git(&super_src, &["commit", "--quiet", "-m", "add submodule"]);
+    let source_url = https_git.publish_bare(&super_src, "acme/source.git");
+
     let seed_repo = scratch.path().join("seed");
     std::fs::create_dir_all(&seed_repo).unwrap();
     git(&seed_repo, &["init", "--quiet"]);
@@ -28,14 +49,28 @@ async fn an_orchestrator_create_streams_its_clone_progress() {
     let (head, _, _, _) = start_backend(&head_dir, &seed_repo).await;
     drop(head);
     super::orchestrator::orchestrator_config(&head_dir);
-    let (_head, port, cfg) = serve_backend(&head_dir, &[SubmoduleRepo::DAEMON_ENV]).await;
+    let ca_path = https_git.ca_path_str();
+    let (_head, port, cfg) = serve_backend(
+        &head_dir,
+        &[
+            ("INTENTD_EGRESS_ALLOWLIST", "127.0.0.1"),
+            ("GIT_SSL_CAINFO", &ca_path),
+            ("SSL_CERT_FILE", &ca_path),
+        ],
+    )
+    .await;
     let mut rpc_ws = connect(port, cfg).await;
 
     let backend = ok(&mut rpc_ws, 1, "remoteMachines.backendInfo", json!({})).await;
     let backend_id = backend["backendId"].as_str().unwrap().to_owned();
     let node_dir = scratch.path().join("node-0");
     std::fs::create_dir_all(&node_dir).unwrap();
-    let machine = start_machine_with(&node_dir, &backend_id, &[SubmoduleRepo::DAEMON_ENV]).await;
+    let machine = start_machine_with(
+        &node_dir,
+        &backend_id,
+        &[("GIT_SSL_CAINFO", &ca_path), ("SSL_CERT_FILE", &ca_path)],
+    )
+    .await;
     ok(
         &mut rpc_ws,
         2,
@@ -63,7 +98,7 @@ async fn an_orchestrator_create_streams_its_clone_progress() {
             "id": id,
             "method": "workspace.create",
             "params": {
-                "githubUrl": source.url(),
+                "githubUrl": source_url,
                 "progressId": progress_id,
                 "initialAgent": {
                     "name": "Developer",

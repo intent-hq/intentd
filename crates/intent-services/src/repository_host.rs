@@ -122,6 +122,32 @@ pub trait RepositoryHost: Send + Sync + 'static {
     }
 
     /// Ensure the cached hub repository for `(owner, name)` at `url` exists
+    /// and is up to date, enforcing `egress_policy` when restricted.
+    #[expect(clippy::too_many_arguments)]
+    fn ensure_cached_repo_with_egress<'a>(
+        &'a self,
+        cache_root: &'a Path,
+        url: &'a str,
+        owner: &'a str,
+        name: &'a str,
+        token: Option<&'a str>,
+        progress: Option<CacheEnsureProgress>,
+        follow_redirects: bool,
+        egress_policy: &'a intent_core::EgressPolicy,
+    ) -> BoxFuture<'a, Result<PathBuf>> {
+        let _ = egress_policy;
+        self.ensure_cached_repo(
+            cache_root,
+            url,
+            owner,
+            name,
+            token,
+            progress,
+            follow_redirects,
+        )
+    }
+
+    /// Ensure the cached hub repository for `(owner, name)` at `url` exists
     /// and is up to date.
     #[expect(clippy::too_many_arguments)]
     fn ensure_cached_repo<'a>(
@@ -358,6 +384,32 @@ impl RepositoryHost for LocalRepositoryHost {
 
     fn git_storage(&self) -> Arc<dyn GitStorage> {
         Arc::new(LocalGitStorage)
+    }
+
+    fn ensure_cached_repo_with_egress<'a>(
+        &'a self,
+        cache_root: &'a Path,
+        url: &'a str,
+        owner: &'a str,
+        name: &'a str,
+        token: Option<&'a str>,
+        progress: Option<CacheEnsureProgress>,
+        follow_redirects: bool,
+        egress_policy: &'a intent_core::EgressPolicy,
+    ) -> BoxFuture<'a, Result<PathBuf>> {
+        Box::pin(async move {
+            intent_git::repo_cache::ensure_cached_repo_with_egress(
+                cache_root,
+                url,
+                owner,
+                name,
+                token,
+                progress,
+                follow_redirects,
+                egress_policy,
+            )
+            .await
+        })
     }
 
     fn ensure_cached_repo<'a>(

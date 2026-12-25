@@ -10,6 +10,7 @@
 use super::forge_push::{child_named, sh, sh_ok, CREDENTIAL_DIGEST};
 use super::forge_token::{sha_hex, TOKEN, TOKEN_ACCOUNT};
 use super::homes::until;
+use super::https_git::LocalHttpsGitServer;
 use super::secrets::agent_turn;
 use super::*;
 
@@ -41,30 +42,25 @@ async fn a_top_level_agent_in_a_home_pushes_the_workspace_branch_and_its_submodu
             ],
         );
     }
+    let https_git = LocalHttpsGitServer::start(scratch.path()).await;
     let gadget = scratch.path().join("upstream").join("gadget");
     std::fs::create_dir_all(&gadget).unwrap();
     git(&gadget, &["init", "--quiet", "--initial-branch=main"]);
     std::fs::write(gadget.join("gadget.txt"), "gadget\n").unwrap();
     git(&gadget, &["add", "gadget.txt"]);
     git(&gadget, &["commit", "--quiet", "-m", "gadget"]);
+    let gadget_url = https_git.publish_bare(&gadget, "acme/gadget.git");
     let repo = scratch.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "--quiet", "--initial-branch=main"]);
     std::fs::write(repo.join("README.md"), "base\n").unwrap();
     git(&repo, &["add", "README.md"]);
-    git(
+    https_git.git_with_ca(
         &repo,
-        &[
-            "-c",
-            "protocol.file.allow=always",
-            "submodule",
-            "add",
-            "--quiet",
-            gadget.to_str().unwrap(),
-            "gadget",
-        ],
+        &["submodule", "add", "--quiet", &gadget_url, "gadget"],
     );
     git(&repo, &["commit", "--quiet", "-m", "base with gadget"]);
+    let repo_url = https_git.publish_bare(&repo, "acme/widget.git");
 
     let head_dir = scratch.path().join("head");
     let (head, _, _, _) = start_backend(&head_dir, &repo).await;
@@ -73,10 +69,13 @@ async fn a_top_level_agent_in_a_home_pushes_the_workspace_branch_and_its_submodu
     intent_core::FileSecretStore::with_path(head_dir.join("secrets.json"))
         .store(TOKEN_ACCOUNT, TOKEN)
         .unwrap();
+    let ca_path = https_git.ca_path_str();
     let (_head, port, cfg) = serve_backend(
         &head_dir,
         &[
-            ("GIT_CONFIG_PARAMETERS", "'protocol.file.allow=always'"),
+            ("INTENTD_EGRESS_ALLOWLIST", "127.0.0.1"),
+            ("GIT_SSL_CAINFO", &ca_path),
+            ("SSL_CERT_FILE", &ca_path),
             ("INTENTD_GITHUB_API_BASE_URI", "http://127.0.0.1:1"),
         ],
     )
@@ -112,7 +111,7 @@ async fn a_top_level_agent_in_a_home_pushes_the_workspace_branch_and_its_submodu
             &mut rpc_ws,
             id,
             "workspace.create",
-            json!({ "githubUrl": format!("file://{}", repo.display()), "baseRef": "main" }),
+            json!({ "githubUrl": repo_url, "baseRef": "main" }),
         )
         .await;
         if response.get("error").is_none() {

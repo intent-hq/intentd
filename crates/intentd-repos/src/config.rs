@@ -88,6 +88,8 @@ pub const fn secret_vars() -> &'static [&'static str] {
     &[POSTGRES_URL_ENV, S3_SECRET_KEY_ENV]
 }
 
+pub use intent_git::egress_proxy::{EgressAllowlist, EgressPolicy, EGRESS_ALLOWLIST_ENV};
+
 /// Per-tenant operational limits (A3d design §8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LimitsConfig {
@@ -99,6 +101,7 @@ pub struct LimitsConfig {
     pub max_concurrent_per_tenant: usize,
     pub busy_wait: Duration,
     pub allowed_forge_hosts: Vec<String>,
+    pub egress_allowlist: EgressAllowlist,
 }
 
 impl Default for LimitsConfig {
@@ -112,6 +115,7 @@ impl Default for LimitsConfig {
             max_concurrent_per_tenant: DEFAULT_MAX_CONCURRENT_PER_TENANT,
             busy_wait: Duration::from_millis(DEFAULT_BUSY_WAIT_MS),
             allowed_forge_hosts: vec!["github.com".to_owned()],
+            egress_allowlist: EgressAllowlist::default(),
         }
     }
 }
@@ -298,6 +302,7 @@ impl ReposConfig {
                 .collect(),
             None => vec!["github.com".to_owned()],
         };
+        let egress_allowlist = EgressAllowlist::parse(get(EGRESS_ALLOWLIST_ENV).as_deref())?;
 
         let limits = LimitsConfig {
             max_repo_bytes: parse_u64(&get, MAX_REPO_BYTES_ENV, DEFAULT_MAX_REPO_BYTES)?,
@@ -328,6 +333,7 @@ impl ReposConfig {
                 DEFAULT_BUSY_WAIT_MS,
             )?),
             allowed_forge_hosts,
+            egress_allowlist,
         };
 
         Ok(Self {

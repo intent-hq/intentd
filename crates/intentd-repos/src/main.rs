@@ -185,6 +185,9 @@ async fn serve(cfg: ReposConfig) -> Result<(), String> {
     engine_cfg.forge_timeout = cfg.limits.forge_timeout;
     engine_cfg.max_repos_per_tenant = Some(cfg.limits.max_repos_per_tenant);
     engine_cfg.max_bytes_per_tenant = Some(cfg.limits.max_tenant_bytes);
+    engine_cfg.egress_policy = intent_git::egress_proxy::EgressPolicy::restricted_with_allowlist(
+        cfg.limits.egress_allowlist.clone(),
+    );
 
     let ref_store = Arc::new(PostgresRefStore::new(repo_store));
     let engine = Arc::new(

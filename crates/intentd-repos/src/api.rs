@@ -36,7 +36,7 @@ use zeroize::Zeroizing;
 
 use crate::config::LimitsConfig;
 use crate::error::ApiError;
-use crate::limits::{check_repo_size, validate_clone_url, TenantConcurrencyLimiter};
+use crate::limits::{check_repo_size, validate_clone_url_with_policy, TenantConcurrencyLimiter};
 use crate::metrics::ReposMetrics;
 use crate::tls::peer_is_server;
 
@@ -545,7 +545,14 @@ async fn dispatch(
                 check_repo_size(size, state.limits.max_repo_bytes)?;
             }
             if !state.allow_file_urls_for_tests {
-                validate_clone_url(&payload.remote_url, &state.limits.allowed_forge_hosts)?;
+                let policy = intent_git::egress_proxy::EgressPolicy::restricted_with_allowlist(
+                    state.limits.egress_allowlist.clone(),
+                );
+                validate_clone_url_with_policy(
+                    &payload.remote_url,
+                    &state.limits.allowed_forge_hosts,
+                    &policy,
+                )?;
             }
             let _slot = state.concurrency.acquire(tenant.as_str()).await?;
             let _active = state.metrics.track_active_op();

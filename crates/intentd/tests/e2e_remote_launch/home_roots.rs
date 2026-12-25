@@ -7,6 +7,7 @@
 //! with a clear `-32602`.
 
 use super::homes::{home_checkout, until};
+use super::https_git::LocalHttpsGitServer;
 use super::*;
 
 fn seeded_root(workspace_id: &str, path: &Path) -> intent_core::WorkspaceGitRoot {
@@ -49,30 +50,22 @@ async fn a_submodule_root_of_a_workspace_with_a_home_runs_on_the_home() {
         return;
     }
     let scratch = common::test_tempdir_in("/tmp", "itd-home-roots-");
+    let https_git = LocalHttpsGitServer::start(scratch.path()).await;
     let lib = scratch.path().join("upstream").join("lib");
     std::fs::create_dir_all(&lib).unwrap();
     git(&lib, &["init", "--quiet"]);
     std::fs::write(lib.join("lib.txt"), "lib\n").unwrap();
     git(&lib, &["add", "lib.txt"]);
     git(&lib, &["commit", "--quiet", "-m", "lib"]);
+    let lib_url = https_git.publish_bare(&lib, "acme/lib.git");
     let repo = scratch.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "--quiet", "--initial-branch=main"]);
     std::fs::write(repo.join("README.md"), "base\n").unwrap();
     git(&repo, &["add", "README.md"]);
-    git(
-        &repo,
-        &[
-            "-c",
-            "protocol.file.allow=always",
-            "submodule",
-            "add",
-            "--quiet",
-            lib.to_str().unwrap(),
-            "lib",
-        ],
-    );
+    https_git.git_with_ca(&repo, &["submodule", "add", "--quiet", &lib_url, "lib"]);
     git(&repo, &["commit", "--quiet", "-m", "base with lib"]);
+    let repo_url = https_git.publish_bare(&repo, "acme/repo.git");
     // A repository that is no part of the workspace checkout.
     let other = scratch.path().join("other");
     std::fs::create_dir_all(&other).unwrap();
@@ -82,11 +75,16 @@ async fn a_submodule_root_of_a_workspace_with_a_home_runs_on_the_home() {
     let (head, _, _, _) = start_backend(&head_dir, &repo).await;
     drop(head);
     super::orchestrator::orchestrator_config(&head_dir);
-    // A create from a URL clones with the submodule populated (a create
-    // from a local path is a plain worktree, which leaves it empty on any
-    // daemon); `file://` submodules need this on modern git.
-    let file_submodules = ("GIT_CONFIG_PARAMETERS", "'protocol.file.allow=always'");
-    let (head, port, cfg) = serve_backend(&head_dir, &[file_submodules]).await;
+    let ca_path = https_git.ca_path_str();
+    let (head, port, cfg) = serve_backend(
+        &head_dir,
+        &[
+            ("INTENTD_EGRESS_ALLOWLIST", "127.0.0.1"),
+            ("GIT_SSL_CAINFO", &ca_path),
+            ("SSL_CERT_FILE", &ca_path),
+        ],
+    )
+    .await;
     let mut rpc_ws = connect(port, cfg.clone()).await;
     let backend = ok(&mut rpc_ws, 1, "remoteMachines.backendInfo", json!({})).await;
     let backend_id = backend["backendId"].as_str().unwrap().to_owned();
@@ -109,7 +107,7 @@ async fn a_submodule_root_of_a_workspace_with_a_home_runs_on_the_home() {
             &mut rpc_ws,
             id,
             "workspace.create",
-            json!({ "githubUrl": format!("file://{}", repo.display()), "baseRef": "main" }),
+            json!({ "githubUrl": repo_url, "baseRef": "main" }),
         )
         .await;
         if response.get("error").is_none() {
@@ -166,7 +164,15 @@ async fn a_submodule_root_of_a_workspace_with_a_home_runs_on_the_home() {
         .0;
     store.close().await;
     let lib_id = lib_root.id.as_str().to_owned();
-    let (_head, port, cfg) = serve_backend(&head_dir, &[file_submodules]).await;
+    let (_head, port, cfg) = serve_backend(
+        &head_dir,
+        &[
+            ("INTENTD_EGRESS_ALLOWLIST", "127.0.0.1"),
+            ("GIT_SSL_CAINFO", &ca_path),
+            ("SSL_CERT_FILE", &ca_path),
+        ],
+    )
+    .await;
     let mut rpc_ws = connect(port, cfg).await;
 
     // A file written in the submodule lands in the home's, not the mirror's,

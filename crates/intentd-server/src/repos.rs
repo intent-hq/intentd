@@ -2022,6 +2022,7 @@ mod in_process {
         pub max_concurrent_per_tenant: usize,
         pub busy_wait: Duration,
         pub allowed_forge_hosts: Vec<String>,
+        pub egress_allowlist: intent_core::EgressAllowlist,
         /// Allow `file://` URLs in offline tests. Must remain `false` in production.
         pub allow_file_urls_for_tests: bool,
     }
@@ -2056,6 +2057,9 @@ mod in_process {
                     .collect(),
                 None => vec!["github.com".to_owned()],
             };
+            let egress_allowlist = intent_core::EgressAllowlist::parse(
+                get(intent_core::EGRESS_ALLOWLIST_ENV).as_deref(),
+            )?;
             Ok(Self {
                 cache_root,
                 cache_budget_bytes,
@@ -2064,6 +2068,7 @@ mod in_process {
                 max_concurrent_per_tenant: DEFAULT_MAX_CONCURRENT_PER_TENANT,
                 busy_wait: DEFAULT_BUSY_WAIT,
                 allowed_forge_hosts,
+                egress_allowlist,
                 allow_file_urls_for_tests: false,
             })
         }
@@ -2116,6 +2121,7 @@ mod in_process {
         max_concurrent_per_tenant: usize,
         busy_wait: Duration,
         allowed_forge_hosts: Vec<String>,
+        egress_policy: intent_core::EgressPolicy,
         allow_file_urls_for_tests: bool,
         tenant_semaphores: Mutex<HashMap<String, Arc<Semaphore>>>,
     }
@@ -2196,9 +2202,12 @@ mod in_process {
                 })?,
             };
             let ref_store = Arc::new(PostgresRefStore::new(RepositoryStore::new(pool.clone())));
+            let egress_policy =
+                intent_core::EgressPolicy::restricted_with_allowlist(config.egress_allowlist);
             let mut engine_cfg = EngineConfig::new(config.cache_root, pre_receive_bin);
             engine_cfg.cache_budget_bytes = config.cache_budget_bytes;
             engine_cfg.allow_file_protocol_for_tests = config.allow_file_urls_for_tests;
+            engine_cfg.egress_policy = egress_policy.clone();
             let engine = RepoEngine::new(ref_store, engine_cfg)
                 .map_err(|e| format!("initialize in-process repository engine: {e}"))?;
             Ok(Self {
@@ -2209,6 +2218,7 @@ mod in_process {
                 max_concurrent_per_tenant: config.max_concurrent_per_tenant.max(1),
                 busy_wait: config.busy_wait,
                 allowed_forge_hosts: config.allowed_forge_hosts,
+                egress_policy,
                 allow_file_urls_for_tests: config.allow_file_urls_for_tests,
                 tenant_semaphores: Mutex::new(HashMap::new()),
             })
@@ -2328,31 +2338,11 @@ mod in_process {
         Ok(())
     }
 
-    fn is_disallowed_ip(ip: IpAddr) -> bool {
-        match ip {
-            IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || v4.is_multicast()
-                    || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
-            }
-            IpAddr::V6(v6) => {
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || (v6.segments()[0] & 0xfe00) == 0xfc00
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80
-                    || v6
-                        .to_ipv4_mapped()
-                        .is_some_and(|v4| is_disallowed_ip(IpAddr::V4(v4)))
-            }
-        }
-    }
-
-    fn validate_clone_url_for_orchestrator(raw: &str, allowed_hosts: &[String]) -> Result<()> {
+    fn validate_clone_url_for_orchestrator(
+        raw: &str,
+        allowed_hosts: &[String],
+        policy: &intent_core::EgressPolicy,
+    ) -> Result<()> {
         let url = url::Url::parse(raw)
             .map_err(|e| Error::InvalidParams(format!("invalid clone URL: {e}")))?;
         if url.scheme() != "https" {
@@ -2360,11 +2350,6 @@ mod in_process {
                 "clone URL scheme '{}' is not allowed; only https is permitted",
                 url.scheme()
             )));
-        }
-        if url.port().is_some_and(|p| p != 443) {
-            return Err(Error::InvalidParams(
-                "non-standard port is not allowed in clone URL".into(),
-            ));
         }
         if !url.username().is_empty() || url.password().is_some() {
             return Err(Error::InvalidParams(
@@ -2375,26 +2360,37 @@ mod in_process {
             .host_str()
             .ok_or_else(|| Error::InvalidParams("clone URL has no host".into()))?;
         let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
-        if host_lower == "localhost" || host_lower.ends_with(".localhost") {
+        let host_unbracketed = host_lower.trim_start_matches('[').trim_end_matches(']');
+        let allowlist = policy.allowlist();
+        let explicitly_allowlisted = allowlist.is_some_and(|a| {
+            a.allows_host(host_unbracketed)
+                || host_unbracketed
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| a.allows_ip(ip))
+        });
+        if url.port().is_some_and(|p| p != 443) && !explicitly_allowlisted {
+            return Err(Error::InvalidParams(
+                "non-standard port is not allowed in clone URL".into(),
+            ));
+        }
+        if (host_lower == "localhost" || host_lower.ends_with(".localhost"))
+            && !allowlist.is_some_and(|a| a.allows_host(&host_lower))
+        {
             return Err(Error::InvalidParams("loopback host is not allowed".into()));
         }
-        if let Ok(ip) = host_lower
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<IpAddr>()
-        {
-            if is_disallowed_ip(ip) {
-                return Err(Error::InvalidParams(
-                    "private, loopback, or link-local IP is not allowed".into(),
-                ));
+        if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+            if let Err(reason) = policy.check_ip(Some(host_unbracketed), ip) {
+                return Err(Error::InvalidParams(reason.to_string()));
             }
         }
-        if !allowed_hosts
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(&host_lower))
+        if !explicitly_allowlisted
+            && !allowed_hosts
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(&host_lower))
         {
             return Err(Error::InvalidParams(format!(
-                "clone host '{host_lower}' is not in INTENTD_REPOS_ALLOWED_FORGE_HOSTS"
+                "clone host '{host_lower}' is not in INTENTD_REPOS_ALLOWED_FORGE_HOSTS or {}",
+                intent_core::EGRESS_ALLOWLIST_ENV
             )));
         }
         Ok(())
@@ -2456,7 +2452,11 @@ mod in_process {
                 }
             }
             if !self.allow_file_urls_for_tests {
-                validate_clone_url_for_orchestrator(&req.remote_url, &self.allowed_forge_hosts)?;
+                validate_clone_url_for_orchestrator(
+                    &req.remote_url,
+                    &self.allowed_forge_hosts,
+                    &self.egress_policy,
+                )?;
             }
             let _slot = self.acquire_slot(tid.raw_id()).await?;
             let store = self.tenant_store(&tid);

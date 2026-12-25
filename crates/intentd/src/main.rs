@@ -2304,10 +2304,21 @@ async fn cmd_serve_owned(
     } else {
         false
     };
+    let egress_allowlist = if orchestrator_mode {
+        intent_core::EgressAllowlist::parse(
+            std::env::var(intent_core::EGRESS_ALLOWLIST_ENV)
+                .ok()
+                .as_deref(),
+        )
+        .map_err(anyhow::Error::msg)?
+    } else {
+        intent_core::EgressAllowlist::default()
+    };
     if orchestrator_mode {
         tracing::info!(
             flag = mode_flag.is_some(),
             allow_head_execution = orchestrator_allow_head_execution,
+            egress_allowlist_entries = egress_allowlist.len(),
             "orchestrator mode: agents run only on other machines"
         );
     }
@@ -2636,7 +2647,8 @@ async fn cmd_serve_owned(
         .with_hooks_max_per_agent(config.hooks_max_per_agent)
         .with_node_mode(node_mode)
         .with_orchestrator_mode(orchestrator_mode)
-        .with_orchestrator_allow_head_execution(orchestrator_allow_head_execution);
+        .with_orchestrator_allow_head_execution(orchestrator_allow_head_execution)
+        .with_egress_allowlist(egress_allowlist);
     if !services.host_isolation_policy().allow_head_execution {
         services.mcp_hub().refuse_stdio();
     }

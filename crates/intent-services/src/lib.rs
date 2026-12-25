@@ -1758,6 +1758,10 @@ pub struct Services {
     /// execution and `/tunnel` on a `TenantKind::SelfHosted` orchestrator.
     /// `Refused` by default; always ignored for `TenantKind::Cloud`.
     orchestrator_head_execution: intent_core::HeadExecutionPolicy,
+    /// Operator-configured SSRF egress allow-list (`INTENTD_EGRESS_ALLOWLIST`)
+    /// for self-hosted orchestrators (`None` = empty). Ignored for `Cloud`
+    /// tenants. Boxed behind `Arc` to keep `Services` compact in turn futures.
+    egress_allowlist: Option<Arc<intent_core::EgressAllowlist>>,
     /// Verifies Intent cloud sign-ins, answers revocation checks and lists
     /// the account API's members for a cloud tenant, with the tenant's id
     /// ([`Services::with_cloud_authority`]); `None` elsewhere, so no cloud
@@ -2677,6 +2681,7 @@ impl Services {
             run_mode: intent_core::settings_file::DaemonMode::Regular,
             tenant_kind: intent_core::TenantKind::SelfHosted,
             orchestrator_head_execution: intent_core::HeadExecutionPolicy::Refused,
+            egress_allowlist: None,
             cloud_authority: None,
             #[cfg(any(test, feature = "test-hooks"))]
             allow_test_clone_urls: None,
@@ -3074,6 +3079,22 @@ impl Services {
     fn sync_mcp_stdio_policy(&self) {
         self.mcp_hub
             .set_stdio_refused(!self.host_isolation_policy().allow_head_execution);
+    }
+
+    /// Configure the operator SSRF egress allow-list (`INTENTD_EGRESS_ALLOWLIST`)
+    /// for a self-hosted orchestrator. Ignored for [`intent_core::TenantKind::Cloud`].
+    #[must_use]
+    pub fn with_egress_allowlist(mut self, allowlist: intent_core::EgressAllowlist) -> Self {
+        self.egress_allowlist = (!allowlist.is_empty()).then(|| Arc::new(allowlist));
+        self
+    }
+
+    /// Outbound SSRF egress policy for this daemon or server tenant.
+    #[must_use]
+    pub fn egress_policy(&self) -> intent_core::EgressPolicy {
+        let empty = intent_core::EgressAllowlist::default();
+        let allowlist = self.egress_allowlist.as_deref().unwrap_or(&empty);
+        intent_core::EgressPolicy::for_daemon(self.tenant_kind, self.orchestrator_mode(), allowlist)
     }
 
     /// Typed host-isolation policy for this daemon or server tenant.
@@ -25725,8 +25746,15 @@ impl WorkspaceApi for Services {
                         .filter(|s| !s.is_empty())
                     {
                         if !services.allows_test_clone_urls() {
-                            boxed_await(|| cloud_clone_url::check(services.tenant_kind(), url))
-                                .await?;
+                            let egress = services.egress_policy();
+                            boxed_await(|| {
+                                cloud_clone_url::check_for_policy(
+                                    services.tenant_kind(),
+                                    &egress,
+                                    url,
+                                )
+                            })
+                            .await?;
                         }
                     }
                     // Repository service path (A3d §3.1, §11; Pilot PR 1): when
@@ -26128,16 +26156,22 @@ impl WorkspaceApi for Services {
                                     None => (None, None),
                                 };
                                 let repo_host = services.repository_host();
+                                let cache_egress = if services.allows_test_clone_urls() {
+                                    intent_core::EgressPolicy::Unrestricted
+                                } else {
+                                    services.egress_policy()
+                                };
                                 let ensure_result =
                                     boxed_await(|| {
-                                        repo_host.ensure_cached_repo(
+                                        repo_host.ensure_cached_repo_with_egress(
                                             &cache_root,
                                             url,
                                             &owner,
                                             &name,
                                             token.as_deref(),
                                             ensure_progress,
-                                            !services.tenant_kind().is_cloud(),
+                                            !cache_egress.is_restricted(),
+                                            &cache_egress,
                                         )
                                     })
                                     .await;
@@ -26335,7 +26369,10 @@ impl WorkspaceApi for Services {
                                     // populated submodules, like the cache
                                     // hydration path (decision 2026-08-10).
                                     recurse_submodules: true,
-                                    no_redirects: services.tenant_kind().is_cloud(),
+                                    no_redirects: !services.allows_test_clone_urls()
+                                        && services.egress_policy().is_restricted(),
+                                    egress_policy: (!services.allows_test_clone_urls())
+                                        .then(|| services.egress_policy()),
                                 })
                             })
                             .await
@@ -34076,6 +34113,12 @@ impl WorkspaceApi for Services {
             if url.trim().is_empty() {
                 return Err(Error::InvalidParams("url is required".to_string()));
             }
+            let clone_egress = if self.allows_test_clone_urls() {
+                intent_core::EgressPolicy::Unrestricted
+            } else {
+                self.egress_policy()
+            };
+            cloud_clone_url::check_for_policy(self.tenant_kind(), &clone_egress, &url).await?;
             let target = clone_ops::resolve_target_path(&parent_dir, &url, target_name.as_deref())?;
             if clone_ops::target_exists(&target) {
                 // Stays -32603 per the documented git.clone contract
@@ -34099,7 +34142,8 @@ impl WorkspaceApi for Services {
             // `gh` lookups can take a few seconds.
             let spawn_request_id = request_id.clone();
             let spawn_target = target.clone();
-            let no_redirects = self.tenant_kind().is_cloud();
+            let no_redirects = clone_egress.is_restricted();
+            let egress_for_job = no_redirects.then_some(clone_egress);
             let _ = self
                 .store_tasks
                 .spawn_draining(execution_call::background_execution(
@@ -34121,6 +34165,7 @@ impl WorkspaceApi for Services {
                             // (non-recursive) clone.
                             recurse_submodules: false,
                             no_redirects,
+                            egress_policy: egress_for_job,
                         })
                         .await;
                         if let Err(failure) = result {
@@ -34227,6 +34272,12 @@ impl WorkspaceApi for Services {
             self.require_head_execution("repo.warmCache")?;
             self.require_host_execution("repo.warmCache").await?;
             let url = github_url.trim().to_string();
+            let warm_egress = if self.allows_test_clone_urls() {
+                intent_core::EgressPolicy::Unrestricted
+            } else {
+                self.egress_policy()
+            };
+            cloud_clone_url::check_for_policy(self.tenant_kind(), &warm_egress, &url).await?;
             let Some(RepoRef { owner, name: repo }) =
                 GitRemoteUrl::parse(&url).and_then(|u| u.repo_slug())
             else {
@@ -34287,14 +34338,15 @@ impl WorkspaceApi for Services {
                     let _clear_on_drop = clear_on_drop;
                     let token = github_git_token_for_url(registry.as_deref(), &url, secrets.clone()).await;
                     let result = repo_host
-                        .ensure_cached_repo(
+                        .ensure_cached_repo_with_egress(
                             &cache_root,
                             &url,
                             &task_owner,
                             &task_repo,
                             token.as_deref(),
                             None,
-                            true,
+                            !warm_egress.is_restricted(),
+                            &warm_egress,
                         )
                         .await;
                     match result {

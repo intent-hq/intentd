@@ -7,6 +7,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use intent_git::egress_proxy::{validate_https_url_with_dns, EgressPolicy, EgressProxy};
 use intent_git::node_git::ReceiveRefPolicy;
 use intent_object_store::packs::put_pack;
 use intent_object_store::{PutBody, TenantStore};
@@ -58,6 +59,10 @@ pub struct EngineConfig {
     /// Allow `file://` / local bare paths in `ensure`, `fetch`, and `push_to_forge`.
     /// Must remain `false` in production (where only `https://` is permitted).
     pub allow_file_protocol_for_tests: bool,
+    /// Outbound SSRF egress policy enforced on forge `clone`, `fetch`, and
+    /// `push` operations (defaults to blocking private, loopback, link-local,
+    /// and cloud metadata addresses).
+    pub egress_policy: EgressPolicy,
 }
 
 impl EngineConfig {
@@ -73,6 +78,7 @@ impl EngineConfig {
             max_repos_per_tenant: Some(DEFAULT_MAX_REPOS_PER_TENANT),
             max_bytes_per_tenant: Some(DEFAULT_MAX_BYTES_PER_TENANT),
             allow_file_protocol_for_tests: false,
+            egress_policy: EgressPolicy::restricted_default(),
         }
     }
 }
@@ -460,6 +466,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             .verify_lease(tenant.tenant(), req.tenant_lease_epoch)
             .await?;
         validate_remote_url(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
+        let egress_proxy = self.prepare_egress(&req.remote_url).await?;
 
         let scratch = ScratchRepo::new_temp()?;
         let mirror_dir = scratch.path().join("mirror.git");
@@ -469,6 +476,9 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             self.config.allow_file_protocol_for_tests,
             token.as_ref(),
         );
+        if let Some(proxy) = &egress_proxy {
+            proxy.configure_tokio_command(&mut clone_cmd);
+        }
         clone_cmd
             .args(["clone", "--mirror", "--quiet", "--"])
             .arg(&req.remote_url)
@@ -481,6 +491,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             ))
         })
         .await?;
+        drop(egress_proxy);
 
         // Detect default branch from HEAD symref.
         let mut head_cmd = sanitized_git(&self.empty_hooks_dir);
@@ -885,6 +896,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         token: Option<&Zeroizing<String>>,
     ) -> Result<FetchResult> {
         validate_remote_url(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
+        let egress_proxy = self.prepare_egress(&req.remote_url).await?;
 
         let live_packs = self
             .ref_store
@@ -931,6 +943,9 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             self.config.allow_file_protocol_for_tests,
             token,
         );
+        if let Some(proxy) = &egress_proxy {
+            proxy.configure_tokio_command(&mut cmd);
+        }
         cmd.arg("-C").arg(scratch.path()).args([
             "fetch",
             "--quiet",
@@ -958,6 +973,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             ))
         })
         .await?;
+        drop(egress_proxy);
 
         let packs = collect_packs(
             scratch.path(),
@@ -1051,6 +1067,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         token: Option<Zeroizing<String>>,
     ) -> Result<PushToForgeResult> {
         validate_remote_url(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
+        let egress_proxy = self.prepare_egress(&req.remote_url).await?;
         validate_branch_name(&req.branch)?;
         if let ExpectedRemoteHead::Exact(expected) = &req.expected_remote_head {
             if !is_hex_oid(expected) {
@@ -1108,6 +1125,9 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             self.config.allow_file_protocol_for_tests,
             token.as_ref(),
         );
+        if let Some(proxy) = &egress_proxy {
+            proxy.configure_tokio_command(&mut cmd);
+        }
         cmd.arg("-C").arg(scratch.path()).arg("push").arg("--quiet");
         match &req.expected_remote_head {
             ExpectedRemoteHead::Absent => {
@@ -1129,11 +1149,23 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             ))
         })
         .await?;
+        drop(egress_proxy);
 
         Ok(PushToForgeResult {
             commit_oid,
             branch: req.branch,
         })
+    }
+
+    async fn prepare_egress(&self, remote_url: &str) -> Result<Option<EgressProxy>> {
+        if self.config.allow_file_protocol_for_tests || !self.config.egress_policy.is_restricted() {
+            return Ok(None);
+        }
+        validate_https_url_with_dns(remote_url, &self.config.egress_policy)
+            .await
+            .map_err(|e| EngineError::InvalidInput(format!("remote URL egress refused: {e}")))?;
+        let proxy = EgressProxy::start(self.config.egress_policy.clone()).await?;
+        Ok(Some(proxy))
     }
 }
 

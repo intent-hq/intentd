@@ -54,6 +54,7 @@ mod home_move;
 mod home_roots;
 mod home_stops;
 mod homes;
+mod https_git;
 mod interrupt;
 mod machine_order;
 mod machine_strategy;
