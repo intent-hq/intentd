@@ -639,3 +639,208 @@ async fn a_repair_reads_pages_and_prefers_held_payloads() {
         "two full pages, the second ending at the target"
     );
 }
+
+/// An idle connected sequencer backs off its tail-check interval instead of
+/// polling `max_event_seq` every 5 s, and resets immediately on local or
+/// remote activity, reconnect, or lag.
+#[tokio::test(start_paused = true)]
+async fn idle_tail_checks_back_off_to_cap_and_reset_on_activity() {
+    let ring = TestRing::default();
+    let mut log = FakeLog::default();
+    let mut seq = started(10, &ring);
+
+    // Connected idle progression: 5 s -> 10 s -> 20 s -> 40 s -> 60 s -> 60 s.
+    let expected = [
+        TAIL_CHECK_INTERVAL,
+        Duration::from_secs(10),
+        Duration::from_secs(20),
+        Duration::from_secs(40),
+        TAIL_CHECK_MAX_INTERVAL,
+        TAIL_CHECK_MAX_INTERVAL,
+    ];
+    for delay in expected {
+        assert_eq!(
+            seq.next_wake(),
+            Some(Instant::now() + delay),
+            "expected idle tail check after {delay:?}"
+        );
+        tokio::time::advance(delay).await;
+        run_due(&mut seq, &mut log, &ring);
+    }
+
+    // Backed off at 60 s: a local public event pulls the next wake in to 5 s.
+    assert_eq!(
+        seq.next_wake(),
+        Some(Instant::now() + TAIL_CHECK_MAX_INTERVAL)
+    );
+    tokio::time::advance(Duration::from_secs(2)).await;
+    seq.local(local_transient("l-ping"), &ring, Instant::now());
+    assert_eq!(
+        seq.next_wake(),
+        Some(Instant::now() + TAIL_CHECK_INTERVAL),
+        "local activity pulls in a backed-off tail check"
+    );
+
+    // Back off again and confirm remote activity also pulls in the wake.
+    for delay in [
+        TAIL_CHECK_INTERVAL,
+        TAIL_CHECK_INTERVAL,
+        Duration::from_secs(10),
+        Duration::from_secs(20),
+        Duration::from_secs(40),
+        TAIL_CHECK_MAX_INTERVAL,
+    ] {
+        tokio::time::advance(delay).await;
+        run_due(&mut seq, &mut log, &ring);
+    }
+    assert_eq!(
+        seq.next_wake(),
+        Some(Instant::now() + TAIL_CHECK_MAX_INTERVAL)
+    );
+    seq.remote(&origin("b"), 1, transient("r-ping"), &ring, Instant::now());
+    assert_eq!(
+        seq.next_wake(),
+        Some(Instant::now() + TAIL_CHECK_INTERVAL),
+        "remote activity pulls in a backed-off tail check"
+    );
+
+    // Back off again and confirm lag resets to fast polls then base interval.
+    for delay in [
+        TAIL_CHECK_INTERVAL,
+        TAIL_CHECK_INTERVAL,
+        Duration::from_secs(10),
+        Duration::from_secs(20),
+        Duration::from_secs(40),
+        TAIL_CHECK_MAX_INTERVAL,
+    ] {
+        tokio::time::advance(delay).await;
+        run_due(&mut seq, &mut log, &ring);
+    }
+    assert_eq!(
+        seq.next_wake(),
+        Some(Instant::now() + TAIL_CHECK_MAX_INTERVAL)
+    );
+    seq.set_lagged(&ring, Instant::now());
+    run_due(&mut seq, &mut log, &ring);
+    assert_eq!(seq.next_wake(), Some(Instant::now() + POLL_INTERVAL));
+    tokio::time::advance(POLL_INTERVAL).await;
+    run_due(&mut seq, &mut log, &ring);
+    assert_eq!(seq.next_wake(), Some(Instant::now() + POLL_INTERVAL));
+    tokio::time::advance(POLL_INTERVAL).await;
+    run_due(&mut seq, &mut log, &ring);
+    assert_eq!(
+        seq.next_wake(),
+        Some(Instant::now() + TAIL_CHECK_INTERVAL),
+        "after lag fast polls, tail check resumes at base interval"
+    );
+}
+
+/// Worst-case lost-tail detection on a fully backed-off idle tenant stays
+/// bounded by `TAIL_CHECK_MAX_INTERVAL + TAIL_CHECK_INTERVAL` (65 s).
+#[tokio::test(start_paused = true)]
+async fn lost_tail_on_backed_off_idle_tenant_is_detected_within_bound() {
+    let ring = TestRing::default();
+    let mut log = FakeLog::default();
+    let mut seq = started(10, &ring);
+
+    // Reach maximum idle backoff (60 s).
+    for delay in [
+        TAIL_CHECK_INTERVAL,
+        Duration::from_secs(10),
+        Duration::from_secs(20),
+        Duration::from_secs(40),
+        TAIL_CHECK_MAX_INTERVAL,
+    ] {
+        tokio::time::advance(delay).await;
+        run_due(&mut seq, &mut log, &ring);
+    }
+    assert_eq!(
+        seq.next_wake(),
+        Some(Instant::now() + TAIL_CHECK_MAX_INTERVAL)
+    );
+
+    // Commit a lost tail right after an idle check (worst-case timing).
+    let committed_at = Instant::now();
+    log.commit("r11", 11);
+
+    // First check at +60 s observes head=11 > cursor=10, marks it, and drops
+    // the next check back to TAIL_CHECK_INTERVAL (5 s) rather than waiting
+    // another 60 s.
+    tokio::time::advance(TAIL_CHECK_MAX_INTERVAL).await;
+    run_due(&mut seq, &mut log, &ring);
+    assert!(ring.seen().is_empty(), "first check only marks the head");
+    assert_eq!(
+        seq.next_wake(),
+        Some(Instant::now() + TAIL_CHECK_INTERVAL),
+        "observing a higher head resets next check to base interval"
+    );
+
+    tokio::time::advance(TAIL_CHECK_INTERVAL).await;
+    run_due(&mut seq, &mut log, &ring);
+    assert_eq!(ring.seen(), ["r11@log"]);
+    assert_eq!(
+        Instant::now().duration_since(committed_at),
+        TAIL_CHECK_MAX_INTERVAL + TAIL_CHECK_INTERVAL,
+        "lost tail is placed at exactly TAIL_CHECK_MAX_INTERVAL + TAIL_CHECK_INTERVAL on the paused clock"
+    );
+}
+
+/// Duplicate remote envelopes and non-public local lanes do not reset idle
+/// backoff, and steady busy traffic never pushes the next tail check forward
+/// (preventing starvation of lost-tail detection).
+#[tokio::test(start_paused = true)]
+async fn duplicate_remote_non_public_and_busy_traffic_preserve_tail_check_invariants() {
+    let ring = TestRing::default();
+    let mut log = FakeLog::default();
+    let mut seq = started(10, &ring);
+
+    // Seed remote origin "b" at oseq 1, then back off to 60 s.
+    seq.remote(&origin("b"), 1, transient("r1"), &ring, Instant::now());
+    for delay in [
+        TAIL_CHECK_INTERVAL,
+        TAIL_CHECK_INTERVAL,
+        Duration::from_secs(10),
+        Duration::from_secs(20),
+        Duration::from_secs(40),
+        TAIL_CHECK_MAX_INTERVAL,
+    ] {
+        tokio::time::advance(delay).await;
+        run_due(&mut seq, &mut log, &ring);
+    }
+    let backed_off_wake = seq.next_wake().expect("backed-off wake");
+    assert_eq!(backed_off_wake, Instant::now() + TAIL_CHECK_MAX_INTERVAL);
+
+    // Duplicate remote oseq and non-public local envelopes must not pull in wake.
+    seq.remote(&origin("b"), 1, transient("dup"), &ring, Instant::now());
+    seq.local(
+        Arc::new(BroadcastEvent::HistoryChanged("agent-1".into())),
+        &ring,
+        Instant::now(),
+    );
+    seq.local(Arc::new(BroadcastEvent::Lost(1)), &ring, Instant::now());
+    assert_eq!(
+        seq.next_wake(),
+        Some(backed_off_wake),
+        "duplicate remote oseq and non-public local lanes must not reset idle backoff"
+    );
+
+    // Steady 1 s local traffic must pull wake in once, then never push it past
+    // the 5 s deadline so tail checks are never starved.
+    seq.local(local_transient("busy-0"), &ring, Instant::now());
+    let first_due = Instant::now() + TAIL_CHECK_INTERVAL;
+    assert_eq!(seq.next_wake(), Some(first_due));
+    for i in 1..=4 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        seq.local(local_transient(&format!("busy-{i}")), &ring, Instant::now());
+        assert_eq!(
+            seq.next_wake(),
+            Some(first_due),
+            "continuous traffic must not push the pending tail check forward"
+        );
+    }
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(
+        matches!(seq.due(Instant::now()), Some(Work::Poll { .. })),
+        "tail check fires on schedule despite continuous 1 s traffic"
+    );
+}

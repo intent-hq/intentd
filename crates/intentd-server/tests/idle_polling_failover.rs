@@ -818,3 +818,92 @@ async fn external_write_seen_on_fallback_and_exactly_once_under_race() {
     let _ = served.stopped().await;
     common::drop_isolated_db(&db_url, pool).await;
 }
+
+/// P2 regression (Postgres): an idle tenant with `push.relayEnabled = false`
+/// must not acquire or renew a `push-publisher` lease row; enabling the
+/// setting acquires it, and disabling releases it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_tenant_holds_no_push_publisher_lease_when_disabled_and_tracks_toggle() {
+    let Some((db_url, pool)) = common::fresh_isolated_db().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tenant = "p2-push-lease-toggle";
+
+    let mut served = serve_tenant(
+        pool.clone(),
+        tenant,
+        dir.path(),
+        "p2-holder-push",
+        lease_timing(),
+        keyring(),
+        OrchestratorOnly::for_tests(),
+    )
+    .await
+    .expect("serve idle tenant");
+
+    let count_push_lease_rows = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*)::bigint FROM lease WHERE tenant_id = $1 AND scope = $2",
+        )
+        .bind(tenant)
+        .bind(intent_services::PUSH_PUBLISHER_LEASE_SCOPE)
+        .fetch_one(&pool)
+        .await
+        .expect("count push-publisher lease rows")
+    };
+    let count_held_push_lease = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*)::bigint FROM lease \
+             WHERE tenant_id = $1 AND scope = $2 \
+             AND lease_id IS NOT NULL AND expires_at > clock_timestamp()",
+        )
+        .bind(tenant)
+        .bind(intent_services::PUSH_PUBLISHER_LEASE_SCOPE)
+        .fetch_one(&pool)
+        .await
+        .expect("count held push-publisher lease")
+    };
+
+    // timing-guard: negative path: allow startup loops to settle and confirm no push lease row is inserted
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        count_push_lease_rows().await,
+        0,
+        "idle tenant with push.relayEnabled=false must not acquire push-publisher lease"
+    );
+
+    let registry = served
+        .services()
+        .settings_registry()
+        .expect("tenant settings registry");
+    registry
+        .apply(&[("push.relayEnabled".into(), json!(true))])
+        .expect("enable push relay");
+
+    tokio::time::timeout(test_timeout(Duration::from_secs(10)), async {
+        while count_held_push_lease().await != 1 {
+            // timing-guard: poll until push publisher acquires its lease in Postgres
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("push-publisher lease acquired after enabling push.relayEnabled");
+
+    registry
+        .apply(&[("push.relayEnabled".into(), json!(false))])
+        .expect("disable push relay");
+
+    tokio::time::timeout(test_timeout(Duration::from_secs(10)), async {
+        while count_held_push_lease().await != 0 {
+            // timing-guard: poll until push publisher releases its lease in Postgres
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("push-publisher lease released after disabling push.relayEnabled");
+
+    let _ = served.fence().fire("test over");
+    let _ = served.stopped().await;
+    common::drop_isolated_db(&db_url, pool).await;
+}

@@ -245,12 +245,19 @@ async fn state_names_the_active_foreground_agent_and_hides_empty_values() {
     assert_eq!(state.last_activity, "2026-11-12T17:00:00Z");
 }
 
+type DeleteGate = (
+    String,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<u16>,
+);
+
 /// A local stand-in for the relay: records each request after checking its
 /// proof binds the method and path, and answers from a script.
 #[derive(Clone, Default)]
 struct FakeRelay {
     seen: Arc<Mutex<Vec<(String, String, Value)>>>,
     delete_status: Arc<Mutex<u16>>,
+    delete_gate: Arc<Mutex<Option<DeleteGate>>>,
     forget_daemon: Arc<Mutex<bool>>,
     /// The publish reply, as the relay counts linked phones and unused tokens.
     link_counts: Arc<Mutex<Value>>,
@@ -325,6 +332,23 @@ impl FakeRelay {
             .lock()
             .unwrap()
             .push((method.clone(), path.clone(), body));
+        let gate = (method == "DELETE").then(|| {
+            let mut slot = self.delete_gate.lock().unwrap();
+            if slot
+                .as_ref()
+                .is_some_and(|(suffix, ..)| path.ends_with(suffix))
+            {
+                slot.take()
+            } else {
+                None
+            }
+        });
+        let gated_status = if let Some(Some((_, entered, release))) = gate {
+            let _ = entered.send(());
+            release.await.ok()
+        } else {
+            None
+        };
         let forget =
             path != "/v1/daemons" && std::mem::take(&mut *self.forget_daemon.lock().unwrap());
         let (status, reply) = match method.as_str() {
@@ -339,7 +363,10 @@ impl FakeRelay {
                 200,
                 json!({"linkToken": "token-1", "expiresAt": 1_800_000_600}).to_string(),
             ),
-            "DELETE" => (*self.delete_status.lock().unwrap(), String::new()),
+            "DELETE" => (
+                gated_status.unwrap_or_else(|| *self.delete_status.lock().unwrap()),
+                String::new(),
+            ),
             "PUT" => (200, self.link_counts.lock().unwrap().to_string()),
             _ => (204, String::new()),
         };
@@ -998,4 +1025,647 @@ async fn rows_say_when_a_linked_person_is_at_a_computer_with_intent_open() {
     .unwrap();
     let (_, _, body) = relay.take().pop().unwrap();
     assert_eq!(body["workspaces"][ws.as_str()]["desktopActive"], true);
+}
+
+#[tokio::test]
+async fn push_publisher_does_not_hold_lease_when_disabled_and_tracks_settings_changes() {
+    let tmp = TempDb::new();
+    let (svc, owner, _, relay) = linked_services(&tmp, false).await;
+    let bus = crate::EventBus::new(svc.store.clone());
+    let svc = svc.with_event_bus(bus);
+    svc.set_push_publisher_lease_timing_for_test(
+        super::PUSH_PUBLISHER_LEASE_TTL,
+        Duration::from_millis(50),
+    );
+    let registry = svc.settings_registry().expect("settings registry");
+
+    // Start the publisher while push.relayEnabled = false: it must neither
+    // acquire nor renew the push-publisher lease.
+    let task = svc.spawn_push_publisher();
+    // timing-guard: negative path: give the publisher time to mistakenly claim the lease
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        svc.push_publisher_lease_loss_for_test().is_none(),
+        "disabled push publisher must not hold the lease"
+    );
+    assert!(!svc.is_push_publishing_for_test());
+    let probe = svc
+        .store
+        .acquire_lease(
+            super::PUSH_PUBLISHER_LEASE_SCOPE,
+            super::PUSH_PUBLISHER_LEASE_KEY,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("probe acquire");
+    assert!(
+        probe.is_some(),
+        "push-publisher lease must remain unheld while push relay is disabled"
+    );
+    svc.store.release_lease(probe.unwrap()).await.unwrap();
+
+    // Enabling push.relayEnabled wakes the loop and claims the lease.
+    registry
+        .apply(&[("push.relayEnabled".into(), json!(true))])
+        .expect("enable push relay");
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            while svc.push_publisher_lease_loss_for_test().is_none() {
+                // timing-guard: poll until publisher claims the lease after enable
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("push publisher acquires lease once push.relayEnabled is true");
+
+    let contested = svc
+        .store
+        .acquire_lease(
+            super::PUSH_PUBLISHER_LEASE_SCOPE,
+            super::PUSH_PUBLISHER_LEASE_KEY,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("contested acquire");
+    assert!(
+        contested.is_none(),
+        "push-publisher lease must be held once push relay is enabled"
+    );
+
+    // Create a phone link and confirm publishing comes online.
+    with_caller(wire(&owner, HostRole::Owner), svc.push_create_link_op())
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            while !svc.is_push_publishing_for_test() {
+                // timing-guard: poll until publisher finishes initial sync
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("publisher goes online after link creation");
+    relay.take();
+
+    // Disabling push.relayEnabled clears the relay rows, goes offline, and
+    // releases the lease immediately.
+    registry
+        .apply(&[("push.relayEnabled".into(), json!(false))])
+        .expect("disable push relay");
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            while svc.push_publisher_lease_loss_for_test().is_some()
+                || svc.is_push_publishing_for_test()
+            {
+                // timing-guard: poll until publisher clears relay and releases lease on disable
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("push publisher releases lease once push.relayEnabled is false");
+
+    let cleared = relay.take();
+    assert!(
+        cleared.iter().any(|(m, p, b)| m == "PUT"
+            && p.ends_with("/workspaces")
+            && b["workspaces"] == json!({})),
+        "disabling an online publisher clears relay rows: {cleared:?}"
+    );
+    let after_disable = svc
+        .store
+        .acquire_lease(
+            super::PUSH_PUBLISHER_LEASE_SCOPE,
+            super::PUSH_PUBLISHER_LEASE_KEY,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("acquire after disable");
+    assert!(
+        after_disable.is_some(),
+        "push-publisher lease must be released when push relay is disabled"
+    );
+    svc.store
+        .release_lease(after_disable.unwrap())
+        .await
+        .unwrap();
+
+    // Re-enabling push.relayEnabled re-acquires the lease and resumes publishing.
+    registry
+        .apply(&[("push.relayEnabled".into(), json!(true))])
+        .expect("re-enable push relay");
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            while !svc.is_push_publishing_for_test() {
+                // timing-guard: poll until publisher reacquires lease and resumes publishing
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("push publisher resumes after re-enable");
+
+    svc.begin_settings_shutdown();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        task,
+    )
+    .await
+    .expect("publisher exits cleanly on shutdown")
+    .unwrap();
+}
+
+#[tokio::test]
+async fn failed_revoke_is_retried_while_disabled_without_taking_lease() {
+    let tmp = TempDb::new();
+    let (svc, _, member, relay) = linked_services(&tmp, true).await;
+    let bus = crate::EventBus::new(svc.store.clone());
+    let svc = svc.with_event_bus(bus);
+    let registry = svc.settings_registry().expect("settings registry");
+
+    with_caller(wire(&member, HostRole::Member), svc.push_create_link_op())
+        .await
+        .unwrap();
+    relay.take();
+
+    // Disable push relay before spawning the publisher so no lease is held.
+    registry
+        .apply(&[("push.relayEnabled".into(), json!(false))])
+        .expect("disable push relay");
+    let task = svc.spawn_push_publisher();
+
+    *relay.delete_status.lock().unwrap() = 503;
+    let first = with_caller(wire(&member, HostRole::Member), svc.push_revoke_link_op())
+        .await
+        .unwrap();
+    assert_eq!(first, json!({ "revoked": false }));
+    assert!(
+        svc.push_publisher_lease_loss_for_test().is_none(),
+        "retrying revocations while disabled must not acquire the lease"
+    );
+
+    *relay.delete_status.lock().unwrap() = 204;
+    let cleared = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            while !svc
+                .push_persisted(|p| p.pending_revocations.is_empty())
+                .await
+                .unwrap()
+            {
+                // timing-guard: poll persisted queue until the 1 s disabled retry lands
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        },
+    )
+    .await;
+    assert!(
+        cleared.is_ok(),
+        "disabled publisher must still retry pending revocations"
+    );
+    assert!(
+        svc.push_publisher_lease_loss_for_test().is_none(),
+        "lease must remain unheld after disabled revocation retry succeeds"
+    );
+    let probe = svc
+        .store
+        .acquire_lease(
+            super::PUSH_PUBLISHER_LEASE_SCOPE,
+            super::PUSH_PUBLISHER_LEASE_KEY,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("probe acquire");
+    assert!(probe.is_some(), "no push-publisher lease held in store");
+    svc.store.release_lease(probe.unwrap()).await.unwrap();
+
+    svc.begin_settings_shutdown();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        task,
+    )
+    .await
+    .expect("publisher exits cleanly")
+    .unwrap();
+}
+
+#[tokio::test]
+async fn disabling_while_standing_by_on_contested_lease_stops_retrying() {
+    let tmp = TempDb::new();
+    let (svc, _, _, _) = linked_services(&tmp, true).await;
+    let bus = crate::EventBus::new(svc.store.clone());
+    let svc = svc.with_event_bus(bus);
+    svc.set_push_publisher_lease_timing_for_test(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+    );
+    let registry = svc.settings_registry().expect("settings registry");
+
+    // Hold the lease externally so the publisher enters standby retry wait.
+    let external = svc
+        .store
+        .acquire_lease(
+            super::PUSH_PUBLISHER_LEASE_SCOPE,
+            super::PUSH_PUBLISHER_LEASE_KEY,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("external acquire")
+        .expect("external lease");
+
+    let task = svc.spawn_push_publisher();
+    // timing-guard: let the publisher observe the contested lease and enter standby retry
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(svc.push_publisher_lease_loss_for_test().is_none());
+
+    // Disable push relay while in standby, then release the external lease.
+    registry
+        .apply(&[("push.relayEnabled".into(), json!(false))])
+        .expect("disable push relay");
+    // timing-guard: let the standby loop observe the disable before releasing the lease
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    svc.store.release_lease(external).await.unwrap();
+
+    // Wait past several retry intervals: the disabled publisher must stay parked.
+    // timing-guard: negative path: give disabled publisher multiple retry intervals
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        svc.push_publisher_lease_loss_for_test().is_none(),
+        "disabled standby publisher must not claim a newly released lease"
+    );
+    let probe = svc
+        .store
+        .acquire_lease(
+            super::PUSH_PUBLISHER_LEASE_SCOPE,
+            super::PUSH_PUBLISHER_LEASE_KEY,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("probe acquire");
+    assert!(probe.is_some(), "lease remains unheld after disable");
+    svc.store.release_lease(probe.unwrap()).await.unwrap();
+
+    svc.begin_settings_shutdown();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        task,
+    )
+    .await
+    .expect("publisher exits cleanly")
+    .unwrap();
+}
+
+struct CountingSecretStore {
+    inner: Arc<crate::settings::InMemorySecretStore>,
+    fail_loads: std::sync::atomic::AtomicUsize,
+    load_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingSecretStore {
+    fn new(inner: Arc<crate::settings::InMemorySecretStore>, fail_loads: usize) -> Self {
+        Self {
+            inner,
+            fail_loads: std::sync::atomic::AtomicUsize::new(fail_loads),
+            load_calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn load_calls(&self) -> usize {
+        self.load_calls.load(Ordering::Relaxed)
+    }
+}
+
+impl intent_core::SecretStore for CountingSecretStore {
+    fn load(&self, account: &str) -> intent_core::Result<Option<String>> {
+        self.load_calls.fetch_add(1, Ordering::Relaxed);
+        if self
+            .fail_loads
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(Error::Internal("transient secret store read error".into()));
+        }
+        self.inner.load(account)
+    }
+
+    fn store(&self, account: &str, value: &str) -> intent_core::Result<()> {
+        self.inner.store(account, value)
+    }
+
+    fn delete(&self, account: &str) -> intent_core::Result<()> {
+        self.inner.delete(account)
+    }
+}
+
+#[tokio::test]
+async fn persisted_pending_revocation_is_flushed_after_restart_while_disabled_without_taking_lease()
+{
+    let tmp = TempDb::new();
+    let (svc_old, _, member, relay) = linked_services(&tmp, true).await;
+    let shared_secrets = Arc::new(crate::settings::InMemorySecretStore::default());
+    let svc_old =
+        svc_old.with_secret_store(Arc::clone(&shared_secrets) as Arc<dyn intent_core::SecretStore>);
+
+    with_caller(
+        wire(&member, HostRole::Member),
+        svc_old.push_create_link_op(),
+    )
+    .await
+    .unwrap();
+    relay.take();
+
+    // Persist a failed revocation while the relay is unreachable.
+    *relay.delete_status.lock().unwrap() = 503;
+    let revoked = with_caller(
+        wire(&member, HostRole::Member),
+        svc_old.push_revoke_link_op(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(revoked, json!({ "revoked": false }));
+    relay.take();
+
+    // Simulate a daemon restart with fresh `Services` (in-memory hint starts
+    // false) while `push.relayEnabled` is false and the relay has recovered.
+    *relay.delete_status.lock().unwrap() = 204;
+    let disabled_config = tmp.path.with_extension("disabled.toml");
+    std::fs::write(&disabled_config, "[push]\nrelayEnabled = false\n").unwrap();
+    let bus_new = crate::EventBus::new(svc_old.store.clone());
+    let svc_new = Services::new_isolated(svc_old.store.clone())
+        .with_settings_registry(Arc::new(
+            crate::SettingsRegistry::load(disabled_config).unwrap(),
+        ))
+        .with_secret_store(Arc::clone(&shared_secrets) as Arc<dyn intent_core::SecretStore>)
+        .with_event_bus(bus_new);
+    svc_new.set_push_relay_url_for_test(svc_old.push_relay_url());
+
+    let task = svc_new.spawn_push_publisher();
+    let cleared = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            while !svc_new
+                .push_persisted(|p| p.pending_revocations.is_empty())
+                .await
+                .unwrap()
+            {
+                // timing-guard: poll persisted state until startup disabled flush lands
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        },
+    )
+    .await;
+    assert!(
+        cleared.is_ok(),
+        "restarted disabled publisher must restore and flush persisted pending_revocations"
+    );
+    let deletes: Vec<_> = relay
+        .take()
+        .into_iter()
+        .filter(|(m, ..)| m == "DELETE")
+        .collect();
+    assert_eq!(
+        deletes.len(),
+        1,
+        "relay must receive DELETE for the persisted revocation: {deletes:?}"
+    );
+    assert!(
+        svc_new.push_publisher_lease_loss_for_test().is_none(),
+        "flushing persisted revocations while disabled must not acquire the lease"
+    );
+    let probe = svc_new
+        .store
+        .acquire_lease(
+            super::PUSH_PUBLISHER_LEASE_SCOPE,
+            super::PUSH_PUBLISHER_LEASE_KEY,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("probe acquire");
+    assert!(probe.is_some(), "push-publisher lease must remain unheld");
+    svc_new.store.release_lease(probe.unwrap()).await.unwrap();
+
+    svc_new.begin_settings_shutdown();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        task,
+    )
+    .await
+    .expect("restarted publisher exits cleanly")
+    .unwrap();
+}
+
+#[tokio::test]
+async fn startup_secret_read_retry_and_zero_steady_reads_when_disabled() {
+    use intent_core::SecretStore as _;
+
+    let tmp = TempDb::new();
+    let (svc_old, _, member, relay) = linked_services(&tmp, true).await;
+    let backing = Arc::new(crate::settings::InMemorySecretStore::default());
+    let svc_old =
+        svc_old.with_secret_store(Arc::clone(&backing) as Arc<dyn intent_core::SecretStore>);
+
+    with_caller(
+        wire(&member, HostRole::Member),
+        svc_old.push_create_link_op(),
+    )
+    .await
+    .unwrap();
+    *relay.delete_status.lock().unwrap() = 503;
+    let revoked = with_caller(
+        wire(&member, HostRole::Member),
+        svc_old.push_revoke_link_op(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(revoked, json!({ "revoked": false }));
+    *relay.delete_status.lock().unwrap() = 204;
+
+    // 1) Startup secret read fails once: disabled publisher retries and flushes
+    // without acquiring the lease.
+    let flaky = Arc::new(CountingSecretStore::new(Arc::clone(&backing), 1));
+    let disabled_config = tmp.path.with_extension("retry.toml");
+    std::fs::write(&disabled_config, "[push]\nrelayEnabled = false\n").unwrap();
+    let bus_retry = crate::EventBus::new(svc_old.store.clone());
+    let svc_retry = Services::new_isolated(svc_old.store.clone())
+        .with_settings_registry(Arc::new(
+            crate::SettingsRegistry::load(&disabled_config).unwrap(),
+        ))
+        .with_secret_store(Arc::clone(&flaky) as Arc<dyn intent_core::SecretStore>)
+        .with_event_bus(bus_retry);
+    svc_retry.set_push_relay_url_for_test(svc_old.push_relay_url());
+
+    let task = svc_retry.spawn_push_publisher();
+    let cleared = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            loop {
+                if let Ok(Some(raw)) = backing.load(super::STATE_ACCOUNT) {
+                    if let Ok(state) = serde_json::from_str::<super::Persisted>(&raw) {
+                        if state.pending_revocations.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                // timing-guard: poll backing secret store until startup retry flushes revocation
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        },
+    )
+    .await;
+    assert!(
+        cleared.is_ok(),
+        "disabled publisher must retry startup secret read after transient failure"
+    );
+    assert!(svc_retry.push_publisher_lease_loss_for_test().is_none());
+    svc_retry.begin_settings_shutdown();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        task,
+    )
+    .await
+    .expect("retry publisher exits cleanly")
+    .unwrap();
+
+    // 2) Fresh idle disabled publisher with nothing pending performs exactly
+    // one startup secret read and zero steady-state reads thereafter.
+    let idle_backing = Arc::new(crate::settings::InMemorySecretStore::default());
+    let idle_counter = Arc::new(CountingSecretStore::new(idle_backing, 0));
+    let bus_idle = crate::EventBus::new(svc_old.store.clone());
+    let svc_idle = Services::new_isolated(svc_old.store.clone())
+        .with_settings_registry(Arc::new(
+            crate::SettingsRegistry::load(&disabled_config).unwrap(),
+        ))
+        .with_secret_store(Arc::clone(&idle_counter) as Arc<dyn intent_core::SecretStore>)
+        .with_event_bus(bus_idle);
+    let idle_task = svc_idle.spawn_push_publisher();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            while idle_counter.load_calls() == 0 {
+                // timing-guard: wait for the single startup persisted-state check
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("idle disabled publisher checks persisted state once at startup");
+    // timing-guard: negative path: confirm zero additional secret reads while parked idle
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        idle_counter.load_calls(),
+        1,
+        "idle disabled publisher must perform exactly 1 startup read and 0 reads thereafter"
+    );
+    assert!(svc_idle.push_publisher_lease_loss_for_test().is_none());
+    svc_idle.begin_settings_shutdown();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        idle_task,
+    )
+    .await
+    .expect("idle publisher exits cleanly")
+    .unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_failed_revoke_during_disabled_flush_is_not_stranded() {
+    let tmp = TempDb::new();
+    let (svc, owner, member, relay) = linked_services(&tmp, true).await;
+    let bus = crate::EventBus::new(svc.store.clone());
+    let svc = svc.with_event_bus(bus);
+    let registry = svc.settings_registry().expect("settings registry");
+
+    for (who, role) in [(&owner, HostRole::Owner), (&member, HostRole::Member)] {
+        with_caller(wire(who, role), svc.push_create_link_op())
+            .await
+            .unwrap();
+    }
+    relay.take();
+
+    registry
+        .apply(&[("push.relayEnabled".into(), json!(false))])
+        .expect("disable push relay");
+    let task = svc.spawn_push_publisher();
+
+    // Queue owner's revocation with 503 so the disabled loop schedules a retry.
+    *relay.delete_status.lock().unwrap() = 503;
+    let first = with_caller(wire(&owner, HostRole::Owner), svc.push_revoke_link_op())
+        .await
+        .unwrap();
+    assert_eq!(first, json!({ "revoked": false }));
+
+    // Pause the disabled loop's retry DELETE for owner inside FakeRelay.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *relay.delete_gate.lock().unwrap() = Some((subject_for(&owner), entered_tx, release_rx));
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        entered_rx,
+    )
+    .await
+    .expect("disabled retry starts DELETE for owner")
+    .unwrap();
+
+    // While DELETE(owner) is in flight, member revokes and fails with 503.
+    let second = with_caller(wire(&member, HostRole::Member), svc.push_revoke_link_op())
+        .await
+        .unwrap();
+    assert_eq!(second, json!({ "revoked": false }));
+
+    // Let DELETE(owner) succeed (204). It must NOT clear pending_revocations
+    // while member is still queued.
+    let _ = release_tx.send(204);
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            let owner_subject = subject_for(&owner);
+            while svc
+                .push_persisted(|p| p.pending_revocations.contains(&owner_subject))
+                .await
+                .unwrap()
+            {
+                // timing-guard: wait for owner's DELETE to be removed from persisted state
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("owner revocation cleared");
+
+    // Now the relay recovers; member's concurrent revocation must still be retried.
+    *relay.delete_status.lock().unwrap() = 204;
+    let member_cleared = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            while !svc
+                .push_persisted(|p| p.pending_revocations.is_empty())
+                .await
+                .unwrap()
+            {
+                // timing-guard: poll until member's concurrent revocation is flushed
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        },
+    )
+    .await;
+    assert!(
+        member_cleared.is_ok(),
+        "concurrent failed revocation during an in-flight flush must not be stranded"
+    );
+    assert!(svc.push_publisher_lease_loss_for_test().is_none());
+
+    svc.begin_settings_shutdown();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        task,
+    )
+    .await
+    .expect("publisher exits cleanly")
+    .unwrap();
 }

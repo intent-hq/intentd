@@ -501,6 +501,7 @@ pub(crate) mod testing {
     use super::{EventLog, LogFuture};
     use intent_core::{Event, Result};
     use intent_store::{EventLink, EventSeq};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -513,6 +514,7 @@ pub(crate) mod testing {
         /// waits for it.
         slot: Arc<Semaphore>,
         on_head: Mutex<Option<HeadHook>>,
+        head_reads: AtomicUsize,
     }
 
     impl Default for FakeLog {
@@ -521,11 +523,16 @@ pub(crate) mod testing {
                 rows: Mutex::default(),
                 slot: Arc::new(Semaphore::new(1)),
                 on_head: Mutex::default(),
+                head_reads: AtomicUsize::new(0),
             }
         }
     }
 
     impl FakeLog {
+        /// Number of `max_event_seq` calls performed on this log.
+        pub(crate) fn head_reads(&self) -> usize {
+            self.head_reads.load(Ordering::Relaxed)
+        }
         /// Run `hook` at the next head read, just before it reads: a write
         /// that commits right then.
         pub(crate) fn on_next_head(&self, hook: impl FnOnce(&FakeLog) + Send + 'static) {
@@ -577,6 +584,7 @@ pub(crate) mod testing {
         }
 
         fn max_event_seq(&self) -> LogFuture<'_, EventSeq> {
+            self.head_reads.fetch_add(1, Ordering::Relaxed);
             let hook = self.on_head.lock().unwrap().take();
             if let Some(hook) = hook {
                 hook(self);

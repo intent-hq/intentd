@@ -41,10 +41,17 @@
 //! names as `prev` (the publisher's last event before it lost its
 //! connection or crashed) would wait forever. So the log's head is read on
 //! a timer: every [`POLL_INTERVAL`] while the transport is disconnected
-//! (and twice after a reconnect or a lag), every [`TAIL_CHECK_INTERVAL`]
-//! otherwise. Each read places the events up to the head the read before
-//! saw ([`Sequencer::polled`]), so an envelope still on its way wins over
-//! the log copy.
+//! (and twice after a reconnect or a lag), and starting at
+//! [`TAIL_CHECK_INTERVAL`] while connected, doubling up to
+//! [`TAIL_CHECK_MAX_INTERVAL`] while idle (no local or remote events, no
+//! repair, and an unchanged log head). Local or remote activity, a log
+//! repair, a reconnect, a lag, or seeing a log head above the cursor resets
+//! the interval to [`TAIL_CHECK_INTERVAL`] (and pulls a backed-off wake in
+//! to at most `now + TAIL_CHECK_INTERVAL`). Each read places the events up
+//! to the head the read before saw ([`Sequencer::polled`]), so an envelope
+//! still on its way wins over the log copy. Worst-case lost-tail placement
+//! stays bounded at `2 * TAIL_CHECK_INTERVAL` (10 s) when active and
+//! `TAIL_CHECK_MAX_INTERVAL + TAIL_CHECK_INTERVAL` (65 s) when idle.
 //!
 //! # Local commits
 //!
@@ -74,10 +81,23 @@ pub(crate) const GAP_GRACE: Duration = Duration::from_millis(50);
 /// [`Sequencer::polled`]), so a remote event arrives within two intervals.
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// How often the log's head is read while the transport is connected, for
-/// a last event whose envelope never arrived: it is placed within two
-/// intervals.
+/// Base interval between connected log-head tail checks when active, and
+/// grace window after observing a higher log head before repairing it: an
+/// active tenant places a lost tail within two intervals (10 s).
 pub(crate) const TAIL_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Maximum interval between connected log-head tail checks on an idle
+/// tenant. Idle checks double from [`TAIL_CHECK_INTERVAL`] up to this cap;
+/// observing a higher log head resets the next check to
+/// [`TAIL_CHECK_INTERVAL`], keeping worst-case idle lost-tail placement
+/// bounded at `TAIL_CHECK_MAX_INTERVAL + TAIL_CHECK_INTERVAL` (65 s).
+pub(crate) const TAIL_CHECK_MAX_INTERVAL: Duration = Duration::from_secs(60);
+
+fn next_tail_interval(current: Duration) -> Duration {
+    current
+        .saturating_mul(2)
+        .clamp(TAIL_CHECK_INTERVAL, TAIL_CHECK_MAX_INTERVAL)
+}
 
 /// Fast polls after a reconnect or a lag, so the events of the outage are
 /// placed within two [`POLL_INTERVAL`]s.
@@ -218,6 +238,10 @@ struct Poll {
     mark: Option<EventSeq>,
     /// Polls at [`POLL_INTERVAL`] left after a reconnect or a lag.
     fast: u8,
+    /// Next connected tail-check delay once idle; doubles up to
+    /// [`TAIL_CHECK_MAX_INTERVAL`] and resets to [`TAIL_CHECK_INTERVAL`] on
+    /// activity, repair, reconnect, lag, or seeing `head > cursor`.
+    tail_interval: Duration,
 }
 
 /// See the module docs.
@@ -258,6 +282,11 @@ impl Sequencer {
                 },
                 mark: None,
                 fast: 0,
+                tail_interval: if connected {
+                    next_tail_interval(TAIL_CHECK_INTERVAL)
+                } else {
+                    TAIL_CHECK_INTERVAL
+                },
             },
         }
     }
@@ -302,6 +331,9 @@ impl Sequencer {
             }
             _ => None,
         };
+        if matches!(envelope.as_ref(), BroadcastEvent::Public(..)) {
+            self.note_activity(now);
+        }
         let entry = Entry::Envelope(envelope);
         let queue_empty = self
             .queues
@@ -377,6 +409,7 @@ impl Sequencer {
             None => 0,
         };
         self.remember_origin(origin, oseq, now);
+        self.note_activity(now);
         let queue = self
             .queues
             .entry(Source::Remote(Arc::clone(origin)))
@@ -410,6 +443,19 @@ impl Sequencer {
         self.remote_oseq.insert(Arc::clone(origin), (oseq, now));
     }
 
+    /// Reset idle tail-check backoff on event activity and pull a backed-off
+    /// connected wake in to at most `now + TAIL_CHECK_INTERVAL` without
+    /// pushing an already-sooner wake forward.
+    fn note_activity(&mut self, now: Instant) {
+        self.poll.tail_interval = TAIL_CHECK_INTERVAL;
+        if self.connected && self.poll.fast == 0 {
+            let soonest = now + TAIL_CHECK_INTERVAL;
+            if self.poll.next > soonest {
+                self.poll.next = soonest;
+            }
+        }
+    }
+
     /// The transport connected or disconnected. A disconnect starts polling
     /// the log; a reconnect places one [`BroadcastEvent::Lost`] marker (the
     /// other processes' transient events of the outage are gone) and polls
@@ -423,6 +469,7 @@ impl Sequencer {
             self.set_lagged(ring, now);
         } else {
             self.poll.next = now;
+            self.poll.tail_interval = TAIL_CHECK_INTERVAL;
         }
     }
 
@@ -437,6 +484,7 @@ impl Sequencer {
         self.place(Entry::Envelope(Arc::new(BroadcastEvent::Lost(1))), ring);
         self.poll.next = now;
         self.poll.fast = FAST_POLLS;
+        self.poll.tail_interval = TAIL_CHECK_INTERVAL;
     }
 
     /// The log read due at `now`, if any.
@@ -482,12 +530,21 @@ impl Sequencer {
         poll.mark = Some(poll.mark.map_or(head, |mark| mark.max(head)));
         let fast = !self.connected || poll.fast > 0;
         poll.fast = poll.fast.saturating_sub(1);
-        poll.next = now
-            + if fast {
-                POLL_INTERVAL
-            } else {
-                TAIL_CHECK_INTERVAL
-            };
+        let delay = if fast {
+            poll.tail_interval = TAIL_CHECK_INTERVAL;
+            POLL_INTERVAL
+        } else if poll
+            .mark
+            .is_some_and(|mark| self.cursor.is_none_or(|cursor| mark > cursor))
+        {
+            poll.tail_interval = TAIL_CHECK_INTERVAL;
+            TAIL_CHECK_INTERVAL
+        } else {
+            let interval = poll.tail_interval;
+            poll.tail_interval = next_tail_interval(interval);
+            interval
+        };
+        poll.next = now + delay;
     }
 
     /// Place one page of a log read (`events_after`, in seq order) up to
@@ -542,6 +599,9 @@ impl Sequencer {
             self.place(entry, ring);
             self.cursor = Some(self.cursor.map_or(seq, |cursor| cursor.max(seq)));
             self.drain(ring, now);
+        }
+        if last.is_some() {
+            self.note_activity(now);
         }
         match last {
             Some(last) if !reached && last != upto && !exhausted => LogProgress::More(last),
@@ -604,6 +664,7 @@ impl Sequencer {
             self.place(entry, ring);
         }
         self.cursor = Some(self.cursor.map_or(head, |cursor| cursor.max(head)));
+        self.note_activity(now);
         self.drain(ring, now);
     }
 
