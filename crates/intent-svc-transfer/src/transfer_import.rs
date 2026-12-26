@@ -36,7 +36,8 @@ use crate::transfer_model_selection::TransferModelSelectionExt;
 use crate::transfer_model_selection::{resolve_imported_selection, ImportedSelection};
 use intent_services::feature_api::capability::gated_collaborator_caller;
 use intent_services::feature_api::{
-    publish_event, workspace_created_event, workspace_setup_completed_event, Services,
+    publish_event, workspace_created_event, workspace_setup_completed_event,
+    CloudImportBundleRequest, Services,
 };
 
 pub(crate) use intent_services::feature_api::feature_ports::IMPORT_MAX_CHUNK_BYTES;
@@ -116,12 +117,18 @@ pub(crate) trait TransferImportExt {
         workspace_id: &WorkspaceId,
         assets_dir: &Path,
     ) -> Result<Vec<String>>;
+    async fn rollback_imported_git(
+        &self,
+        imported: &ImportedGit,
+        workspace_id: &WorkspaceId,
+        ws_dir: &Path,
+    );
     async fn materialize_imported_git(
         &self,
         workspace_id: &WorkspaceId,
         extracted_dir: &Path,
         rows: &mut [(String, Vec<serde_json::Value>)],
-    ) -> Result<Option<crate::transfer_materialize::MaterializedGit>>;
+    ) -> Result<Option<ImportedGit>>;
     async fn rehydrate_after_import(&self) -> serde_json::Value;
 }
 
@@ -569,24 +576,29 @@ impl TransferImportExt for Services {
         // Hold a checkout lifecycle reservation across materialization and DB
         // commit so a concurrent workspace delete/cleanup cannot sweep
         // `<target_root>/<workspace_id>` before the imported row lands.
-        let checkout_reservation = self
-            .feature_reserve_import_checkout(&workspace_id, &target_root)
-            .await;
+        let checkout_reservation = if self.repository_host().holds_local_mirror() {
+            Some(
+                self.feature_reserve_import_checkout(&workspace_id, &target_root)
+                    .await,
+            )
+        } else {
+            None
+        };
 
         // Materialize the git payload BEFORE the rows land, so the seam can
-        // rewrite the transformed workspace row to the target checkout
-        // (repository_path, worktree_path, checkout_mode, branch) and the apply()'d
-        // version is what the store
-        // commits. An error fails the commit: disk materialization is
-        // all-or-nothing, no rows have landed, and the staging session
-        // survives for retry or abort.
+        // rewrite the transformed workspace row to either the repository
+        // service (`repo_id`) or the target local checkout (`repository_path`,
+        // `worktree_path`, `checkout_mode`, `branch`) and the rewritten version
+        // is what the store commits. An error fails the commit: nothing has
+        // landed in the store, and the staging session survives for retry or
+        // abort.
         let materialized = self
             .materialize_imported_git(&workspace_id, &extracted_dir, &mut outcome.rows)
             .await?;
 
         // Materialize attachment files AFTER git (the destination root is
         // the rewritten checkout) and BEFORE the rows land — same
-        // all-or-nothing contract. A failure unwinds the git checkout and
+        // all-or-nothing contract. A failure unwinds the git state and
         // fails the commit with nothing inserted.
         let mut uploaded_attachment_objects: Vec<(String, u64)> = Vec::new();
         let attachment_paths = if self.attachment_blobs().is_object_backed() {
@@ -604,10 +616,12 @@ impl TransferImportExt for Services {
                 }
                 Err(e) => {
                     if let Some(out) = &materialized {
-                        crate::transfer_materialize::rollback_materialized(
+                        self.rollback_imported_git(
                             out,
+                            &workspace_id,
                             &target_root.join(&workspace_id.0),
-                        );
+                        )
+                        .await;
                     }
                     return Err(e);
                 }
@@ -622,10 +636,12 @@ impl TransferImportExt for Services {
                 Ok(paths) => paths,
                 Err(e) => {
                     if let Some(out) = &materialized {
-                        crate::transfer_materialize::rollback_materialized(
+                        self.rollback_imported_git(
                             out,
+                            &workspace_id,
                             &target_root.join(&workspace_id.0),
-                        );
+                        )
+                        .await;
                     }
                     return Err(e);
                 }
@@ -647,10 +663,12 @@ impl TransferImportExt for Services {
                         att_blobs.rollback_imported(key, *size).await;
                     }
                     if let Some(out) = &materialized {
-                        crate::transfer_materialize::rollback_materialized(
+                        self.rollback_imported_git(
                             out,
+                            &workspace_id,
                             &target_root.join(&workspace_id.0),
-                        );
+                        )
+                        .await;
                     }
                     return Err(e);
                 }
@@ -660,8 +678,7 @@ impl TransferImportExt for Services {
         };
 
         // If the row insert fails AFTER materialization succeeded, unwind
-        // the checkout so a retried commit does not hit
-        // "materialize target already exists".
+        // the imported git state so a retried commit does not collide.
         let imported_rows = match self.store().transfer_import_rows(&outcome.rows).await {
             Ok(n) => n,
             Err(e) => {
@@ -675,10 +692,12 @@ impl TransferImportExt for Services {
                 }
                 rollback_materialized_attachments(&attachment_paths).await;
                 if let Some(out) = &materialized {
-                    crate::transfer_materialize::rollback_materialized(
+                    self.rollback_imported_git(
                         out,
+                        &workspace_id,
                         &target_root.join(&workspace_id.0),
-                    );
+                    )
+                    .await;
                 }
                 return Err(e);
             }
@@ -896,21 +915,58 @@ impl TransferImportExt for Services {
     ///
     /// [`MaterializedGit::apply`]: crate::transfer_materialize::MaterializedGit::apply
     /// [`rollback_materialized`]: crate::transfer_materialize::rollback_materialized
+    async fn rollback_imported_git(
+        &self,
+        imported: &ImportedGit,
+        workspace_id: &WorkspaceId,
+        ws_dir: &Path,
+    ) {
+        match imported {
+            ImportedGit::Local(out) => {
+                crate::transfer_materialize::rollback_materialized(out, ws_dir);
+            }
+            ImportedGit::RepoService { repo_id } => {
+                let repo_host = self.repository_host();
+                let repo_path = intent_git::node_git::cloud_repo_path(repo_id);
+                let ws_id = workspace_id.0.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    repo_host.delete_workspace_refs(&repo_path, &ws_id)
+                })
+                .await;
+                if let Err(e) = res
+                    .map_err(|e| Error::Internal(format!("rollback task failed: {e}")))
+                    .and_then(|inner| inner)
+                {
+                    tracing::warn!(
+                        workspace = %workspace_id.0,
+                        repo_id = %repo_id,
+                        error = %e,
+                        "rollback of imported repository-service workspace refs failed"
+                    );
+                }
+            }
+        }
+    }
+
     async fn materialize_imported_git(
         &self,
         workspace_id: &WorkspaceId,
         extracted_dir: &Path,
         rows: &mut [(String, Vec<serde_json::Value>)],
-    ) -> Result<Option<crate::transfer_materialize::MaterializedGit>> {
+    ) -> Result<Option<ImportedGit>> {
         let git_dir = extracted_dir.join("git");
         let bundle = git_dir.join("repo.bundle");
         if !bundle.exists() {
             return Ok(None); // no repository in the archive
         }
-        // A cloud tenant makes no repository checkout on the server
-        // (monorepo cloud accounts design §6.8): the import would check out
-        // here before the workspace has a home.
-        self.require_head_execution("importing a workspace's repository")?;
+        let repo_host = self.repository_host();
+        if repo_host.holds_local_mirror() {
+            // Local-mirror hosts materialize a checkout on the host disk, which
+            // spawns local `git` and is refused on default self-hosted
+            // orchestrators unless the single-host head-execution opt-in is
+            // set. Fail fast before reading `git/refs.json`.
+            self.require_head_execution("importing a workspace's repository")?;
+        }
         let refs = tokio::fs::read(git_dir.join("refs.json"))
             .await
             .map_err(|e| {
@@ -922,9 +978,9 @@ impl TransferImportExt for Services {
             .map_err(|e| Error::InvalidParams(format!("archive git/refs.json is invalid: {e}")))?;
 
         // Rebuild just enough of the workspace model from the
-        // transformed DB-shaped rows for the materializer (repo naming
-        // inputs and the `apply()` targets); everything else takes inert
-        // defaults and is never written back.
+        // transformed DB-shaped rows for the materializer / repository-service
+        // import (repo naming inputs and the row rewrite targets); everything
+        // else takes inert defaults and is never written back.
         let ws_row = rows
             .iter()
             .find(|(t, _)| t == "workspace")
@@ -935,6 +991,110 @@ impl TransferImportExt for Services {
                 )
             })?;
         let mut ws = workspace_for_materialize(workspace_id, ws_row);
+
+        if !repo_host.holds_local_mirror() {
+            if !refs.submodules.is_empty() {
+                return Err(Error::InvalidParams(
+                    "importing workspaces with unpublished git submodules into the repository \
+                     service is not yet supported; push submodule commits first"
+                        .to_string(),
+                ));
+            }
+            let repo_meta = derive_import_repo_identity(workspace_id, &ws, &refs);
+            let tracking_refs: Vec<(String, String)> = refs
+                .remotes
+                .iter()
+                .find(|r| r.name == "origin")
+                .map(|r| {
+                    r.tracking_refs
+                        .iter()
+                        .filter(|t| t.ref_name.starts_with("refs/remotes/origin/"))
+                        .map(|t| (t.ref_name.clone(), t.sha.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let base_ref = refs
+                .base_ref
+                .as_deref()
+                .and_then(canonical_base_branch)
+                .or_else(|| ws.base_ref.as_deref().and_then(canonical_base_branch));
+            let import_req = CloudImportBundleRequest {
+                provider: repo_meta.provider,
+                host: repo_meta.host,
+                owner: repo_meta.owner.clone(),
+                name: repo_meta.name.clone(),
+                hub_key: repo_meta.hub_key,
+                remote_url: repo_meta.remote_url,
+                default_branch: base_ref.clone(),
+                workspace_id: workspace_id.0.clone(),
+                workspace_branch: refs.workspace_branch.clone(),
+                workspace_head_sha: refs.workspace_head_sha.clone(),
+                workspace_wip_commit_sha: refs.workspace_wip_commit_sha.clone(),
+                base_ref: base_ref.clone(),
+                base_sha: refs.base_sha.clone(),
+                tracking_refs,
+                bundle_path: bundle,
+            };
+            let imported = repo_host
+                .import_cloud_bundle(&import_req)
+                .await?
+                .ok_or_else(|| {
+                    let msg =
+                        "repository service did not ingest the transfer git bundle".to_string();
+                    if self.tenant_kind().is_cloud() {
+                        Error::CloudManaged(msg)
+                    } else {
+                        Error::InvalidParams(msg)
+                    }
+                })?;
+
+            for (_, objects) in rows.iter_mut().filter(|(table, _)| table == "workspace") {
+                for row in objects.iter_mut() {
+                    let Some(map) = row.as_object_mut() else {
+                        continue;
+                    };
+                    map.insert("repo_id".to_string(), serde_json::json!(imported.repo_id));
+                    map.insert("repository_path".to_string(), serde_json::Value::Null);
+                    map.insert("worktree_path".to_string(), serde_json::Value::Null);
+                    map.insert("checkout_mode".to_string(), serde_json::Value::Null);
+                    map.insert(
+                        "branch".to_string(),
+                        serde_json::json!(refs.workspace_branch),
+                    );
+                    let missing_str = |m: &serde_json::Map<String, serde_json::Value>, k: &str| {
+                        m.get(k)
+                            .and_then(serde_json::Value::as_str)
+                            .is_none_or(str::is_empty)
+                    };
+                    if missing_str(map, "base_commit_sha") {
+                        if let Some(sha) = &refs.base_sha {
+                            map.insert("base_commit_sha".to_string(), serde_json::json!(sha));
+                        }
+                    }
+                    if missing_str(map, "base_ref") {
+                        if let Some(branch) = base_ref.as_ref().or(imported.default_branch.as_ref())
+                        {
+                            map.insert("base_ref".to_string(), serde_json::json!(branch));
+                        }
+                    }
+                    if missing_str(map, "repository_owner") && repo_meta.has_portable_remote {
+                        map.insert(
+                            "repository_owner".to_string(),
+                            serde_json::json!(repo_meta.owner),
+                        );
+                    }
+                    if missing_str(map, "repository_name") {
+                        map.insert(
+                            "repository_name".to_string(),
+                            serde_json::json!(repo_meta.display_name),
+                        );
+                    }
+                }
+            }
+            return Ok(Some(ImportedGit::RepoService {
+                repo_id: imported.repo_id,
+            }));
+        }
 
         let target_root = self.feature_workspaces_root().map_or_else(
             intent_services::feature_api::default_workspaces_root,
@@ -974,7 +1134,7 @@ impl TransferImportExt for Services {
                 );
             }
         }
-        Ok(Some(out))
+        Ok(Some(ImportedGit::Local(out)))
     }
 
     /// Boot-style rehydration after a committed import so the workspace's
@@ -1047,6 +1207,119 @@ impl TransferImportExt for Services {
             "delegationGroups": delegation_groups,
             "completionWatches": completion_watches,
         })
+    }
+}
+
+/// Result of [`Services::materialize_imported_git`], used to unwind the git
+/// side effect if a subsequent import-commit step (attachments, assets, or DB
+/// insert) fails.
+pub(crate) enum ImportedGit {
+    Local(crate::transfer_materialize::MaterializedGit),
+    RepoService { repo_id: String },
+}
+
+struct DerivedImportRepoIdentity {
+    provider: String,
+    host: String,
+    owner: String,
+    name: String,
+    display_name: String,
+    hub_key: String,
+    remote_url: String,
+    has_portable_remote: bool,
+}
+
+fn canonical_base_branch(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("refs/heads/")
+        .or_else(|| trimmed.strip_prefix("refs/remotes/origin/"))
+        .or_else(|| trimmed.strip_prefix("origin/"))
+        .unwrap_or(trimmed);
+    (!stripped.is_empty()).then(|| stripped.to_owned())
+}
+
+fn derive_import_repo_identity(
+    workspace_id: &WorkspaceId,
+    ws: &Workspace,
+    refs: &TransferRefsManifest,
+) -> DerivedImportRepoIdentity {
+    let preferred_remote = refs
+        .remotes
+        .iter()
+        .find(|r| r.name == "origin")
+        .or_else(|| refs.remotes.first());
+
+    if let Some(remote) = preferred_remote {
+        if let Ok(sanitized) = crate::transfer_remotes::sanitize_remote_url(&remote.url) {
+            if let Some(parsed) = intent_core::GitRemoteUrl::parse(&sanitized) {
+                let host = parsed.host().to_ascii_lowercase();
+                if !host.is_empty() && host != "localhost" {
+                    if let Some(slug) = parsed.repo_slug() {
+                        let (provider, remote_url) = if let Some(gh) = parsed.github_repo() {
+                            (
+                                "github".to_owned(),
+                                format!("https://github.com/{}/{}.git", gh.owner, gh.name),
+                            )
+                        } else {
+                            let provider = if host.contains("gitlab") {
+                                "gitlab".to_owned()
+                            } else {
+                                "git".to_owned()
+                            };
+                            let url = if sanitized.starts_with("https://") {
+                                sanitized
+                            } else {
+                                let raw_path = parsed.path().trim_start_matches('/');
+                                let clean_path = if raw_path
+                                    .as_bytes()
+                                    .get(raw_path.len().saturating_sub(4)..)
+                                    .is_some_and(|tail| tail.eq_ignore_ascii_case(b".git"))
+                                {
+                                    &raw_path[..raw_path.len() - 4]
+                                } else {
+                                    raw_path
+                                };
+                                format!("https://{host}/{clean_path}.git")
+                            };
+                            (provider, url)
+                        };
+                        let hub_key = format!("{host}/{}", slug.identity_key());
+                        return DerivedImportRepoIdentity {
+                            provider,
+                            host,
+                            owner: slug.owner,
+                            name: slug.name.clone(),
+                            display_name: slug.name,
+                            hub_key,
+                            remote_url,
+                            has_portable_remote: true,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    let display_name = intent_services::feature_api::known_repo_name(
+        ws.repository_name.as_deref(),
+        ws.repository_path.as_deref().unwrap_or(""),
+    );
+    let slug = intent_services::feature_api::worktree_folder_slug(&display_name);
+    let safe_slug = if slug.is_empty() {
+        "repo".to_owned()
+    } else {
+        slug
+    };
+    DerivedImportRepoIdentity {
+        provider: "local".to_owned(),
+        host: "local".to_owned(),
+        owner: "transfer".to_owned(),
+        name: safe_slug.clone(),
+        display_name,
+        hub_key: format!("transfer/{}/{}", workspace_id.0, safe_slug),
+        remote_url: String::new(),
+        has_portable_remote: false,
     }
 }
 
@@ -1738,6 +2011,7 @@ fn transform_rows(
                         "owner_principal_id",
                         "legacy_author_principal_id",
                         "parent_workspace_id",
+                        "repo_id",
                     ] {
                         if map.contains_key(key) {
                             map.insert(key.into(), serde_json::Value::Null);
@@ -5215,5 +5489,118 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn derive_import_repo_identity_sanitizes_credentials_and_normalizes_https() {
+        let ws_id = WorkspaceId::from("ws-remote-norm");
+        let ws = Workspace {
+            id: ws_id.clone(),
+            repository_name: Some("fallback-repo".into()),
+            ..Workspace::default()
+        };
+        let make_refs = |url: &str| TransferRefsManifest {
+            workspace_branch: "main".into(),
+            workspace_bundle_ref: "refs/heads/main".into(),
+            workspace_head_sha: "a".repeat(40),
+            workspace_wip_commit_sha: None,
+            base_ref: Some("main".into()),
+            base_bundle_ref: None,
+            base_sha: None,
+            sandboxes: Vec::new(),
+            submodules: Vec::new(),
+            remotes: vec![crate::transfer_git::RemoteBundleRef {
+                name: "origin".into(),
+                url: url.into(),
+                push_url: None,
+                additional_urls: Vec::new(),
+                additional_push_urls: Vec::new(),
+                fetch_refspecs: None,
+                push_refspecs: Vec::new(),
+                tracking_refs: Vec::new(),
+            }],
+            workspace_upstream: None,
+            workspace_push_remote: None,
+            remote_push_default: None,
+            push_default: None,
+        };
+
+        // HTTPS with embedded credentials -> stripped and normalized.
+        let github_creds = derive_import_repo_identity(
+            &ws_id,
+            &ws,
+            &make_refs("https://x-access-token:ghp_secret123@github.com/acme/widget.git"),
+        );
+        assert!(github_creds.has_portable_remote);
+        assert_eq!(github_creds.provider, "github");
+        assert_eq!(github_creds.hub_key, "github.com/acme/widget");
+        assert_eq!(
+            github_creds.remote_url,
+            "https://github.com/acme/widget.git"
+        );
+        assert!(!github_creds.remote_url.contains("ghp_secret123"));
+
+        // SSH GitHub -> normalized to credential-free HTTPS.
+        let github_ssh =
+            derive_import_repo_identity(&ws_id, &ws, &make_refs("git@github.com:acme/widget.git"));
+        assert!(github_ssh.has_portable_remote);
+        assert_eq!(github_ssh.remote_url, "https://github.com/acme/widget.git");
+
+        // Self-hosted GitLab HTTPS with credentials -> userinfo stripped.
+        let gitlab_creds = derive_import_repo_identity(
+            &ws_id,
+            &ws,
+            &make_refs("https://oauth2:glpat_secret@gitlab.corp.example/team/sub/app.git"),
+        );
+        assert!(gitlab_creds.has_portable_remote);
+        assert_eq!(gitlab_creds.provider, "gitlab");
+        assert_eq!(
+            gitlab_creds.remote_url,
+            "https://gitlab.corp.example/team/sub/app.git"
+        );
+        assert!(!gitlab_creds.remote_url.contains("glpat_secret"));
+
+        // Self-hosted GitLab SSH -> normalized to HTTPS.
+        let gitlab_ssh = derive_import_repo_identity(
+            &ws_id,
+            &ws,
+            &make_refs("git@gitlab.corp.example:team/app.git"),
+        );
+        assert!(gitlab_ssh.has_portable_remote);
+        assert_eq!(gitlab_ssh.provider, "gitlab");
+        assert_eq!(
+            gitlab_ssh.remote_url,
+            "https://gitlab.corp.example/team/app.git"
+        );
+
+        // Plain HTTP / SSH generic git host -> normalized to HTTPS.
+        let git_http = derive_import_repo_identity(
+            &ws_id,
+            &ws,
+            &make_refs("http://git.corp.example/org/svc.git"),
+        );
+        assert!(git_http.has_portable_remote);
+        assert_eq!(git_http.provider, "git");
+        assert_eq!(git_http.remote_url, "https://git.corp.example/org/svc.git");
+
+        // Multi-byte UTF-8 char straddling `len - 4` must never panic on `.git` check.
+        let utf8_ssh = derive_import_repo_identity(
+            &ws_id,
+            &ws,
+            &make_refs("ssh://git@gitlab.corp.example/team/caf\u{00e9}123"),
+        );
+        assert!(utf8_ssh.has_portable_remote);
+        assert_eq!(
+            utf8_ssh.remote_url,
+            "https://gitlab.corp.example/team/caf\u{00e9}123.git"
+        );
+
+        // Unportable file:// remote -> falls back to local-only transfer identity with empty URL.
+        let local_file =
+            derive_import_repo_identity(&ws_id, &ws, &make_refs("file:///tmp/local/repo"));
+        assert!(!local_file.has_portable_remote);
+        assert_eq!(local_file.provider, "local");
+        assert_eq!(local_file.remote_url, "");
+        assert!(local_file.hub_key.starts_with("transfer/ws-remote-norm/"));
     }
 }

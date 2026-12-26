@@ -1,6 +1,7 @@
 //! [`ReposBackend`] implementation backed by [`intent_repo_engine::RepoEngine`]
 //! and [`intent_object_store::ObjectStore`].
 
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -8,17 +9,17 @@ use std::task::{Context, Poll};
 use async_trait::async_trait;
 use intent_object_store::{ObjectStore, TenantId, TenantStore};
 use intent_repo_engine::{
-    EngineError, EnsureRequest, ExpectedRemoteHead, FetchRequest, PushToForgeRequest, QuotaKind,
-    ReceivePackRequest, RefExpectation, RefStore, RefUpdate, RefUpdateOutcome, RepoEngine,
-    UploadPackRequest,
+    EngineError, EnsureRequest, ExpectedRemoteHead, FetchRequest, ImportBundleRequest,
+    PushToForgeRequest, QuotaKind, ReceivePackRequest, RefExpectation, RefStore, RefUpdate,
+    RefUpdateOutcome, RepoEngine, UploadPackRequest,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::api::{
     BoxAsyncRead, BoxAsyncWrite, EnsureApiRequest, EnsureApiResponse, ExpectedRemoteHeadDto,
-    FetchApiRequest, FetchApiResponse, PushToForgeApiRequest, PushToForgeApiResponse,
-    ReceivePackHeader, RefEntry, RefExpectationDto, ReposBackend, UpdateRefsRequest,
-    UploadPackHeader,
+    FetchApiRequest, FetchApiResponse, ImportBundleApiRequest, ImportBundleApiResponse,
+    PushToForgeApiRequest, PushToForgeApiResponse, ReceivePackHeader, RefEntry, RefExpectationDto,
+    ReposBackend, UpdateRefsRequest, UploadPackHeader,
 };
 use crate::config::LimitsConfig;
 use crate::error::{ApiError, ForgeOperation, QuotaLimitKind};
@@ -165,6 +166,50 @@ impl<R: RefStore + 'static> ReposBackend for EngineBackend<R> {
             default_branch: res.default_branch,
             bytes: res.bytes,
             created: res.created,
+        })
+    }
+
+    async fn import_bundle(
+        &self,
+        tenant: &TenantId,
+        req: ImportBundleApiRequest,
+        bundle_path: &Path,
+    ) -> Result<ImportBundleApiResponse, ApiError> {
+        let store = self.tenant_store(tenant);
+        let engine_req = ImportBundleRequest {
+            provider: req.provider,
+            host: req.host,
+            owner: req.owner,
+            name: req.name,
+            hub_key: req.hub_key,
+            remote_url: req.remote_url,
+            default_branch: req.default_branch,
+            workspace_id: req.workspace_id,
+            workspace_branch: req.workspace_branch,
+            workspace_head_sha: req.workspace_head_sha,
+            workspace_wip_commit_sha: req.workspace_wip_commit_sha,
+            base_ref: req.base_ref,
+            base_sha: req.base_sha,
+            tracking_refs: req
+                .tracking_refs
+                .into_iter()
+                .map(|r| (r.name, r.target))
+                .collect(),
+            tenant_lease_epoch: req.tenant_lease_epoch,
+            max_pack_bytes: self.limits.max_repo_bytes,
+        };
+        let res = self
+            .engine
+            .import_bundle(&store, engine_req, bundle_path)
+            .await
+            .map_err(|e| self.map_engine_error(e, None))?;
+        Ok(ImportBundleApiResponse {
+            repo_id: res.repo_id,
+            default_branch: res.default_branch,
+            bytes: res.bytes,
+            created: res.created,
+            refs_updated: res.refs_updated,
+            head_sha: res.head_sha,
         })
     }
 

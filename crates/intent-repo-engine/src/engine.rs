@@ -141,6 +141,39 @@ pub struct EnsureResponse {
     pub created: bool,
 }
 
+/// Input to [`RepoEngine::import_bundle`].
+#[derive(Debug, Clone)]
+pub struct ImportBundleRequest {
+    pub provider: String,
+    pub host: String,
+    pub owner: String,
+    pub name: String,
+    pub hub_key: String,
+    pub remote_url: String,
+    pub default_branch: Option<String>,
+    pub workspace_id: String,
+    pub workspace_branch: String,
+    pub workspace_head_sha: String,
+    pub workspace_wip_commit_sha: Option<String>,
+    pub base_ref: Option<String>,
+    pub base_sha: Option<String>,
+    pub tracking_refs: Vec<(String, String)>,
+    pub tenant_lease_epoch: i64,
+    pub max_pack_bytes: u64,
+}
+
+/// Output of [`RepoEngine::import_bundle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportBundleResponse {
+    pub repo_id: String,
+    pub default_branch: Option<String>,
+    pub bytes: i64,
+    pub created: bool,
+    pub refs_updated: usize,
+    /// Clean workspace branch head commit SHA (with any WIP snapshot unwound to its parent).
+    pub head_sha: String,
+}
+
 /// Input to [`RepoEngine::upload_pack`].
 #[derive(Debug, Clone)]
 pub struct UploadPackRequest {
@@ -225,6 +258,125 @@ struct FetchCoalesceState {
 }
 
 type FetchSlot = Arc<tokio::sync::Mutex<FetchCoalesceState>>;
+
+fn is_valid_sha1_hex(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_safe_git_ref_suffix(s: &str) -> bool {
+    if s.is_empty()
+        || s == "@"
+        || s.starts_with('-')
+        || s.starts_with('/')
+        || s.ends_with('/')
+        || s.contains("//")
+        || s.contains("..")
+        || s.contains("@{")
+        || s.bytes().any(|b| {
+            b.is_ascii_control()
+                || matches!(b, b' ' | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        })
+    {
+        return false;
+    }
+    s.split('/').all(|seg| {
+        !seg.is_empty()
+            && !seg.starts_with('.')
+            && !seg.ends_with('.')
+            && !seg.to_ascii_lowercase().ends_with(".lock")
+    })
+}
+
+fn remote_url_has_userinfo(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    rest[..authority_end].contains('@')
+}
+
+fn validate_import_bundle_request(
+    req: &ImportBundleRequest,
+    allow_file_protocol: bool,
+) -> Result<()> {
+    if req.provider.trim().is_empty()
+        || req.host.trim().is_empty()
+        || req.owner.trim().is_empty()
+        || req.name.trim().is_empty()
+        || req.hub_key.trim().is_empty()
+    {
+        return Err(EngineError::InvalidInput(
+            "import_bundle requires non-empty provider, host, owner, name, and hub_key".into(),
+        ));
+    }
+    if !req.remote_url.is_empty() {
+        validate_remote_url(&req.remote_url, allow_file_protocol)?;
+        if remote_url_has_userinfo(&req.remote_url) {
+            return Err(EngineError::InvalidInput(
+                "import_bundle remote_url must not contain userinfo".into(),
+            ));
+        }
+    }
+    if req.workspace_id.contains('/') || !is_safe_git_ref_suffix(&req.workspace_id) {
+        return Err(EngineError::InvalidInput(format!(
+            "invalid workspace_id for bundle import: {:?}",
+            req.workspace_id
+        )));
+    }
+    if !is_safe_git_ref_suffix(&req.workspace_branch) {
+        return Err(EngineError::InvalidInput(format!(
+            "invalid workspace_branch for bundle import: {:?}",
+            req.workspace_branch
+        )));
+    }
+    if !is_valid_sha1_hex(&req.workspace_head_sha) {
+        return Err(EngineError::InvalidInput(format!(
+            "invalid workspace_head_sha: {:?}",
+            req.workspace_head_sha
+        )));
+    }
+    if let Some(wip) = req.workspace_wip_commit_sha.as_deref() {
+        if !is_valid_sha1_hex(wip) {
+            return Err(EngineError::InvalidInput(format!(
+                "invalid workspace_wip_commit_sha: {wip:?}"
+            )));
+        }
+    }
+    if let Some(base_ref) = req.base_ref.as_deref() {
+        if !is_safe_git_ref_suffix(base_ref) {
+            return Err(EngineError::InvalidInput(format!(
+                "invalid base_ref for bundle import: {base_ref:?}"
+            )));
+        }
+    }
+    if let Some(base_sha) = req.base_sha.as_deref() {
+        if !is_valid_sha1_hex(base_sha) {
+            return Err(EngineError::InvalidInput(format!(
+                "invalid base_sha: {base_sha:?}"
+            )));
+        }
+    }
+    if let Some(default_branch) = req.default_branch.as_deref() {
+        if !default_branch.is_empty() && !is_safe_git_ref_suffix(default_branch) {
+            return Err(EngineError::InvalidInput(format!(
+                "invalid default_branch for bundle import: {default_branch:?}"
+            )));
+        }
+    }
+    for (ref_name, sha) in &req.tracking_refs {
+        let Some(suffix) = ref_name.strip_prefix("refs/remotes/origin/") else {
+            return Err(EngineError::InvalidInput(format!(
+                "tracking ref must be under refs/remotes/origin/: {ref_name:?}"
+            )));
+        };
+        if !is_safe_git_ref_suffix(suffix) || !is_valid_sha1_hex(sha) {
+            return Err(EngineError::InvalidInput(format!(
+                "invalid tracking ref entry: {ref_name:?} -> {sha:?}"
+            )));
+        }
+    }
+    Ok(())
+}
 
 fn is_zero_oid(oid: &str) -> bool {
     !oid.is_empty() && oid.bytes().all(|b| b == b'0')
@@ -614,6 +766,286 @@ impl<R: RefStore + 'static> RepoEngine<R> {
                 created: true,
             }),
         }
+    }
+
+    /// Ingest a self-contained Git transfer bundle (`git/repo.bundle`) directly
+    /// into object storage and [`RefStore`], creating the repository if absent
+    /// or appending the bundle's pack and workspace/missing shared refs if a
+    /// repository with the same `(tenant, hub_key)` already exists.
+    ///
+    /// Runs pack indexing and commit/WIP inspection 100% in-process via
+    /// [`intent_git::bundle`] (no `git` subprocess is spawned).
+    ///
+    /// # Errors
+    /// Returns [`EngineError::InvalidInput`], [`EngineError::Fenced`],
+    /// [`EngineError::QuotaExceeded`], or underlying store/object-store errors.
+    pub async fn import_bundle(
+        &self,
+        tenant: &TenantStore,
+        req: ImportBundleRequest,
+        bundle_path: &Path,
+    ) -> Result<ImportBundleResponse> {
+        validate_import_bundle_request(&req, self.config.allow_file_protocol_for_tests)?;
+        self.ref_store
+            .verify_lease(tenant.tenant(), req.tenant_lease_epoch)
+            .await?;
+
+        let workspace_head_sha = req.workspace_head_sha.to_ascii_lowercase();
+        let workspace_wip_sha = req
+            .workspace_wip_commit_sha
+            .as_deref()
+            .map(str::to_ascii_lowercase);
+        let base_sha = req.base_sha.as_deref().map(str::to_ascii_lowercase);
+        let tracking_refs: Vec<(String, String)> = req
+            .tracking_refs
+            .iter()
+            .map(|(name, sha)| (name.clone(), sha.to_ascii_lowercase()))
+            .collect();
+
+        // Index the bundle packfile and verify every referenced commit 100% in-process.
+        let scratch = ScratchRepo::new_temp()?;
+        let objects_dir = scratch.path().join("objects");
+        let bundle_path_owned = bundle_path.to_path_buf();
+        let max_pack_bytes = req.max_pack_bytes;
+        let verify_head = workspace_head_sha.clone();
+        let verify_wip = workspace_wip_sha.clone();
+        let verify_base = base_sha.clone();
+        let verify_tracking = tracking_refs.clone();
+        let (collected_pack, resolved_head_sha) = tokio::task::spawn_blocking(move || {
+            let indexed = intent_git::bundle::index_bundle_to_pack(
+                &bundle_path_owned,
+                &objects_dir,
+                max_pack_bytes,
+            )
+            .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+
+            let mut commit_shas: Vec<&str> = Vec::with_capacity(verify_tracking.len() + 3);
+            commit_shas.push(verify_head.as_str());
+            if let Some(wip) = verify_wip.as_deref() {
+                commit_shas.push(wip);
+            }
+            if let Some(base) = verify_base.as_deref() {
+                commit_shas.push(base);
+            }
+            for (_, sha) in &verify_tracking {
+                commit_shas.push(sha.as_str());
+            }
+            intent_git::bundle::verify_commits_in_objects_dir(&objects_dir, &commit_shas)
+                .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+
+            let clean_head = if let Some(wip) = verify_wip.as_deref() {
+                intent_git::bundle::inspect_wip_commit_parent(&objects_dir, wip)
+                    .map_err(|e| EngineError::InvalidInput(e.to_string()))?
+                    .unwrap_or_else(|| wip.to_owned())
+            } else {
+                verify_head
+            };
+
+            let collected = CollectedPack {
+                pack_sha: indexed.pack_sha,
+                pack_path: indexed.pack_path,
+                idx_path: indexed.idx_path,
+                bytes: indexed.bytes,
+                objects: indexed.objects,
+            };
+            Ok::<_, EngineError>((collected, clean_head))
+        })
+        .await
+        .map_err(|e| EngineError::Internal(format!("bundle index task failed: {e}")))??;
+
+        // Workspace-scoped refs uniquely belong to this imported workspace.
+        let mut ws_refs: Vec<(String, String)> = vec![(
+            format!("refs/intent/ws/{}/home/head", req.workspace_id),
+            resolved_head_sha.clone(),
+        )];
+        if let Some(wip) = workspace_wip_sha.as_ref() {
+            ws_refs.push((
+                format!("refs/intent/ws/{}/home/wip", req.workspace_id),
+                wip.clone(),
+            ));
+        }
+
+        // Shared branch & tracking refs plus guaranteed non-dangling default_branch.
+        let (default_branch, shared_refs) = resolve_import_shared_refs_and_default_branch(
+            &req.workspace_branch,
+            &resolved_head_sha,
+            req.base_ref.as_deref(),
+            base_sha.as_deref(),
+            req.default_branch.as_deref(),
+            tracking_refs,
+        );
+
+        let pack_row = NewRepositoryPack {
+            pack_sha: collected_pack.pack_sha.clone(),
+            bytes: collected_pack.bytes,
+            objects: collected_pack.objects,
+            generation: 0,
+        };
+        let packs = [collected_pack];
+        let pack_rows = [pack_row];
+
+        let ensure_lock = self.ensure_slot(tenant.tenant().as_str(), &req.hub_key);
+        let _ensure_guard = ensure_lock.lock().await;
+
+        let existing = self
+            .ref_store
+            .get_repository_by_hub_key(tenant.tenant(), &req.hub_key)
+            .await?;
+
+        let existing = if let Some(record) = existing {
+            record
+        } else {
+            let repo_id = uuid::Uuid::new_v4().to_string();
+            upload_and_cache_packs(tenant, &self.cache, &repo_id, &packs).await?;
+            let mut initial_refs = Vec::with_capacity(1 + shared_refs.len() + ws_refs.len());
+            initial_refs.push((
+                "HEAD".to_owned(),
+                format!("ref: refs/heads/{default_branch}"),
+            ));
+            initial_refs.extend(shared_refs.iter().cloned());
+            initial_refs.extend(ws_refs.iter().cloned());
+            let refs_count = initial_refs.len();
+            match self
+                .ref_store
+                .create_repository_with_initial_state(
+                    tenant.tenant(),
+                    &EnsureRepository {
+                        repo_id,
+                        provider: req.provider.clone(),
+                        host: req.host.clone(),
+                        owner: req.owner.clone(),
+                        name: req.name.clone(),
+                        hub_key: req.hub_key.clone(),
+                        remote_url: req.remote_url.clone(),
+                        default_branch: Some(default_branch.clone()),
+                    },
+                    self.config.max_repos_per_tenant,
+                    req.tenant_lease_epoch,
+                    &pack_rows,
+                    self.config.max_bytes_per_tenant,
+                    &initial_refs,
+                )
+                .await?
+            {
+                CreateRepoWithStateOutcome::Created(record) => {
+                    return Ok(ImportBundleResponse {
+                        repo_id: record.repo_id,
+                        default_branch: record.default_branch,
+                        bytes: record.bytes_stored,
+                        created: true,
+                        refs_updated: refs_count,
+                        head_sha: resolved_head_sha,
+                    });
+                }
+                CreateRepoWithStateOutcome::Existing(record) => record,
+                CreateRepoWithStateOutcome::RepoQuotaExceeded { active_repos } => {
+                    return Err(EngineError::QuotaExceeded {
+                        kind: QuotaKind::Count,
+                        current: active_repos,
+                    });
+                }
+                CreateRepoWithStateOutcome::ByteQuotaExceeded { used_bytes } => {
+                    return Err(EngineError::QuotaExceeded {
+                        kind: QuotaKind::Bytes,
+                        current: used_bytes,
+                    });
+                }
+            }
+        };
+
+        upload_and_cache_packs(tenant, &self.cache, &existing.repo_id, &packs).await?;
+
+        let current_refs = self
+            .ref_store
+            .list_refs_by_prefix(tenant.tenant(), &existing.repo_id, "")
+            .await?;
+        let mut updates: Vec<RefUpdate> = ws_refs
+            .iter()
+            .map(|(name, target)| RefUpdate {
+                name: name.clone(),
+                expected: RefExpectation::Any,
+                new_target: Some(target.clone()),
+            })
+            .collect();
+        for (name, target) in &shared_refs {
+            if !current_refs.iter().any(|r| r.name == *name) {
+                updates.push(RefUpdate {
+                    name: name.clone(),
+                    expected: RefExpectation::Absent,
+                    new_target: Some(target.clone()),
+                });
+            }
+        }
+
+        let commit = self
+            .ref_store
+            .commit_push(
+                tenant.tenant(),
+                &existing.repo_id,
+                req.tenant_lease_epoch,
+                &pack_rows,
+                self.config.max_bytes_per_tenant,
+                &updates,
+            )
+            .await?;
+
+        let final_updates_count = match commit {
+            CommitPushOutcome::Applied => updates.len(),
+            CommitPushOutcome::Conflict(_) => {
+                // Another writer concurrently created one of the shared refs;
+                // commit the pack and workspace-scoped refs without clobbering it.
+                let ws_only: Vec<RefUpdate> = ws_refs
+                    .iter()
+                    .map(|(name, target)| RefUpdate {
+                        name: name.clone(),
+                        expected: RefExpectation::Any,
+                        new_target: Some(target.clone()),
+                    })
+                    .collect();
+                match self
+                    .ref_store
+                    .commit_push(
+                        tenant.tenant(),
+                        &existing.repo_id,
+                        req.tenant_lease_epoch,
+                        &pack_rows,
+                        self.config.max_bytes_per_tenant,
+                        &ws_only,
+                    )
+                    .await?
+                {
+                    CommitPushOutcome::Applied => ws_only.len(),
+                    CommitPushOutcome::Conflict(c) => return Err(EngineError::RefConflict(c)),
+                    CommitPushOutcome::QuotaExceeded { used_bytes } => {
+                        return Err(EngineError::QuotaExceeded {
+                            kind: QuotaKind::Bytes,
+                            current: used_bytes,
+                        });
+                    }
+                }
+            }
+            CommitPushOutcome::QuotaExceeded { used_bytes } => {
+                return Err(EngineError::QuotaExceeded {
+                    kind: QuotaKind::Bytes,
+                    current: used_bytes,
+                });
+            }
+        };
+
+        let bytes = self
+            .ref_store
+            .get_repository(tenant.tenant(), &existing.repo_id)
+            .await?
+            .map_or(existing.bytes_stored, |r| r.bytes_stored);
+
+        Ok(ImportBundleResponse {
+            repo_id: existing.repo_id,
+            default_branch: existing.default_branch,
+            bytes,
+            created: false,
+            refs_updated: final_updates_count,
+            head_sha: resolved_head_sha,
+        })
     }
 
     /// Serve `git upload-pack` from a per-session scratch repository backed by
@@ -1422,4 +1854,206 @@ async fn is_ancestor(
     }
     cmd.args(["merge-base", "--is-ancestor", ancestor, descendant]);
     cmd.output().await.is_ok_and(|out| out.status.success())
+}
+
+/// Build the shared branch/tracking ref set for an imported bundle and choose
+/// a `default_branch` whose `refs/heads/<default_branch>` is guaranteed to
+/// exist in the returned `shared_refs` (preventing a dangling `HEAD` symref).
+fn resolve_import_shared_refs_and_default_branch(
+    workspace_branch: &str,
+    resolved_head_sha: &str,
+    base_ref: Option<&str>,
+    base_sha: Option<&str>,
+    requested_default_branch: Option<&str>,
+    tracking_refs: Vec<(String, String)>,
+) -> (String, Vec<(String, String)>) {
+    let mut shared_refs: Vec<(String, String)> = Vec::new();
+    let ws_branch_ref = format!("refs/heads/{workspace_branch}");
+    shared_refs.push((ws_branch_ref.clone(), resolved_head_sha.to_owned()));
+    if let (Some(base_ref), Some(base_oid)) = (base_ref, base_sha) {
+        let base_branch_ref = format!("refs/heads/{base_ref}");
+        if base_branch_ref != ws_branch_ref {
+            shared_refs.push((base_branch_ref, base_oid.to_owned()));
+        }
+    }
+    for (name, sha) in tracking_refs {
+        if !shared_refs.iter().any(|(existing, _)| existing == &name) {
+            shared_refs.push((name, sha));
+        }
+    }
+
+    let candidate = requested_default_branch
+        .filter(|b| !b.is_empty())
+        .or_else(|| base_ref.filter(|b| !b.is_empty()))
+        .unwrap_or(workspace_branch);
+    let candidate_head_ref = format!("refs/heads/{candidate}");
+
+    let default_branch = if shared_refs.iter().any(|(r, _)| r == &candidate_head_ref) {
+        candidate.to_owned()
+    } else {
+        let origin_ref = format!("refs/remotes/origin/{candidate}");
+        if let Some(sha) = shared_refs
+            .iter()
+            .find(|(r, _)| r == &origin_ref)
+            .map(|(_, sha)| sha.clone())
+        {
+            shared_refs.push((candidate_head_ref, sha));
+            candidate.to_owned()
+        } else {
+            workspace_branch.to_owned()
+        }
+    };
+
+    (default_branch, shared_refs)
+}
+
+#[cfg(test)]
+mod import_bundle_validation_tests {
+    use super::*;
+
+    fn valid_req() -> ImportBundleRequest {
+        ImportBundleRequest {
+            provider: "github".into(),
+            host: "github.com".into(),
+            owner: "acme".into(),
+            name: "widget".into(),
+            hub_key: "github.com/acme/widget".into(),
+            remote_url: "https://github.com/acme/widget.git".into(),
+            workspace_id: "ws-123".into(),
+            workspace_branch: "feat/demo".into(),
+            workspace_head_sha: "a".repeat(40),
+            workspace_wip_commit_sha: None,
+            base_ref: Some("main".into()),
+            base_sha: Some("b".repeat(40)),
+            default_branch: Some("main".into()),
+            tracking_refs: vec![("refs/remotes/origin/main".into(), "b".repeat(40))],
+            tenant_lease_epoch: 1,
+            max_pack_bytes: 1024 * 1024,
+        }
+    }
+
+    #[test]
+    fn git_ref_suffix_validation_matches_check_ref_format_rules() {
+        for good in ["main", "feat/demo", "release/v1.2.3", "ws_1-a.b", "a/b/c"] {
+            assert!(is_safe_git_ref_suffix(good), "should accept {good:?}");
+        }
+        for bad in [
+            "",
+            "@",
+            "-leading",
+            "/leading",
+            "trailing/",
+            "a//b",
+            "a..b",
+            "a@{b}",
+            "foo.lock",
+            "foo.lock/bar",
+            "foo.LOCK/bar",
+            "a/bar.lock",
+            ".hidden",
+            "a/.hidden",
+            "trailing.",
+            "a./b",
+            "a b",
+            "a~1",
+            "a^1",
+            "a:b",
+            "a?b",
+            "a*b",
+            "a[b",
+            "a\\b",
+            "a\x00b",
+            "a\x7fb",
+        ] {
+            assert!(!is_safe_git_ref_suffix(bad), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn validate_import_bundle_request_rejects_bad_urls_and_workspace_ids() {
+        validate_import_bundle_request(&valid_req(), false).unwrap();
+
+        let mut local_only = valid_req();
+        local_only.remote_url = String::new();
+        validate_import_bundle_request(&local_only, false).unwrap();
+
+        for bad_url in [
+            "https://user:secret@github.com/acme/widget.git",
+            "https://token@github.com/acme/widget.git",
+            "http://github.com/acme/widget.git",
+            "ssh://git@github.com/acme/widget.git",
+            "git@github.com:acme/widget.git",
+            "file:///tmp/repo",
+            "-oProxyCommand=evil",
+        ] {
+            let mut req = valid_req();
+            req.remote_url = bad_url.into();
+            assert!(
+                validate_import_bundle_request(&req, false).is_err(),
+                "expected rejection for remote_url={bad_url:?}"
+            );
+        }
+
+        let mut file_req = valid_req();
+        file_req.remote_url = "file:///tmp/repo".into();
+        validate_import_bundle_request(&file_req, true).unwrap();
+
+        for bad_ws in [
+            "", "a/b", "@", "-ws", ".ws", "ws.", "ws.lock", "ws..1", "ws@{1}", "ws~1", "ws:1",
+            "ws\x7f",
+        ] {
+            let mut req = valid_req();
+            req.workspace_id = bad_ws.into();
+            assert!(
+                validate_import_bundle_request(&req, false).is_err(),
+                "expected rejection for workspace_id={bad_ws:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_default_branch_never_leaves_dangling_head() {
+        let head = "1".repeat(40);
+        let origin_main = "2".repeat(40);
+
+        // Case 1: base_ref=Some("main"), base_sha=None, but origin/main tracking ref exists ->
+        // seeds refs/heads/main from origin/main so HEAD -> refs/heads/main is valid.
+        let (default_branch, shared) = resolve_import_shared_refs_and_default_branch(
+            "feat/x",
+            &head,
+            Some("main"),
+            None,
+            None,
+            vec![("refs/remotes/origin/main".into(), origin_main.clone())],
+        );
+        assert_eq!(default_branch, "main");
+        assert!(
+            shared
+                .iter()
+                .any(|(r, s)| r == "refs/heads/main" && s == &origin_main),
+            "expected refs/heads/main seeded from origin/main, got {shared:?}"
+        );
+
+        // Case 2: base_ref=Some("main"), base_sha=None, no origin/main tracking ref ->
+        // falls back to workspace_branch so HEAD points at an existing branch.
+        let (default_branch2, shared2) = resolve_import_shared_refs_and_default_branch(
+            "feat/x",
+            &head,
+            Some("main"),
+            None,
+            None,
+            Vec::new(),
+        );
+        assert_eq!(default_branch2, "feat/x");
+        assert!(
+            shared2
+                .iter()
+                .any(|(r, s)| r == "refs/heads/feat/x" && s == &head),
+            "expected refs/heads/feat/x present, got {shared2:?}"
+        );
+        assert!(
+            !shared2.iter().any(|(r, _)| r == "refs/heads/main"),
+            "unexpected dangling refs/heads/main: {shared2:?}"
+        );
+    }
 }

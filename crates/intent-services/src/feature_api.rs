@@ -35,7 +35,9 @@ use crate::WorkspaceSetupStates;
 
 pub use crate::agent_workers::RemoteWorkerStopper;
 pub use crate::checkout_ownership::CheckoutReservationGuard;
-pub use crate::repository_host::{LocalRepositoryHost, RepositoryHost};
+pub use crate::repository_host::{
+    CloudImportBundleRequest, CloudImportBundleResponse, LocalRepositoryHost, RepositoryHost,
+};
 pub use crate::storage_ports::{
     AppBundleFile, AppBundles, AssetBlobChunk, AssetBlobData, AssetBlobSummary, AssetBlobs,
     AttachmentBlobBytes, AttachmentBlobs, ImportedAttachmentBlob, KeptAttachmentBlob, LiveRunCheck,

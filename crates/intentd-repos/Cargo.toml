@@ -37,6 +37,7 @@ intent-store = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = "3"
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
@@ -55,7 +56,6 @@ hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 intent-store = { workspace = true, features = ["test-support"] }
 intentd-test-support = { path = "../intentd-test-support", features = ["mtls"] }
 rcgen = { workspace = true }
-tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 uuid = { workspace = true }
 

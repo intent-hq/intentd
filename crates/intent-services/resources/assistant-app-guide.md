@@ -2375,9 +2375,11 @@ skips the remaining ones. The result lists each workspace as transferred, failed
 the reason) or not transferred. Workspaces that were not transferred stay usable here.
 **Stop** is unavailable once the destination starts importing, and if a failed or
 stopped workspace already reached the destination, its row says so. Bulk transfer does
-not download to a file. Cloud tenants and default self-hosted orchestrators refuse
-importing a workspace with a bundled local git checkout unless the single-host
-head-execution opt-in is enabled; older app versions may differ.
+not download to a file. Cloud tenants and self-hosted orchestrators import a
+workspace's bundled git repository directly into the repository service without
+creating a local checkout on the server; standalone orchestrator hosts without a
+repository service still refuse bundled local git checkouts unless the
+single-host head-execution opt-in is enabled. Older app versions may differ.
 Press Escape, choose **Clear selection**, or click one workspace to end the selection;
 changing the filter, repository or tab also clears it.
 

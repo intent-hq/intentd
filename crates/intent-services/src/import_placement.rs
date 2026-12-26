@@ -63,7 +63,7 @@ impl Services {
             return Ok(());
         }
         let workspace = self.store.get_workspace(workspace_id).await?;
-        if workspace.repository_path.is_none() {
+        if workspace.repository_path.is_none() && workspace.repo_id.is_none() {
             return Ok(());
         }
         let home = self
