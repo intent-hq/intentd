@@ -2645,6 +2645,9 @@ async fn cmd_serve_owned(
         .with_apps_dir(&config.data_dir)
         // Script output logs, one file per run (`<data_dir>/script-output`).
         .with_script_output_dir(&config.data_dir)
+        // Isolated orchestrators keep bundled skills under `<data_dir>/bundled-skills`
+        // rather than `$HOME/.intent/bundled-skills` (ignored on desktop `HostLocal`).
+        .with_bundled_skills_dir(config.data_dir.join("bundled-skills"))
         .with_event_bus(bus.clone())
         .with_workspace_setup_states(workspace_setup_states.clone())
         .with_reverse_dispatch(reverse_registry.clone())

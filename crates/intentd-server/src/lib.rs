@@ -582,6 +582,7 @@ pub fn reset_tenant_scratch(tenant_dir: &Path) -> std::io::Result<PathBuf> {
 /// Best-effort removal of `<tenant_dir>/scratch` when a tenant stops or closes.
 pub fn remove_tenant_scratch(tenant_dir: &Path) {
     let scratch = tenant_scratch_dir(tenant_dir);
+    intent_services::skills::evict_bundled_root(&scratch.join("bundled-skills"));
     match std::fs::remove_dir_all(&scratch) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}

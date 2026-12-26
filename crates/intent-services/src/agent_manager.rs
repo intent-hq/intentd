@@ -5405,7 +5405,8 @@ impl AgentManager {
                 &settings, &configs,
             )),
         )
-        .with_host_catalog(self.services.host_catalog_policy());
+        .with_host_catalog(self.services.host_catalog_policy())
+        .with_bundled_skills(self.services.bundled_skills_root());
         if let Some(cli) = intent_providers::installed_cli::InstalledCli::for_provider(provider_id)
         {
             if let Ok(context) =

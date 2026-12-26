@@ -1683,6 +1683,8 @@ pub(crate) struct SpecialistsService {
     /// `$HOME` user tiers or plugin folder ([`crate::skills::for_catalog`]), so
     /// such a skill a specialist requires is missing.
     host_catalog: intent_core::HostCatalogPolicy,
+    /// Explicit bundled-skills path for isolated servers, if configured.
+    bundled_skills: Option<PathBuf>,
 }
 
 impl SpecialistsService {
@@ -1709,6 +1711,7 @@ impl SpecialistsService {
             embedded: crate::harness::latest_entry().doctrine.specialists,
             base_replaced: false,
             host_catalog: intent_core::HostCatalogPolicy::HostLocal,
+            bundled_skills: None,
         }
     }
 
@@ -1727,6 +1730,7 @@ impl SpecialistsService {
             embedded: EMPTY_BUNDLE,
             base_replaced: true,
             host_catalog: intent_core::HostCatalogPolicy::HostLocal,
+            bundled_skills: None,
         }
     }
 
@@ -1762,6 +1766,13 @@ impl SpecialistsService {
         if host_catalog.is_isolated() && matches!(self.user_tier, UserTier::Dir(_)) {
             self.user_tier = UserTier::Dir(None);
         }
+        self
+    }
+
+    /// Set an explicit bundled-skills path for isolated servers.
+    #[must_use]
+    pub(crate) fn with_bundled_skills(mut self, bundled_skills: Option<PathBuf>) -> Self {
+        self.bundled_skills = bundled_skills;
         self
     }
 
@@ -2302,6 +2313,7 @@ impl SpecialistsService {
             workspace_path,
             home,
             self.host_catalog,
+            self.bundled_skills.as_deref(),
         )
         .into_iter()
         .map(|skill| skill.name)

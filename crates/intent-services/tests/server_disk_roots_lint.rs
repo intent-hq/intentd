@@ -56,6 +56,11 @@ const SKILLS_HOST_CATALOG_GATE: Gate = Gate::Text(
     "crates/intent-services/src/skills.rs",
     "if !policy.is_isolated()",
 );
+const SKILLS_BUNDLED_ROOT_ISOLATION_GATE: Gate = Gate::Fn(
+    "crates/intent-services/src/skills.rs",
+    "resolve_bundled_root",
+    "if policy.is_isolated()",
+);
 const SKILLS_WATCHER_HOST_CATALOG_GATE: Gate = Gate::Text(
     "crates/intent-services/src/events/skills_watcher.rs",
     "if policy.is_isolated()",
@@ -297,7 +302,11 @@ const SITES: &[(&str, CloudClass)] = &[
     ),
     (
         "crates/intent-services/src/skills.rs",
-        CloudClass::NotOnServer(&[ORCHESTRATOR_MODE, SKILLS_HOST_CATALOG_GATE]),
+        CloudClass::NotOnServer(&[
+            ORCHESTRATOR_MODE,
+            SKILLS_HOST_CATALOG_GATE,
+            SKILLS_BUNDLED_ROOT_ISOLATION_GATE,
+        ]),
     ),
     (
         "crates/intent-services/src/specialists.rs",
@@ -557,6 +566,10 @@ fn orchestrator_host_isolation_gates_hold() {
         ("serve.rs orchestrator mode", &ORCHESTRATOR_MODE),
         ("skills.rs host-catalog gate", &SKILLS_HOST_CATALOG_GATE),
         (
+            "skills.rs bundled-skills isolation gate",
+            &SKILLS_BUNDLED_ROOT_ISOLATION_GATE,
+        ),
+        (
             "skills_watcher.rs host-catalog gate",
             &SKILLS_WATCHER_HOST_CATALOG_GATE,
         ),
@@ -575,6 +588,14 @@ fn orchestrator_host_isolation_gates_hold() {
                 "crates/intentd-server/src/tenant_watch.rs",
                 "host_catalog_policy",
                 "WorkspaceApi::host_catalog_policy(&self.services)",
+            ),
+        ),
+        (
+            "tenant_watch.rs HeadCheckouts forwards bundled_skills_dir",
+            &Gate::Fn(
+                "crates/intentd-server/src/tenant_watch.rs",
+                "bundled_skills_dir",
+                "WorkspaceApi::bundled_skills_dir(&self.services)",
             ),
         ),
         (

@@ -1085,6 +1085,7 @@ fn tenant_services(
         .with_secret_store(secrets)
         .with_workspaces_root(dir.join("workspaces"))
         .with_scratch_root(scratch.clone())
+        .with_bundled_skills_dir(scratch.join("bundled-skills"))
         .with_models_cache_dir(&scratch)
         .with_script_output_dir(&scratch)
         .with_provider_profiles_store(provider_profiles)

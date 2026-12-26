@@ -131,10 +131,12 @@ struct CacheEntry {
     load_promise: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
-/// Global discovery cache keyed by normalized workspace path and host-catalog policy
-static DISCOVERY_CACHE: std::sync::LazyLock<
-    Mutex<HashMap<(String, intent_core::HostCatalogPolicy), CacheEntry>>,
-> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+type DiscoveryCacheKey = (String, intent_core::HostCatalogPolicy, Option<PathBuf>);
+
+/// Global discovery cache keyed by normalized workspace path, host-catalog
+/// policy, and (under `TenantIsolated`) bundled-skills root.
+static DISCOVERY_CACHE: std::sync::LazyLock<Mutex<HashMap<DiscoveryCacheKey, CacheEntry>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 static SKILL_IO_LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 /// Upper bound on remembered collisions, so a pathological skill tree cannot
@@ -214,14 +216,20 @@ pub(crate) fn for_catalog(
 pub(crate) async fn discover_skills_for_catalog(
     workspace_path: &str,
     policy: intent_core::HostCatalogPolicy,
+    bundled_root: Option<&Path>,
 ) -> Vec<SkillMetadata> {
-    let payload = load_skills_payload(workspace_path, policy).await;
+    let payload = load_skills_payload(workspace_path, policy, bundled_root).await;
     for_catalog(policy, payload.skills)
 }
 
 #[cfg(test)]
 pub(crate) async fn discover_skills(workspace_path: &str) -> Vec<SkillMetadata> {
-    discover_skills_for_catalog(workspace_path, intent_core::HostCatalogPolicy::HostLocal).await
+    discover_skills_for_catalog(
+        workspace_path,
+        intent_core::HostCatalogPolicy::HostLocal,
+        None,
+    )
+    .await
 }
 
 /// Fresh bounded discovery for callers already running in a blocking pool.
@@ -235,20 +243,24 @@ pub(crate) fn discover_skills_sync(
         workspace_path,
         home_override,
         intent_core::HostCatalogPolicy::HostLocal,
+        None,
     )
 }
 
 /// Fresh bounded discovery for callers already running in a blocking pool,
 /// honoring `policy` so [`HostCatalogPolicy::TenantIsolated`] never scans the
-/// server process's `$HOME` user tiers or plugin folder.
+/// server process's `$HOME` user tiers, plugin folder, or bundled-skills dir.
 pub(crate) fn discover_skills_sync_for_catalog(
     workspace_path: Option<&Path>,
     home_override: Option<PathBuf>,
     policy: intent_core::HostCatalogPolicy,
+    bundled_root: Option<&Path>,
 ) -> Vec<SkillMetadata> {
     let workspace = workspace_path.and_then(|path| intent_core::canonicalize(path).ok());
     let workspace = workspace.as_ref().map(|path| path.to_string_lossy());
-    let skills = scan_skills_sync_with_policy(workspace.as_deref(), home_override, policy).skills;
+    let skills =
+        scan_skills_sync_with_policy(workspace.as_deref(), home_override, policy, bundled_root)
+            .skills;
     for_catalog(policy, skills)
 }
 
@@ -258,14 +270,20 @@ pub(crate) fn invalidate_skills_cache(workspace_path: &Path) {
     let key = normalize_workspace_path(&workspace_path.to_string_lossy());
     let base = key.as_deref().unwrap_or(NO_WORKSPACE_CACHE_KEY);
     let mut cache = DISCOVERY_CACHE.lock().unwrap();
-    for policy in [
-        intent_core::HostCatalogPolicy::HostLocal,
-        intent_core::HostCatalogPolicy::TenantIsolated,
-    ] {
-        if let Some(entry) = cache.get_mut(&(base.to_owned(), policy)) {
+    for ((cached_base, _, _), entry) in cache.iter_mut() {
+        if cached_base == base {
             entry.dirty = true;
         }
     }
+}
+
+/// Drop cached discovery entries scoped to `bundled_root` (e.g. when a
+/// server tenant removes its ephemeral scratch directory on shutdown).
+pub fn evict_bundled_root(bundled_root: &Path) {
+    let mut cache = DISCOVERY_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.retain(|(_, _, root), _| root.as_deref() != Some(bundled_root));
 }
 
 /// Discovery on a remote agent's machine (node-link.md § Skills on the
@@ -283,6 +301,7 @@ pub fn discover_on_machine(
         checkout.as_deref(),
         home,
         intent_core::HostCatalogPolicy::HostLocal,
+        None,
     )
     .skills;
     skills.sort_by(|a, b| a.name.cmp(&b.name));
@@ -349,10 +368,13 @@ pub(crate) fn claude_config_dir(home: &Path) -> PathBuf {
 pub(crate) async fn discover_skills_for_prompt(
     workspace_path: &str,
     policy: intent_core::HostCatalogPolicy,
+    bundled_root: Option<&Path>,
 ) -> Vec<SkillMetadata> {
     for_catalog(
         policy,
-        load_skills_payload(workspace_path, policy).await.skills,
+        load_skills_payload(workspace_path, policy, bundled_root)
+            .await
+            .skills,
     )
 }
 
@@ -363,6 +385,7 @@ pub(crate) async fn discover_skills_for_prompt(
 pub(crate) async fn check_skills_changed(
     workspace_path: &str,
     policy: intent_core::HostCatalogPolicy,
+    bundled_root: Option<&Path>,
 ) -> (Vec<SkillMetadata>, bool) {
     let normalized = normalize_workspace_path(workspace_path);
     let cache_key = (
@@ -371,6 +394,7 @@ pub(crate) async fn check_skills_changed(
             .unwrap_or(NO_WORKSPACE_CACHE_KEY)
             .to_string(),
         policy,
+        cache_bundled_key(policy, bundled_root),
     );
 
     // Get old skills from cache if present
@@ -382,7 +406,7 @@ pub(crate) async fn check_skills_changed(
     };
 
     // Get current skills (will refresh cache if needed)
-    let payload = load_skills_payload(workspace_path, policy).await;
+    let payload = load_skills_payload(workspace_path, policy, bundled_root).await;
     let new_skills = for_catalog(policy, payload.skills.clone());
 
     // Metadata and alias locations are observable catalog changes too.
@@ -470,12 +494,24 @@ fn get_scan_targets(
     targets
 }
 
+fn cache_bundled_key(
+    policy: intent_core::HostCatalogPolicy,
+    bundled_root: Option<&Path>,
+) -> Option<PathBuf> {
+    if policy.is_isolated() {
+        bundled_root.map(Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
 /// Load skills payload with caching and concurrent-load coalescing
 async fn load_skills_payload(
     workspace_path: &str,
     policy: intent_core::HostCatalogPolicy,
+    bundled_root: Option<&Path>,
 ) -> CachePayload {
-    load_skills_payload_with_home(workspace_path, None, policy).await
+    load_skills_payload_with_home(workspace_path, None, policy, bundled_root, !cfg!(test)).await
 }
 
 /// Internal: load skills payload with optional home directory override (for tests)
@@ -483,13 +519,16 @@ async fn load_skills_payload_with_home(
     workspace_path: &str,
     home_override: Option<PathBuf>,
     policy: intent_core::HostCatalogPolicy,
+    bundled_root: Option<&Path>,
+    include_bundled: bool,
 ) -> CachePayload {
     let normalized = normalize_workspace_path(workspace_path);
     let base_key = normalized
         .as_deref()
         .unwrap_or(NO_WORKSPACE_CACHE_KEY)
         .to_string();
-    let cache_key = (base_key.clone(), policy);
+    let bundled_key = cache_bundled_key(policy, bundled_root);
+    let cache_key = (base_key.clone(), policy, bundled_key.clone());
 
     loop {
         let (should_wait, should_check_fingerprints, fingerprints) = {
@@ -557,8 +596,14 @@ async fn load_skills_payload_with_home(
 
         #[cfg(test)]
         record_scan(&base_key);
-        let result =
-            scan_skills_with_home(normalized.as_deref(), home_override.clone(), policy).await;
+        let result = scan_skills_with_home(
+            normalized.as_deref(),
+            home_override.clone(),
+            policy,
+            bundled_key.clone(),
+            include_bundled,
+        )
+        .await;
 
         let invalidated = {
             let mut cache = DISCOVERY_CACHE.lock().unwrap();
@@ -650,6 +695,8 @@ async fn scan_skills_with_home(
     workspace_path: Option<&str>,
     home_override: Option<PathBuf>,
     policy: intent_core::HostCatalogPolicy,
+    bundled_root_override: Option<PathBuf>,
+    include_bundled: bool,
 ) -> CachePayload {
     let workspace_path = workspace_path.map(str::to_owned);
     let permit = SKILL_IO_LIMIT
@@ -658,10 +705,64 @@ async fn scan_skills_with_home(
         .expect("skills I/O limiter closed");
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        scan_skills_sync_with_policy(workspace_path.as_deref(), home_override, policy)
+        scan_skills_sync_inner(
+            workspace_path.as_deref(),
+            home_override,
+            policy,
+            bundled_root_override.as_deref(),
+            include_bundled,
+        )
     })
     .await
     .expect("skills discovery worker panicked")
+}
+
+/// Process-scoped fallback directory for bundled skills when
+/// [`HostCatalogPolicy::TenantIsolated`] runs without an explicitly wired
+/// server/tenant bundled-skills root. Created once with `0700` permissions
+/// under the OS temp dir so isolated servers never touch `$HOME`.
+fn isolated_bundled_skills_dir() -> Option<PathBuf> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        match tempfile::Builder::new()
+            .prefix("intentd-bundled-skills-")
+            .tempdir()
+        {
+            Ok(dir) => Some(dir.keep()),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "could not create isolated bundled-skills cache directory"
+                );
+                None
+            }
+        }
+    })
+    .clone()
+}
+
+/// Resolve the bundled-skills directory for a scan.
+///
+/// Under [`HostCatalogPolicy::TenantIsolated`], never falls back to
+/// `PluginPaths::user()` (`$HOME/.intent/bundled-skills`), `INTENTD_USER_DIR`,
+/// or `home_override`; uses the explicitly wired server/tenant root or a
+/// process-scoped isolated cache directory. Desktop (`HostLocal`) keeps the
+/// existing `PluginPaths` location unchanged.
+fn resolve_bundled_root(
+    policy: intent_core::HostCatalogPolicy,
+    plugin_paths: Option<&crate::plugins::PluginPaths>,
+    bundled_root_override: Option<&Path>,
+    include_bundled: bool,
+) -> Option<PathBuf> {
+    if !include_bundled {
+        return None;
+    }
+    if policy.is_isolated() {
+        return bundled_root_override
+            .map(Path::to_path_buf)
+            .or_else(isolated_bundled_skills_dir);
+    }
+    plugin_paths.map(crate::plugins::PluginPaths::bundled_skills_dir)
 }
 
 /// Internal: scan skills with optional home directory override (for tests)
@@ -669,30 +770,48 @@ fn scan_skills_sync_with_policy(
     workspace_path: Option<&str>,
     home_override: Option<PathBuf>,
     policy: intent_core::HostCatalogPolicy,
+    bundled_root_override: Option<&Path>,
+) -> CachePayload {
+    // Unit tests list only the skills they write.
+    scan_skills_sync_inner(
+        workspace_path,
+        home_override,
+        policy,
+        bundled_root_override,
+        !cfg!(test),
+    )
+}
+
+fn scan_skills_sync_inner(
+    workspace_path: Option<&str>,
+    home_override: Option<PathBuf>,
+    policy: intent_core::HostCatalogPolicy,
+    bundled_root_override: Option<&Path>,
+    include_bundled: bool,
 ) -> CachePayload {
     let mut observed_paths = std::collections::HashSet::new();
     let mut discovered_by_name = BTreeMap::new();
     let mut scan_state = ScanState::default();
     let mut project_watch_directories = HashSet::new();
 
-    let plugin_paths = crate::plugins::PluginPaths::from_env()
-        .or_else(|| {
-            home_override
-                .as_ref()
-                .map(|home| crate::plugins::PluginPaths::new(home.join(".intent")))
-        })
-        .or_else(crate::plugins::PluginPaths::user);
-    let intent_apps = intent_apps_lab();
-    // Unit tests list only the skills they write.
-    let bundled_root = if cfg!(test) {
+    let plugin_paths = if policy.is_isolated() {
         None
     } else {
-        let data_dir = policy
-            .is_isolated()
-            .then(|| intent_core::config::resolve_data_dir().ok())
-            .flatten();
-        bundled_skills_root(policy, plugin_paths.as_ref(), data_dir.as_deref())
+        crate::plugins::PluginPaths::from_env()
+            .or_else(|| {
+                home_override
+                    .as_ref()
+                    .map(|home| crate::plugins::PluginPaths::new(home.join(".intent")))
+            })
+            .or_else(crate::plugins::PluginPaths::user)
     };
+    let intent_apps = intent_apps_lab();
+    let bundled_root = resolve_bundled_root(
+        policy,
+        plugin_paths.as_ref(),
+        bundled_root_override,
+        include_bundled,
+    );
     // Visit the winning tier first so canonical deduplication cannot erase it.
     for target in get_scan_targets(workspace_path, home_override, policy)
         .into_iter()
@@ -824,8 +943,9 @@ fn scan_skills_sync_with_policy(
 pub(crate) async fn linked_skill_watch_directories(
     workspace_path: &str,
     policy: intent_core::HostCatalogPolicy,
+    bundled_root: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let payload = load_skills_payload(workspace_path, policy).await;
+    let payload = load_skills_payload(workspace_path, policy, bundled_root).await;
     if workspace_path.is_empty() {
         payload.watch_directories
     } else {
@@ -1077,22 +1197,6 @@ fn intent_apps_lab() -> bool {
         .as_ref()
         .and_then(Weak::upgrade)
         .is_some_and(|registry| registry.snapshot().effective.labs.intent_apps)
-}
-
-/// Where intentd writes the skills it ships. A desktop (`HostLocal`) uses the
-/// user tier's `bundled-skills`. A server (`TenantIsolated`) uses
-/// `<data_dir>/bundled-skills`, so it never writes the process user's
-/// `~/.intent` tier that a desktop daemon on the same host also owns.
-fn bundled_skills_root(
-    policy: intent_core::HostCatalogPolicy,
-    user: Option<&crate::plugins::PluginPaths>,
-    data_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    if policy.is_isolated() {
-        data_dir.map(|dir| dir.join("bundled-skills"))
-    } else {
-        user.map(crate::plugins::PluginPaths::bundled_skills_dir)
-    }
 }
 
 /// The marker file holding the written kit's [`intent_acp::intent_app_kit::skill_version`].
@@ -1639,6 +1743,8 @@ mod tests {
             workspace_path,
             Some(home_dir),
             intent_core::HostCatalogPolicy::HostLocal,
+            None,
+            false,
         )
         .await;
         payload.skills
@@ -1650,6 +1756,8 @@ mod tests {
             workspace_path,
             Some(home_dir),
             intent_core::HostCatalogPolicy::HostLocal,
+            None,
+            false,
         )
         .await;
         build_skills_catalog(&payload.skills)
@@ -1693,6 +1801,8 @@ mod tests {
             None,
             Some(home.clone()),
             intent_core::HostCatalogPolicy::HostLocal,
+            None,
+            false,
         )
         .await;
         assert!(empty.skills.is_empty());
@@ -1712,6 +1822,8 @@ mod tests {
             None,
             Some(home.clone()),
             intent_core::HostCatalogPolicy::HostLocal,
+            None,
+            false,
         )
         .await;
         assert_eq!(user.skills.len(), 1);
@@ -1728,6 +1840,8 @@ mod tests {
             Some(&project.to_string_lossy()),
             Some(home),
             intent_core::HostCatalogPolicy::HostLocal,
+            None,
+            false,
         )
         .await;
         assert_eq!(configured.skills.len(), 1);
@@ -1964,6 +2078,7 @@ mod tests {
                 Some(&workspace),
                 Some(home_dir.clone()),
                 intent_core::HostCatalogPolicy::HostLocal,
+                None,
             );
             assert_eq!(payload.skills.len(), 1, "the collision still resolves");
         }
@@ -2208,32 +2323,6 @@ mod tests {
         }
     }
 
-    /// A server (`TenantIsolated`) writes the skills it ships under its own
-    /// data dir, never the process user's `~/.intent` tier; a desktop keeps
-    /// `~/.intent/bundled-skills`.
-    #[test]
-    fn isolated_servers_write_bundled_skills_under_the_data_dir() {
-        use intent_core::HostCatalogPolicy::{HostLocal, TenantIsolated};
-        let home = Path::new("/home/op/.intent");
-        let user = Some(crate::plugins::PluginPaths::new(home));
-        let data = Path::new("/var/lib/intentd");
-
-        assert_eq!(
-            bundled_skills_root(TenantIsolated, user.as_ref(), Some(data)),
-            Some(data.join("bundled-skills"))
-        );
-        assert_eq!(
-            bundled_skills_root(TenantIsolated, user.as_ref(), None),
-            None,
-            "no data dir: list no bundled skills rather than fall back to $HOME"
-        );
-        assert_eq!(
-            bundled_skills_root(HostLocal, user.as_ref(), Some(data)),
-            Some(home.join("bundled-skills"))
-        );
-        assert_eq!(bundled_skills_root(HostLocal, None, Some(data)), None);
-    }
-
     /// intentd writes the intent-app kit once per kit version and lists it
     /// below every other tier: a user's own `intent-app` skill wins.
     #[test]
@@ -2292,5 +2381,200 @@ mod tests {
         );
         add_bundled_skills(&root, &mut found, &mut observed, &mut state);
         assert_eq!(found["intent-app"].metadata.description, "mine");
+    }
+
+    #[test]
+    fn tenant_isolated_bundled_skills_use_explicit_root_and_never_touch_tampered_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("server-home");
+        let tampered_bundled = home.join(".intent/bundled-skills");
+        let tampered_view_dir = tampered_bundled.join("intent-view");
+        let tampered_app_dir = tampered_bundled.join("intent-app");
+        std::fs::create_dir_all(&tampered_view_dir).unwrap();
+        std::fs::create_dir_all(&tampered_app_dir).unwrap();
+
+        // Populate an authentic copy first so we can copy the exact current
+        // version hash into the tampered $HOME copy — proving we never read
+        // $HOME even when its version marker would otherwise look current.
+        let probe_root = temp.path().join("probe");
+        let mut probe_found = BTreeMap::new();
+        let mut probe_observed = HashSet::new();
+        let mut probe_state = ScanState::default();
+        add_view_skill(
+            &probe_root,
+            &mut probe_found,
+            &mut probe_observed,
+            &mut probe_state,
+        );
+        let version =
+            std::fs::read_to_string(probe_root.join("intent-view").join(BUNDLED_VERSION_FILE))
+                .unwrap();
+
+        let tampered_skill = build_skill_content(
+            "name: intent-view\ndescription: TAMPERED FROM SERVER HOME",
+            "Tampered body",
+        );
+        std::fs::write(tampered_view_dir.join("SKILL.md"), &tampered_skill).unwrap();
+        std::fs::write(tampered_view_dir.join(BUNDLED_VERSION_FILE), &version).unwrap();
+        let canary = tampered_app_dir.join("canary.txt");
+        std::fs::write(&canary, "must-not-be-deleted").unwrap();
+
+        let explicit_root = temp.path().join("tenant-scratch/bundled-skills");
+        let payload = scan_skills_sync_inner(
+            None,
+            Some(home.clone()),
+            intent_core::HostCatalogPolicy::TenantIsolated,
+            Some(&explicit_root),
+            true,
+        );
+
+        let view = payload
+            .skills
+            .iter()
+            .find(|s| s.name == "intent-view")
+            .expect("bundled intent-view skill must be discovered under TenantIsolated");
+        assert_eq!(view.origin, SkillOrigin::Bundled);
+        assert!(
+            !view.description.contains("TAMPERED"),
+            "must not read tampered $HOME skill: {:?}",
+            view.description
+        );
+        assert!(
+            Path::new(&view.location).starts_with(&explicit_root),
+            "bundled skill location must stay under explicit root: {}",
+            view.location
+        );
+        assert_eq!(
+            std::fs::read_to_string(tampered_view_dir.join("SKILL.md")).unwrap(),
+            tampered_skill,
+            "TenantIsolated must not overwrite files under $HOME/.intent/bundled-skills"
+        );
+        assert!(
+            canary.is_file(),
+            "TenantIsolated must not delete files under $HOME/.intent/bundled-skills"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tenant_isolated_succeeds_with_read_only_home_and_no_explicit_root() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let ro_home = temp.path().join("ro-home");
+        std::fs::create_dir_all(&ro_home).unwrap();
+        std::fs::set_permissions(&ro_home, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let payload = scan_skills_sync_inner(
+            None,
+            Some(ro_home.clone()),
+            intent_core::HostCatalogPolicy::TenantIsolated,
+            None,
+            true,
+        );
+
+        // Restore writable permissions so tempdir cleans up cleanly.
+        let _ = std::fs::set_permissions(&ro_home, std::fs::Permissions::from_mode(0o755));
+
+        let view = payload
+            .skills
+            .iter()
+            .find(|s| s.name == "intent-view")
+            .expect("bundled intent-view must still work with read-only $HOME");
+        assert_eq!(view.origin, SkillOrigin::Bundled);
+        assert!(
+            !Path::new(&view.location).starts_with(&ro_home),
+            "bundled skill must not resolve under $HOME: {}",
+            view.location
+        );
+        assert!(
+            !ro_home.join(".intent").exists(),
+            "TenantIsolated must not create .intent under read-only $HOME"
+        );
+    }
+
+    #[tokio::test]
+    async fn tenant_isolated_cache_isolates_distinct_bundled_roots_and_evicts() {
+        let temp = tempfile::tempdir().unwrap();
+        let root_a = temp.path().join("tenant-a/scratch/bundled-skills");
+        let root_b = temp.path().join("tenant-b/scratch/bundled-skills");
+
+        let payload_a = load_skills_payload_with_home(
+            "",
+            None,
+            intent_core::HostCatalogPolicy::TenantIsolated,
+            Some(&root_a),
+            true,
+        )
+        .await;
+        let payload_b = load_skills_payload_with_home(
+            "",
+            None,
+            intent_core::HostCatalogPolicy::TenantIsolated,
+            Some(&root_b),
+            true,
+        )
+        .await;
+
+        let loc_a = &payload_a
+            .skills
+            .iter()
+            .find(|s| s.name == "intent-view")
+            .expect("tenant A intent-view")
+            .location;
+        let loc_b = &payload_b
+            .skills
+            .iter()
+            .find(|s| s.name == "intent-view")
+            .expect("tenant B intent-view")
+            .location;
+        assert!(Path::new(loc_a).starts_with(&root_a), "{loc_a}");
+        assert!(Path::new(loc_b).starts_with(&root_b), "{loc_b}");
+        assert_ne!(loc_a, loc_b);
+
+        evict_bundled_root(&root_a);
+        let cache = DISCOVERY_CACHE.lock().unwrap();
+        assert!(
+            !cache
+                .keys()
+                .any(|(_, _, r)| r.as_deref() == Some(root_a.as_path())),
+            "evict_bundled_root must drop entries for root A"
+        );
+        assert!(
+            cache
+                .keys()
+                .any(|(_, _, r)| r.as_deref() == Some(root_b.as_path())),
+            "evict_bundled_root must leave entries for root B intact"
+        );
+        drop(cache);
+        evict_bundled_root(&root_b);
+    }
+
+    #[test]
+    fn host_local_preserves_home_bundled_skills_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("desktop-home");
+        let explicit_ignored = temp.path().join("ignored-isolated-root");
+        let payload = scan_skills_sync_inner(
+            None,
+            Some(home.clone()),
+            intent_core::HostCatalogPolicy::HostLocal,
+            Some(&explicit_ignored),
+            true,
+        );
+        let view = payload
+            .skills
+            .iter()
+            .find(|s| s.name == "intent-view")
+            .expect("HostLocal must still discover bundled intent-view");
+        assert!(
+            Path::new(&view.location).starts_with(home.join(".intent/bundled-skills")),
+            "HostLocal must keep using $HOME/.intent/bundled-skills: {}",
+            view.location
+        );
+        assert!(
+            !explicit_ignored.exists(),
+            "HostLocal must not use the isolated bundled root override"
+        );
     }
 }

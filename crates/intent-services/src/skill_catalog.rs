@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 use crate::skills::SkillMetadata;
 
@@ -38,6 +39,8 @@ pub(crate) struct SkillEnvironment {
     /// the daemon process's `$HOME` user tiers or plugin folder
     /// ([`crate::skills::for_catalog`]).
     host_catalog: intent_core::HostCatalogPolicy,
+    /// Explicit bundled-skills path for isolated servers, if configured.
+    bundled_skills: Option<PathBuf>,
 }
 
 impl SkillEnvironment {
@@ -62,6 +65,7 @@ impl SkillEnvironment {
             names,
             mcp_servers,
             host_catalog: intent_core::HostCatalogPolicy::HostLocal,
+            bundled_skills: None,
         }
     }
 
@@ -75,9 +79,21 @@ impl SkillEnvironment {
         self
     }
 
+    /// Set an explicit bundled-skills path for isolated servers.
+    #[must_use]
+    pub(crate) fn with_bundled_skills(mut self, bundled_skills: Option<PathBuf>) -> Self {
+        self.bundled_skills = bundled_skills;
+        self
+    }
+
     /// The host-catalog isolation policy for this agent's daemon/tenant.
     pub(crate) fn host_catalog(&self) -> intent_core::HostCatalogPolicy {
         self.host_catalog
+    }
+
+    /// Explicit bundled-skills path for isolated servers, when configured.
+    pub(crate) fn bundled_skills(&self) -> Option<&Path> {
+        self.bundled_skills.as_deref()
     }
 
     /// Marks servers the provider loads from its own config as enabled: the
