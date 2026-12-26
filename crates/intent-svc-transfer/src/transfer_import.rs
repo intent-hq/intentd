@@ -1271,8 +1271,10 @@ fn derive_import_repo_identity(
                                 sanitized
                             } else {
                                 let raw_path = parsed.path().trim_start_matches('/');
-                                let clean_path = if raw_path.len() >= 4
-                                    && raw_path[raw_path.len() - 4..].eq_ignore_ascii_case(".git")
+                                let clean_path = if raw_path
+                                    .as_bytes()
+                                    .get(raw_path.len().saturating_sub(4)..)
+                                    .is_some_and(|tail| tail.eq_ignore_ascii_case(b".git"))
                                 {
                                     &raw_path[..raw_path.len() - 4]
                                 } else {
@@ -5580,6 +5582,18 @@ mod tests {
         assert!(git_http.has_portable_remote);
         assert_eq!(git_http.provider, "git");
         assert_eq!(git_http.remote_url, "https://git.corp.example/org/svc.git");
+
+        // Multi-byte UTF-8 char straddling `len - 4` must never panic on `.git` check.
+        let utf8_ssh = derive_import_repo_identity(
+            &ws_id,
+            &ws,
+            &make_refs("ssh://git@gitlab.corp.example/team/caf\u{00e9}123"),
+        );
+        assert!(utf8_ssh.has_portable_remote);
+        assert_eq!(
+            utf8_ssh.remote_url,
+            "https://gitlab.corp.example/team/caf\u{00e9}123.git"
+        );
 
         // Unportable file:// remote -> falls back to local-only transfer identity with empty URL.
         let local_file =
