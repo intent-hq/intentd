@@ -846,6 +846,7 @@ pub(crate) type Provider = std::sync::Arc<dyn CloudProvider>;
 pub(crate) fn northflank_client(
     nf: &NorthflankSettings,
     key: SecretString,
+    egress_policy: intent_core::EgressPolicy,
 ) -> Result<NorthflankClient> {
     let env = |name: &str| std::env::var(name).ok().filter(|url| !url.is_empty());
     let defaults = NorthflankConfig::default();
@@ -854,6 +855,7 @@ pub(crate) fn northflank_client(
         api_url: env(NORTHFLANK_API_URL_ENV).unwrap_or_else(|| defaults.api_url.clone()),
         exec_url: env(NORTHFLANK_EXEC_URL_ENV).unwrap_or_else(|| defaults.exec_url.clone()),
         registry_url: env(NORTHFLANK_REGISTRY_URL_ENV),
+        egress_policy,
         ..defaults
     };
     NorthflankClient::new(key, config)
@@ -902,12 +904,20 @@ pub(crate) fn nomac_client(key: SecretString) -> Result<NomacClient> {
 }
 
 /// A provider client for entry `saved` with `key`.
-pub(crate) fn client(saved: &ProviderConfig, key: SecretString) -> Result<Provider> {
+pub(crate) fn client(
+    saved: &ProviderConfig,
+    key: SecretString,
+    egress_policy: intent_core::EgressPolicy,
+) -> Result<Provider> {
     if saved.is_nomac() {
         return Ok(std::sync::Arc::new(nomac_client(key)?));
     }
     if let Some(nf) = &saved.northflank {
-        return Ok(std::sync::Arc::new(northflank_client(nf, key)?));
+        return Ok(std::sync::Arc::new(northflank_client(
+            nf,
+            key,
+            egress_policy,
+        )?));
     }
     if let Some(vercel) = &saved.vercel {
         return Ok(std::sync::Arc::new(vercel_client(vercel, key)?));
@@ -940,7 +950,7 @@ pub(crate) fn client(saved: &ProviderConfig, key: SecretString) -> Result<Provid
 pub(crate) async fn saved_client(svc: &Services, id: &str) -> Result<Provider> {
     let saved = load(svc, id).await?.ok_or_else(not_configured)?;
     let key = saved_key(svc, id).await?.ok_or_else(not_configured)?;
-    client(&saved, key)
+    client(&saved, key, svc.egress_policy())
 }
 
 pub(crate) fn not_configured() -> Error {

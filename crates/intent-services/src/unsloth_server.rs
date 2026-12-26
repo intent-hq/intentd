@@ -1403,6 +1403,10 @@ async fn fetch_repo_file_listing(
     repo_id: &str,
 ) -> std::result::Result<String, String> {
     let url = format!("{}/api/models/{repo_id}?blobs=true", config.hf_api_base);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "desktop-only Unsloth metadata fetch from fixed host (huggingface.co)"
+    )]
     let client = reqwest::Client::builder()
         .timeout(config.hf_files_timeout)
         .build()
@@ -2053,6 +2057,10 @@ impl UnslothServerManager {
         status: &StatusCallback,
     ) -> Option<(ManagedServer, UnslothEndpoint)> {
         let probe_url = format!("http://127.0.0.1:{port}/v1/models");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "desktop-only loopback probe against local Unsloth server"
+        )]
         let client = reqwest::Client::builder()
             .timeout(PROBE_REQUEST_TIMEOUT)
             .build()
@@ -2112,6 +2120,10 @@ impl UnslothServerManager {
     /// already legitimately spans.
     async fn adopted_endpoint_still_ready(&self, port: u16, endpoint: &UnslothEndpoint) -> bool {
         let probe_url = format!("http://127.0.0.1:{port}/v1/models");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "desktop-only loopback probe against local Unsloth server"
+        )]
         let Ok(client) = reqwest::Client::builder()
             .timeout(PROBE_REQUEST_TIMEOUT)
             .build()
@@ -2136,6 +2148,10 @@ impl UnslothServerManager {
         status: &StatusCallback,
     ) -> std::result::Result<UnslothEndpoint, StartupFailure> {
         let probe_url = format!("http://127.0.0.1:{}/v1/models", server.port);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "desktop-only loopback probe against local Unsloth server"
+        )]
         let client = reqwest::Client::builder()
             .timeout(PROBE_REQUEST_TIMEOUT)
             .build()
@@ -5476,6 +5492,10 @@ esac
 
             // The occupant must still answer HTTP after stop(): the daemon
             // dropped its tracking entry but owns no process to kill.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "unit test probing local loopback Unsloth stub server"
+            )]
             let client = reqwest::Client::new();
             let probe_url = format!("http://127.0.0.1:{occupant_port}/v1/models");
             assert_eq!(

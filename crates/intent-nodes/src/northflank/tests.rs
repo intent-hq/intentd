@@ -31,6 +31,7 @@ fn config(server: &FakeServer) -> NorthflankConfig {
         max_retry_wait: Duration::from_secs(1),
         exec_drain_timeout: Duration::from_millis(300),
         registry_url: None,
+        egress_policy: intent_core::EgressPolicy::Unrestricted,
     }
 }
 
@@ -1942,4 +1943,104 @@ async fn registry_url_redirects_every_registry_request() {
         server.requests()[2].header("authorization"),
         Some("Bearer anon")
     );
+}
+
+#[tokio::test]
+async fn image_exists_enforces_restricted_egress_policy_on_registry_and_realm() {
+    let registry_server = FakeServer::start(vec![Reply::status(200)]).await;
+    let realm_server = FakeServer::start(vec![Reply::json(200, &json!({"token": "anon"}))]).await;
+
+    // 1. Default restricted policy blocks loopback registry host with 0 hits and no IP echo.
+    let mut restricted_cfg = config(&registry_server);
+    restricted_cfg.egress_policy = intent_core::EgressPolicy::restricted_default();
+    let restricted_client =
+        NorthflankClient::new(SecretString::new(TOKEN), restricted_cfg).unwrap();
+    let loopback_image = format!("{}/intent-hq/intent-node:0.11.184", registry_server.host());
+    let err = restricted_client
+        .image_exists(&loopback_image)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("blocked"), "{err}");
+    assert!(
+        !err.contains("127.0.0.1"),
+        "restricted error must not echo internal IP: {err}"
+    );
+    assert!(
+        registry_server.requests().is_empty(),
+        "blocked registry host must not be contacted"
+    );
+
+    // 2. Metadata registry host stays hard-blocked even when 169.254.0.0/16 is allowlisted.
+    let meta_allow = intent_core::EgressAllowlist::parse(Some("169.254.0.0/16")).unwrap();
+    let mut meta_cfg = config(&registry_server);
+    meta_cfg.egress_policy = intent_core::EgressPolicy::restricted_with_allowlist(meta_allow);
+    let meta_client = NorthflankClient::new(SecretString::new(TOKEN), meta_cfg).unwrap();
+    let meta_err = meta_client
+        .image_exists("169.254.169.254/latest/meta-data:1")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(meta_err.contains("cloud metadata"), "{meta_err}");
+    assert!(
+        !meta_err.contains("169.254.169.254"),
+        "metadata error must not echo IP: {meta_err}"
+    );
+
+    // 3. Allowlisting only the registry host still blocks an unallowlisted
+    //    WWW-Authenticate realm pointing to another loopback/private endpoint.
+    let challenged_registry = FakeServer::start(vec![Reply::status(401).with_header(
+        "www-authenticate",
+        &format!(
+            r#"Bearer realm="{}/token",service="r",scope="repository:x/y:pull""#,
+            realm_server.url
+        ),
+    )])
+    .await;
+    let reg_only = intent_core::EgressAllowlist::parse(Some(&challenged_registry.host())).unwrap();
+    let mut reg_only_cfg = config(&challenged_registry);
+    reg_only_cfg.egress_policy = intent_core::EgressPolicy::restricted_with_allowlist(reg_only);
+    let reg_only_client = NorthflankClient::new(SecretString::new(TOKEN), reg_only_cfg).unwrap();
+    let realm_err = reg_only_client
+        .image_exists(&format!("{}/x/y:1", challenged_registry.host()))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(realm_err.contains("blocked"), "{realm_err}");
+    assert!(
+        !realm_err.contains("127.0.0.1"),
+        "restricted realm error must not echo internal IP: {realm_err}"
+    );
+    assert_eq!(challenged_registry.requests().len(), 1);
+    assert!(
+        realm_server.requests().is_empty(),
+        "blocked WWW-Authenticate realm must not be contacted"
+    );
+
+    // 4. Allowlisting both registry and realm succeeds end-to-end.
+    let ok_registry = FakeServer::start(vec![
+        Reply::status(401).with_header(
+            "www-authenticate",
+            &format!(
+                r#"Bearer realm="{}/token",service="r",scope="repository:x/y:pull""#,
+                realm_server.url
+            ),
+        ),
+        Reply::status(200),
+    ])
+    .await;
+    let both = intent_core::EgressAllowlist::parse(Some(&format!(
+        "{},{}",
+        ok_registry.host(),
+        realm_server.host()
+    )))
+    .unwrap();
+    let mut both_cfg = config(&ok_registry);
+    both_cfg.egress_policy = intent_core::EgressPolicy::restricted_with_allowlist(both);
+    let both_client = NorthflankClient::new(SecretString::new(TOKEN), both_cfg).unwrap();
+    assert!(both_client
+        .image_exists(&format!("{}/x/y:1", ok_registry.host()))
+        .await
+        .unwrap());
+    assert_eq!(realm_server.requests().len(), 1);
 }

@@ -38,7 +38,7 @@ tracing-subscriber = { workspace = true }
 tracing-appender = { workspace = true }
 directories = { workspace = true }
 
-intent-sourcecontrol = { workspace = true, optional = true }
+intent-sourcecontrol = { workspace = true }
 intent-core = { workspace = true }
 intent-store = { workspace = true }
 # The desktop-only parts (local whisper, Secret Service, stack sampling); the
@@ -68,7 +68,7 @@ default = []
 js-engine = ["dep:intent-js"]
 # Explicit cold loopback descriptors for the real GitLab auth socket tests.
 # Packaging and ordinary daemon builds must leave this feature disabled.
-repository-test-fixtures = ["intent-services/repository-test-fixtures", "intent-transport/repository-test-fixtures", "dep:intent-sourcecontrol"]
+repository-test-fixtures = ["intent-services/repository-test-fixtures", "intent-transport/repository-test-fixtures"]
 
 # Suites: each file listed in tests/suite_<name>.rs is one module of it.
 [[test]]

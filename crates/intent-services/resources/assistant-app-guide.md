@@ -1401,7 +1401,10 @@ the machine isn't running; the next message resumes it or starts a new one, and 
 models then appear. **Check again** is not offered for a cloud machine.
 When the backend uses a self-hosted relay (`server.tunnel.derpUrl`), its cloud machines
 use that relay too, from their next start or resume; if a machine cannot reach it, the
-start or resume fails and says so, and it never falls back to the default relay.
+start or resume fails and says so, and it never falls back to the default relay. On a
+self-hosted orchestrator, a private-network `server.tunnel.derpUrl` or relay node is
+blocked by default until the operator allowlists it via `INTENTD_EGRESS_ALLOWLIST`
+(cloud metadata endpoints stay blocked even when allowlisted).
 Right after a machine joins a backend, or when listing a provider's models timed out there,
 it may not have listed that provider's models yet (older versions may differ):
 that provider's tab says **<machine> hasn't listed these models yet**, and the refresh

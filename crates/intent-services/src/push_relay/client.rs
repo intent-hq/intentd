@@ -126,6 +126,10 @@ fn expires_at(value: Option<&Value>) -> Option<String> {
 
 impl RelayClient {
     pub(crate) fn new(base: String) -> Self {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "fixed push relay host (push.intentapp.dev / operator env); never user-supplied"
+        )]
         let http = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .build()

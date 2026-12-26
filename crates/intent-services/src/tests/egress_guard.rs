@@ -46,6 +46,10 @@ async fn public_host_fails_on_the_dead_proxy_while_loopback_fixtures_answer() {
     if intentd_test_support::test_egress_allowed() {
         return;
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test verifying ambient test-egress dead-proxy block"
+    )]
     let client = reqwest::Client::new();
     let port = loopback_fixture().await;
     for host in ["127.0.0.1", "localhost"] {

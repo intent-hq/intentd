@@ -261,6 +261,10 @@ impl NomacClient {
                 "the NoMac API key is not configured",
             ));
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "fixed cloud provider host (NoMac API); overrides are operator env or test-only"
+        )]
         let http = reqwest::Client::builder()
             .connect_timeout(config.connect_timeout)
             .tcp_keepalive(Duration::from_secs(15))

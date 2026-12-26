@@ -625,6 +625,10 @@ pub fn resolve_client_id(configured: &str, host: &GitlabHost) -> Option<String> 
 /// request time so a dark connection fails instead of pending forever (same
 /// budgets and rationale as [`crate::github`], intent-hq/monorepo#1988).
 pub(crate) fn http_client() -> Result<reqwest::Client> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "used only under EgressPolicy::Unrestricted; restricted callers use http_client_for_url"
+    )]
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(READ_WRITE_TIMEOUT)

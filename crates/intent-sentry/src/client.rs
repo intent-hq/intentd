@@ -40,6 +40,10 @@ impl SentryClient {
     /// Build a client from a token + org slug, optionally targeting a custom
     /// endpoint (defaults to [`SENTRY_API_BASE_URL`]).
     pub fn new(token: &str, organization: &str, base_url: Option<&str>) -> Result<Self> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "fixed provider host (sentry.io); base_url override is test-only"
+        )]
         let http = reqwest::Client::builder()
             .build()
             .map_err(|e| Error::Config(format!("failed to build http client: {e}")))?;

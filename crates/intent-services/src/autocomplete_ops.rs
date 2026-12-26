@@ -410,6 +410,10 @@ pub(crate) struct UpstreamRequest<'a> {
 /// Shared HTTP client (connection reuse keeps per-keystroke latency low).
 pub(crate) fn http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixed provider hosts (api.kilo.ai, openrouter.ai); overrides are test-only"
+    )]
     CLIENT.get_or_init(reqwest::Client::new)
 }
 

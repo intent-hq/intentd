@@ -3177,7 +3177,8 @@ impl Services {
             match path {
                 "sourceControl.github.apiBaseUrl"
                 | "sourceControl.gitlab.instanceBaseUrl"
-                | "sourceControl.gitlab.apiBaseUrl" => {
+                | "sourceControl.gitlab.apiBaseUrl"
+                | "server.tunnel.derpUrl" => {
                     intent_sourcecontrol::egress_http::validate_admission_url(
                         trimmed,
                         &egress_policy,

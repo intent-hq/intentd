@@ -123,11 +123,16 @@ pub(super) struct Live {
 
 impl Live {
     pub fn new(token: String, team: String, project: String) -> Self {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "manual fixture-capture helper targeting fixed Vercel API host"
+        )]
+        let http = reqwest::Client::builder()
+            .tcp_keepalive(Duration::from_secs(15))
+            .build()
+            .expect("http client");
         Self {
-            http: reqwest::Client::builder()
-                .tcp_keepalive(Duration::from_secs(15))
-                .build()
-                .expect("http client"),
+            http,
             token,
             team,
             project,

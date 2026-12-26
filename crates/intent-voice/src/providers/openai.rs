@@ -49,6 +49,10 @@ impl OpenAiEngine {
     /// endpoint (defaults to [`OPENAI_API_BASE_URL`]) and selecting a
     /// transcription model (defaults to [`DEFAULT_MODEL`]).
     pub fn new(api_key: &str, base_url: Option<&str>, model: Option<&str>) -> Result<Self> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "fixed provider host (api.openai.com); base_url override is test-only"
+        )]
         let http = reqwest::Client::builder()
             .build()
             .map_err(|e| Error::Config(format!("failed to build http client: {e}")))?;

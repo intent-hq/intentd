@@ -1448,7 +1448,7 @@ async fn reap_retired(
             return None;
         }
     };
-    let Ok(client) = config::client(saved, key) else {
+    let Ok(client) = config::client(saved, key, svc.egress_policy()) else {
         return None;
     };
     let listed = reap(svc, feature, &*client, clock, rows).await;

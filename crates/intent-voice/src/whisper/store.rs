@@ -103,6 +103,10 @@ impl WhisperModels {
     ) -> Self {
         let dir = dir.into();
         remove_stale_parts(&dir, catalog);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "desktop-only Whisper model download from fixed host (huggingface.co); with_source is test-only"
+        )]
         let http = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)

@@ -94,6 +94,10 @@ impl InternalAccountsClient {
         if parsed.query().is_some() || parsed.fragment().is_some() {
             return Err(ClientError::BadUrl(base, "has a query or fragment"));
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "internal mTLS client targeting operator-configured intentd-accounts service URL"
+        )]
         let http = reqwest::Client::builder()
             .use_preconfigured_tls(tls)
             .timeout(INTERNAL_REQUEST_TIMEOUT)

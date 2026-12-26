@@ -200,6 +200,10 @@ impl E2bClient {
         if key.is_empty() {
             return Err(E2bError::NotConfigured);
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "fixed cloud provider host (E2B API); overrides are operator env or test-only"
+        )]
         let http = reqwest::Client::builder()
             .connect_timeout(config.connect_timeout)
             .build()

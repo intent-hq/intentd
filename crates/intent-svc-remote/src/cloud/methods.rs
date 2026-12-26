@@ -759,7 +759,7 @@ async fn configure(feature: &RemoteFeature, svc: &Services, params: &Value) -> R
     if northflank {
         let check = creating || params.validate_only || given.is_some() || nf.any();
         if check {
-            check_northflank(&mut next, key.clone())
+            check_northflank(svc, &mut next, key.clone())
                 .await
                 .map_err(tag)?;
             config::note_outcome(&mut next, None);
@@ -785,7 +785,7 @@ async fn configure(feature: &RemoteFeature, svc: &Services, params: &Value) -> R
             config::note_outcome(&mut next, None);
         }
     } else if given.is_some() || params.validate_only {
-        config::client(&next, key.clone())
+        config::client(&next, key.clone(), svc.egress_policy())
             .map_err(tag)?
             .check_key()
             .await
@@ -838,12 +838,16 @@ async fn configure(feature: &RemoteFeature, svc: &Services, params: &Value) -> R
 /// project (reading its region), each size's plan (it exists with the
 /// size's vCPU and memory), the image tag, and the service list the reaper
 /// needs.
-async fn check_northflank(next: &mut ProviderConfig, key: SecretString) -> Result<()> {
+async fn check_northflank(
+    svc: &Services,
+    next: &mut ProviderConfig,
+    key: SecretString,
+) -> Result<()> {
     let Some(nf) = next.northflank.as_mut() else {
         return Ok(());
     };
     let kind = CLOUD_PROVIDER_NORTHFLANK;
-    let client = config::northflank_client(nf, key)?;
+    let client = config::northflank_client(nf, key, svc.egress_policy())?;
     let to_error = |error: intent_nodes::cloud::CloudError| {
         config::to_error(&error, config::Phase::Other, kind)
     };

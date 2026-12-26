@@ -70,13 +70,15 @@ pub(super) struct Live {
 
 impl Live {
     pub fn new(key: String) -> Self {
-        Self {
-            http: reqwest::Client::builder()
-                .tcp_keepalive(Duration::from_secs(15))
-                .build()
-                .expect("http client"),
-            key,
-        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "manual fixture-capture helper targeting fixed Agent37 API host"
+        )]
+        let http = reqwest::Client::builder()
+            .tcp_keepalive(Duration::from_secs(15))
+            .build()
+            .expect("http client");
+        Self { http, key }
     }
 
     /// One call; `exec` sends to the sandbox host with `X-Agent37-Key`.

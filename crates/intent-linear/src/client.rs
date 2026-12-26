@@ -37,6 +37,10 @@ impl LinearClient {
     /// Build a client from a personal API key, optionally targeting a custom
     /// endpoint (defaults to [`LINEAR_API_URL`]).
     pub fn new(api_key: &str, base_url: Option<&str>) -> Result<Self> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "fixed provider host (api.linear.app); base_url override is test-only"
+        )]
         let http = reqwest::Client::builder()
             .build()
             .map_err(|e| Error::Config(format!("failed to build http client: {e}")))?;

@@ -224,6 +224,10 @@ async fn build_pinned_client_inner(
 ) -> Result<reqwest::Client, String> {
     let parsed =
         reqwest::Url::parse(raw_url).map_err(|_| "invalid outbound HTTP URL".to_owned())?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "pinned-client helper itself; applies egress pinning before build"
+    )]
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none());
@@ -237,6 +241,10 @@ async fn build_pinned_client_inner(
         builder = builder.retry(reqwest::retry::never());
     }
     let builder = apply_egress_pinning(builder, &parsed, policy).await?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "pinned-client helper itself; egress pinning was applied above"
+    )]
     builder
         .build()
         .map_err(|e| format!("http client init failed: {e}"))
