@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.560] - 2026-12-26
+
+### 🚀 Features
+
+- *(server)* Import workspace transfer git bundles directly into repository service ([#4752](https://github.com/intent-hq/intentd/pull/4752))
+
+
 ## [0.11.559] - 2026-12-26
 
 ### 🚀 Features
