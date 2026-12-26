@@ -40,6 +40,10 @@ impl ElevenLabsEngine {
     /// Build an engine from an API key, optionally targeting a custom
     /// endpoint (defaults to [`ELEVENLABS_API_BASE_URL`]).
     pub fn new(api_key: &str, base_url: Option<&str>) -> Result<Self> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "fixed provider host (api.elevenlabs.io); base_url override is test-only"
+        )]
         let http = reqwest::Client::builder()
             .build()
             .map_err(|e| Error::Config(format!("failed to build http client: {e}")))?;

@@ -1236,6 +1236,10 @@ pub(crate) async fn fetch_unsloth_models() -> ProviderModelsFetch {
 /// [`decode_hf_body`] inflates it. Not unit-tested against the network; see
 /// [`decode_hf_body`] and [`unsloth_fetch_outcome`] for the pure logic.
 async fn fetch_unsloth_hf_catalog(timeout: Duration) -> Result<String, String> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixed provider host (UNSLOTH_HF_API_URL on huggingface.co)"
+    )]
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .build()

@@ -37,6 +37,10 @@ impl FalEngine {
         let mut authorization = reqwest::header::HeaderValue::from_str(&format!("Key {key}"))
             .map_err(|_| Error::Config("invalid fal.ai API key".into()))?;
         authorization.set_sensitive(true);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "fixed provider host (fal.run); base_url override is test-only"
+        )]
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(60))

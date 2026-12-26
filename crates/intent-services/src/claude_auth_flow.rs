@@ -1017,6 +1017,10 @@ async fn publish_flow_event(services: &Services, snapshot: &AuthFlowSnapshot) {
 
 async fn replay_loopback_callback(port: u16, query: &str) -> Result<bool> {
     let url = format!("http://127.0.0.1:{port}/callback?{query}");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "desktop-only loopback OAuth callback replay (refused in orchestrator mode)"
+    )]
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(CALLBACK_REPLAY_TIMEOUT)

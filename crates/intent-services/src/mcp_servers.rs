@@ -4802,6 +4802,10 @@ for line in sys.stdin:
             }
         });
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "unit test targeting loopback listener to exercise timeout handling"
+        )]
         let client = reqwest::Client::builder()
             .timeout(intentd_test_support::test_timeout(Duration::from_millis(
                 200,
@@ -5465,6 +5469,10 @@ for line in sys.stdin:
                 held.push(sock);
             }
         });
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "unit test targeting loopback listener to verify timeout error classification"
+        )]
         let client = reqwest::Client::builder()
             .timeout(intentd_test_support::test_timeout(Duration::from_millis(
                 100,

@@ -373,6 +373,10 @@ fn relay_targets(map: &serde_json::Value) -> Vec<RelayTarget> {
 /// to any port (intent#9825).
 async fn check_relay(url: &str) -> Result<()> {
     let unreachable = |why: String| Error::Internal(format!("{RELAY_UNREACHABLE} ({url}): {why}"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "desktop-only intentd binary probing configured DERP relay map"
+    )]
     let client = reqwest::Client::builder()
         .timeout(RELAY_MAP_TIMEOUT)
         .build()
@@ -392,6 +396,10 @@ async fn check_relay(url: &str) -> Result<()> {
     }
     // A relay may serve a self-signed certificate (pinned by `CertName`,
     // which tailcat checks); this probe only asks whether it answers.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "desktop-only intentd binary probing DERP relay node liveness"
+    )]
     let probe = reqwest::Client::builder()
         .timeout(RELAY_NODE_TIMEOUT)
         .danger_accept_invalid_certs(true)

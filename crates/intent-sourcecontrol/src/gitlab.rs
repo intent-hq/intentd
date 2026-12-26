@@ -226,6 +226,10 @@ impl GitLabSourceControl {
         descriptor: GitlabDescriptor,
         credentials: Arc<dyn GitlabRequestCredentials>,
     ) -> Result<Self> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "used only under EgressPolicy::Unrestricted; restricted requests use egress_http::build_pinned_client_no_retry"
+        )]
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())

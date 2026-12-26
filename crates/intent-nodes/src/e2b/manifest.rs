@@ -53,6 +53,10 @@ pub async fn fetch_template_manifest(
     version: &str,
     timeout: Duration,
 ) -> Result<TemplateManifest, E2bError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixed release manifest host (GitHub Releases / operator env); never user-supplied"
+    )]
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .build()

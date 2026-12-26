@@ -200,6 +200,10 @@ impl NorthflankClient {
                 "the Northflank API token is not configured",
             ));
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "fixed cloud provider host (Northflank API); overrides are operator env or test-only"
+        )]
         let http = reqwest::Client::builder()
             .connect_timeout(config.connect_timeout)
             .build()

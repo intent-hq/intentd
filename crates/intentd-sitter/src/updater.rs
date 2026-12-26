@@ -267,6 +267,10 @@ impl Updater {
         if base_urls.is_empty() {
             return Err(UpdateError::NoBaseUrls);
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "desktop-only sitter self-updater fetching verified release artifacts"
+        )]
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .user_agent(telemetry::user_agent())
@@ -623,6 +627,10 @@ impl Updater {
             },
         )
         .map_err(|e| UpdateError::InvalidEndpoint(format!("{}: {e}", endpoint.base_url)))?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "desktop-only sitter self-updater checking verified update endpoint"
+        )]
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .user_agent(telemetry::user_agent())

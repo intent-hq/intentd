@@ -128,6 +128,10 @@ impl fmt::Debug for OAuthApp {
 }
 
 fn http_client() -> Result<reqwest::Client> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixed OAuth provider hosts (GitHub, Google) in standalone account service; overrides are test-only"
+    )]
     reqwest::Client::builder()
         .timeout(PROVIDER_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())

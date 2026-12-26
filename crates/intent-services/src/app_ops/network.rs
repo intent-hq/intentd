@@ -550,6 +550,10 @@ pub(crate) async fn run_with_egress(
     loop {
         check_scope(grant, &url, &method)?;
         let pinned = checked_addrs(&url, allow_private, egress_policy).await?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "enforces EgressPolicy per hop via checked_addrs, no_proxy, and resolve_to_addrs"
+        )]
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

@@ -462,6 +462,10 @@ async fn run_contract(backend: Arc<dyn ObjectStore>, expect_presign: bool) {
         Ok(presigned) => {
             assert!(expect_presign, "unexpected presign_get support");
             assert!(presigned.expires_at > SystemTime::now());
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "contract test fetching a presigned URL from local test object store"
+            )]
             let resp = reqwest::get(&presigned.url)
                 .await
                 .expect("HTTP GET presigned URL");

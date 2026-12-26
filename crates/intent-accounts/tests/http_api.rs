@@ -29,12 +29,17 @@ async fn api(h: &Harness) -> Api {
     let server = tokio::spawn(intent_accounts::http::serve(listener, service, async {
         let _ = stopped.await;
     }));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "integration test client targeting loopback account API server"
+    )]
+    let http = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .unwrap();
     Api {
         base,
-        http: reqwest::Client::builder()
-            .redirect(Policy::none())
-            .build()
-            .unwrap(),
+        http,
         stop: Some(stop),
         server,
     }
