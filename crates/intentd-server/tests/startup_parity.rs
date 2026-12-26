@@ -74,6 +74,13 @@ const STEPS: &[(&str, Step)] = &[
         Wired("EgressAllowlist::parse"),
     ),
     ("intent_core::EgressAllowlist::default", Plumbing),
+    // Derived in `intentd` for the tunnel supervisor; `intentd-server` does not
+    // run the tunnel and computes the per-tenant `EgressPolicy` via
+    // `Services::egress_policy()` from `.with_egress_allowlist`.
+    (
+        "intent_core::EgressPolicy::for_daemon",
+        Wired("with_egress_allowlist"),
+    ),
     // Replaced: a tenant's provider profiles and remote choices live in its
     // Postgres rows (`crate::provider_profiles`), never under the tenant dir.
     (
