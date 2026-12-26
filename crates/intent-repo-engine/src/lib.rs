@@ -23,6 +23,7 @@ pub mod maintenance;
 pub mod postgres_store;
 pub mod pre_receive;
 pub mod ref_store;
+pub mod remote_url;
 pub mod scratch;
 
 pub use cache::{CacheLease, RepoCache};
@@ -50,3 +51,4 @@ pub use ref_store::{
     RefExpectation, RefStore, RefUpdate, RefUpdateOutcome, RepoLease, RepositoryPackRecord,
     RepositoryRecord, RepositoryState,
 };
+pub use remote_url::{ImportRemoteUrl, RemoteUrlError, ValidatedRemoteUrl};
