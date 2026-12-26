@@ -695,17 +695,29 @@ impl ReposServiceClient {
             name: &req.name,
             hub_key: &req.hub_key,
             remote_url: &req.remote_url,
-            default_branch: req.default_branch.as_deref(),
+            default_branch: req
+                .default_branch
+                .as_ref()
+                .and_then(intent_git::RefName::branch_name),
             workspace_id: &req.workspace_id,
-            workspace_branch: &req.workspace_branch,
+            workspace_branch: req
+                .workspace_branch
+                .branch_name()
+                .unwrap_or(req.workspace_branch.as_str()),
             workspace_head_sha: &req.workspace_head_sha,
             workspace_wip_commit_sha: req.workspace_wip_commit_sha.as_deref(),
-            base_ref: req.base_ref.as_deref(),
+            base_ref: req
+                .base_ref
+                .as_ref()
+                .and_then(intent_git::RefName::branch_name),
             base_sha: req.base_sha.as_deref(),
             tracking_refs: req
                 .tracking_refs
                 .iter()
-                .map(|(name, target)| RefEntryWireOut { name, target })
+                .map(|(name, target)| RefEntryWireOut {
+                    name: name.as_str(),
+                    target,
+                })
                 .collect(),
             tenant_lease_epoch,
         };
@@ -2961,10 +2973,12 @@ mod in_process {
                 .map_err(map_engine_err)?
                 .ok_or_else(|| Error::NotFound(format!("repository {repo_id} not found")))?;
             let store = self.tenant_store(&tid);
+            let branch = intent_git::RefName::branch(branch)
+                .map_err(|e| Error::InvalidParams(format!("invalid branch name: {e}")))?;
             let engine_req = PushToForgeRequest {
                 repo_id: repo_id.to_owned(),
                 remote_url: repo.remote_url,
-                branch: branch.to_owned(),
+                branch,
                 from_ref_or_commit: from_ref_or_commit.to_owned(),
                 expected_remote_head: match expected_remote_head {
                     ExpectedRemoteHeadWire::Absent => ExpectedRemoteHead::Absent,

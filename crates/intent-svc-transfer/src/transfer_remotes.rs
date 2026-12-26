@@ -203,33 +203,15 @@ fn safe_host_port(host: &str) -> bool {
 }
 
 /// Validate a full ref name under a fixed `prefix` (`refs/remotes/<name>/`
-/// or `refs/heads/`) against git's ref-format rules, so a manifest can never
+/// or `refs/heads/`) against [`intent_git::RefName`], so a manifest can never
 /// steer a fetch or upstream at an unexpected destination.
 pub(crate) fn validate_ref_under(name: &str, prefix: &str) -> std::result::Result<(), String> {
-    let Some(rest) = name.strip_prefix(prefix) else {
+    if !name.starts_with(prefix) {
         return Err(format!("ref {name:?} is not under {prefix}"));
-    };
-    let bad = |c: char| {
-        c.is_control() || c.is_whitespace() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
-    };
-    if rest.is_empty()
-        || rest.contains("..")
-        || rest.contains("@{")
-        || rest.ends_with('.')
-        || rest.chars().any(bad)
-    {
-        return Err(format!("ref {name:?} is not a valid ref name"));
     }
-    for component in rest.split('/') {
-        if component.is_empty()
-            || component.starts_with('.')
-            || has_lock_suffix(component)
-            || component == "@"
-        {
-            return Err(format!("ref {name:?} is not a valid ref name"));
-        }
-    }
-    Ok(())
+    intent_git::RefName::parse_under(name, prefix)
+        .map(|_| ())
+        .map_err(|_| format!("ref {name:?} is not a valid ref name"))
 }
 
 fn has_lock_suffix(s: &str) -> bool {

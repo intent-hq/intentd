@@ -58,7 +58,7 @@ fn shape(input: &WorkspaceCreate) -> Result<()> {
     if input
         .branch
         .as_deref()
-        .is_some_and(|b| !git2::Reference::is_valid_name(&format!("refs/heads/{b}")))
+        .is_some_and(|b| intent_git::RefName::branch(b).is_err())
     {
         return Err(Error::InvalidParams("invalid workspace branch".into()));
     }
