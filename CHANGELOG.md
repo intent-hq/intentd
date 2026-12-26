@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.559] - 2026-12-26
+
+### 🚀 Features
+
+- *(server)* Enforce SSRF egress policy on MCP, GitHub, and GitLab HTTP clients ([#4744](https://github.com/intent-hq/intentd/pull/4744))
+
+### 🔧 Refactor
+
+- *(server)* Remove legacy orchestrator storage mode and start-up migration ([#4747](https://github.com/intent-hq/intentd/pull/4747))
+
+
 ## [0.11.558] - 2026-12-26
 
 ### 🚀 Features
