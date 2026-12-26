@@ -9,7 +9,8 @@
 //!    prunes workspace refs, and nothing under the server's `workspaces_root`
 //!    holds repository data.
 //! 3. Stale tenant-lease epoch is fenced by `intentd-repos`.
-//! 4. Self-hosted tenant keeps `LocalRepositoryHost` (`holds_local_mirror() == true`).
+//! 4. Self-hosted tenant without a repository transport fails closed via
+//!    `UnconfiguredOrchestratorRepositoryHost` (`holds_local_mirror() == false`).
 //!
 //! Needs `--features postgres` and `INTENT_STORE_TEST_PG_URL`; skipped without
 //! the URL unless `INTENT_STORE_REQUIRE_PG=1`. S3/MinIO skips only when `minio`
@@ -1064,7 +1065,7 @@ async fn cloud_tenant_without_repos_url_refuses_repository_workspace_with_cloud_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn self_hosted_tenant_keeps_local_repository_host() {
+async fn self_hosted_tenant_without_repos_fails_closed_with_unconfigured_host() {
     let Some(pool) = pool().await else {
         return;
     };
@@ -1085,9 +1086,20 @@ async fn self_hosted_tenant_keeps_local_repository_host() {
     .await
     .expect("serve self-hosted tenant");
 
+    let host = served.services().repository_host();
     assert!(
-        served.services().repository_host().holds_local_mirror(),
-        "self-hosted tenant must keep LocalRepositoryHost"
+        !host.holds_local_mirror(),
+        "self-hosted tenant must not fall back to LocalRepositoryHost"
+    );
+    let err = host
+        .read_git_config(Path::new("/cloud/repo"))
+        .await
+        .expect_err("unconfigured orchestrator repository host must fail closed");
+    let msg = err.to_string();
+    assert!(msg.contains(REPOS_URL_ENV), "unexpected error: {msg}");
+    assert!(
+        !msg.contains(intentd_server::object_storage::ORCHESTRATOR_STORAGE_MODE_ENV),
+        "error must not suggest removed env var: {msg}"
     );
     served.fence().fire("test: done");
     served.stopped().await;
@@ -2582,35 +2594,6 @@ async fn self_hosted_orchestrator_in_process_fs_object_store_end_to_end() {
     }
     replica.shutdown().await;
 
-    // 4. Tenant-open preflight refuses a self-hosted tenant with unmigrated
-    //    legacy files under `<tenant_dir>/workspaces` in object mode.
-    let legacy_tenant = format!("t-self-legacy-preflight-{}", run_id());
-    let legacy_dir = dir.path().join("legacy-check");
-    let legacy_ws_dir = intentd_server::tenant_dir(&legacy_dir, &legacy_tenant)
-        .join("workspaces")
-        .join("old-hub");
-    std::fs::create_dir_all(&legacy_ws_dir).unwrap();
-    let preflight_err = serve_tenant_with_kind_and_repos_transport(
-        pool.clone(),
-        &legacy_tenant,
-        &legacy_dir,
-        "srv-preflight",
-        lease_timing(),
-        TenantSweepTiming::default(),
-        keyring(),
-        OrchestratorOnly::for_tests(),
-        TenantKind::SelfHosted,
-        Some(Arc::clone(&transport)),
-    )
-    .await
-    .err()
-    .expect("tenant with non-empty legacy workspaces dir must be refused in object mode");
-    let preflight_msg = preflight_err.to_string();
-    assert!(
-        preflight_msg.contains("INTENTD_ORCHESTRATOR_STORAGE_MODE=legacy"),
-        "preflight error must name INTENTD_ORCHESTRATOR_STORAGE_MODE=legacy, got: {preflight_msg}"
-    );
-
     assert_no_repo_data(&data_dir);
     served.fence().fire("test: done");
     served.stopped().await;
@@ -2788,10 +2771,7 @@ async fn self_hosted_orchestrator_failover_sigkill_creates_and_merges_pr_with_ze
         .env("INTENTD_SERVER_INSTANCE", "srv-self-holder-1")
         .env("INTENTD_SERVER_WS_PORT", "0")
         .env("INTENTD_DATA_DIR", &server1_data_dir)
-        .env(
-            intentd_server::object_storage::ORCHESTRATOR_STORAGE_MODE_ENV,
-            "object",
-        )
+        .env_remove(intentd_server::object_storage::ORCHESTRATOR_STORAGE_MODE_ENV)
         .env(
             intentd_server::object_storage::FS_DIR_ENV,
             &shared_objects_dir,

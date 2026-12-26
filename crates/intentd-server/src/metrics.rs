@@ -14,7 +14,6 @@ pub struct ServerMetricsSnapshot {
     pub tenants_replica: usize,
     pub clients_connected: usize,
     pub guest_connections: usize,
-    pub tenants_migrating: usize,
     pub ready: bool,
     /// `"connected"`, `"disconnected"`, or `"not_used"`.
     pub nats_state: &'static str,
@@ -169,17 +168,6 @@ impl ServerMetrics {
             out,
             "intentd_server_guest_connections {}",
             snap.guest_connections
-        );
-
-        let _ = writeln!(
-            out,
-            "# HELP intentd_server_tenants_migrating Tenants currently running start-up storage migration."
-        );
-        let _ = writeln!(out, "# TYPE intentd_server_tenants_migrating gauge");
-        let _ = writeln!(
-            out,
-            "intentd_server_tenants_migrating {}",
-            snap.tenants_migrating
         );
 
         let _ = writeln!(
@@ -421,7 +409,6 @@ mod tests {
             tenants_replica: 1,
             clients_connected: 5,
             guest_connections: 3,
-            tenants_migrating: 0,
             ready: true,
             nats_state: "connected",
             object_storage_health: Some("ok"),
@@ -434,7 +421,6 @@ mod tests {
             "intentd_server_tenants_mounted{role=\"replica\"} 1\n",
             "intentd_server_clients_connected 5\n",
             "intentd_server_guest_connections 3\n",
-            "intentd_server_tenants_migrating 0\n",
             "intentd_server_ready 1\n",
             "intentd_server_nats_connected 1\n",
             "intentd_server_object_storage_ok 1\n",
@@ -469,7 +455,6 @@ mod tests {
             tenants_replica: 0,
             clients_connected: 0,
             guest_connections: 0,
-            tenants_migrating: 1,
             ready: false,
             nats_state: "not_used",
             object_storage_health: None,
@@ -477,7 +462,6 @@ mod tests {
         };
         let minimal_text = m.render_prometheus(&minimal);
         assert!(minimal_text.contains("intentd_server_ready 0\n"));
-        assert!(minimal_text.contains("intentd_server_tenants_migrating 1\n"));
         assert!(!minimal_text.contains("intentd_server_nats_connected"));
         assert!(!minimal_text.contains("intentd_server_object_storage_ok"));
     }

@@ -1761,11 +1761,10 @@ impl RepositoryHost for ReposServiceHost {
 }
 
 /// Fail-closed [`RepositoryHost`] installed for `TenantKind::SelfHosted`
-/// tenants in object mode when multi-replica mode has neither
-/// `INTENTD_REPOS_URL` nor a shared object store (`INTENTD_OBJECTS_S3_BUCKET`
-/// or `INTENTD_OBJECTS_FS_DIR`) configured. Refuses every repository operation
-/// instead of falling back to pod-local `<data_dir>/objects` or
-/// `<tenant_dir>/workspaces`.
+/// tenants when multi-replica mode has neither `INTENTD_REPOS_URL` nor a
+/// shared object store (`INTENTD_OBJECTS_S3_BUCKET` or `INTENTD_OBJECTS_FS_DIR`)
+/// configured. Refuses every repository operation instead of falling back to
+/// pod-local `<data_dir>/objects` or `<tenant_dir>/workspaces`.
 #[derive(Debug, Default)]
 pub struct UnconfiguredOrchestratorRepositoryHost;
 
@@ -1773,8 +1772,7 @@ impl UnconfiguredOrchestratorRepositoryHost {
     fn refused(op: &str) -> Error {
         Error::InvalidParams(format!(
             "{op}: multi-replica orchestrator object storage is not configured; \
-             set INTENTD_REPOS_URL, INTENTD_OBJECTS_S3_BUCKET, or INTENTD_OBJECTS_FS_DIR \
-             (or set INTENTD_ORCHESTRATOR_STORAGE_MODE=legacy)"
+             set INTENTD_REPOS_URL, INTENTD_OBJECTS_S3_BUCKET, or INTENTD_OBJECTS_FS_DIR"
         ))
     }
 }
@@ -2850,8 +2848,8 @@ mod tests {
         let msg = err.to_string();
         assert!(
             msg.contains(REPOS_URL_ENV)
-                && msg.contains(crate::object_storage::ORCHESTRATOR_STORAGE_MODE_ENV),
-            "error should name repos URL and legacy override: {msg}"
+                && !msg.contains(crate::object_storage::ORCHESTRATOR_STORAGE_MODE_ENV),
+            "error should name repos URL and not mention removed storage-mode env: {msg}"
         );
         assert!(host.remote_url(Path::new("/cloud/repo"), "origin").is_err());
         assert!(host

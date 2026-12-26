@@ -18,16 +18,14 @@
 //!      (`include_cloud = false, include_static = true`) discovers and deletes
 //!      ONLY `PlacementKind::Static` deleted tenants, never `Cloud` (R7, R14),
 //!      and never touches `repos/`.
-//! 2. `self_hosted_legacy_a7_preflight_refuses_unmigrated_rows_and_dirs`:
-//!    - Verifies tenant-open preflight refuses `SelfHosted` in object mode when
-//!      unmigrated Postgres rows (`attachments.object_key IS NULL`, `intent_app`
-//!      without `bundleFiles`) or non-empty legacy disk directories
-//!      (`assets/`, `apps/`, `script-output/`, `chief-cwd/.intent/attachments/`)
-//!      exist, releases the tenant lease cleanly, and still allows legacy mode.
+//! 2. `self_hosted_tenant_opens_in_object_mode_without_migration_and_fails_closed_when_unconfigured`:
+//!    - Verifies a fresh `TenantKind::SelfHosted` tenant opens directly in object
+//!      mode without running any start-up migration or writing a migration marker.
+//!    - Verifies opening without an object store or repository transport installs
+//!      fail-closed `UnconfiguredOrchestrator*` ports and `UnconfiguredOrchestratorRepositoryHost`.
 //! 3. `self_hosted_fs_two_process_sigkill_failover_and_ready_health_e2e`:
 //!    - Spawns two real `intentd-server` OS child processes in static mode with
-//!      `INTENTD_ORCHESTRATOR_STORAGE_MODE=object` and
-//!      `INTENTD_OBJECTS_FS_DIR=<shared_dir>`.
+//!      `INTENTD_OBJECTS_FS_DIR=<shared_dir>` (storage mode env unset).
 //!    - Verifies `GET /ready` reports `200 OK` with `"objectStorage":"ok"` (R12).
 //!    - Commits attachment, note asset, status image, and app bundle over UDS
 //!      JSON-RPC on holder 1, runs a disk census, abruptly `SIGKILL`s holder 1,
@@ -37,8 +35,7 @@
 //!      read parity for every artifact (R10, R11).
 //! 4. `self_hosted_multi_replica_object_mode_refuses_pod_local_default`:
 //!    - Spawns a real `intentd-server` child with `INTENTD_SERVER_REPLICA=1`
-//!      plus `INTENTD_SERVER_REQUEST_WRITES=1` and
-//!      `INTENTD_ORCHESTRATOR_STORAGE_MODE=object` and neither
+//!      plus `INTENTD_SERVER_REQUEST_WRITES=1` and neither
 //!      `INTENTD_OBJECTS_S3_BUCKET` nor `INTENTD_OBJECTS_FS_DIR`.
 //!    - Proves `<data_dir>/objects` is never created and object storage writes
 //!      fail closed with `storage-unavailable` (R13).
@@ -67,7 +64,7 @@ use intent_store::postgres::{
     self as pg, add_tenant_placement, set_tenant_placement_status, PlacementKind, PlacementStatus,
     SecretKeyring, TenantId as PgTenantId, LEASE_TTL,
 };
-use intent_store::{AttachmentRecord, OrchestratorOnly};
+use intent_store::OrchestratorOnly;
 use intentd_server::listen::{INSECURE_ENV, SOCKET_ENV, TLS_DIR_ENV, WS_PORT_ENV};
 use intentd_server::object_storage::{
     ObjectStorageBackend, ObjectStorageLimits, TenantObjectDeletionConfig,
@@ -309,6 +306,7 @@ fn spawn_static_server_child(
         .env_remove(intentd_server::HANDOFF_ENV)
         .env_remove(intentd_server::object_storage::S3_BUCKET_ENV)
         .env_remove(FS_DIR_ENV)
+        .env_remove(ORCHESTRATOR_STORAGE_MODE_ENV)
         .env_remove(intentd_server::repos::REPOS_URL_ENV)
         .env(intentd_server::CLAIM_WAIT_ENV, "0")
         .stdin(std::process::Stdio::null())
@@ -705,7 +703,8 @@ async fn self_hosted_fs_object_storage_roundtrip_census_and_jobs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn self_hosted_legacy_a7_preflight_refuses_unmigrated_rows_and_dirs() {
+async fn self_hosted_tenant_opens_in_object_mode_without_migration_and_fails_closed_when_unconfigured(
+) {
     let Some(url) = pg_url() else { return };
     let pool = pg::connect(&url, 4).await.unwrap();
     pg::migrate(&pool).await.unwrap();
@@ -716,238 +715,15 @@ async fn self_hosted_legacy_a7_preflight_refuses_unmigrated_rows_and_dirs() {
         ObjectStorageLimits::default(),
     ));
 
-    // Case 1: unmigrated attachment row (`object_key IS NULL`).
-    let t_att = format!("t-preflight-att-{}", run_id());
-    let mut legacy = serve_tenant_with_kind_and_deps(
+    // 1. A fresh self-hosted tenant opens directly in object mode with no
+    // start-up migration step and no migration marker written to settings.
+    let tenant = format!("t-open-obj-{}", run_id());
+    let data_dir = tmp.path().join("d-obj");
+    let served = serve_tenant_with_kind_and_deps(
         pool.clone(),
-        &t_att,
-        &tmp.path().join("d-att"),
-        "srv-legacy-1",
-        lease_timing(),
-        TenantSweepTiming::default(),
-        test_keyring(),
-        OrchestratorOnly::for_tests(),
-        TenantKind::SelfHosted,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    let ws = WorkspaceId::from_string(format!("ws-pf-{}", run_id()));
-    legacy
-        .services()
-        .store()
-        .insert_workspace(&Workspace {
-            id: ws.clone(),
-            title: "pf".into(),
-            branch: "main".into(),
-            created_at: "2026-01-01T00:00:00Z".into(),
-            updated_at: "2026-01-01T00:00:00Z".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    legacy
-        .services()
-        .store()
-        .insert_attachment(&AttachmentRecord {
-            id: "att-legacy-1".into(),
-            workspace_id: ws.clone(),
-            file_name: "legacy.txt".into(),
-            mime_type: Some("text/plain".into()),
-            size: 12,
-            uploaded_at: "2026-01-01T00:00:00Z".into(),
-            stored_path: ".intent/attachments/legacy.txt".into(),
-            object_key: None,
-            sha256: None,
-        })
-        .await
-        .unwrap();
-    legacy.drain(None).await;
-    legacy
-        .fence()
-        .fire("release legacy lease for preflight check");
-    legacy.stopped().await;
-    assert!(legacy
-        .lease()
-        .release()
-        .await
-        .expect("release legacy lease"));
-
-    let err = serve_tenant_with_kind_and_deps(
-        pool.clone(),
-        &t_att,
-        &tmp.path().join("d-att-fresh"),
-        "srv-obj-1",
-        lease_timing(),
-        TenantSweepTiming::default(),
-        test_keyring(),
-        OrchestratorOnly::for_tests(),
-        TenantKind::SelfHosted,
-        None,
-        Some(fs_backend.clone()),
-    )
-    .await
-    .err()
-    .expect("object mode must refuse tenant with object_key IS NULL attachment");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("object_key IS NULL"),
-        "unexpected error: {msg}"
-    );
-    assert!(
-        msg.contains(ORCHESTRATOR_STORAGE_MODE_ENV),
-        "unexpected error: {msg}"
-    );
-
-    // Lease must have been released so legacy mode opens immediately.
-    let reopened = serve_tenant_with_kind_and_deps(
-        pool.clone(),
-        &t_att,
-        &tmp.path().join("d-att-fresh"),
-        "srv-legacy-2",
-        lease_timing(),
-        TenantSweepTiming::default(),
-        test_keyring(),
-        OrchestratorOnly::for_tests(),
-        TenantKind::SelfHosted,
-        None,
-        None,
-    )
-    .await
-    .expect("legacy mode must still open after object-mode preflight refusal");
-    reopened.drain(None).await;
-
-    // Case 2: unmigrated installed app row without `bundleFiles`.
-    let t_app = format!("t-preflight-app-{}", run_id());
-    let mut legacy_app = serve_tenant_with_kind_and_deps(
-        pool.clone(),
-        &t_app,
-        &tmp.path().join("d-app"),
-        "srv-app-1",
-        lease_timing(),
-        TenantSweepTiming::default(),
-        test_keyring(),
-        OrchestratorOnly::for_tests(),
-        TenantKind::SelfHosted,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    legacy_app
-        .services()
-        .store()
-        .put_app_record(
-            "legacy-app",
-            r#"{"id":"legacy-app","bundleHash":"sha256:abc"}"#,
-            "2026-01-01T00:00:00Z",
-        )
-        .await
-        .unwrap();
-    legacy_app.drain(None).await;
-    legacy_app.fence().fire("release legacy app lease");
-    legacy_app.stopped().await;
-    assert!(legacy_app
-        .lease()
-        .release()
-        .await
-        .expect("release legacy app lease"));
-
-    let app_err = serve_tenant_with_kind_and_deps(
-        pool.clone(),
-        &t_app,
-        &tmp.path().join("d-app-fresh"),
-        "srv-app-obj",
-        lease_timing(),
-        TenantSweepTiming::default(),
-        test_keyring(),
-        OrchestratorOnly::for_tests(),
-        TenantKind::SelfHosted,
-        None,
-        Some(fs_backend.clone()),
-    )
-    .await
-    .err()
-    .expect("object mode must refuse tenant with legacy app lacking bundleFiles");
-    assert!(
-        app_err.to_string().contains("bundleFiles"),
-        "unexpected error: {app_err}"
-    );
-
-    // Case 3: non-empty legacy disk directories (`assets`, `apps`, `script-output`,
-    // `chief-cwd/.intent/attachments`).
-    for rel in [
-        "assets",
-        "apps",
-        "script-output",
-        "chief-cwd/.intent/attachments",
-    ] {
-        let t_dir_name = format!("t-pf-dir-{}-{}", rel.replace(['/', '.'], "-"), run_id());
-        let data_dir = tmp.path().join(format!("d-{t_dir_name}"));
-        let legacy_dir = intentd_server::tenant_dir(&data_dir, &t_dir_name).join(rel);
-        std::fs::create_dir_all(&legacy_dir).unwrap();
-        std::fs::write(legacy_dir.join("file.bin"), b"legacy").unwrap();
-        let dir_err = serve_tenant_with_kind_and_deps(
-            pool.clone(),
-            &t_dir_name,
-            &data_dir,
-            "srv-dir-obj",
-            lease_timing(),
-            TenantSweepTiming::default(),
-            test_keyring(),
-            OrchestratorOnly::for_tests(),
-            TenantKind::SelfHosted,
-            None,
-            Some(fs_backend.clone()),
-        )
-        .await
-        .err()
-        .unwrap_or_else(|| panic!("object mode must refuse non-empty {rel}"));
-        assert!(
-            dir_err.to_string().contains("non-empty"),
-            "expected non-empty preflight error for {rel}, got: {dir_err}"
-        );
-    }
-
-    // Case 4: legacy directory inspection error (e.g. non-directory blocking
-    // `read_dir`) fails closed and releases the tenant lease rather than
-    // silently treating the directory as empty.
-    let t_err_dir = format!("t-pf-err-{}", run_id());
-    let err_data_dir = tmp.path().join(format!("d-{t_err_dir}"));
-    let err_assets_path = intentd_server::tenant_dir(&err_data_dir, &t_err_dir).join("assets");
-    std::fs::create_dir_all(err_assets_path.parent().unwrap()).unwrap();
-    std::fs::write(&err_assets_path, b"not-a-directory").unwrap();
-    let inspect_err = serve_tenant_with_kind_and_deps(
-        pool.clone(),
-        &t_err_dir,
-        &err_data_dir,
-        "srv-err-obj",
-        lease_timing(),
-        TenantSweepTiming::default(),
-        test_keyring(),
-        OrchestratorOnly::for_tests(),
-        TenantKind::SelfHosted,
-        None,
-        Some(fs_backend.clone()),
-    )
-    .await
-    .err()
-    .expect("object mode must fail closed when legacy dir inspection fails");
-    assert!(
-        inspect_err
-            .to_string()
-            .contains("inspect legacy storage directory"),
-        "expected directory inspection error, got: {inspect_err}"
-    );
-    // Once the obstructing file is removed, object mode opens immediately —
-    // proving the failed preflight released the tenant lease.
-    std::fs::remove_file(&err_assets_path).unwrap();
-    let recovered_open = serve_tenant_with_kind_and_deps(
-        pool.clone(),
-        &t_err_dir,
-        &err_data_dir,
-        "srv-err-obj-2",
+        &tenant,
+        &data_dir,
+        "srv-obj-open",
         lease_timing(),
         TenantSweepTiming::default(),
         test_keyring(),
@@ -957,8 +733,86 @@ async fn self_hosted_legacy_a7_preflight_refuses_unmigrated_rows_and_dirs() {
         Some(fs_backend),
     )
     .await
-    .expect("object mode must open after inspection error clears and lease was released");
-    recovered_open.drain(None).await;
+    .expect("fresh self-hosted tenant opens directly in object mode");
+
+    assert_eq!(
+        served
+            .services()
+            .store()
+            .get_setting("storage.objectMigrationVersion")
+            .await
+            .unwrap(),
+        None,
+        "no migration marker must be written when start-up migration is removed"
+    );
+    assert!(
+        !served.services().repository_host().holds_local_mirror(),
+        "self-hosted tenant must never fall back to a local mirror"
+    );
+    let placed = with_caller(
+        owner(),
+        served.services().file_place_attachment(
+            WorkspaceId::chief(),
+            "hello.txt".into(),
+            Some(base64::engine::general_purpose::STANDARD.encode(b"hello")),
+            None,
+            Some("text/plain".into()),
+            None,
+        ),
+    )
+    .await
+    .expect("object-backed attachment write succeeds immediately");
+    assert!(placed["attachmentId"].as_str().is_some());
+    assert!(
+        collect_stray_files(&data_dir, &tenant).is_empty(),
+        "no durable files under tenant data_dir"
+    );
+    served.drain(None).await;
+
+    // 2. A self-hosted tenant opened without an object store or repos transport
+    // fails closed via `UnconfiguredOrchestrator*` (never falling back to disk).
+    let unconf_tenant = format!("t-open-unconf-{}", run_id());
+    let unconf = serve_tenant_with_kind_and_deps(
+        pool.clone(),
+        &unconf_tenant,
+        &tmp.path().join("d-unconf"),
+        "srv-unconf",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        test_keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        None,
+        None,
+    )
+    .await
+    .expect("unconfigured self-hosted tenant still opens");
+    assert!(
+        !unconf.services().repository_host().holds_local_mirror(),
+        "unconfigured self-hosted tenant must not use LocalRepositoryHost"
+    );
+    let att_err = with_caller(
+        owner(),
+        unconf.services().file_place_attachment(
+            WorkspaceId::chief(),
+            "blocked.txt".into(),
+            Some(base64::engine::general_purpose::STANDARD.encode(b"blocked")),
+            None,
+            Some("text/plain".into()),
+            None,
+        ),
+    )
+    .await
+    .expect_err("unconfigured self-hosted tenant must refuse object writes");
+    assert!(
+        matches!(att_err, Error::StorageUnavailable(_)),
+        "expected StorageUnavailable, got {att_err:?}"
+    );
+    assert!(
+        !att_err.to_string().contains(ORCHESTRATOR_STORAGE_MODE_ENV),
+        "error must not suggest removed env var: {att_err}"
+    );
+    unconf.drain(None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1089,10 +943,7 @@ async fn self_hosted_fs_two_process_sigkill_failover_and_ready_health_e2e() {
     let h1_sock = work.path().join("holder1.sock");
     let h1_tls = work.path().join("holder1-tls");
     let h1_log = work.path().join("holder1.log");
-    let env = [
-        (ORCHESTRATOR_STORAGE_MODE_ENV, "object"),
-        (FS_DIR_ENV, shared_fs_str.as_str()),
-    ];
+    let env = [(FS_DIR_ENV, shared_fs_str.as_str())];
     let mut holder1 = spawn_static_server_child(
         &db_url,
         "sh-holder-1",
@@ -1251,7 +1102,6 @@ async fn self_hosted_fs_two_process_sigkill_failover_and_ready_health_e2e() {
     let h2_log = work.path().join("holder2.log");
     let claim_wait_secs = (LEASE_TTL.as_secs() + 30).to_string();
     let env2 = [
-        (ORCHESTRATOR_STORAGE_MODE_ENV, "object"),
         (FS_DIR_ENV, shared_fs_str.as_str()),
         (intentd_server::CLAIM_WAIT_ENV, claim_wait_secs.as_str()),
     ];
@@ -1432,12 +1282,10 @@ async fn self_hosted_multi_replica_object_mode_refuses_pod_local_default() {
     let log = work.path().join("pod.log");
     let secrets_key_b64 = base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]);
 
-    // Multi-replica mode (`REPLICA=1` + `REQUEST_WRITES=1`) + `object` mode with
-    // NEITHER S3 NOR `INTENTD_OBJECTS_FS_DIR`: must NEVER fall back to
-    // `<data_dir>/objects`, and object-storage operations must fail closed with
-    // `storage-unavailable` (R13).
+    // Multi-replica mode (`REPLICA=1` + `REQUEST_WRITES=1`) with NEITHER S3 NOR
+    // `INTENTD_OBJECTS_FS_DIR`: must NEVER fall back to `<data_dir>/objects`,
+    // and object-storage operations must fail closed with `storage-unavailable` (R13).
     let env = [
-        (ORCHESTRATOR_STORAGE_MODE_ENV, "object"),
         (intentd_server::REPLICA_ENV, "1"),
         (intentd_server::REQUEST_WRITES_ENV, "1"),
     ];

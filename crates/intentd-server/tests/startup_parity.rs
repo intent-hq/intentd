@@ -35,9 +35,18 @@ use Step::{Gap, Plumbing, Refused, Wired};
 /// them.
 const STEPS: &[(&str, Step)] = &[
     // The services the orchestrator builds per tenant (`tenant_services`).
-    (".with_apps_dir", Wired("with_apps_dir")),
-    (".with_assets_root", Wired("with_assets_root")),
-    (".with_chief_cwd_root", Wired("with_chief_cwd_root")),
+    (
+        ".with_apps_dir",
+        Refused("orchestrator tenants store app bundles in object storage (`AppBundles`), never a local apps directory"),
+    ),
+    (
+        ".with_assets_root",
+        Refused("orchestrator tenants store note assets in object storage (`AssetBlobs`), never a local assets directory"),
+    ),
+    (
+        ".with_chief_cwd_root",
+        Refused("orchestrator tenants store attachments in object storage (`AttachmentBlobs`) and refuse local `__chief__` file writes"),
+    ),
     (".with_event_bus", Wired("with_event_bus")),
     (".with_models_cache_dir", Wired("with_models_cache_dir")),
     (".with_orchestrator_mode", Wired("with_orchestrator_mode")),
@@ -153,7 +162,7 @@ const STEPS: &[(&str, Step)] = &[
     ),
     (
         "intent_git::node_git::configure_receive_hooks",
-        Wired("configure_receive_hooks"),
+        Refused("orchestrator tenants store repositories in object storage (`intentd-repos` or in-process `RepoEngine`), which installs its own per-scratch `pre-receive` hook"),
     ),
     (
         "services.finish_pending_deletes",
@@ -328,7 +337,10 @@ const STEPS: &[(&str, Step)] = &[
         Refused("a tenant's paths are set explicitly, not pinned from the environment"),
     ),
     ("fd_limit::raise_at_startup", Wired("fd_limit::raise_at_startup")),
-    ("probe_cow_at_startup", Wired("intent_git::cow_probe")),
+    (
+        "probe_cow_at_startup",
+        Refused("orchestrator tenants hold no local `<tenant_dir>/workspaces` git mirror, so there is no local worktree CoW clone"),
+    ),
     ("intent_core::workload::init", Wired("intent_core::workload::init")),
     (
         "intent_services::workload_memory_ceiling",

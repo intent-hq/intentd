@@ -57,6 +57,17 @@ pub(crate) fn start(
     ));
     let hub = intent_services::SharedWatchHub::new();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (spec_stop, spec_stopped) = tokio::sync::oneshot::channel::<()>();
+    let user_specialists_watcher = services.specialists_user_store().map(|user_store| {
+        let services = services.clone();
+        let bus = bus.clone();
+        intent_core::spawn_daemon(watch_row_backed_user_specialists(
+            services,
+            bus,
+            user_store,
+            spec_stopped,
+        ))
+    });
     let watchers = {
         let services = services.clone();
         let bus = bus.clone();
@@ -80,11 +91,20 @@ pub(crate) fn start(
     };
     runner.on_tasks(move || async move {
         let _ = stop.send(());
+        let _ = spec_stop.send(());
         let abort = watchers.abort_handle();
+        let spec_abort = user_specialists_watcher
+            .as_ref()
+            .map(tokio::task::JoinHandle::abort_handle);
         let joined = tokio::time::timeout(STOP_BUDGET, async {
             tokio::join!(
                 async {
                     let _ = watchers.await;
+                },
+                async {
+                    if let Some(handle) = user_specialists_watcher {
+                        let _ = handle.await;
+                    }
                 },
                 git_status_refresher.shutdown(),
             );
@@ -94,9 +114,56 @@ pub(crate) fn start(
             // An overrun fence step ends the process: cut the watchers short
             // instead (dropping them aborts their tasks).
             abort.abort();
+            if let Some(abort) = spec_abort {
+                abort.abort();
+            }
             tracing::warn!("the tenant's watchers did not stop in time; aborted");
         }
     });
+}
+
+/// Emit `specialists:changed` for a tenant's active workspaces whenever its
+/// Postgres-backed user specialists change, without opening any local checkout
+/// or host OS file watches.
+async fn watch_row_backed_user_specialists(
+    services: Services,
+    bus: EventBus,
+    user_store: Arc<dyn intent_core::UserSpecialistsSnapshot>,
+    mut stopped: tokio::sync::oneshot::Receiver<()>,
+) {
+    let mut seen_revision = user_store.revision();
+    loop {
+        let changed = tokio::select! {
+            biased;
+            _ = &mut stopped => break,
+            changed = user_store.wait_changed(seen_revision) => changed,
+        };
+        if !changed {
+            break;
+        }
+        seen_revision = user_store.revision();
+        let Ok(workspaces) = services
+            .store()
+            .list_workspaces(WorkspaceListFilter::ACTIVE)
+            .await
+        else {
+            continue;
+        };
+        for workspace in workspaces {
+            let event = intent_store::NewEvent {
+                workspace_id: workspace.id.clone(),
+                timestamp: intent_core::now_iso(),
+                event_type: intent_core::events::SPECIALISTS_CHANGED.to_owned(),
+                actor: intent_services::system_actor(),
+                session_id: None,
+                correlation_id: None,
+                parent_event_id: None,
+                metadata: None,
+                data: serde_json::json!({ "workspaceId": workspace.id.as_str() }),
+            };
+            let _ = bus.publish(&event).await;
+        }
+    }
 }
 
 /// How long the watchers may take to stop: under the fence's step budget
