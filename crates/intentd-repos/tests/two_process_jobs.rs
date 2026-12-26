@@ -20,6 +20,7 @@ use intent_repo_engine::scratch::collect_packs;
 use intent_repo_engine::{
     CompactionConfig, EngineConfig, EngineError, EnsureRequest, NewRepositoryPack,
     PostgresRefStore, RefExpectation, RefStore as _, RefUpdate, RepoEngine, RetentionConfig,
+    ValidatedRemoteUrl,
 };
 use intent_store::postgres::{
     add_tenant_placement, connect_with, migrate, PlacementKind, PoolSettings, PostgresOptions,
@@ -174,7 +175,11 @@ async fn two_replicas_compaction_single_runner_and_lease_takeover() {
                 owner: "acme".into(),
                 name: "two-proc".into(),
                 hub_key: "hub-two-proc".into(),
-                remote_url: format!("file://{}", bare.display()),
+                remote_url: ValidatedRemoteUrl::parse_file_for_tests(&format!(
+                    "file://{}",
+                    bare.display()
+                ))
+                .unwrap(),
                 tenant_lease_epoch: epoch,
             },
             None,

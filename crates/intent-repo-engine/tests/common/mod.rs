@@ -7,7 +7,7 @@ use std::sync::Arc;
 use intent_object_store::{FsObjectStore, TenantId, TenantStore};
 use intent_repo_engine::{
     EngineConfig, EnsureRequest, EnsureResponse, InMemoryRefStore, ReceivePackRequest,
-    ReceivePackResult, RepoEngine, UploadPackRequest,
+    ReceivePackResult, RepoEngine, UploadPackRequest, ValidatedRemoteUrl,
 };
 use tokio::net::TcpListener;
 use tokio::process::Command as TokioCommand;
@@ -235,7 +235,11 @@ impl TestHarness {
                     owner: "acme".into(),
                     name: "demo".into(),
                     hub_key: "hub-acme-demo".into(),
-                    remote_url: format!("file://{}", self.forge_bare.display()),
+                    remote_url: ValidatedRemoteUrl::parse_file_for_tests(&format!(
+                        "file://{}",
+                        self.forge_bare.display()
+                    ))
+                    .unwrap(),
                     tenant_lease_epoch: LEASE_EPOCH,
                 },
                 None,
