@@ -21,7 +21,7 @@ use intent_core::{
     with_caller, Caller, Error, HostRole, PrincipalId, TenantKind, WorkspaceApi as _,
     WorkspaceCreate, WorkspaceId,
 };
-use intent_git::node_git::{cloud_repo_path, AgentRemote, GitServiceSession};
+use intent_git::node_git::{cloud_repo_path, AgentRemote};
 use intent_object_store::{FsObjectStore, ObjectStore};
 use intent_repo_engine::{EngineConfig, PostgresRefStore, RepoEngine};
 use intent_services::retention::TenantSweepTiming;
@@ -47,7 +47,6 @@ use intentd_server::serve::{
 };
 use lease_timing::lease_timing;
 use serde_json::Value;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 
 async fn pool() -> Option<PgPool> {
@@ -182,141 +181,6 @@ fn generate_mtls_certs() -> (String, String, String, String, String) {
         srv_cert.pem(),
         srv_key.serialize_pem(),
     )
-}
-
-fn write_git_bridge(dir: &Path) -> PathBuf {
-    let bridge = dir.join("bridge.py");
-    let script = r"import os, selectors, socket, sys
-port = int(os.environ['INTENT_TEST_GIT_PORT'])
-sock = socket.create_connection(('127.0.0.1', port))
-sock.setblocking(False)
-stdin_fd, stdout_fd = sys.stdin.fileno(), sys.stdout.fileno()
-os.set_blocking(stdin_fd, False)
-sel = selectors.DefaultSelector()
-sel.register(stdin_fd, selectors.EVENT_READ, 'in')
-sel.register(sock, selectors.EVENT_READ, 'sock')
-sock_open = True
-while sock_open:
-    for key, _ in sel.select():
-        if key.data == 'in':
-            try:
-                chunk = os.read(stdin_fd, 65536)
-            except BlockingIOError:
-                continue
-            if not chunk:
-                sel.unregister(stdin_fd)
-                try:
-                    sock.shutdown(socket.SHUT_WR)
-                except OSError:
-                    pass
-            else:
-                sock.setblocking(True)
-                try:
-                    sock.sendall(chunk)
-                except OSError:
-                    sock_open = False
-                finally:
-                    sock.setblocking(False)
-        else:
-            try:
-                chunk = sock.recv(65536)
-            except BlockingIOError:
-                continue
-            if not chunk:
-                sel.unregister(sock)
-                sock_open = False
-            else:
-                v = memoryview(chunk)
-                while v:
-                    try:
-                        n = os.write(stdout_fd, v)
-                        v = v[n:]
-                    except BlockingIOError:
-                        pass
-";
-    std::fs::write(&bridge, script).expect("write bridge.py");
-    bridge
-}
-
-async fn run_git_over_stream(
-    repo_dir: &Path,
-    bridge: &Path,
-    git_args: &[&str],
-    session: GitServiceSession,
-) -> std::process::Output {
-    let GitServiceSession::Stream(mut stream) = session else {
-        panic!("expected GitServiceSession::Stream for repository-service workspace");
-    };
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    let pump = tokio::spawn(async move {
-        let (tcp, _) = listener.accept().await.expect("accept bridge tcp");
-        let (mut tcp_read, mut tcp_write) = tcp.into_split();
-
-        let to_service = tokio::spawn(async move {
-            let mut buf = vec![0u8; 32 * 1024];
-            loop {
-                match tcp_read.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if stream.stdin.write_all(&buf[..n]).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            let _ = stream.stdin.shutdown().await;
-        });
-
-        let from_service = tokio::spawn(async move {
-            let mut buf = vec![0u8; 32 * 1024];
-            loop {
-                match stream.stdout.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if tcp_write.write_all(&buf[..n]).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            let _ = tcp_write.shutdown().await;
-        });
-
-        let finish_ok = stream.finish.await.expect("stream finish");
-        let _ = to_service.await;
-        let _ = from_service.await;
-        finish_ok
-    });
-
-    let repo_dir_owned = repo_dir.to_path_buf();
-    let bridge_owned = bridge.to_path_buf();
-    let args_owned: Vec<String> = git_args.iter().map(|s| (*s).to_owned()).collect();
-    let output = tokio::task::spawn_blocking(move || {
-        Command::new("git")
-            .current_dir(&repo_dir_owned)
-            .args(&args_owned)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("INTENT_TEST_GIT_PORT", port.to_string())
-            .env("GIT_SSH_VARIANT", "simple")
-            .env(
-                "GIT_SSH_COMMAND",
-                format!("python3 {}", bridge_owned.display()),
-            )
-            .output()
-            .expect("run git over stream")
-    })
-    .await
-    .unwrap();
-    let finish_ok = pump.await.expect("bridge pump");
-    assert!(
-        finish_ok,
-        "remote git stream reported failure (stderr: {})",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output
 }
 
 struct ExportedArchive {
@@ -753,7 +617,7 @@ async fn sqlite_export_imports_into_external_repos_service_without_spawning_git(
     // 7. Fetch branches + full commit history + WIP snapshot from `intentd-repos`
     //    via real `git fetch` over `open_forge_upload_pack_session` and
     //    `open_upload_pack_session`.
-    let bridge = write_git_bridge(dir.path());
+    let bridge = common::write_git_bridge(dir.path());
     let verify_repo = dir.path().join("verify-fetch");
     std::fs::create_dir_all(&verify_repo).unwrap();
     git(&verify_repo, &["init", "--bare"]);
@@ -764,7 +628,7 @@ async fn sqlite_export_imports_into_external_repos_service_without_spawning_git(
         .open_forge_upload_pack_session(&cloud_path)
         .await
         .expect("open forge upload-pack session");
-    let fetch_out = run_git_over_stream(
+    let _fetch_out = common::run_git_over_stream(
         &verify_repo,
         &bridge,
         &[
@@ -776,11 +640,6 @@ async fn sqlite_export_imports_into_external_repos_service_without_spawning_git(
         forge_session,
     )
     .await;
-    assert!(
-        fetch_out.status.success(),
-        "forge fetch failed: {}",
-        String::from_utf8_lossy(&fetch_out.stderr)
-    );
     assert_eq!(git(&verify_repo, &["rev-parse", "refs/heads/main"]), c0);
     assert_eq!(
         git(&verify_repo, &["rev-parse", "refs/heads/feat/transfer-e2e"]),
@@ -804,7 +663,7 @@ async fn sqlite_export_imports_into_external_repos_service_without_spawning_git(
         .open_upload_pack_session(&cloud_path, &home_remote)
         .await
         .expect("open home upload-pack session");
-    let home_fetch = run_git_over_stream(
+    let _home_fetch = common::run_git_over_stream(
         &verify_repo,
         &bridge,
         &[
@@ -818,11 +677,6 @@ async fn sqlite_export_imports_into_external_repos_service_without_spawning_git(
         home_session,
     )
     .await;
-    assert!(
-        home_fetch.status.success(),
-        "home fetch failed: {}",
-        String::from_utf8_lossy(&home_fetch.stderr)
-    );
     assert_eq!(
         git(
             &verify_repo,
@@ -982,7 +836,7 @@ async fn sqlite_export_imports_into_in_process_repos_without_spawning_git() {
         Some(c1.as_str())
     );
 
-    let bridge = write_git_bridge(dir.path());
+    let bridge = common::write_git_bridge(dir.path());
     let verify_repo = dir.path().join("verify-inproc-fetch");
     std::fs::create_dir_all(&verify_repo).unwrap();
     git(&verify_repo, &["init", "--bare"]);
@@ -991,18 +845,13 @@ async fn sqlite_export_imports_into_in_process_repos_without_spawning_git() {
         .open_forge_upload_pack_session(&cloud_repo_path(&repo_id))
         .await
         .expect("open forge upload-pack");
-    let fetch_out = run_git_over_stream(
+    let _fetch_out = common::run_git_over_stream(
         &verify_repo,
         &bridge,
         &["fetch", "ssh://unused/repo", "+refs/heads/*:refs/heads/*"],
         session,
     )
     .await;
-    assert!(
-        fetch_out.status.success(),
-        "in-process forge fetch failed: {}",
-        String::from_utf8_lossy(&fetch_out.stderr)
-    );
     assert_eq!(
         git(&verify_repo, &["show", &format!("{c1}:hello.txt")]),
         "local branch change"

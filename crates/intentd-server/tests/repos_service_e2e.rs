@@ -33,7 +33,7 @@ use intent_core::{
     with_caller, BoxFuture, Caller, Error, HomeId, HomeState, Result, SecretStore as _, TenantKind,
     WorkspaceApi as _, WorkspaceCreate, WorkspaceHome, WorkspaceId,
 };
-use intent_git::node_git::{cloud_repo_path, is_cloud_sink_path, AgentRemote, GitServiceSession};
+use intent_git::node_git::{cloud_repo_path, is_cloud_sink_path, AgentRemote};
 use intent_git::ref_storage::RefExpect;
 use intent_object_store::{
     FsObjectStore, ListOptions, ObjectKind, ObjectStore, S3ObjectStore, S3ObjectStoreConfig,
@@ -831,153 +831,6 @@ impl RemoteLaunchPort for OneCloudHome {
     }
 }
 
-/// Write the tiny TCP-to-stdio Python bridge used to drive real `git fetch` /
-/// `git push` against a [`GitServiceSession::Stream`].
-fn write_git_bridge(dir: &Path) -> PathBuf {
-    let bridge = dir.join("bridge.py");
-    let script = r"import os, selectors, socket, sys
-port = int(os.environ['INTENT_TEST_GIT_PORT'])
-sock = socket.create_connection(('127.0.0.1', port))
-sock.setblocking(False)
-stdin_fd, stdout_fd = sys.stdin.fileno(), sys.stdout.fileno()
-os.set_blocking(stdin_fd, False)
-sel = selectors.DefaultSelector()
-sel.register(stdin_fd, selectors.EVENT_READ, 'in')
-sel.register(sock, selectors.EVENT_READ, 'sock')
-sock_open = True
-while sock_open:
-    for key, _ in sel.select():
-        if key.data == 'in':
-            try:
-                chunk = os.read(stdin_fd, 65536)
-            except BlockingIOError:
-                continue
-            if not chunk:
-                sel.unregister(stdin_fd)
-                try:
-                    sock.shutdown(socket.SHUT_WR)
-                except OSError:
-                    pass
-            else:
-                sock.setblocking(True)
-                try:
-                    sock.sendall(chunk)
-                except OSError:
-                    sock_open = False
-                finally:
-                    sock.setblocking(False)
-        else:
-            try:
-                chunk = sock.recv(65536)
-            except BlockingIOError:
-                continue
-            if not chunk:
-                sel.unregister(sock)
-                sock_open = False
-            else:
-                v = memoryview(chunk)
-                while v:
-                    try:
-                        n = os.write(stdout_fd, v)
-                        v = v[n:]
-                    except BlockingIOError:
-                        pass
-";
-    std::fs::write(&bridge, script).expect("write bridge.py");
-    bridge
-}
-
-/// Drive a real `git` command (`git fetch` or `git push`) over an already-opened
-/// [`GitServiceSession::Stream`] via a local TCP bridge.
-async fn run_git_over_stream(
-    repo_dir: &Path,
-    bridge: &Path,
-    git_args: &[&str],
-    session: GitServiceSession,
-) -> std::process::Output {
-    let GitServiceSession::Stream(mut stream) = session else {
-        panic!("expected GitServiceSession::Stream for cloud repository");
-    };
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    let pump = tokio::spawn(async move {
-        let (tcp, _) = listener.accept().await.expect("accept bridge tcp");
-        let (mut tcp_read, mut tcp_write) = tcp.into_split();
-
-        let to_service = tokio::spawn(async move {
-            let mut buf = vec![0u8; 32 * 1024];
-            loop {
-                match tcp_read.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if stream.stdin.write_all(&buf[..n]).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            let _ = stream.stdin.shutdown().await;
-        });
-
-        let from_service = tokio::spawn(async move {
-            let mut buf = vec![0u8; 32 * 1024];
-            loop {
-                match stream.stdout.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if tcp_write.write_all(&buf[..n]).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            let _ = tcp_write.shutdown().await;
-        });
-
-        let finish_ok = stream.finish.await.expect("stream finish");
-        let _ = to_service.await;
-        let _ = from_service.await;
-        finish_ok
-    });
-
-    let out = tokio::time::timeout(
-        intentd_test_support::test_timeout(std::time::Duration::from_secs(30)),
-        tokio::process::Command::new("git")
-            .current_dir(repo_dir)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("INTENT_TEST_GIT_PORT", port.to_string())
-            .env("GIT_SSH_VARIANT", "simple")
-            .env("GIT_SSH_COMMAND", format!("python3 {}", bridge.display()))
-            .args(git_args)
-            .output(),
-    )
-    .await
-    .expect("git over stream timeout")
-    .expect("run git over bridge");
-
-    assert!(
-        out.status.success(),
-        "git {git_args:?} failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    let finish_ok = tokio::time::timeout(
-        intentd_test_support::test_timeout(std::time::Duration::from_secs(15)),
-        pump,
-    )
-    .await
-    .expect("bridge pump timeout")
-    .expect("bridge pump");
-    assert!(
-        finish_ok,
-        "remote git stream reported failure (stderr: {})",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    out
-}
-
 /// Recursively verify that `dir` contains no git repository data (`.git`,
 /// `.repo-cache`, `clones`, `.pack`, `.idx`).
 #[track_caller]
@@ -1298,7 +1151,7 @@ async fn cloud_home_creates_pushes_agent_fetches_and_server_disk_has_no_repo_dat
 
     // 3. Home fetches its base via `open_upload_pack_session`, commits `c1`, and pushes `home/head`
     //    via `open_receive_pack_session` (with `pin_rewritten: true`).
-    let bridge = write_git_bridge(dir.path());
+    let bridge = common::write_git_bridge(dir.path());
 
     let home_checkout = dir.path().join("node-home-checkout");
     std::fs::create_dir_all(&home_checkout).unwrap();
@@ -1308,7 +1161,7 @@ async fn cloud_home_creates_pushes_agent_fetches_and_server_disk_has_no_repo_dat
         .open_upload_pack_session(&repo_path, &home_remote)
         .await
         .expect("open home upload-pack");
-    let _fetch_out = run_git_over_stream(
+    let _fetch_out = common::run_git_over_stream(
         &home_checkout,
         &bridge,
         &[
@@ -1339,7 +1192,7 @@ async fn cloud_home_creates_pushes_agent_fetches_and_server_disk_has_no_repo_dat
         .open_receive_pack_session(&repo_path, &home_remote, &policy)
         .await
         .expect("open home receive-pack");
-    let _push_out = run_git_over_stream(
+    let _push_out = common::run_git_over_stream(
         &home_checkout,
         &bridge,
         &["push", "ssh://dummy/repo", &format!("HEAD:{home_head_ref}")],
@@ -1386,7 +1239,7 @@ async fn cloud_home_creates_pushes_agent_fetches_and_server_disk_has_no_repo_dat
         .open_upload_pack_session(&repo_path, &agent_remote)
         .await
         .expect("open agent upload-pack");
-    let _agent_fetch = run_git_over_stream(
+    let _agent_fetch = common::run_git_over_stream(
         &agent_checkout,
         &bridge,
         &[
@@ -1510,7 +1363,7 @@ async fn cloud_home_creates_pushes_agent_fetches_and_server_disk_has_no_repo_dat
         .open_receive_pack_session(&sink_path, &home_remote, &policy)
         .await
         .expect("open sink receive-pack");
-    let _sink_push = run_git_over_stream(
+    let _sink_push = common::run_git_over_stream(
         &home_checkout,
         &bridge,
         &["push", "ssh://dummy/repo", &format!("HEAD:{home_head_ref}")],
@@ -1981,7 +1834,7 @@ async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_z
     }
 
     // Home fetches base, commits c1, and pushes `home/head` through intentd-repos.
-    let bridge = write_git_bridge(dir.path());
+    let bridge = common::write_git_bridge(dir.path());
     let home_checkout = dir.path().join("node-home-checkout");
     std::fs::create_dir_all(&home_checkout).unwrap();
     git(&home_checkout, &["init", "--initial-branch=main"]);
@@ -1990,7 +1843,7 @@ async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_z
         .open_upload_pack_session(&repo_path, &home_remote)
         .await
         .expect("open home upload-pack");
-    run_git_over_stream(
+    common::run_git_over_stream(
         &home_checkout,
         &bridge,
         &[
@@ -2019,7 +1872,7 @@ async fn cloud_failover_kills_holder_and_new_holder_creates_and_merges_pr_with_z
         .open_receive_pack_session(&repo_path, &home_remote, &policy)
         .await
         .expect("open home receive-pack");
-    run_git_over_stream(
+    common::run_git_over_stream(
         &home_checkout,
         &bridge,
         &["push", "ssh://dummy/repo", &format!("HEAD:{home_head_ref}")],
@@ -2467,7 +2320,7 @@ async fn self_hosted_orchestrator_in_process_fs_object_store_end_to_end() {
         .unwrap();
     }
 
-    let bridge = write_git_bridge(dir.path());
+    let bridge = common::write_git_bridge(dir.path());
     let home_checkout = dir.path().join("node-home-checkout");
     std::fs::create_dir_all(&home_checkout).unwrap();
     git(&home_checkout, &["init", "--initial-branch=main"]);
@@ -2476,7 +2329,7 @@ async fn self_hosted_orchestrator_in_process_fs_object_store_end_to_end() {
         .open_upload_pack_session(&repo_path, &home_remote)
         .await
         .expect("open home upload-pack");
-    let _ = run_git_over_stream(
+    let _ = common::run_git_over_stream(
         &home_checkout,
         &bridge,
         &[
@@ -2504,7 +2357,7 @@ async fn self_hosted_orchestrator_in_process_fs_object_store_end_to_end() {
         .open_receive_pack_session(&repo_path, &home_remote, &policy)
         .await
         .expect("open home receive-pack");
-    let _ = run_git_over_stream(
+    let _ = common::run_git_over_stream(
         &home_checkout,
         &bridge,
         &["push", "ssh://dummy/repo", &format!("HEAD:{home_head_ref}")],
@@ -2707,7 +2560,7 @@ async fn self_hosted_orchestrator_failover_sigkill_creates_and_merges_pr_with_ze
         .unwrap();
     }
 
-    let bridge = write_git_bridge(dir.path());
+    let bridge = common::write_git_bridge(dir.path());
     let home_checkout = dir.path().join("node-home-checkout");
     std::fs::create_dir_all(&home_checkout).unwrap();
     git(&home_checkout, &["init", "--initial-branch=main"]);
@@ -2715,7 +2568,7 @@ async fn self_hosted_orchestrator_failover_sigkill_creates_and_merges_pr_with_ze
         .open_upload_pack_session(&repo_path, &home_remote)
         .await
         .expect("seed upload-pack");
-    let _ = run_git_over_stream(
+    let _ = common::run_git_over_stream(
         &home_checkout,
         &bridge,
         &[
@@ -2742,7 +2595,7 @@ async fn self_hosted_orchestrator_failover_sigkill_creates_and_merges_pr_with_ze
         .open_receive_pack_session(&repo_path, &home_remote, &policy)
         .await
         .expect("seed receive-pack");
-    let _ = run_git_over_stream(
+    let _ = common::run_git_over_stream(
         &home_checkout,
         &bridge,
         &["push", "ssh://dummy/repo", &format!("HEAD:{home_head_ref}")],
