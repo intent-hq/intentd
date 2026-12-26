@@ -12,8 +12,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 
 use super::state::{
-    build_state, choose_notice, idle_alert_allowed, transition_notice, DesktopActivity, Facts,
-    IdleAgent, NoticeKind, Pending, Settled, DEBOUNCE, DESKTOP_GRACE,
+    attention_trigger_allowed, build_state, choose_notice, idle_alert_allowed,
+    is_top_level_notifiable, AttentionTrigger, DesktopActivity, IdleAgent, NoticeKind, Pending,
+    PendingEvents, RecentAttention, Settled, ATTENTION_IDLE_SUPPRESS, DEBOUNCE, DESKTOP_GRACE,
 };
 use super::{proof::DaemonKey, subject_for, Publisher};
 use crate::presence::Desk;
@@ -53,10 +54,10 @@ fn pending_coalesces_changes_into_one_flush_per_window() {
         id: AgentId::from(id),
         name: None,
     };
-    pending.note(ws.clone(), t0, Some(idle("a")));
-    pending.note(ws.clone(), t0 + DEBOUNCE / 2, None);
-    pending.note(ws.clone(), t0 + DEBOUNCE / 2, Some(idle("b")));
-    pending.note(ws.clone(), t0 + DEBOUNCE / 2, Some(idle("a")));
+    pending.note(ws.clone(), t0, Some(idle("a")), None);
+    pending.note(ws.clone(), t0 + DEBOUNCE / 2, None, None);
+    pending.note(ws.clone(), t0 + DEBOUNCE / 2, Some(idle("b")), None);
+    pending.note(ws.clone(), t0 + DEBOUNCE / 2, Some(idle("a")), None);
     assert_eq!(
         pending.next_due(),
         Some(t0 + DEBOUNCE),
@@ -65,11 +66,11 @@ fn pending_coalesces_changes_into_one_flush_per_window() {
     assert!(pending.take_due(t0 + DEBOUNCE / 2).is_empty());
     let due = pending.take_due(t0 + DEBOUNCE);
     assert_eq!(due.len(), 1);
-    let ids: Vec<_> = due[0].1.iter().map(|a| a.id.0.as_str()).collect();
+    let ids: Vec<_> = due[0].1.idle.iter().map(|a| a.id.0.as_str()).collect();
     assert_eq!(ids, ["b", "a"], "one entry per agent, latest last");
     assert_eq!(pending.next_due(), None);
 
-    pending.note(ws, t0, None);
+    pending.note(ws, t0, None, None);
     pending.clear();
     assert!(
         pending.take_due(t0 + DEBOUNCE).is_empty(),
@@ -113,53 +114,13 @@ fn a_done_notice_ends_running_during_the_idle_grace_window() {
     );
 }
 
-#[test]
-fn transitions_notify_once_and_never_on_the_baseline() {
-    let facts = |attention, display_status| Facts {
-        attention,
-        display_status,
-    };
-    let idle = facts(WorkspaceAttention::None, Some(WorkspaceDisplayStatus::Idle));
-    let blocked = facts(
-        WorkspaceAttention::None,
-        Some(WorkspaceDisplayStatus::Blocked),
-    );
-    let needs = facts(
-        WorkspaceAttention::None,
-        Some(WorkspaceDisplayStatus::NeedsAttention),
-    );
-    let review = facts(
-        WorkspaceAttention::ReviewRequired,
-        Some(WorkspaceDisplayStatus::NeedsAttention),
-    );
-    assert_eq!(transition_notice(None, blocked), None);
-    assert_eq!(
-        transition_notice(Some(idle), blocked),
-        Some(NoticeKind::NeedsAttention)
-    );
-    assert_eq!(
-        transition_notice(Some(idle), needs),
-        Some(NoticeKind::NeedsAttention)
-    );
-    assert_eq!(transition_notice(Some(blocked), needs), None);
-    assert_eq!(
-        transition_notice(Some(idle), review),
-        Some(NoticeKind::ReviewRequired)
-    );
-    assert_eq!(
-        transition_notice(Some(needs), review),
-        Some(NoticeKind::ReviewRequired)
-    );
-    assert_eq!(transition_notice(Some(review), review), None);
-}
-
 fn agents<'a>(svc: &'a Services, ws: &WorkspaceId) -> impl Fn(&str) -> AgentLite + 'a {
     let ws = ws.clone();
     move |id| svc.project_lite_with_flags(session(&AgentId::from(id), &ws))
 }
 
 #[tokio::test]
-async fn idle_alerts_follow_the_app_suppression_rules() {
+async fn idle_alerts_require_top_level_unmuted_agent_without_external_waits() {
     let tmp = TempDb::new();
     let (svc, _, _) = fixture(&tmp).await;
     let ws = WorkspaceId::new();
@@ -173,15 +134,43 @@ async fn idle_alerts_follow_the_app_suppression_rules() {
     };
 
     assert!(idle_alert_allowed(&done, &[agent("done"), agent("other")]));
-    assert!(idle_alert_allowed(&done, &[]), "a missing row fails open");
+    assert!(
+        !idle_alert_allowed(&done, &[]),
+        "a missing row fails closed so unverified sub-agents or muted agents cannot notify"
+    );
 
     let mut background = agent("done");
     background.metadata.is_background = true;
     let mut muted = agent("done");
     muted.notifications_muted = true;
-    let mut waiting = agent("done");
-    waiting.waiting_for_agent_ids = vec![AgentId::from("child")];
-    for row in [background, muted, waiting] {
+    let mut delegated = agent("done");
+    delegated.parent_agent_id = Some(AgentId::from("parent"));
+    let mut created_by_agent = agent("done");
+    created_by_agent.metadata.created_by_agent_id = Some(AgentId::from("parent"));
+    let mut retired = agent("done");
+    retired.retired_at = Some("2026-12-26T00:00:00Z".into());
+    let mut deleted = agent("done");
+    deleted.status = AgentStatus::Deleted;
+    let mut waiting_agents = agent("done");
+    waiting_agents.waiting_for_agent_ids = vec![AgentId::from("child")];
+    let mut waiting_hooks = agent("done");
+    waiting_hooks.waiting_on_hooks = vec![json!({"hookId": "h1"})];
+    let mut waiting_prs = agent("done");
+    waiting_prs.waiting_on_pr_monitors = vec![json!({"monitorId": "m1"})];
+    let mut waiting_scripts = agent("done");
+    waiting_scripts.waiting_on_script_monitors = vec![json!({"monitorId": "s1"})];
+    for row in vec![
+        background,
+        muted,
+        delegated,
+        created_by_agent,
+        retired,
+        deleted,
+        waiting_agents,
+        waiting_hooks,
+        waiting_prs,
+        waiting_scripts,
+    ] {
         assert!(!idle_alert_allowed(&done, &[row]));
     }
 
@@ -193,26 +182,296 @@ async fn idle_alerts_follow_the_app_suppression_rules() {
         &done,
         &[agent("done"), running("other", true)]
     ));
+    let mut active_child = running("child", false);
+    active_child.parent_agent_id = Some(AgentId::from("other-parent"));
+    assert!(
+        idle_alert_allowed(&done, &[agent("done"), active_child]),
+        "a running sub-agent does not suppress an unrelated top-level completion"
+    );
+    let mut active_bg = running("bg", false);
+    active_bg.metadata.is_background = true;
+    assert!(
+        idle_alert_allowed(&done, &[agent("done"), active_bg]),
+        "a running background agent does not suppress a top-level completion"
+    );
     let mut responding = agent("other");
     responding.is_responding = true;
     assert!(!idle_alert_allowed(&done, &[agent("done"), responding]));
 
-    let idle = [IdleAgent {
-        id: done.clone(),
-        name: None,
-    }];
-    let (kind, who) = choose_notice(None, &idle, &[agent("done")]).unwrap();
+    let idle_events = PendingEvents {
+        idle: vec![IdleAgent {
+            id: done.clone(),
+            name: None,
+        }],
+        attention: Vec::new(),
+    };
+    let suppressed = std::collections::HashSet::new();
+    let (kind, who) = choose_notice(&idle_events, &[agent("done")], &suppressed).unwrap();
     assert_eq!(kind, NoticeKind::Done);
-    assert_eq!(who.unwrap().name.as_deref(), Some("test-done"));
+    assert_eq!(who.name.as_deref(), Some("test-done"));
     assert_eq!(
-        choose_notice(Some(NoticeKind::ReviewRequired), &idle, &[agent("done")]).map(|n| n.0),
-        Some(NoticeKind::ReviewRequired),
-        "a transition wins over a completion"
-    );
-    assert_eq!(
-        choose_notice(None, &idle, &[agent("done"), running("other", false)]),
+        choose_notice(
+            &idle_events,
+            &[agent("done"), running("other", false)],
+            &suppressed
+        ),
         None
     );
+}
+
+#[tokio::test]
+async fn attention_notices_only_fire_for_top_level_unmuted_questions_blockers_and_discussions() {
+    let tmp = TempDb::new();
+    let (svc, _, _) = fixture(&tmp).await;
+    let ws = WorkspaceId::new();
+    let agent = agents(&svc, &ws);
+    let empty_suppressed = std::collections::HashSet::new();
+
+    // Top-level unmuted blocker and discussion notify with the raising agent's identity.
+    for kind in ["blocker", "discussion"] {
+        let mut row = agent("top");
+        row.metadata.attention_request_kind = Some(kind.into());
+        let trigger = AttentionTrigger::Request {
+            id: AgentId::from("top"),
+            name: Some("Lead".into()),
+        };
+        let who = attention_trigger_allowed(&trigger, &[row.clone()]).expect(kind);
+        assert_eq!(who.id, AgentId::from("top"));
+        assert_eq!(who.name.as_deref(), Some("Lead"));
+
+        // Muted or sub-agent blocker/discussion never notifies.
+        let mut muted = row.clone();
+        muted.notifications_muted = true;
+        assert!(attention_trigger_allowed(&trigger, &[muted]).is_none());
+
+        let mut child = row.clone();
+        child.parent_agent_id = Some(AgentId::from("parent"));
+        assert!(attention_trigger_allowed(&trigger, &[child]).is_none());
+
+        let mut bg = row.clone();
+        bg.metadata.is_background = true;
+        assert!(attention_trigger_allowed(&trigger, &[bg]).is_none());
+
+        // Cleared before debounce flush never notifies.
+        let mut cleared = row.clone();
+        cleared.metadata.attention_request_kind = None;
+        assert!(attention_trigger_allowed(&trigger, &[cleared]).is_none());
+    }
+
+    // Top-level unmuted question notifies; dismissed/muted/sub-agent question does not.
+    let mut question_agent = agent("asker");
+    question_agent.metadata.pending_questions_message_id = Some("msg-1".into());
+    let question_trigger = AttentionTrigger::Question {
+        id: AgentId::from("asker"),
+        message_id: "msg-1".into(),
+    };
+    let who = attention_trigger_allowed(&question_trigger, &[question_agent.clone()]).unwrap();
+    assert_eq!(who.id, AgentId::from("asker"));
+    assert_eq!(who.name.as_deref(), Some("test-asker"));
+
+    let mut dismissed = question_agent.clone();
+    dismissed.metadata.dismissed_questions_message_id = Some("msg-1".into());
+    assert!(attention_trigger_allowed(&question_trigger, &[dismissed]).is_none());
+
+    let mut muted_asker = question_agent.clone();
+    muted_asker.notifications_muted = true;
+    assert!(attention_trigger_allowed(&question_trigger, &[muted_asker]).is_none());
+
+    let mut child_asker = question_agent.clone();
+    child_asker.parent_agent_id = Some(AgentId::from("parent"));
+    assert!(attention_trigger_allowed(&question_trigger, &[child_asker]).is_none());
+
+    // Attention wins over paired idle in the same window, even if another agent is active.
+    let mut running_sibling = agent("sibling");
+    running_sibling.status = AgentStatus::Active;
+    let combined = PendingEvents {
+        idle: vec![IdleAgent {
+            id: AgentId::from("asker"),
+            name: None,
+        }],
+        attention: vec![question_trigger],
+    };
+    let (notice_kind, notice_who) = choose_notice(
+        &combined,
+        &[question_agent.clone(), running_sibling],
+        &empty_suppressed,
+    )
+    .unwrap();
+    assert_eq!(notice_kind, NoticeKind::NeedsAttention);
+    assert_eq!(notice_who.id, AgentId::from("asker"));
+
+    // A trailing idle right after an attention notice is suppressed within the dedup window.
+    let t0 = Instant::now();
+    let mut recent = RecentAttention::default();
+    recent.record(AgentId::from("asker"), t0);
+    let trailing_idle = PendingEvents {
+        idle: vec![IdleAgent {
+            id: AgentId::from("asker"),
+            name: None,
+        }],
+        attention: Vec::new(),
+    };
+    assert_eq!(
+        choose_notice(
+            &trailing_idle,
+            &[question_agent.clone()],
+            &recent.active_ids(t0 + Duration::from_secs(1)),
+        ),
+        None
+    );
+    assert_eq!(
+        choose_notice(
+            &trailing_idle,
+            &[question_agent],
+            &recent.active_ids(t0 + ATTENTION_IDLE_SUPPRESS),
+        )
+        .map(|(k, _)| k),
+        Some(NoticeKind::Done)
+    );
+}
+
+fn make_event(workspace_id: &WorkspaceId, event_type: &str, data: Value) -> intent_core::Event {
+    intent_core::Event {
+        id: "ev-1".into(),
+        workspace_id: workspace_id.clone(),
+        timestamp: "2026-12-26T00:00:00Z".into(),
+        event_type: event_type.into(),
+        actor: intent_core::EventActor {
+            actor_type: intent_core::ActorType::System,
+            id: None,
+            name: None,
+            email: None,
+            model: None,
+            metadata: None,
+        },
+        session_id: None,
+        correlation_id: None,
+        parent_event_id: None,
+        metadata: None,
+        data,
+    }
+}
+
+#[tokio::test]
+async fn publisher_note_filters_non_notification_events_and_ignores_review_required() {
+    let ws = WorkspaceId::new();
+    let t0 = Instant::now();
+    let mut publisher = Publisher::default();
+
+    // Noisy agent:updated (no pendingQuestionsMessageId, no notificationsMuted) is ignored.
+    publisher.note(
+        &make_event(
+            &ws,
+            intent_core::events::AGENT_UPDATED,
+            json!({ "agentId": "a1", "lastSeenMessageId": "m1" }),
+        ),
+        t0,
+    );
+    assert!(publisher.pending.next_due().is_none());
+
+    // Dismissal agent:updated carries both dismissedQuestionsMessageId and pendingQuestionsMessageId: ignored.
+    publisher.note(
+        &make_event(
+            &ws,
+            intent_core::events::AGENT_UPDATED,
+            json!({
+                "agentId": "a1",
+                "pendingQuestionsMessageId": "m1",
+                "dismissedQuestionsMessageId": "m1"
+            }),
+        ),
+        t0,
+    );
+    assert!(publisher.pending.next_due().is_none());
+
+    // Muted or parented agent:attention-requested is ignored at fast path.
+    publisher.note(
+        &make_event(
+            &ws,
+            intent_core::events::AGENT_ATTENTION_REQUESTED,
+            json!({
+                "agentId": "child",
+                "agentName": "Child",
+                "kind": "blocker",
+                "parentAgentId": "parent"
+            }),
+        ),
+        t0,
+    );
+    publisher.note(
+        &make_event(
+            &ws,
+            intent_core::events::AGENT_ATTENTION_REQUESTED,
+            json!({
+                "agentId": "muted",
+                "agentName": "Muted",
+                "kind": "discussion",
+                "notificationsMuted": true
+            }),
+        ),
+        t0,
+    );
+    assert!(publisher.pending.next_due().is_none());
+
+    // Top-level question and blocker are queued.
+    publisher.note(
+        &make_event(
+            &ws,
+            intent_core::events::AGENT_UPDATED,
+            json!({ "agentId": "top", "pendingQuestionsMessageId": "q-1" }),
+        ),
+        t0,
+    );
+    publisher.note(
+        &make_event(
+            &ws,
+            intent_core::events::AGENT_ATTENTION_REQUESTED,
+            json!({ "agentId": "top2", "agentName": "Top 2", "kind": "blocker" }),
+        ),
+        t0,
+    );
+    let due = publisher.pending.take_due(t0 + DEBOUNCE);
+    assert_eq!(due.len(), 1);
+    assert_eq!(
+        due[0].1.attention,
+        vec![
+            AttentionTrigger::Question {
+                id: AgentId::from("top"),
+                message_id: "q-1".into(),
+            },
+            AttentionTrigger::Request {
+                id: AgentId::from("top2"),
+                name: Some("Top 2".into()),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn state_skips_muted_agents_for_running_and_active_identity() {
+    let tmp = TempDb::new();
+    let (svc, _, _) = fixture(&tmp).await;
+    let ws = Workspace {
+        title: "Muted WS".into(),
+        activity: intent_core::WorkspaceActivity::AgentRunning,
+        ..Default::default()
+    };
+    let agent = agents(&svc, &ws.id);
+    let mut muted_running = agent("muted");
+    muted_running.status = AgentStatus::Active;
+    muted_running.notifications_muted = true;
+    assert!(!is_top_level_notifiable(&muted_running));
+
+    let muted_only = build_state(&ws, &[muted_running.clone()], "now");
+    assert!(!muted_only.running);
+    assert_eq!(muted_only.agent_id, None);
+    assert_eq!(muted_only.agent_name, None);
+
+    let mut loud = agent("loud");
+    loud.status = AgentStatus::Active;
+    let mixed = build_state(&ws, &[muted_running, loud], "now");
+    assert!(mixed.running);
+    assert_eq!(mixed.agent_id.as_deref(), Some("loud"));
 }
 
 #[tokio::test]
