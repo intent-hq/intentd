@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.557] - 2026-12-26
+
+### 🚀 Features
+
+- *(server)* Refuse pod-local head execution and /tunnel by default on self-hosted orchestrators ([#4742](https://github.com/intent-hq/intentd/pull/4742))
+
+
 ## [0.11.556] - 2026-12-25
 
 ### 🚀 Features
