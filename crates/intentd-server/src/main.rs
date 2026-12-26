@@ -274,6 +274,24 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let egress_allowlist = match intentd_server::init_egress_allowlist(
+        std::env::var(intentd_server::EGRESS_ALLOWLIST_ENV)
+            .ok()
+            .as_deref(),
+    ) {
+        Ok(allowlist) => allowlist,
+        Err(error) => {
+            tracing::error!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if !egress_allowlist.is_empty() {
+        tracing::info!(
+            entries = egress_allowlist.len(),
+            env = intentd_server::EGRESS_ALLOWLIST_ENV,
+            "self-hosted orchestrator egress allowlist configured (cloud metadata remains blocked; cloud tenants unaffected)"
+        );
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

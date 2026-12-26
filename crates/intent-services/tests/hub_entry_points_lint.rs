@@ -31,6 +31,7 @@ use intentd_test_support::source_lint::{
 const HUB_PRIMITIVES: &[&str] = &[
     "delete_workspace_refs",
     "ensure_cached_repo",
+    "ensure_cached_repo_with_egress",
     "ensure_cached_repo_with_options",
     "ensure_cached_repo_with_progress",
     "provision_cow_checkout",
@@ -49,9 +50,11 @@ const PORT_CALLS: &[&str] = &[
     "create_home_push_sink",
     "delete_workspace_refs",
     "ensure_cached_repo",
+    "ensure_cached_repo_with_egress",
     "ensure_cloud_repository",
     "follow_mirror",
     "forge_fetch",
+    "forge_fetch_with_egress",
     "forge_has_refs",
     "forge_upload_pack_command",
     "forge_upload_pack_session",
@@ -487,7 +490,7 @@ const ENTRY_POINTS: &[EntryPoint] = &[
         file: LIB,
         function: "create_workspace",
         route: Route::Port(&[
-            "ensure_cached_repo",
+            "ensure_cached_repo_with_egress",
             "ensure_cloud_repository",
             "holds_local_mirror",
             "provision_cow_checkout",
@@ -531,7 +534,7 @@ const ENTRY_POINTS: &[EntryPoint] = &[
     EntryPoint {
         file: LIB,
         function: "repo_warm_cache",
-        route: Route::Port(&["ensure_cached_repo"]),
+        route: Route::Port(&["ensure_cached_repo_with_egress"]),
     },
     // §12 #9 — watcher gate on Services
     EntryPoint {
@@ -562,7 +565,7 @@ const ENTRY_POINTS: &[EntryPoint] = &[
     EntryPoint {
         file: "crates/intent-services/src/retire.rs",
         function: "reclone_evicted_revive_cache",
-        route: Route::Port(&["ensure_cached_repo"]),
+        route: Route::Port(&["ensure_cached_repo_with_egress"]),
     },
     EntryPoint {
         file: "crates/intent-services/src/retire.rs",
@@ -590,7 +593,7 @@ const ENTRY_POINTS: &[EntryPoint] = &[
     EntryPoint {
         file: REMOTE_INBOUND,
         function: "forge_fetch",
-        route: Route::Port(&["forge_fetch"]),
+        route: Route::Port(&["forge_fetch_with_egress"]),
     },
     EntryPoint {
         file: REMOTE_INBOUND,

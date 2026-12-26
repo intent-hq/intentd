@@ -36,6 +36,7 @@ pub mod conversation_goal;
 pub mod daemon_only_metadata;
 pub mod discovery_cache;
 pub mod discussion;
+pub mod egress;
 pub mod error;
 pub mod events;
 pub mod execution;
@@ -64,6 +65,10 @@ pub mod priority;
 pub mod process_policy;
 pub mod prompt_breakdown;
 pub mod pull_request_key;
+pub use egress::{
+    is_blocked_ip, is_cloud_metadata_ip, EgressAllowEntry, EgressAllowlist, EgressBlockReason,
+    EgressPolicy, EGRESS_ALLOWLIST_ENV,
+};
 pub use pull_request_key::{pull_request_key, PullRequestSelector};
 #[doc(hidden)]
 pub mod queue_visibility_contract;

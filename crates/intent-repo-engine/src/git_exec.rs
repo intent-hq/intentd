@@ -42,6 +42,7 @@ pub fn sanitized_git(empty_hooks_dir: &Path) -> Command {
     }
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "")
         .arg("-c")
@@ -68,6 +69,8 @@ pub fn forge_git(
     cmd.args([
         "-c",
         "protocol.https.allow=always",
+        "-c",
+        "http.followRedirects=false",
         "-c",
         "transfer.fsckObjects=true",
         "-c",

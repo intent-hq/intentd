@@ -236,6 +236,31 @@ pub fn orchestrator_allow_head_execution() -> bool {
         .unwrap_or(false)
 }
 
+pub use intent_core::{EgressAllowlist, EgressPolicy, EGRESS_ALLOWLIST_ENV};
+
+static EGRESS_ALLOWLIST: std::sync::OnceLock<EgressAllowlist> = std::sync::OnceLock::new();
+
+/// Parse and install the process-wide [`EGRESS_ALLOWLIST_ENV`] allow-list once
+/// at server startup.
+///
+/// Unset or blank: empty allow-list (all private, loopback, link-local, and
+/// cloud metadata addresses are blocked by default for self-hosted
+/// orchestrators). `TenantKind::Cloud` always uses an empty allow-list.
+///
+/// # Errors
+/// When the environment variable contains any invalid hostname or CIDR entry.
+pub fn init_egress_allowlist(raw: Option<&str>) -> Result<EgressAllowlist, String> {
+    let allowlist = EgressAllowlist::parse(raw)?;
+    let _ = EGRESS_ALLOWLIST.set(allowlist.clone());
+    Ok(allowlist)
+}
+
+/// Process-wide [`EgressAllowlist`] installed at startup (empty by default).
+#[must_use]
+pub fn egress_allowlist() -> EgressAllowlist {
+    EGRESS_ALLOWLIST.get().cloned().unwrap_or_default()
+}
+
 /// The NATS servers every tenant bus of this process joins, so clients on
 /// any process see all of a tenant's events (a comma-separated list of
 /// `nats://` or `tls://` URLs; `tls://` for any server off loopback). Unset

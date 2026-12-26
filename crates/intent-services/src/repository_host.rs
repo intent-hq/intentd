@@ -122,6 +122,32 @@ pub trait RepositoryHost: Send + Sync + 'static {
     }
 
     /// Ensure the cached hub repository for `(owner, name)` at `url` exists
+    /// and is up to date, enforcing `egress_policy` when restricted.
+    #[expect(clippy::too_many_arguments)]
+    fn ensure_cached_repo_with_egress<'a>(
+        &'a self,
+        cache_root: &'a Path,
+        url: &'a str,
+        owner: &'a str,
+        name: &'a str,
+        token: Option<&'a str>,
+        progress: Option<CacheEnsureProgress>,
+        follow_redirects: bool,
+        egress_policy: &'a intent_core::EgressPolicy,
+    ) -> BoxFuture<'a, Result<PathBuf>> {
+        let _ = egress_policy;
+        self.ensure_cached_repo(
+            cache_root,
+            url,
+            owner,
+            name,
+            token,
+            progress,
+            follow_redirects,
+        )
+    }
+
+    /// Ensure the cached hub repository for `(owner, name)` at `url` exists
     /// and is up to date.
     #[expect(clippy::too_many_arguments)]
     fn ensure_cached_repo<'a>(
@@ -275,6 +301,19 @@ pub trait RepositoryHost: Send + Sync + 'static {
         token: Option<&'a str>,
     ) -> BoxFuture<'a, bool>;
 
+    /// Refresh `repository`'s forge namespace from `url` (coalesced), enforcing
+    /// `egress_policy` when restricted.
+    fn forge_fetch_with_egress<'a>(
+        &'a self,
+        repository: &'a Path,
+        url: &'a str,
+        token: Option<&'a str>,
+        egress_policy: &'a intent_core::EgressPolicy,
+    ) -> BoxFuture<'a, bool> {
+        let _ = egress_policy;
+        self.forge_fetch(repository, url, token)
+    }
+
     /// Move the server's read-only mirror worktree at `checkout` to `head`
     /// after a home push.
     ///
@@ -358,6 +397,32 @@ impl RepositoryHost for LocalRepositoryHost {
 
     fn git_storage(&self) -> Arc<dyn GitStorage> {
         Arc::new(LocalGitStorage)
+    }
+
+    fn ensure_cached_repo_with_egress<'a>(
+        &'a self,
+        cache_root: &'a Path,
+        url: &'a str,
+        owner: &'a str,
+        name: &'a str,
+        token: Option<&'a str>,
+        progress: Option<CacheEnsureProgress>,
+        follow_redirects: bool,
+        egress_policy: &'a intent_core::EgressPolicy,
+    ) -> BoxFuture<'a, Result<PathBuf>> {
+        Box::pin(async move {
+            intent_git::repo_cache::ensure_cached_repo_with_egress(
+                cache_root,
+                url,
+                owner,
+                name,
+                token,
+                progress,
+                follow_redirects,
+                egress_policy,
+            )
+            .await
+        })
     }
 
     fn ensure_cached_repo<'a>(
@@ -487,6 +552,21 @@ impl RepositoryHost for LocalRepositoryHost {
         url: &'a str,
         token: Option<&'a str>,
     ) -> BoxFuture<'a, bool> {
+        self.forge_fetch_with_egress(
+            repository,
+            url,
+            token,
+            &intent_core::EgressPolicy::Unrestricted,
+        )
+    }
+
+    fn forge_fetch_with_egress<'a>(
+        &'a self,
+        repository: &'a Path,
+        url: &'a str,
+        token: Option<&'a str>,
+        egress_policy: &'a intent_core::EgressPolicy,
+    ) -> BoxFuture<'a, bool> {
         Box::pin(async move {
             let key = forge::common_dir(repository)
                 .await
@@ -498,7 +578,7 @@ impl RepositoryHost for LocalRepositoryHost {
                 .or_default()
                 .clone();
             coalesced_forge_refresh(&slot, || async {
-                match forge::refresh(repository, url, token).await {
+                match forge::refresh_with_egress(repository, url, token, egress_policy).await {
                     Ok(()) => true,
                     Err(error) => {
                         tracing::warn!(%error, "forge refresh from GitHub failed; serving the last fetched refs");

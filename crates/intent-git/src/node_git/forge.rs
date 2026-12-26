@@ -68,8 +68,46 @@ fn git_in(repository: &Path, token: Option<&str>) -> Command {
 /// `node-git-failed` when the fetch fails or times out; the namespace then
 /// keeps the refs of the last successful refresh.
 pub async fn refresh(repository: &Path, url: &str, token: Option<&str>) -> Result<()> {
+    refresh_with_egress(
+        repository,
+        url,
+        token,
+        &intent_core::EgressPolicy::Unrestricted,
+    )
+    .await
+}
+
+/// [`refresh`] with an explicit [`intent_core::EgressPolicy`]: when restricted,
+/// validates `url` with DNS and routes `git fetch` and `git ls-remote` through
+/// an ephemeral [`crate::egress_proxy::EgressProxy`] with full git config/LFS
+/// isolation and redirects disabled.
+///
+/// # Errors
+///
+/// As [`refresh`], plus egress policy or proxy bind errors.
+pub async fn refresh_with_egress(
+    repository: &Path,
+    url: &str,
+    token: Option<&str>,
+    egress_policy: &intent_core::EgressPolicy,
+) -> Result<()> {
+    let proxy = if egress_policy.is_restricted() {
+        crate::egress_proxy::validate_https_url_with_dns(url, egress_policy)
+            .await
+            .map_err(|e| Error::Internal(format!("node-git-failed: egress blocked: {e}")))?;
+        Some(
+            crate::egress_proxy::EgressProxy::start(egress_policy.clone())
+                .await
+                .map_err(|e| Error::Internal(format!("node-git-failed: egress proxy: {e}")))?,
+        )
+    } else {
+        None
+    };
     let deadline = tokio::time::Instant::now() + REFRESH_TIMEOUT;
     let mut fetch = git_in(repository, token);
+    if let Some(proxy) = &proxy {
+        proxy.configure_tokio_command(&mut fetch);
+    }
     fetch
         .args([
             "fetch",
@@ -79,6 +117,7 @@ pub async fn refresh(repository: &Path, url: &str, token: Option<&str>) -> Resul
             "--no-write-fetch-head",
             "--no-recurse-submodules",
             "--no-auto-gc",
+            "--",
         ])
         .arg(url)
         .arg(format!("+refs/heads/*:{PREFIX}refs/heads/*"))
@@ -87,11 +126,15 @@ pub async fn refresh(repository: &Path, url: &str, token: Option<&str>) -> Resul
         .await
         .map_err(|_| Error::Internal("node-git-failed: the GitHub refresh timed out".into()))??;
     let mut symref = git_in(repository, token);
-    symref.args(["ls-remote", "--symref", url, "HEAD"]);
+    if let Some(proxy) = &proxy {
+        proxy.configure_tokio_command(&mut symref);
+    }
+    symref.args(["ls-remote", "--symref", "--", url, "HEAD"]);
     // A failed `ls-remote` keeps the default branch recorded before.
     let Ok(Ok(listed)) = tokio::time::timeout_at(deadline, run(symref)).await else {
         return Ok(());
     };
+    drop(proxy);
     let mut head = sanitized_git();
     head.arg("-C").arg(repository);
     match default_branch(&listed) {

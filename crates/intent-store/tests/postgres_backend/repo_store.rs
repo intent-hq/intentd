@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use intent_core::Error;
 use intent_store::postgres::{
-    CommitPushOutcome, CreateRepoWithStateOutcome, EnsureRepository, EnsureRepositoryOutcome,
-    InsertPackOutcome, NewRepositoryPack, PostgresOptions, RefConflict, RefExpectation, RefUpdate,
-    RefUpdateOutcome, RepositoryState, RepositoryStore, TenantId, REPOSITORY_SERVICE_GRANTS,
+    tenant_placement_kind, CommitPushOutcome, CreateRepoWithStateOutcome, EnsureRepository,
+    EnsureRepositoryOutcome, InsertPackOutcome, NewRepositoryPack, PlacementKind, PostgresOptions,
+    RefConflict, RefExpectation, RefUpdate, RefUpdateOutcome, RepositoryState, RepositoryStore,
+    TenantId, REPOSITORY_SERVICE_GRANTS,
 };
 use intent_store::{OrchestratorOnly, Store};
 
@@ -1515,8 +1516,9 @@ async fn repos_narrow_role_leases_are_scoped_and_guard_compaction() {
     .unwrap();
 
     let store = RepositoryStore::new(narrow.clone());
-    // Narrow intentd-repos role only has SELECT (tenant, status) on
-    // tenant_placement (never kind); list_placed_tenants must succeed under it.
+    // Narrow intentd-repos role has SELECT (tenant, kind, status) on
+    // tenant_placement; both list_placed_tenants and tenant_placement_kind
+    // must succeed under it.
     let placed = store.list_placed_tenants().await.unwrap();
     assert!(placed
         .iter()
@@ -1524,6 +1526,22 @@ async fn repos_narrow_role_leases_are_scoped_and_guard_compaction() {
     assert!(placed
         .iter()
         .any(|p| p.tenant_id == deleted_tenant.as_str() && p.status == "deleted"));
+    assert_eq!(
+        tenant_placement_kind(&narrow, &tenant).await.unwrap(),
+        Some(PlacementKind::Cloud)
+    );
+    assert_eq!(
+        tenant_placement_kind(&narrow, &deleted_tenant)
+            .await
+            .unwrap(),
+        Some(PlacementKind::Cloud)
+    );
+    assert_eq!(
+        tenant_placement_kind(&narrow, &tid("trepolease999"))
+            .await
+            .unwrap(),
+        None
+    );
 
     store
         .ensure_repository(&tenant, &sample_repo("repo-1", "hub-1"), None)

@@ -775,7 +775,8 @@ impl Services {
         let timeout = Duration::from_millis(req.timeout_ms);
         let app_id = app.app_id.clone();
         let grant = cloud_network_grant(self.tenant_kind(), &view.grant);
-        let call = network::run(&app_id, req, &grant, &secrets);
+        let egress_policy = self.egress_policy();
+        let call = network::run_with_egress(&app_id, req, &grant, &secrets, &egress_policy);
         tokio::select! {
             r = tokio::time::timeout(timeout, call) => match r {
                 Ok(r) => r,

@@ -11,15 +11,18 @@
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use base64::Engine as _;
 use intent_core::apps::{app_invalid_params, AppError};
+use intent_core::egress::EgressPolicy;
 use intent_core::Error;
 use serde_json::{json, Map, Value};
 
 use super::scopes::{effective_binding, origin_matches, Scopes};
+
+pub(crate) use intent_core::egress::is_blocked_ip;
 
 pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_URL_CHARS: usize = 8192;
@@ -86,70 +89,18 @@ fn private_blocked(addr: IpAddr) -> Error {
     .into_error()
 }
 
-/// Whether `ip` is loopback, unspecified, private, shared, link-local,
-/// multicast or broadcast, or an IPv4-mapped / IPv4-compatible IPv6 form
-/// of one (§5.60 "Private networks").
-pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_blocked_v4(v4),
-        IpAddr::V6(v6) => {
-            let seg = v6.segments();
-            // IPv4-mapped ::ffff:a.b.c.d
-            if seg[..5] == [0, 0, 0, 0, 0] && seg[5] == 0xffff {
-                return is_blocked_v4(embedded_v4(v6));
-            }
-            // IPv4-compatible ::a.b.c.d (deprecated, still routable by some
-            // stacks); `::` and `::1` are covered below.
-            if seg[..6] == [0, 0, 0, 0, 0, 0]
-                && v6 != Ipv6Addr::UNSPECIFIED
-                && v6 != Ipv6Addr::LOCALHOST
-            {
-                return is_blocked_v4(embedded_v4(v6));
-            }
-            // NAT64 well-known prefix 64:ff9b::/96: the IPv4 address is
-            // the low 32 bits (RFC 6052).
-            if seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-                return is_blocked_v4(embedded_v4(v6));
-            }
-            // The local-use 64:ff9b:1::/48 (RFC 8215) leaves the embedded
-            // layout to the operator, so the target is unknown: blocked
-            // unless `allowPrivateNet` is granted.
-            if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1 {
-                return true;
-            }
-            // 6to4 2002::/16: the IPv4 address is bits 16..48.
-            if seg[0] == 0x2002 {
-                let o = v6.octets();
-                return is_blocked_v4(Ipv4Addr::new(o[2], o[3], o[4], o[5]));
-            }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || (seg[0] & 0xfe00) == 0xfc00
-                || (seg[0] & 0xffc0) == 0xfe80
-                // Deprecated site-local fec0::/10.
-                || (seg[0] & 0xffc0) == 0xfec0
-                || v6.is_multicast()
-        }
-    }
-}
-
-/// The IPv4 address in the low 32 bits of `v6`.
-fn embedded_v4(v6: Ipv6Addr) -> Ipv4Addr {
-    let o = v6.octets();
-    Ipv4Addr::new(o[12], o[13], o[14], o[15])
-}
-
-fn is_blocked_v4(v4: Ipv4Addr) -> bool {
-    let o = v4.octets();
-    o[0] == 0
-        || o[0] == 10
-        || o[0] == 127
-        || (o[0] == 100 && (o[1] & 0xc0) == 64)
-        || (o[0] == 169 && o[1] == 254)
-        || (o[0] == 172 && (o[1] & 0xf0) == 16)
-        || (o[0] == 192 && o[1] == 168)
-        || v4.is_multicast()
-        || v4.is_broadcast()
+fn egress_blocked(reason: intent_core::egress::EgressBlockReason) -> Error {
+    tracing::warn!(
+        ip = %reason.ip(),
+        category = reason.category(),
+        "app.network.fetch blocked by egress policy"
+    );
+    AppError::params(
+        "private-network-blocked",
+        reason.to_string(),
+        json!({ "reason": reason.category() }),
+    )
+    .into_error()
 }
 
 fn is_token(name: &str) -> bool {
@@ -408,11 +359,45 @@ fn check_scope(grant: &Scopes, url: &reqwest::Url, method: &str) -> Result<(), E
     Ok(())
 }
 
+/// Check one resolved or literal `ip` for `host` under both the app's
+/// `allow_private` grant and the daemon/server's [`EgressPolicy`].
+fn check_egress_ip(
+    host: Option<&str>,
+    ip: IpAddr,
+    port: u16,
+    allow_private: bool,
+    egress_policy: &EgressPolicy,
+) -> Result<(), Error> {
+    if egress_policy.is_restricted() {
+        egress_policy
+            .check_ip_port(host, ip, Some(port))
+            .map_err(egress_blocked)?;
+        if !allow_private && is_blocked_ip(ip) {
+            tracing::warn!(
+                ip = %ip,
+                "app.network.fetch blocked: resolved address is on a private network without allowPrivateNet"
+            );
+            return Err(AppError::params(
+                "private-network-blocked",
+                "target resolved to a blocked network address",
+                json!({ "reason": "private-network" }),
+            )
+            .into_error());
+        }
+        return Ok(());
+    }
+    if !allow_private && is_blocked_ip(ip) {
+        return Err(private_blocked(ip));
+    }
+    Ok(())
+}
+
 /// Resolve the host of `url` and check every address. Returns the pinned
 /// addresses for a domain host, or `None` for an IP literal.
 async fn checked_addrs(
     url: &reqwest::Url,
     allow_private: bool,
+    egress_policy: &EgressPolicy,
 ) -> Result<Option<Vec<SocketAddr>>, Error> {
     let port = url.port_or_known_default().unwrap_or(443);
     #[cfg(test)]
@@ -422,15 +407,13 @@ async fn checked_addrs(
     }
     match url.host() {
         Some(url::Host::Ipv4(a)) => {
-            if !allow_private && is_blocked_ip(IpAddr::V4(a)) {
-                return Err(private_blocked(IpAddr::V4(a)));
-            }
+            let ip = IpAddr::V4(a);
+            check_egress_ip(Some(&a.to_string()), ip, port, allow_private, egress_policy)?;
             Ok(None)
         }
         Some(url::Host::Ipv6(a)) => {
-            if !allow_private && is_blocked_ip(IpAddr::V6(a)) {
-                return Err(private_blocked(IpAddr::V6(a)));
-            }
+            let ip = IpAddr::V6(a);
+            check_egress_ip(Some(&a.to_string()), ip, port, allow_private, egress_policy)?;
             Ok(None)
         }
         Some(url::Host::Domain(d)) => {
@@ -441,10 +424,8 @@ async fn checked_addrs(
             if addrs.is_empty() {
                 return Err(network_error("DNS lookup returned no address"));
             }
-            if !allow_private {
-                if let Some(bad) = addrs.iter().find(|a| is_blocked_ip(a.ip())) {
-                    return Err(private_blocked(bad.ip()));
-                }
+            for addr in &addrs {
+                check_egress_ip(Some(d), addr.ip(), port, allow_private, egress_policy)?;
             }
             Ok(Some(addrs))
         }
@@ -530,12 +511,28 @@ fn reqwest_error(e: &reqwest::Error) -> Error {
     network_error(detail)
 }
 
-/// Run a validated request. The caller applies `timeout_ms` around it.
+/// Run a validated request under [`EgressPolicy::Unrestricted`] (desktop
+/// behavior). Call [`run_with_egress`] from daemon/server paths so orchestrator
+/// SSRF restrictions apply on every hop.
+#[cfg(test)]
 pub(crate) async fn run(
     app_id: &str,
     req: FetchRequest,
     grant: &Scopes,
     secrets: &BTreeMap<String, zeroize::Zeroizing<String>>,
+) -> Result<Value, Error> {
+    run_with_egress(app_id, req, grant, secrets, &EgressPolicy::Unrestricted).await
+}
+
+/// Run a validated request enforcing `egress_policy` on the initial request and
+/// every redirect hop (with resolved `SocketAddr` pinning against DNS
+/// rebinding). The caller applies `timeout_ms` around it.
+pub(crate) async fn run_with_egress(
+    app_id: &str,
+    req: FetchRequest,
+    grant: &Scopes,
+    secrets: &BTreeMap<String, zeroize::Zeroizing<String>>,
+    egress_policy: &EgressPolicy,
 ) -> Result<Value, Error> {
     let allow_private = grant.network.as_ref().is_some_and(|n| n.allow_private_net);
     let mut url = req.url.clone();
@@ -552,7 +549,7 @@ pub(crate) async fn run(
     let mut hops = 0usize;
     loop {
         check_scope(grant, &url, &method)?;
-        let pinned = checked_addrs(&url, allow_private).await?;
+        let pinned = checked_addrs(&url, allow_private, egress_policy).await?;
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -739,13 +736,86 @@ mod tests {
             "https://169.254.169.254/latest",
         ] {
             let url = parse_url(u).unwrap();
-            let e = checked_addrs(&url, false).await.unwrap_err();
+            let e = checked_addrs(&url, false, &EgressPolicy::Unrestricted)
+                .await
+                .unwrap_err();
             assert!(e.to_string().contains("blocked network"), "{u}: {e}");
-            assert!(checked_addrs(&url, true).await.is_ok());
+            assert!(checked_addrs(&url, true, &EgressPolicy::Unrestricted)
+                .await
+                .is_ok());
+            // Restricted orchestrator policy blocks private/metadata even with allowPrivateNet: true.
+            let restricted_err = checked_addrs(&url, true, &EgressPolicy::restricted_default())
+                .await
+                .unwrap_err();
+            assert!(
+                restricted_err.to_string().contains("blocked"),
+                "{u} under restricted policy: {restricted_err}"
+            );
         }
-        // `localhost` resolves to loopback: refused after resolution.
+        // `localhost` resolves to loopback: refused after resolution, and under
+        // a restricted orchestrator policy the resolved IP must NOT leak in the
+        // error message or JSON `data`.
         let url = parse_url("http://localhost:9/").unwrap();
-        assert!(checked_addrs(&url, false).await.is_err());
+        assert!(checked_addrs(&url, false, &EgressPolicy::Unrestricted)
+            .await
+            .is_err());
+        let restricted_local_err = checked_addrs(&url, true, &EgressPolicy::restricted_default())
+            .await
+            .unwrap_err();
+        let err_str = restricted_local_err.to_string();
+        assert!(
+            !err_str.contains("127.0.0.1") && !err_str.contains("::1"),
+            "restricted refusal must not leak resolved internal IP: {err_str}"
+        );
+        if let Error::App(app) = &restricted_local_err {
+            let data_str = app.data.to_string();
+            assert!(
+                !data_str.contains("127.0.0.1") && !data_str.contains("::1"),
+                "restricted refusal data must not leak resolved internal IP: {data_str}"
+            );
+            assert!(
+                app.data.get("address").is_none(),
+                "no address field: {}",
+                app.data
+            );
+        } else {
+            panic!("expected Error::App, got {restricted_local_err:?}");
+        }
+
+        // Port-scoped allowlist permits only the allowlisted port.
+        let allow_port = intent_core::EgressAllowlist::parse(Some("127.0.0.1:8443")).unwrap();
+        let port_policy = EgressPolicy::restricted_with_allowlist(allow_port);
+        let ok_port_url = parse_url("http://127.0.0.1:8443/").unwrap();
+        let bad_port_url = parse_url("http://127.0.0.1:9443/").unwrap();
+        assert!(checked_addrs(&ok_port_url, true, &port_policy)
+            .await
+            .is_ok());
+        assert!(checked_addrs(&bad_port_url, true, &port_policy)
+            .await
+            .is_err());
+
+        // AWS IPv6 IMDS fd00:ec2::254 is blocked even with allowPrivateNet and wide CIDR.
+        let imds_v6 = parse_url("http://[fd00:ec2::254]/latest/meta-data").unwrap();
+        let wide = intent_core::EgressAllowlist::parse(Some("fc00::/7")).unwrap();
+        let imds_err = checked_addrs(
+            &imds_v6,
+            true,
+            &EgressPolicy::restricted_with_allowlist(wide),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            imds_err.to_string().contains("cloud metadata"),
+            "{imds_err}"
+        );
+
+        // Operator allowlist permits private CIDR when app also has allowPrivateNet: true.
+        let allow_loopback = intent_core::EgressAllowlist::parse(Some("127.0.0.0/8")).unwrap();
+        let policy = EgressPolicy::restricted_with_allowlist(allow_loopback);
+        let loop_url = parse_url("http://127.0.0.1:9/").unwrap();
+        assert!(checked_addrs(&loop_url, true, &policy).await.is_ok());
+        // Still refused when app itself did not grant allowPrivateNet.
+        assert!(checked_addrs(&loop_url, false, &policy).await.is_err());
     }
 
     #[test]
@@ -849,6 +919,43 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.to_string().contains("blocked network"), "{e}");
+
+        // Under a restricted orchestrator policy with an allowlist permitting the
+        // first hop (127.0.0.1/32) AND allowPrivateNet: true, a redirect to AWS
+        // IPv6 IMDS (`fd00:ec2::254`) or non-allowlisted private IP (`10.0.0.1`)
+        // is STILL refused on the redirect hop.
+        let allow_private_grant: Scopes = serde_json::from_value(json!({
+            "network": { "origins": ["*"], "methods": ["GET"], "allowPrivateNet": true }
+        }))
+        .unwrap();
+        let allow_127 = intent_core::EgressAllowlist::parse(Some("127.0.0.1/32")).unwrap();
+        let orch_policy = EgressPolicy::restricted_with_allowlist(allow_127);
+        for target in [
+            "http://[fd00:ec2::254]/latest/meta-data",
+            "http://169.254.169.254/latest/meta-data",
+            "http://10.0.0.1/secret",
+        ] {
+            let addr = redirect_server(target).await;
+            let req = parse_request(
+                json!({ "url": format!("http://{addr}/") })
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+            let err = run_with_egress(
+                "t",
+                req,
+                &allow_private_grant,
+                &BTreeMap::new(),
+                &orch_policy,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("blocked"),
+                "redirect to {target} must be blocked: {err}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

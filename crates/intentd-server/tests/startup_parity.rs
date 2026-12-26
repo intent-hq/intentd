@@ -59,6 +59,12 @@ const STEPS: &[(&str, Step)] = &[
         "intent_core::HostIsolationPolicy::for_daemon_with_head_execution",
         Plumbing,
     ),
+    (".with_egress_allowlist", Wired("with_egress_allowlist")),
+    (
+        "intent_core::EgressAllowlist::parse",
+        Wired("EgressAllowlist::parse"),
+    ),
+    ("intent_core::EgressAllowlist::default", Plumbing),
     // Replaced: a tenant's provider profiles and remote choices live in its
     // Postgres rows (`crate::provider_profiles`), never under the tenant dir.
     (

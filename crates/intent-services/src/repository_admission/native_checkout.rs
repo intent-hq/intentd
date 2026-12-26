@@ -1295,10 +1295,12 @@ pub(crate) fn branches(
                     .configured_worktrees_location()
                     .or_else(|| services.workspaces_root.clone())
                     .unwrap_or_else(crate::default_workspaces_root);
-                let cache = connection.cache(
-                    &intent_git::repo_cache::cache_root_for(&root),
-                    &project.wire.clone_url,
-                )?;
+                let cache = connection
+                    .cache(
+                        &intent_git::repo_cache::cache_root_for(&root),
+                        &project.wire.clone_url,
+                    )?
+                    .with_egress_policy(services.egress_policy());
                 if let Some(cached) = cache.branches().await? {
                     use sha2::{Digest, Sha256};
                     let mut digest = Sha256::new();
@@ -1471,10 +1473,12 @@ pub(crate) fn warm(
                 .configured_worktrees_location()
                 .or_else(|| services.workspaces_root.clone())
                 .unwrap_or_else(crate::default_workspaces_root);
-            let cache = connection.cache(
-                &intent_git::repo_cache::cache_root_for(&root),
-                &project.wire.clone_url,
-            )?;
+            let cache = connection
+                .cache(
+                    &intent_git::repo_cache::cache_root_for(&root),
+                    &project.wire.clone_url,
+                )?
+                .with_egress_policy(services.egress_policy());
             let credential = connection
                 .native_credential(&project.wire.clone_url)
                 .await?;

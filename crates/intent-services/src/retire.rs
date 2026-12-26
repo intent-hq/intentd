@@ -1029,6 +1029,13 @@ impl Services {
     async fn reclone_evicted_revive_cache(&self, ws: &Workspace, wt: &Path) -> Option<PathBuf> {
         let (cache_root, owner, name) = standalone_revive_slot(ws, wt)?;
         let url = intent_git::repo_cache::upkeep::evicted_origin_url(&cache_root, &owner, &name)?;
+        let egress_policy = self.egress_policy();
+        if let Err(error) =
+            crate::cloud_clone_url::check_for_policy(self.tenant_kind(), &egress_policy, &url).await
+        {
+            tracing::warn!(workspace = %ws.id, %error, "revive: evicted repository cache URL refused by egress policy");
+            return None;
+        }
         let token = crate::github_git_token_for_url(
             self.settings_registry.as_deref(),
             &url,
@@ -1037,14 +1044,15 @@ impl Services {
         .await;
         match self
             .repository_host()
-            .ensure_cached_repo(
+            .ensure_cached_repo_with_egress(
                 &cache_root,
                 &url,
                 &owner,
                 &name,
                 token.as_deref(),
                 None,
-                true,
+                !egress_policy.is_restricted(),
+                &egress_policy,
             )
             .await
         {

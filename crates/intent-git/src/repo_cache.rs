@@ -371,6 +371,64 @@ pub async fn ensure_cached_repo_with_progress(
         .await
 }
 
+/// [`ensure_cached_repo_with_options`] with an [`intent_core::EgressPolicy`]:
+/// when `egress_policy` is restricted, starts an ephemeral loopback
+/// [`crate::egress_proxy::EgressProxy`] for the duration of the ensure and
+/// disables HTTP redirects, so every `git` command (clone, fetch, submodule
+/// update) is protected against SSRF and DNS rebinding.
+///
+/// # Errors
+///
+/// As [`ensure_cached_repo_with_progress`], plus proxy bind errors.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "parallels ensure_cached_repo_with_progress with explicit egress policy"
+)]
+pub async fn ensure_cached_repo_with_egress(
+    cache_root: &Path,
+    github_url: &str,
+    owner: &str,
+    repo: &str,
+    token: Option<&str>,
+    progress: Option<CacheEnsureProgress>,
+    follow_redirects: bool,
+    egress_policy: &intent_core::EgressPolicy,
+) -> Result<PathBuf> {
+    validate_segment("owner", owner)?;
+    validate_segment("repo", repo)?;
+    let cache_path = cache_path_for(cache_root, owner, repo);
+
+    let proxy = if egress_policy.is_restricted() {
+        Some(
+            crate::egress_proxy::EgressProxy::start(egress_policy.clone())
+                .await
+                .map_err(|e| Error::Internal(format!("start git egress proxy: {e}")))?,
+        )
+    } else {
+        None
+    };
+    let proxy_url = proxy
+        .as_ref()
+        .map(crate::egress_proxy::EgressProxy::proxy_url);
+    let effective_follow = follow_redirects && !egress_policy.is_restricted();
+
+    let path = cache_path.clone();
+    let root = cache_root.to_path_buf();
+    let owner = owner.to_string();
+    let repo = repo.to_string();
+    let url = github_url.to_string();
+    let token = token.map(str::to_owned);
+    with_cache_lock_blocking(&cache_path, move || {
+        let _redirects = FollowRedirects::set(effective_follow);
+        let _proxy = EgressProxyUrl::set(proxy_url);
+        adopt_case_variant_cache(&root, &owner, &repo, &path);
+        ensure_blocking(&path, &url, token.as_deref(), progress.as_ref())
+    })
+    .await?;
+    drop(proxy);
+    Ok(cache_path)
+}
+
 /// [`ensure_cached_repo_with_progress`] with `follow_redirects`: `false`
 /// runs every git command of this ensure with `http.followRedirects=false`,
 /// so a server-side clone for an untrusted URL cannot be redirected to
@@ -1806,6 +1864,9 @@ thread_local! {
     /// git command on its own blocking-pool thread (only output drains use
     /// other threads), so the flag covers exactly that ensure.
     static FOLLOW_REDIRECTS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Optional ephemeral loopback egress proxy URL for this thread's cache
+    /// git commands; set for one ensure by [`EgressProxyUrl::set`].
+    static EGRESS_PROXY_URL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Scope guard for [`FOLLOW_REDIRECTS`]: restores the previous value on drop.
@@ -1823,14 +1884,31 @@ impl Drop for FollowRedirects {
     }
 }
 
+/// Scope guard for [`EGRESS_PROXY_URL`]: restores the previous value on drop.
+struct EgressProxyUrl(Option<String>);
+
+impl EgressProxyUrl {
+    pub(crate) fn set(url: Option<String>) -> Self {
+        Self(EGRESS_PROXY_URL.with(|u| std::mem::replace(&mut *u.borrow_mut(), url)))
+    }
+}
+
+impl Drop for EgressProxyUrl {
+    fn drop(&mut self) {
+        EGRESS_PROXY_URL.with(|u| *u.borrow_mut() = self.0.take());
+    }
+}
+
 /// `git -C <dir>` with the optional token helper. Progress parsing and error
 /// attribution read git's English text, so messages are never localized.
 fn cache_git_command(dir: &Path, token: Option<&str>) -> Command {
     let mut cmd = crate::git_command();
-    cmd.arg("-C").arg(dir).env("LC_ALL", "C");
-    if !FOLLOW_REDIRECTS.with(std::cell::Cell::get) {
+    if let Some(proxy_url) = EGRESS_PROXY_URL.with(|u| u.borrow().clone()) {
+        crate::egress_proxy::EgressProxy::configure_std_command_with_url(&mut cmd, &proxy_url);
+    } else if !FOLLOW_REDIRECTS.with(std::cell::Cell::get) {
         cmd.arg("-c").arg("http.followRedirects=false");
     }
+    cmd.arg("-C").arg(dir).env("LC_ALL", "C");
     // Offer the resolved token as an extra github.com-scoped credential
     // helper, appended after any configured helpers (see `crate::auth`). The
     // helper reads the secret from the environment — argv carries no token.

@@ -236,27 +236,35 @@ async fn warm_slot(
     let Some(url) = slot.origin_url() else {
         return fail("the cached copy has no origin remote");
     };
+    let egress_policy = services.egress_policy();
     let token = services.feature_git_token_for_url(&url).await;
-    let config =
-        match upkeep::read_default_branch_file(slot, REPO_CONFIG_PATH, token.as_deref()).await {
-            Ok(config) => config,
-            Err(error) => {
-                tracing::warn!(repo = %name, %error, "repo cache warm: fetch failed");
-                return fail("fetch failed");
-            }
-        };
+    let config = match upkeep::read_default_branch_file_with_egress(
+        slot,
+        REPO_CONFIG_PATH,
+        token.as_deref(),
+        &egress_policy,
+    )
+    .await
+    {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::warn!(repo = %name, %error, "repo cache warm: fetch failed");
+            return fail("fetch failed");
+        }
+    };
     // No script (or it was removed): the slot holds no warm output any
     // more, so the next refresh cleans ignored files again.
     if config.as_deref().and_then(warm_script_in).is_none() {
         upkeep::write_warm_state(root, &slot.owner, &slot.repo, false);
         return WarmOutcome::Skipped;
     }
-    let staged = match upkeep::stage_fresh_clone(
+    let staged = match upkeep::stage_fresh_clone_with_egress(
         root,
         &slot.owner,
         &slot.repo,
         &url,
         token.as_deref(),
+        &egress_policy,
     )
     .await
     {

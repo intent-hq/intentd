@@ -123,6 +123,7 @@ pub fn refresh_workspace_base_with_timeout(
         &refspec,
         token,
         timeout.unwrap_or(SHELL_FETCH_TIMEOUT),
+        None,
     )
     .map_err(|failure| failure.into_base_refresh_error(&branch, remote))
 }
@@ -282,7 +283,16 @@ pub fn prepare_pr_branch(
     expected_sha: Option<&str>,
     token: Option<&str>,
 ) -> Result<()> {
-    prepare_pr_branch_inner(path, remote, number, branch, expected_sha, token, false)
+    prepare_pr_branch_inner(
+        path,
+        remote,
+        number,
+        branch,
+        expected_sha,
+        token,
+        false,
+        None,
+    )
 }
 
 /// Prepare a PR in the daemon-owned repository cache. Only branches created by
@@ -299,9 +309,49 @@ pub fn prepare_cached_pr_branch(
     expected_sha: Option<&str>,
     token: Option<&str>,
 ) -> Result<()> {
-    prepare_pr_branch_inner(path, remote, number, branch, expected_sha, token, true)
+    prepare_pr_branch_inner(
+        path,
+        remote,
+        number,
+        branch,
+        expected_sha,
+        token,
+        true,
+        None,
+    )
 }
 
+/// [`prepare_cached_pr_branch`] routing the underlying `git fetch` through an
+/// ephemeral [`crate::egress_proxy::EgressProxy`] URL with full git config/LFS
+/// isolation when `egress_proxy_url` is `Some`.
+///
+/// # Errors
+/// As [`prepare_cached_pr_branch`].
+pub fn prepare_cached_pr_branch_with_proxy(
+    path: &Path,
+    remote: &str,
+    number: u64,
+    branch: &str,
+    expected_sha: Option<&str>,
+    token: Option<&str>,
+    egress_proxy_url: Option<&str>,
+) -> Result<()> {
+    prepare_pr_branch_inner(
+        path,
+        remote,
+        number,
+        branch,
+        expected_sha,
+        token,
+        true,
+        egress_proxy_url,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper shared by prepare_pr_branch and prepare_cached_pr_branch_with_proxy"
+)]
 fn prepare_pr_branch_inner(
     path: &Path,
     remote: &str,
@@ -310,10 +360,18 @@ fn prepare_pr_branch_inner(
     expected_sha: Option<&str>,
     token: Option<&str>,
     cache: bool,
+    egress_proxy_url: Option<&str>,
 ) -> Result<()> {
     let target = format!("refs/intent/pr/{number}/head");
     let refspec = format!("+refs/pull/{number}/head:{target}");
-    fetch_refspec_with_timeout(path, remote, &refspec, token, SHELL_FETCH_TIMEOUT)?;
+    fetch_refspec_with_timeout_and_proxy(
+        path,
+        remote,
+        &refspec,
+        token,
+        SHELL_FETCH_TIMEOUT,
+        egress_proxy_url,
+    )?;
     let repo = git2::Repository::open(path).map_err(crate::map_git_err)?;
     let commit = repo
         .find_reference(&target)
@@ -378,27 +436,57 @@ fn fetch_refspec_with_timeout(
     token: Option<&str>,
     timeout: Duration,
 ) -> Result<()> {
-    run_fetch(worktree_path, remote, refspec, token, timeout).map_err(FetchFailure::into_internal)
+    run_fetch(worktree_path, remote, refspec, token, timeout, None)
+        .map_err(FetchFailure::into_internal)
+}
+
+fn fetch_refspec_with_timeout_and_proxy(
+    worktree_path: &Path,
+    remote: &str,
+    refspec: &str,
+    token: Option<&str>,
+    timeout: Duration,
+    egress_proxy_url: Option<&str>,
+) -> Result<()> {
+    run_fetch(
+        worktree_path,
+        remote,
+        refspec,
+        token,
+        timeout,
+        egress_proxy_url,
+    )
+    .map_err(FetchFailure::into_internal)
 }
 
 /// `git -C <path>` (so the child cwd is not this crate's cwd, parity with the
 /// reference TS handler) with the optional token helper. `LC_ALL=C` keeps
 /// git's messages English for [`classify_fetch_error`].
+#[cfg(test)]
 fn fetch_command(worktree_path: &Path, token: Option<&str>) -> Command {
+    fetch_command_with_proxy(worktree_path, token, None)
+}
+
+fn fetch_command_with_proxy(
+    worktree_path: &Path,
+    token: Option<&str>,
+    egress_proxy_url: Option<&str>,
+) -> Command {
     let mut cmd = crate::git_command();
+    if let Some(proxy_url) = egress_proxy_url {
+        crate::egress_proxy::EgressProxy::configure_std_command_with_url(&mut cmd, proxy_url);
+    }
     cmd.arg("-C").arg(worktree_path).env("LC_ALL", "C");
-    // Offer the resolved token as an extra credential helper scoped to
-    // github.com HTTPS only, consulted *ahead* of the configured helpers
-    // (which stay reachable behind it) so an OS-default helper holding a stale
-    // github.com credential cannot shadow the resolved token — monorepo#3059,
-    // see `auth::github_helper_entries`. `-c` entries are applied after the
-    // inherited `GIT_CONFIG_PARAMETERS`, so the reset they carry covers both.
-    // The helper reads the secret from the environment — the argv below
-    // carries no token bytes.
     if let Some(token) = crate::auth::usable_token(token) {
-        let inherited = std::env::var(crate::auth::GIT_CONFIG_PARAMETERS_ENV).ok();
-        for entry in crate::auth::token_helper_entries(Some(worktree_path), inherited.as_deref()) {
-            cmd.arg("-c").arg(entry);
+        if egress_proxy_url.is_some() {
+            cmd.arg("-c").arg(crate::auth::token_helper_config());
+        } else {
+            let inherited = std::env::var(crate::auth::GIT_CONFIG_PARAMETERS_ENV).ok();
+            for entry in
+                crate::auth::token_helper_entries(Some(worktree_path), inherited.as_deref())
+            {
+                cmd.arg("-c").arg(entry);
+            }
         }
         cmd.env(TOKEN_ENV, token);
     }
@@ -411,10 +499,11 @@ fn run_fetch(
     refspec: &str,
     token: Option<&str>,
     timeout: Duration,
+    egress_proxy_url: Option<&str>,
 ) -> std::result::Result<(), FetchFailure> {
     // `GIT_TERMINAL_PROMPT=0` turns any credential prompt into a fast error
     // rather than a hidden hang.
-    let mut cmd = fetch_command(worktree_path, token);
+    let mut cmd = fetch_command_with_proxy(worktree_path, token, egress_proxy_url);
     // Own process group, so a timeout kill also reaps the transport
     // (`ssh`, `git-remote-https`) instead of orphaning it.
     #[cfg(unix)]

@@ -230,6 +230,24 @@ pub async fn tenant_placement(pool: &PgPool, tenant: &TenantId) -> Result<Option
     row.map(from_row).transpose()
 }
 
+/// `tenant`'s placement kind only, using the narrow `(tenant, kind)` column
+/// projection granted to `REPOSITORY_SERVICE_GRANTS`.
+///
+/// # Errors
+/// `Error::Internal` on database or parse error.
+pub async fn tenant_placement_kind(
+    pool: &PgPool,
+    tenant: &TenantId,
+) -> Result<Option<PlacementKind>> {
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT kind FROM tenant_placement WHERE tenant = $1")
+            .bind(tenant.as_str())
+            .fetch_optional(pool)
+            .await
+            .map_err(db)?;
+    row.map(|(kind,)| PlacementKind::parse(&kind)).transpose()
+}
+
 /// Name `instance` the holder of each of `tenants`, as of now on the
 /// database clock. Returns how many rows it updated.
 ///

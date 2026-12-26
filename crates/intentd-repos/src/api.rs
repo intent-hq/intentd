@@ -36,7 +36,7 @@ use zeroize::Zeroizing;
 
 use crate::config::LimitsConfig;
 use crate::error::ApiError;
-use crate::limits::{check_repo_size, validate_clone_url, TenantConcurrencyLimiter};
+use crate::limits::{check_repo_size, validate_clone_url_with_policy, TenantConcurrencyLimiter};
 use crate::metrics::ReposMetrics;
 use crate::tls::peer_is_server;
 
@@ -365,6 +365,9 @@ pub struct ReposApiState {
     pub metrics: Arc<ReposMetrics>,
     /// Test-only escape hatch allowing `file://` URLs when explicitly enabled.
     pub allow_file_urls_for_tests: bool,
+    /// Optional per-tenant egress policy resolver (enforces empty allowlist
+    /// for `TenantKind::Cloud` tenants even when `INTENTD_EGRESS_ALLOWLIST` is set).
+    pub tenant_egress_policy: Option<intent_repo_engine::TenantEgressPolicyResolver>,
 }
 
 impl ReposApiState {
@@ -384,6 +387,26 @@ impl ReposApiState {
             concurrency,
             metrics,
             allow_file_urls_for_tests: false,
+            tenant_egress_policy: None,
+        }
+    }
+
+    /// Install a per-tenant egress policy resolver.
+    #[must_use]
+    pub fn with_tenant_egress_policy(
+        mut self,
+        resolver: intent_repo_engine::TenantEgressPolicyResolver,
+    ) -> Self {
+        self.tenant_egress_policy = Some(resolver);
+        self
+    }
+
+    async fn egress_policy_for(&self, tenant: &TenantId) -> intent_git::egress_proxy::EgressPolicy {
+        match &self.tenant_egress_policy {
+            Some(resolver) => resolver(tenant).await,
+            None => intent_git::egress_proxy::EgressPolicy::restricted_with_allowlist(
+                self.limits.egress_allowlist.clone(),
+            ),
         }
     }
 }
@@ -545,7 +568,12 @@ async fn dispatch(
                 check_repo_size(size, state.limits.max_repo_bytes)?;
             }
             if !state.allow_file_urls_for_tests {
-                validate_clone_url(&payload.remote_url, &state.limits.allowed_forge_hosts)?;
+                let policy = state.egress_policy_for(&tenant).await;
+                validate_clone_url_with_policy(
+                    &payload.remote_url,
+                    &state.limits.allowed_forge_hosts,
+                    &policy,
+                )?;
             }
             let _slot = state.concurrency.acquire(tenant.as_str()).await?;
             let _active = state.metrics.track_active_op();
