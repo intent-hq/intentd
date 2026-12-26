@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.558] - 2026-12-26
+
+### 🚀 Features
+
+- *(server)* Add unified SSRF egress guard with operator allowlist and DNS-rebinding proxy ([#4743](https://github.com/intent-hq/intentd/pull/4743))
+
+
 ## [0.11.557] - 2026-12-26
 
 ### 🚀 Features
