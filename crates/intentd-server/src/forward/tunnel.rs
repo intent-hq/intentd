@@ -122,6 +122,20 @@ where
         }
     };
 
+    // Enforce the holder's own head-execution / tunnel policy so a replica
+    // cannot bypass a holder whose `/tunnel` is disabled.
+    if !verified.api.host_isolation_policy().allow_head_execution {
+        let reason = if verified.api.tenant_kind().is_cloud() {
+            "/tunnel is not available for Intent cloud tenants".to_owned()
+        } else {
+            intent_core::TUNNEL_ORCHESTRATOR_REFUSAL_BODY
+                .trim()
+                .to_owned()
+        };
+        send_tunnel_response(&mut ws, &TunnelOpenResponse::AuthRevoked { reason }).await;
+        return Ok(());
+    }
+
     // Re-verify guest preview workspace binding on the holder.
     let guest_workspace = match &verified.caller {
         intent_transport::Caller::Wire {

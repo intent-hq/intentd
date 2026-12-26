@@ -61,18 +61,20 @@ impl ScriptManager {
     }
 
     /// Refuse, before a run is admitted, a run of `ws`'s script `what` that
-    /// would be on this host for a cloud tenant (no machine home), so the
-    /// caller sees the refusal rather than a failed run.
+    /// would be on this host when head execution is disabled (no machine home),
+    /// so the caller sees the refusal rather than a failed run.
     ///
     /// # Errors
     ///
-    /// [`intent_core::Error::CloudManaged`] for a cloud tenant without a
-    /// machine home; the store's error.
+    /// [`intent_core::Error::CloudManaged`] for a cloud tenant or
+    /// [`intent_core::Error::OrchestratorMode`] for a self-hosted orchestrator
+    /// without head-execution opt-in when no machine home exists; the store's
+    /// error.
     pub(crate) async fn require_run_off_server(&self, ws: &WorkspaceId, what: &str) -> Result<()> {
         let Some(svc) = &self.owner_services else {
             return Ok(());
         };
-        if svc.tenant_kind().is_cloud() && !self.runs_on_home(ws).await? {
+        if !svc.host_isolation_policy().allow_head_execution && !self.runs_on_home(ws).await? {
             svc.require_head_execution(what)?;
         }
         Ok(())

@@ -1753,6 +1753,11 @@ pub struct Services {
     /// on the server host. Fixed by [`Services::with_tenant_kind`] when the
     /// tenant opens, before any of its work starts.
     tenant_kind: intent_core::TenantKind,
+    /// Explicit single-host operator opt-in
+    /// (`INTENTD_ORCHESTRATOR_ALLOW_HEAD_EXECUTION=1`) allowing pod-local head
+    /// execution and `/tunnel` on a `TenantKind::SelfHosted` orchestrator.
+    /// `Refused` by default; always ignored for `TenantKind::Cloud`.
+    orchestrator_head_execution: intent_core::HeadExecutionPolicy,
     /// Verifies Intent cloud sign-ins, answers revocation checks and lists
     /// the account API's members for a cloud tenant, with the tenant's id
     /// ([`Services::with_cloud_authority`]); `None` elsewhere, so no cloud
@@ -2671,6 +2676,7 @@ impl Services {
             node_mode: false,
             run_mode: intent_core::settings_file::DaemonMode::Regular,
             tenant_kind: intent_core::TenantKind::SelfHosted,
+            orchestrator_head_execution: intent_core::HeadExecutionPolicy::Refused,
             cloud_authority: None,
             #[cfg(any(test, feature = "test-hooks"))]
             allow_test_clone_urls: None,
@@ -3029,6 +3035,7 @@ impl Services {
         } else {
             intent_core::settings_file::DaemonMode::Regular
         };
+        self.sync_mcp_stdio_policy();
         self
     }
 
@@ -3044,6 +3051,7 @@ impl Services {
     #[must_use]
     pub fn with_tenant_kind(mut self, kind: intent_core::TenantKind) -> Self {
         self.tenant_kind = kind;
+        self.sync_mcp_stdio_policy();
         self
     }
 
@@ -3053,10 +3061,29 @@ impl Services {
         self.tenant_kind
     }
 
+    /// Allow pod-local head execution and `/tunnel` on a self-hosted
+    /// orchestrator (`INTENTD_ORCHESTRATOR_ALLOW_HEAD_EXECUTION=1`). Ignored
+    /// for `TenantKind::Cloud`, which never permits head execution.
+    #[must_use]
+    pub fn with_orchestrator_allow_head_execution(mut self, allow: bool) -> Self {
+        self.orchestrator_head_execution = intent_core::HeadExecutionPolicy::from_allowed(allow);
+        self.sync_mcp_stdio_policy();
+        self
+    }
+
+    fn sync_mcp_stdio_policy(&self) {
+        self.mcp_hub
+            .set_stdio_refused(!self.host_isolation_policy().allow_head_execution);
+    }
+
     /// Typed host-isolation policy for this daemon or server tenant.
     #[must_use]
     pub fn host_isolation_policy(&self) -> intent_core::HostIsolationPolicy {
-        intent_core::HostIsolationPolicy::for_daemon(self.tenant_kind, self.orchestrator_mode())
+        intent_core::HostIsolationPolicy::for_daemon_with_head_execution(
+            self.tenant_kind,
+            self.orchestrator_mode(),
+            self.orchestrator_head_execution.is_allowed(),
+        )
     }
 
     /// Host-catalog isolation policy (server `$HOME` plugins, user skills,
@@ -3082,19 +3109,30 @@ impl Services {
     }
 
     /// Refuse work that would run a process or read host paths on this
-    /// server for a cloud tenant ([`intent_core::Error::CloudManaged`]): a
-    /// cloud tenant's work runs on a machine. `Ok` for every other tenant.
+    /// server when head execution is disabled:
+    /// - [`intent_core::Error::CloudManaged`] for [`intent_core::TenantKind::Cloud`]
+    ///   (work always runs on a machine).
+    /// - [`intent_core::Error::OrchestratorMode`] for a self-hosted orchestrator
+    ///   when `INTENTD_ORCHESTRATOR_ALLOW_HEAD_EXECUTION` is not enabled.
+    ///
     /// Call it at the point where work would fall back to running here,
     /// after any route to a machine home was taken.
     ///
     /// # Errors
     ///
-    /// [`intent_core::Error::CloudManaged`] for a cloud tenant.
+    /// [`intent_core::Error::CloudManaged`] for a cloud tenant;
+    /// [`intent_core::Error::OrchestratorMode`] for a self-hosted orchestrator
+    /// without head-execution opt-in.
     pub fn require_head_execution(&self, what: &str) -> Result<()> {
-        if !self.host_isolation_policy().allow_head_execution {
+        if self.tenant_kind().is_cloud() {
             return Err(Error::CloudManaged(format!(
                 "{what} runs only on a machine for an Intent cloud tenant"
             )));
+        }
+        if !self.host_isolation_policy().allow_head_execution {
+            return Err(Error::OrchestratorMode(
+                intent_core::orchestrator_head_execution_refusal_message(what),
+            ));
         }
         Ok(())
     }
@@ -21658,6 +21696,10 @@ impl WorkspaceApi for Services {
         self.tenant_kind
     }
 
+    fn host_isolation_policy(&self) -> intent_core::HostIsolationPolicy {
+        Services::host_isolation_policy(self)
+    }
+
     fn host_catalog_policy(&self) -> intent_core::HostCatalogPolicy {
         Services::host_catalog_policy(self)
     }
@@ -28759,6 +28801,7 @@ impl WorkspaceApi for Services {
 
     fn find_repositories(&self, directory: String) -> BoxFuture<'_, Result<Vec<String>>> {
         Box::pin(async move {
+            self.require_head_execution("workspace.findRepositories")?;
             self.require_host_execution("workspace.findRepositories")
                 .await?;
             let requested = PathBuf::from(&directory);
@@ -28792,6 +28835,7 @@ impl WorkspaceApi for Services {
 
     fn initialize_repository(&self, path: String) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
+            self.require_head_execution("workspace.initializeRepository")?;
             self.require_host_execution("workspace.initializeRepository")
                 .await?;
             let repo_path = PathBuf::from(&path);
@@ -34027,6 +34071,7 @@ impl WorkspaceApi for Services {
         let registry = (*self.settings_registry).clone();
         let secrets = self.secret_source();
         self.execution_call(async move {
+            self.require_head_execution("git.clone")?;
             self.require_host_execution("git.clone").await?;
             if url.trim().is_empty() {
                 return Err(Error::InvalidParams("url is required".to_string()));
@@ -34103,6 +34148,7 @@ impl WorkspaceApi for Services {
         let boot_root = self.workspaces_root.clone();
         let worktrees_location = self.configured_worktrees_location();
         Box::pin(async move {
+            self.require_head_execution("repo.list")?;
             self.require_host_execution("repo.list").await?;
             // Return the known repos immediately — don't block on the sync.
             let repos = store.list_known_repos().await?;
@@ -34142,6 +34188,7 @@ impl WorkspaceApi for Services {
     fn repo_remove(&self, path: String) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
         Box::pin(async move {
+            self.require_head_execution("repo.remove")?;
             Self::require_administrator("repo.remove")?;
             let removed = store.remove_known_repo(&path).await?;
             Ok(serde_json::json!({ "removed": removed }))

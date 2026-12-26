@@ -1309,6 +1309,7 @@ fn tenant_services(
         .with_models_cache_dir(&scratch)
         .with_provider_profiles_store(provider_profiles)
         .with_orchestrator_mode(true)
+        .with_orchestrator_allow_head_execution(crate::orchestrator_allow_head_execution())
         .with_tenant_kind(kind);
     let object_backed_storage = uses_object_backed_storage(kind, object_storage.as_ref());
     if object_backed_storage {
@@ -2821,6 +2822,13 @@ mod tests {
             None,
         )
         .expect("tenant_services");
+        assert!(
+            !services.host_isolation_policy().allow_head_execution,
+            "default self-hosted orchestrator tenant must refuse head execution"
+        );
+        // Opt this single-host test tenant into head execution so we can exercise
+        // in-flight `host.exec` teardown on runtime shutdown.
+        let services = services.with_orchestrator_allow_head_execution(true);
         let connections = intent_app::tenant::ClientConnections::default();
         let config = crate::listen::ListenConfig {
             socket_path: dir.join("o.sock"),

@@ -1275,6 +1275,7 @@ impl Services {
         &self,
         params: &Map<String, Value>,
     ) -> Result<Value> {
+        self.require_head_execution("app.session.grantPath")?;
         require_user("app.session.grantPath")?;
         let session_id = req_str(params, "sessionId")?.to_owned();
         let raw = req_str(params, "path")?.to_owned();

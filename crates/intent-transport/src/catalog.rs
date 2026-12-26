@@ -1658,6 +1658,12 @@ pub fn cloud_managed_error_data(detail: &str) -> serde_json::Value {
     serde_json::json!({ "code": intent_core::CLOUD_MANAGED_CODE, "detail": detail })
 }
 
+/// `error.data` of an orchestrator-mode refusal: `{ code: "orchestrator-mode", detail }`.
+#[must_use]
+pub fn orchestrator_mode_error_data(detail: &str) -> serde_json::Value {
+    serde_json::json!({ "code": "orchestrator-mode", "detail": detail })
+}
+
 /// Why a cloud tenant ([`intent_core::TenantKind::Cloud`]) refuses a method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloudRefusal {

@@ -629,7 +629,7 @@ fn domain_to_rpc(e: Error) -> RpcErr {
         Error::OrchestratorMode(detail) => RpcErr {
             code: crate::catalog::FORBIDDEN_ERROR_CODE,
             message: format!("Not available on an orchestrator: {detail}"),
-            data: Some(json!({ "code": "orchestrator-mode", "detail": detail })),
+            data: Some(crate::catalog::orchestrator_mode_error_data(&detail)),
         },
         // A cloud tenant (`TenantKind::Cloud`): a path Intent cloud manages
         // instead of this server, `data.code: "cloud-managed"`.

@@ -142,6 +142,10 @@ impl WorkspaceApi for HeadCheckouts {
         WorkspaceApi::tenant_kind(&self.services)
     }
 
+    fn host_isolation_policy(&self) -> intent_core::HostIsolationPolicy {
+        WorkspaceApi::host_isolation_policy(&self.services)
+    }
+
     fn host_catalog_policy(&self) -> intent_core::HostCatalogPolicy {
         WorkspaceApi::host_catalog_policy(&self.services)
     }

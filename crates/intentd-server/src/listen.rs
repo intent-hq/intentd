@@ -731,6 +731,10 @@ pub async fn start_client_listeners_with_public_hosts(
         base_port: config.ws_port,
         rpc_limiter: limiter.clone(),
         guest_limits,
+        tenant_kind: services.tenant_kind(),
+        head_execution: intent_core::HeadExecutionPolicy::from_allowed(
+            services.host_isolation_policy().allow_head_execution,
+        ),
         ..WsOptions::default()
     };
     let host = tokio::task::spawn_blocking(intent_transport::detect_host_environment)

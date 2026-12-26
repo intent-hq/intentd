@@ -996,6 +996,9 @@ impl MultiTenantListener {
             guest_limits,
             origin_policy: self.config.router.origin_policy_for_tenant(&tenant),
             tenant_kind: mount.services.tenant_kind(),
+            head_execution: intent_core::HeadExecutionPolicy::from_allowed(
+                mount.services.host_isolation_policy().allow_head_execution,
+            ),
             ..WsOptions::default()
         };
 

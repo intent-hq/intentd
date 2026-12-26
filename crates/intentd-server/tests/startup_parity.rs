@@ -41,6 +41,24 @@ const STEPS: &[(&str, Step)] = &[
     (".with_event_bus", Wired("with_event_bus")),
     (".with_models_cache_dir", Wired("with_models_cache_dir")),
     (".with_orchestrator_mode", Wired("with_orchestrator_mode")),
+    (
+        ".with_orchestrator_allow_head_execution",
+        Wired("with_orchestrator_allow_head_execution"),
+    ),
+    (
+        "services.host_isolation_policy",
+        Wired("host_isolation_policy"),
+    ),
+    ("services.mcp_hub().refuse_stdio", Wired("refuse_stdio")),
+    (
+        "intent_core::parse_orchestrator_allow_head_execution",
+        Wired("orchestrator_allow_head_execution_from_env"),
+    ),
+    ("intent_core::HeadExecutionPolicy::from_allowed", Plumbing),
+    (
+        "intent_core::HostIsolationPolicy::for_daemon_with_head_execution",
+        Plumbing,
+    ),
     // Replaced: a tenant's provider profiles and remote choices live in its
     // Postgres rows (`crate::provider_profiles`), never under the tenant dir.
     (

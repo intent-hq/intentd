@@ -201,6 +201,41 @@ pub fn request_writes_from_env(raw: Option<&str>) -> Result<bool, String> {
     }
 }
 
+pub use intent_core::{
+    parse_orchestrator_allow_head_execution as orchestrator_allow_head_execution_from_env,
+    ORCHESTRATOR_ALLOW_HEAD_EXECUTION_ENV,
+};
+
+static ORCHESTRATOR_ALLOW_HEAD_EXECUTION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Parse and install the process-wide [`ORCHESTRATOR_ALLOW_HEAD_EXECUTION_ENV`]
+/// flag once at server startup.
+///
+/// Defaults to `false` (self-hosted orchestrators refuse pod-local head
+/// execution and `/tunnel` to pod loopback unless operators explicitly opt in
+/// with `INTENTD_ORCHESTRATOR_ALLOW_HEAD_EXECUTION=1` for single-host
+/// deployments). `TenantKind::Cloud` tenants always refuse head execution and
+/// `/tunnel` regardless of this flag.
+///
+/// # Errors
+/// When the environment variable is set to an invalid value.
+pub fn init_orchestrator_allow_head_execution(raw: Option<&str>) -> Result<bool, String> {
+    let allow = orchestrator_allow_head_execution_from_env(raw)?;
+    let _ = ORCHESTRATOR_ALLOW_HEAD_EXECUTION.set(allow);
+    Ok(allow)
+}
+
+/// Whether this `intentd-server` process was started with
+/// `INTENTD_ORCHESTRATOR_ALLOW_HEAD_EXECUTION=1` for single-host self-hosted
+/// deployments (`false` by default).
+#[must_use]
+pub fn orchestrator_allow_head_execution() -> bool {
+    ORCHESTRATOR_ALLOW_HEAD_EXECUTION
+        .get()
+        .copied()
+        .unwrap_or(false)
+}
+
 /// The NATS servers every tenant bus of this process joins, so clients on
 /// any process see all of a tenant's events (a comma-separated list of
 /// `nats://` or `tls://` URLs; `tls://` for any server off loopback). Unset

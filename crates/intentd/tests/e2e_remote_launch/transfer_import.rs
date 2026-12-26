@@ -150,11 +150,16 @@ async fn a_transferred_workspace_gets_a_home_and_its_agents_a_runner() {
     let agent_id = created["agent"]["id"].as_str().unwrap().to_owned();
     assert!(created["agent"]["nodeId"].is_null(), "{created}");
 
-    // The target: an orchestrator with one machine that offers `mock`.
+    // The target: a single-host orchestrator with one machine that offers `mock`
+    // (opted into head execution so local `git/repo.bundle` materialization is permitted).
     let target_dir = scratch.path().join("target");
     std::fs::create_dir_all(target_dir.join("workspaces")).unwrap();
     orchestrator_config(&target_dir);
-    let (_target, target_port, target_cfg) = serve_backend(&target_dir, &[]).await;
+    let (_target, target_port, target_cfg) = serve_backend(
+        &target_dir,
+        &[(intent_core::ORCHESTRATOR_ALLOW_HEAD_EXECUTION_ENV, "1")],
+    )
+    .await;
     let mut target = connect(target_port, target_cfg).await;
     let node_dir = scratch.path().join("node-0");
     let machine = add_machine(&mut target, &node_dir).await;
@@ -248,11 +253,16 @@ async fn a_transferred_agent_with_no_runner_is_placed_at_its_next_message() {
     .await;
     let agent_id = created["agent"]["id"].as_str().unwrap().to_owned();
 
-    // An orchestrator with no machine yet.
+    // A single-host orchestrator with no machine yet (opted into head execution
+    // so local `git/repo.bundle` materialization is permitted).
     let target_dir = scratch.path().join("target");
     std::fs::create_dir_all(target_dir.join("workspaces")).unwrap();
     orchestrator_config(&target_dir);
-    let (_target, target_port, target_cfg) = serve_backend(&target_dir, &[]).await;
+    let (_target, target_port, target_cfg) = serve_backend(
+        &target_dir,
+        &[(intent_core::ORCHESTRATOR_ALLOW_HEAD_EXECUTION_ENV, "1")],
+    )
+    .await;
     let mut target = connect(target_port, target_cfg).await;
 
     transfer(&mut source, &mut source_events, &mut target, &ws_id).await;

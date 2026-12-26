@@ -439,8 +439,9 @@ async fn seed_app(api: &Services, store: &Store, app_id: &str) {
         .insert_workspace(&row)
         .await
         .expect("seed the checkout workspace");
+    let seed_api = api.clone().with_orchestrator_allow_head_execution(true);
     let installed = call(
-        api,
+        &seed_api,
         "app.install",
         json!({ "workspaceId": ws, "path": "bundle", "replace": true }),
     )
@@ -2230,7 +2231,9 @@ async fn read_only_methods_open_no_write() {
     let mut handoffs = Vec::new();
     let mut reads = Vec::new();
     for method in request_role::methods_labelled(RequestLabel::ReadOnly) {
-        let api = services(&store);
+        // Opt in so read-only host/repo methods (e.g. `repo.list`) actually run
+        // their handlers and are audited for zero Postgres writes.
+        let api = services(&store).with_orchestrator_allow_head_execution(true);
         let (caller, params) = read_call(method, &seed);
         let caller = match caller {
             ReadCaller::Daemon => Caller::Daemon,

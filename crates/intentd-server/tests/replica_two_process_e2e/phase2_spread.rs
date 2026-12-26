@@ -99,7 +99,13 @@ impl SpreadStack {
         let mut servers = Vec::new();
         for name in std::iter::once(HOLDER).chain(REPLICAS) {
             let nats_proxy = FaultProxy::start(nats.addr()).await;
-            let mut env = vec![(FORWARDING_ENV, "1"), (PEER_SERVER_NAME_ENV, "localhost")];
+            // Spread-mode forwarding probes exercise `host.exec`, `host.execStream`,
+            // and `/tunnel` across holder/replica hand-offs.
+            let mut env = vec![
+                (FORWARDING_ENV, "1"),
+                (PEER_SERVER_NAME_ENV, "localhost"),
+                (intentd_server::ORCHESTRATOR_ALLOW_HEAD_EXECUTION_ENV, "1"),
+            ];
             let serving = if name == HOLDER {
                 if handoff_on_holder {
                     env.push((HANDOFF_ENV, "1"));

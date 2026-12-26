@@ -1027,6 +1027,7 @@ impl Services {
                 "app.install from a workspace path is not supported in object storage mode; upload an app package instead".to_owned(),
             ));
         }
+        self.require_head_execution("app.install from a workspace path")?;
 
         let dir = self.install_source(&workspace_id, &path).await?;
         let read = tokio::task::spawn_blocking(move || read_validated_bundle(&dir))

@@ -476,6 +476,17 @@ async fn serve(
         );
     }
     // Read once, before anything connects: a bad value claims nothing.
+    let allow_head_execution = intentd_server::init_orchestrator_allow_head_execution(
+        std::env::var(intentd_server::ORCHESTRATOR_ALLOW_HEAD_EXECUTION_ENV)
+            .ok()
+            .as_deref(),
+    )?;
+    if allow_head_execution {
+        tracing::warn!(
+            "{}=1: single-host opt-in enabled; self-hosted tenants may run pod-local head execution and /tunnel to pod loopback (cloud tenants remain isolated)",
+            intentd_server::ORCHESTRATOR_ALLOW_HEAD_EXECUTION_ENV
+        );
+    }
     let nats = nats_from_env(
         std::env::var(NATS_URL_ENV).ok().as_deref(),
         std::env::var(NATS_CREDS_ENV).ok().as_deref(),
