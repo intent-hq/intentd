@@ -55,6 +55,9 @@ pub struct NorthflankConfig {
     /// token) to this base URL (`http://` allowed) instead of the image's
     /// host, keeping the paths. `None` in production.
     pub registry_url: Option<String>,
+    /// Outbound SSRF egress policy applied to user-supplied image registry and
+    /// `WWW-Authenticate` realm requests in `image_exists`.
+    pub egress_policy: intent_core::EgressPolicy,
 }
 
 impl Default for NorthflankConfig {
@@ -74,6 +77,7 @@ impl Default for NorthflankConfig {
             max_retry_wait: Duration::from_secs(30),
             exec_drain_timeout: Duration::from_secs(30),
             registry_url: None,
+            egress_policy: intent_core::EgressPolicy::Unrestricted,
         }
     }
 }
@@ -202,7 +206,7 @@ impl NorthflankClient {
         }
         #[expect(
             clippy::disallowed_methods,
-            reason = "fixed cloud provider host (Northflank API); overrides are operator env or test-only"
+            reason = "fixed cloud provider host (Northflank REST API); user-supplied registry probes enforce EgressPolicy per target in registry.rs"
         )]
         let http = reqwest::Client::builder()
             .connect_timeout(config.connect_timeout)

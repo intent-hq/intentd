@@ -561,6 +561,10 @@ pub(crate) async fn run_with_egress(
         if let (Some(addrs), Some(host)) = (&pinned, url.host_str()) {
             builder = builder.resolve_to_addrs(host, addrs);
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "enforces EgressPolicy per hop via checked_addrs, no_proxy, and resolve_to_addrs"
+        )]
         let client = builder
             .build()
             .map_err(|e| network_error(format!("client setup failed: {e}")))?;

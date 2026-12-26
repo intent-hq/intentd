@@ -86,6 +86,10 @@ fn client(
             reqwest::Certificate::from_der(certificate.as_ref()).map_err(|_| unavailable())?,
         );
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking git smart-HTTP transport; enforces EgressPolicy via check_ip_port, no_proxy, and resolve_to_addrs"
+    )]
     builder.build().map_err(|_| unavailable())
 }
 

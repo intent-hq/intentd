@@ -479,6 +479,10 @@ async fn orchestrator_http_clients_and_settings_enforce_egress_policy() {
             ("sourceControl.gitlab.apiBaseUrl", "https://169.254.169.254"),
             ("sourceControl.gitlab.host", "10.0.0.5"),
             ("sourceControl.gitlab.host", "localhost:8443"),
+            ("server.tunnel.derpUrl", "https://169.254.169.254/derpmap.json"),
+            ("server.tunnel.derpUrl", "https://10.0.0.5/derpmap.json"),
+            ("server.tunnel.derpUrl", "http://127.0.0.1:8080/derpmap.json"),
+            ("server.tunnel.derpUrl", "http://localhost/derpmap.json"),
         ] {
             let err = sh_default
                 .settings_update(serde_json::json!([{ "path": path, "value": val }]))
@@ -502,14 +506,20 @@ async fn orchestrator_http_clients_and_settings_enforce_egress_policy() {
             "expected OrchestratorMode, got {meta_err:?}"
         );
 
-        // 6. Allowlisted private forge URL succeeds on SelfHosted orchestrator,
-        //    but is refused on Cloud tenant with Error::CloudManaged.
+        // 6. Allowlisted private forge and DERP relay URLs succeed on SelfHosted
+        //    orchestrator, but are refused on Cloud tenant with Error::CloudManaged.
         sh_allow
             .settings_update(serde_json::json!([
                 { "path": "sourceControl.github.apiBaseUrl", "value": "https://10.20.0.5:8443/api/v3" }
             ]))
             .await
             .expect("allowlisted private GitHub Enterprise URL must be admitted");
+        sh_allow
+            .settings_update(serde_json::json!([
+                { "path": "server.tunnel.derpUrl", "value": "https://10.20.0.5:8443/derpmap.json" }
+            ]))
+            .await
+            .expect("allowlisted private DERP relay URL must be admitted");
 
         let cloud_settings_err = cloud
             .settings_update(serde_json::json!([
@@ -520,6 +530,16 @@ async fn orchestrator_http_clients_and_settings_enforce_egress_policy() {
         assert!(
             matches!(cloud_settings_err, Error::CloudManaged(_)),
             "expected CloudManaged, got {cloud_settings_err:?}"
+        );
+        let cloud_derp_err = cloud
+            .settings_update(serde_json::json!([
+                { "path": "server.tunnel.derpUrl", "value": "https://10.20.0.5:8443/derpmap.json" }
+            ]))
+            .await
+            .expect_err("cloud tenant must ignore allowlist for server.tunnel.derpUrl");
+        assert!(
+            matches!(cloud_derp_err, Error::CloudManaged(_)),
+            "expected CloudManaged for server.tunnel.derpUrl, got {cloud_derp_err:?}"
         );
 
         // 7. sourceControl.connect (GitLab PAT) against private IP is refused at admission.

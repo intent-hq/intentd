@@ -1,6 +1,10 @@
 //! Whether a public image tag exists, asked of its OCI registry without
 //! credentials, as Northflank will pull it.
 
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+use intent_core::egress::{EgressBlockReason, EGRESS_ALLOWLIST_ENV};
 use reqwest::StatusCode;
 use serde::Deserialize;
 
@@ -8,6 +12,7 @@ use super::NorthflankClient;
 use crate::cloud::{CloudError, CloudErrorKind};
 
 const DOCKER_HUB: &str = "registry-1.docker.io";
+const REGISTRY_DNS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Every manifest type a tag can name: a multi-platform index or one image.
 const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, \
@@ -134,17 +139,21 @@ impl NorthflankClient {
             image.repository,
             image.reference
         );
+        let restricted = self.config.egress_policy.is_restricted();
         let mut bearer: Option<String> = None;
         for _ in 0..2 {
-            let mut request = self
-                .http
+            let client = self.registry_client_for(&url).await?;
+            let mut request = client
                 .head(&url)
                 .header("Accept", MANIFEST_TYPES)
                 .timeout(self.config.request_timeout);
             if let Some(token) = &bearer {
                 request = request.bearer_auth(token);
             }
-            let response = request.send().await.map_err(|e| registry_error(&e))?;
+            let response = request
+                .send()
+                .await
+                .map_err(|e| registry_error(&e, restricted))?;
             match response.status() {
                 s if s.is_success() => return Ok(true),
                 StatusCode::NOT_FOUND | StatusCode::FORBIDDEN => return Ok(false),
@@ -177,6 +186,107 @@ impl NorthflankClient {
         Ok(false)
     }
 
+    /// Build a per-target HTTP client enforcing [`NorthflankConfig::egress_policy`]
+    /// (DNS resolution, `check_ip_port`, `.no_proxy()`, no redirects, and
+    /// `.resolve_to_addrs`) when restricted; reuses `self.http` when unrestricted.
+    async fn registry_client_for(&self, raw_url: &str) -> Result<reqwest::Client, CloudError> {
+        let policy = &self.config.egress_policy;
+        if !policy.is_restricted() {
+            return Ok(self.http.clone());
+        }
+        let parsed = reqwest::Url::parse(raw_url).map_err(|_| {
+            CloudError::new(
+                CloudErrorKind::InvalidArgument,
+                "invalid image registry URL",
+            )
+        })?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(CloudError::new(
+                CloudErrorKind::InvalidArgument,
+                "image registry URL must not embed userinfo credentials",
+            ));
+        }
+        let port = match parsed.scheme() {
+            "https" => parsed.port().unwrap_or(443),
+            "http" => parsed.port().unwrap_or(80),
+            other => {
+                return Err(CloudError::new(
+                    CloudErrorKind::InvalidArgument,
+                    format!(
+                        "image registry scheme {other:?} is not permitted under restricted egress policy"
+                    ),
+                ));
+            }
+        };
+        let raw_host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| {
+            CloudError::new(
+                CloudErrorKind::InvalidArgument,
+                "image registry URL has no host",
+            )
+        })?;
+        let unbracketed = raw_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(raw_host);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "enforces NorthflankConfig::egress_policy via check_ip_port, no_proxy, no redirects, and resolve_to_addrs"
+        )]
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(self.config.connect_timeout)
+            .timeout(self.config.request_timeout)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+        if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+            policy
+                .check_ip_port(None, ip, Some(port))
+                .map_err(scrub_egress_block)?;
+        } else {
+            let addrs: Vec<SocketAddr> = tokio::time::timeout(
+                REGISTRY_DNS_TIMEOUT,
+                tokio::net::lookup_host((unbracketed, port)),
+            )
+            .await
+            .map_err(|_| {
+                CloudError::new(
+                    CloudErrorKind::Other,
+                    "image registry DNS resolution timed out",
+                )
+                .retryable(true)
+            })?
+            .map_err(|_| {
+                CloudError::new(
+                    CloudErrorKind::Other,
+                    "image registry DNS resolution failed",
+                )
+                .retryable(true)
+            })?
+            .collect();
+            if addrs.is_empty() {
+                return Err(CloudError::new(
+                    CloudErrorKind::Other,
+                    "image registry DNS resolution returned no addresses",
+                ));
+            }
+            for addr in &addrs {
+                policy
+                    .check_ip_port(Some(unbracketed), addr.ip(), Some(port))
+                    .map_err(scrub_egress_block)?;
+            }
+            builder = builder.resolve_to_addrs(unbracketed, &addrs);
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "enforces NorthflankConfig::egress_policy via check_ip_port, no_proxy, no redirects, and resolve_to_addrs"
+        )]
+        builder.build().map_err(|e| {
+            CloudError::new(
+                CloudErrorKind::Other,
+                format!("http client init failed: {e}"),
+            )
+        })
+    }
+
     fn registry_base(&self, image: &ImageRef) -> String {
         match &self.config.registry_url {
             Some(base) => base.trim_end_matches('/').to_string(),
@@ -205,14 +315,16 @@ impl NorthflankClient {
         if let Some(scope) = &challenge.scope {
             query.push(("scope", scope));
         }
-        let response = self
-            .http
-            .get(self.realm_url(&challenge.realm))
+        let realm_url = self.realm_url(&challenge.realm);
+        let restricted = self.config.egress_policy.is_restricted();
+        let client = self.registry_client_for(&realm_url).await?;
+        let response = client
+            .get(&realm_url)
             .query(&query)
             .timeout(self.config.request_timeout)
             .send()
             .await
-            .map_err(|e| registry_error(&e))?;
+            .map_err(|e| registry_error(&e, restricted))?;
         if !response.status().is_success() {
             return Err(CloudError::new(
                 CloudErrorKind::Api,
@@ -236,11 +348,32 @@ impl NorthflankClient {
     }
 }
 
-fn registry_error(error: &reqwest::Error) -> CloudError {
-    let mut message = error.to_string();
-    if let Some(url) = error.url() {
-        message = message.replace(url.as_str(), "<url>");
-    }
+fn scrub_egress_block(reason: EgressBlockReason) -> CloudError {
+    let message = match reason {
+        EgressBlockReason::PrivateNetwork(_) => format!(
+            "image registry request blocked: {reason} (configure {EGRESS_ALLOWLIST_ENV} to allow a trusted self-hosted target)"
+        ),
+        EgressBlockReason::CloudMetadata(_) | EgressBlockReason::UnspecifiedOrSpecial(_) => {
+            format!("image registry request blocked: {reason}")
+        }
+    };
+    CloudError::new(CloudErrorKind::Other, message)
+}
+
+fn registry_error(error: &reqwest::Error, restricted: bool) -> CloudError {
+    let message = if restricted {
+        if error.is_timeout() {
+            "timed out".to_owned()
+        } else {
+            "request failed".to_owned()
+        }
+    } else {
+        let mut msg = error.to_string();
+        if let Some(url) = error.url() {
+            msg = msg.replace(url.as_str(), "<url>");
+        }
+        msg
+    };
     CloudError::new(
         CloudErrorKind::Other,
         format!("the image registry is unreachable: {message}"),

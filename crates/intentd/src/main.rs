@@ -2314,6 +2314,11 @@ async fn cmd_serve_owned(
     } else {
         intent_core::EgressAllowlist::default()
     };
+    let egress_policy = intent_core::EgressPolicy::for_daemon(
+        intent_core::TenantKind::SelfHosted,
+        orchestrator_mode,
+        &egress_allowlist,
+    );
     if orchestrator_mode {
         tracing::info!(
             flag = mode_flag.is_some(),
@@ -2499,7 +2504,7 @@ async fn cmd_serve_owned(
                 .derp_url
                 .clone()
                 .filter(|v| !v.is_empty());
-            match bootstrap.tunnel.start(port, relay).await {
+            match bootstrap.tunnel.start(port, relay, &egress_policy).await {
                 Ok(_) => tracing::info!("saved Tailcat route serving protected startup status"),
                 Err(e) => {
                     tracing::warn!(error=%e,"Tailcat startup failed; configured route unavailable");
@@ -3250,6 +3255,7 @@ async fn cmd_serve_owned(
         sitter_pid_path: config.data_dir.join("sitter").join("sitter.pid"),
         exact_update: exact_update::ExactUpdate::default(),
         tunnel: tunnel_supervisor.clone(),
+        egress_policy: egress_policy.clone(),
         command_scripts,
         #[cfg(unix)]
         idle_update_state: idle_update_state.clone(),
@@ -3901,6 +3907,9 @@ struct DaemonControl {
     /// Tailcat tunnel sidecar supervisor (`server.tunnel.*`). Always present
     /// so the runtime toggle works whether or not the tunnel was boot-started.
     tunnel: Arc<tunnel::TunnelSupervisor>,
+    /// Outbound SSRF egress policy applied to self-hosted relay checks in
+    /// standalone orchestrator mode.
+    egress_policy: intent_core::EgressPolicy,
     /// Command-mode script activity for `system.status` →
     /// `idleUpdateCheck.runningScripts` (every platform).
     #[cfg_attr(
@@ -5722,7 +5731,7 @@ impl intent_core::ServerControl for DaemonControl {
                 .get("server.tunnel.derpUrl")
                 .and_then(|v| v.as_str().map(str::to_string))
                 .filter(|s| !s.is_empty());
-            self.tunnel.start(port, derp_url).await
+            self.tunnel.start(port, derp_url, &self.egress_policy).await
         })
     }
 

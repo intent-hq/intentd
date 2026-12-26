@@ -151,13 +151,18 @@ impl TunnelSupervisor {
     /// stable `tc...` address once tailcat reports it. Idempotent: returns
     /// the current address when already running. Generates and persists the
     /// key on first use.
-    pub async fn start(&self, ws_port: u16, derp_url: Option<String>) -> Result<String> {
+    pub async fn start(
+        &self,
+        ws_port: u16,
+        derp_url: Option<String>,
+        egress_policy: &intent_core::EgressPolicy,
+    ) -> Result<String> {
         let mut state = self.state.lock().await;
         if let Some(running) = state.as_ref() {
             return Ok(running.address.clone());
         }
         if let Some(url) = derp_url.as_deref() {
-            check_relay(url).await?;
+            check_relay(url, egress_policy).await?;
         }
         let key_path = self.key_path(derp_url.as_deref());
         self.ensure_key(&key_path, derp_url.as_deref()).await?;
@@ -371,51 +376,123 @@ fn relay_targets(map: &serde_json::Value) -> Vec<RelayTarget> {
 /// at once within [`RELAY_NODE_TIMEOUT`]; any HTTP answer counts. A TCP
 /// connect alone proves nothing: an E2B sandbox's network accepts a connect
 /// to any port (intent#9825).
-async fn check_relay(url: &str) -> Result<()> {
-    let unreachable = |why: String| Error::Internal(format!("{RELAY_UNREACHABLE} ({url}): {why}"));
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "desktop-only intentd binary probing configured DERP relay map"
-    )]
-    let client = reqwest::Client::builder()
-        .timeout(RELAY_MAP_TIMEOUT)
-        .build()
-        .map_err(|e| unreachable(e.to_string()))?;
-    let map: serde_json::Value = client
-        .get(url)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| unreachable(format!("its map did not load: {e}")))?
-        .json()
-        .await
-        .map_err(|e| unreachable(format!("its map is not a DERP map: {e}")))?;
+///
+/// Under a restricted [`intent_core::EgressPolicy`] (standalone orchestrator
+/// mode), both the map fetch and every relay probe enforce DNS resolution,
+/// `check_ip_port`, `.no_proxy()`, no redirects, and resolved-address pinning,
+/// and errors scrub internal IPs. Note that the external `tailcat --derpmap-url`
+/// sidecar binary also fetches the DERP map outside Rust's HTTP guard, so this
+/// preflight plus `settings.update` admission act as the Rust-side gate before
+/// `tailcat` is spawned.
+async fn check_relay(url: &str, egress_policy: &intent_core::EgressPolicy) -> Result<()> {
+    let restricted = egress_policy.is_restricted();
+    let display_url = if restricted {
+        scrub_relay_url_for_error(url)
+    } else {
+        url.to_owned()
+    };
+    let unreachable =
+        |why: String| Error::Internal(format!("{RELAY_UNREACHABLE} ({display_url}): {why}"));
+    let client = intent_sourcecontrol::egress_http::build_pinned_client(
+        url,
+        egress_policy,
+        None,
+        RELAY_MAP_TIMEOUT,
+        None,
+    )
+    .await
+    .map_err(&unreachable)?;
+    let resp = client.get(url).send().await.map_err(|e| {
+        if restricted {
+            tracing::warn!(error = %e, "DERP map fetch failed under restricted egress policy");
+            let summary = if e.is_timeout() {
+                "timed out"
+            } else {
+                "request failed"
+            };
+            unreachable(format!("its map did not load ({summary})"))
+        } else {
+            unreachable(format!("its map did not load: {e}"))
+        }
+    })?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(if restricted {
+            unreachable(format!("its map did not load (HTTP {status})"))
+        } else {
+            unreachable(format!("its map did not load: HTTP status {status}"))
+        });
+    }
+    let map: serde_json::Value = resp.json().await.map_err(|e| {
+        if restricted {
+            tracing::warn!(error = %e, "DERP map decode failed under restricted egress policy");
+            unreachable("its map is not a DERP map".to_owned())
+        } else {
+            unreachable(format!("its map is not a DERP map: {e}"))
+        }
+    })?;
     let targets = relay_targets(&map);
     if targets.is_empty() {
         return Err(unreachable("its map lists no relay".into()));
     }
-    // A relay may serve a self-signed certificate (pinned by `CertName`,
-    // which tailcat checks); this probe only asks whether it answers.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "desktop-only intentd binary probing DERP relay node liveness"
-    )]
-    let probe = reqwest::Client::builder()
-        .timeout(RELAY_NODE_TIMEOUT)
-        .danger_accept_invalid_certs(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| unreachable(e.to_string()))?;
     let mut probes = tokio::task::JoinSet::new();
     for target in targets {
-        let probe = probe.clone();
+        let policy = egress_policy.clone();
         probes.spawn(async move {
-            probe
-                .get(target.probe_url())
-                .send()
-                .await
-                .map(drop)
-                .map_err(|e| format!("{}:{}: {e}", target.host, target.port))
+            let probe_url = target.probe_url();
+            let parsed = reqwest::Url::parse(&probe_url).map_err(|_| {
+                if restricted {
+                    "invalid relay probe URL".to_owned()
+                } else {
+                    format!("{}:{}: invalid probe URL", target.host, target.port)
+                }
+            })?;
+            if parsed.path() != "/derp/probe"
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+            {
+                return Err(if restricted {
+                    "invalid relay probe URL".to_owned()
+                } else {
+                    format!("{}:{}: invalid probe host", target.host, target.port)
+                });
+            }
+            // A relay may serve a self-signed certificate (pinned by `CertName`,
+            // which tailcat checks); this probe only asks whether it answers.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "DERP relay probe needs danger_accept_invalid_certs and enforces EgressPolicy per target via egress_http::apply_egress_pinning"
+            )]
+            let builder = reqwest::Client::builder()
+                .timeout(RELAY_NODE_TIMEOUT)
+                .danger_accept_invalid_certs(true)
+                .redirect(reqwest::redirect::Policy::none());
+            let builder = intent_sourcecontrol::egress_http::apply_egress_pinning(
+                builder, &parsed, &policy,
+            )
+            .await?;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "DERP relay probe with EgressPolicy applied via apply_egress_pinning"
+            )]
+            let probe = builder
+                .build()
+                .map_err(|e| format!("http client init failed: {e}"))?;
+            probe.get(parsed).send().await.map(drop).map_err(|e| {
+                if restricted {
+                    tracing::warn!(
+                        error = %e,
+                        "DERP relay probe failed under restricted egress policy"
+                    );
+                    if e.is_timeout() {
+                        "relay probe timed out".to_owned()
+                    } else {
+                        "relay probe failed".to_owned()
+                    }
+                } else {
+                    format!("{}:{}: {e}", target.host, target.port)
+                }
+            })
         });
     }
     let answered = tokio::time::timeout(RELAY_NODE_TIMEOUT, async {
@@ -440,6 +517,19 @@ async fn check_relay(url: &str) -> Result<()> {
             RELAY_NODE_TIMEOUT.as_secs()
         ))),
     }
+}
+
+/// Remove any embedded userinfo from `url` before surfacing it in restricted
+/// error messages; never resolves DNS or echoes internal IPs.
+fn scrub_relay_url_for_error(url: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return "<invalid-url>".to_owned();
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+    }
+    parsed.into()
 }
 
 /// Build the `tailcat serve` command: JSON address output, the persisted key,
@@ -890,19 +980,32 @@ esac
         let bin = write_fake_tailcat(dir.path());
         let sup = TunnelSupervisor::new(bin.clone(), dir.path());
 
-        let addr = sup.start(5181, None).await.unwrap();
+        let addr = sup
+            .start(5181, None, &intent_core::EgressPolicy::Unrestricted)
+            .await
+            .unwrap();
         assert!(addr.starts_with("tc-key-"), "unexpected address: {addr}");
         assert_eq!(sup.address().await.as_deref(), Some(addr.as_str()));
 
         // Idempotent: second start returns the same address, no respawn.
-        assert_eq!(sup.start(5181, None).await.unwrap(), addr);
+        assert_eq!(
+            sup.start(5181, None, &intent_core::EgressPolicy::Unrestricted)
+                .await
+                .unwrap(),
+            addr
+        );
 
         // Stable across supervisor restarts: the persisted key file survives,
         // so a fresh supervisor reports the same address.
         sup.stop().await;
         assert_eq!(sup.address().await, None);
         let sup2 = TunnelSupervisor::new(bin, dir.path());
-        assert_eq!(sup2.start(5181, None).await.unwrap(), addr);
+        assert_eq!(
+            sup2.start(5181, None, &intent_core::EgressPolicy::Unrestricted)
+                .await
+                .unwrap(),
+            addr
+        );
         sup2.stop().await;
     }
 
@@ -946,7 +1049,10 @@ esac
         let sup =
             TunnelSupervisor::new(path, dir.path()).with_address_timeout(Duration::from_secs(2));
 
-        let addr = sup.start(5181, None).await.unwrap();
+        let addr = sup
+            .start(5181, None, &intent_core::EgressPolicy::Unrestricted)
+            .await
+            .unwrap();
         assert_eq!(addr, "tcTest");
         assert_eq!(sup.address().await.as_deref(), Some("tcTest"));
 
@@ -998,7 +1104,12 @@ esac
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         let sup = std::sync::Arc::new(TunnelSupervisor::new(path, dir.path()));
-        assert_eq!(sup.start(5181, None).await.unwrap(), "tcTest");
+        assert_eq!(
+            sup.start(5181, None, &intent_core::EgressPolicy::Unrestricted)
+                .await
+                .unwrap(),
+            "tcTest"
+        );
 
         let tracker = crate::suspend::SuspendTracker::new();
         let recycler = recycle_on_resume(std::sync::Arc::clone(&sup), tracker.subscribe());
@@ -1106,7 +1217,12 @@ esac
         let mut leftover = spawn_serve(&bin, &key);
         let mut unrelated = spawn_serve(&bin, &other_dir.path().join("tailcat.private.json"));
 
-        assert_eq!(sup.start(5181, None).await.unwrap(), "tcTest");
+        assert_eq!(
+            sup.start(5181, None, &intent_core::EgressPolicy::Unrestricted)
+                .await
+                .unwrap(),
+            "tcTest"
+        );
         let stopped = exits_within(&mut leftover, Duration::from_secs(10)).await;
         let unrelated_alive = unrelated.try_wait().unwrap().is_none();
         sup.stop().await;
@@ -1175,7 +1291,10 @@ esac
         let sup = TunnelSupervisor::new(dir.path().join("no-such-tailcat"), dir.path())
             .with_address_timeout(Duration::from_secs(2));
         sup.stop().await; // no-op when never started
-        let err = sup.start(5181, None).await.unwrap_err();
+        let err = sup
+            .start(5181, None, &intent_core::EgressPolicy::Unrestricted)
+            .await
+            .unwrap_err();
         // A missing binary must produce the actionable sidecar-not-found
         // guidance, not the raw ENOENT (regression: pre-v0.9.10 release
         // archives shipped without libexec/tailcat).
@@ -1256,7 +1375,10 @@ esac
     /// failing our exec with "Text file busy".
     async fn start_retrying_etxtbsy(sup: &TunnelSupervisor) -> Error {
         for _ in 0..20 {
-            match sup.start(5181, None).await {
+            match sup
+                .start(5181, None, &intent_core::EgressPolicy::Unrestricted)
+                .await
+            {
                 Ok(addr) => panic!("start unexpectedly succeeded: {addr}"),
                 Err(e) if e.to_string().contains("Text file busy") => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1396,10 +1518,13 @@ esac
     #[tokio::test]
     async fn a_relay_that_accepts_connections_but_never_answers_is_unreachable() {
         let node = local_server(None).await;
-        let error = check_relay(&map_url(node).await)
-            .await
-            .unwrap_err()
-            .to_string();
+        let error = check_relay(
+            &map_url(node).await,
+            &intent_core::EgressPolicy::Unrestricted,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(error.contains(RELAY_UNREACHABLE), "{error}");
         assert!(error.contains(&format!("127.0.0.1:{node}")), "{error}");
     }
@@ -1407,6 +1532,146 @@ esac
     #[tokio::test]
     async fn a_relay_that_answers_its_probe_is_reachable() {
         let node = local_server(Some(String::new())).await;
-        check_relay(&map_url(node).await).await.unwrap();
+        check_relay(
+            &map_url(node).await,
+            &intent_core::EgressPolicy::Unrestricted,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A local server that counts incoming connections before serving `body`.
+    async fn counting_local_server(
+        body: String,
+    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_c = std::sync::Arc::clone(&hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (port, hits)
+    }
+
+    #[tokio::test]
+    async fn restricted_orchestrator_blocks_private_derp_url_and_unallowlisted_relay_node() {
+        use std::sync::atomic::Ordering;
+
+        let (node_port, node_hits) = counting_local_server(String::new()).await;
+        let map = serde_json::json!({ "Regions": { "900": { "RegionID": 900, "Nodes": [{
+            "Name": "900a", "RegionID": 900, "HostName": "127.0.0.1",
+            "DERPPort": node_port, "InsecureForTests": true,
+        }] } } });
+        let (map_port, map_hits) = counting_local_server(map.to_string()).await;
+        let derp_url = format!("http://127.0.0.1:{map_port}/derpmap.json");
+
+        // 1. Default restricted orchestrator blocks private/loopback derpUrl
+        //    with zero HTTP hits and before spawning tailcat.
+        let restricted = intent_core::EgressPolicy::restricted_default();
+        let dir = tempfile::tempdir().unwrap();
+        let sup = TunnelSupervisor::new(dir.path().join("no-such-tailcat"), dir.path());
+        let err = sup
+            .start(5181, Some(derp_url.clone()), &restricted)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(RELAY_UNREACHABLE), "{err}");
+        assert_eq!(
+            map_hits.load(Ordering::SeqCst),
+            0,
+            "blocked derpUrl must not hit the local map server"
+        );
+        assert_eq!(
+            node_hits.load(Ordering::SeqCst),
+            0,
+            "blocked derpUrl must not hit the local relay node"
+        );
+
+        // 2. Metadata derpUrl stays hard-blocked even with 169.254.0.0/16 allowlisted.
+        let meta_allow = intent_core::EgressAllowlist::parse(Some("169.254.0.0/16")).unwrap();
+        let meta_policy = intent_core::EgressPolicy::restricted_with_allowlist(meta_allow);
+        let meta_err = check_relay("http://169.254.169.254/latest/meta-data", &meta_policy)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(meta_err.contains("cloud metadata"), "{meta_err}");
+
+        // 3. Allowlisting only the map server fetches the map, then blocks the
+        //    unallowlisted relay node with zero probe hits and no node port/IP echo.
+        let map_only =
+            intent_core::EgressAllowlist::parse(Some(&format!("127.0.0.1:{map_port}"))).unwrap();
+        let map_only_policy = intent_core::EgressPolicy::restricted_with_allowlist(map_only);
+        let node_err = check_relay(&derp_url, &map_only_policy)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(node_err.contains(RELAY_UNREACHABLE), "{node_err}");
+        assert!(
+            !node_err.contains(&node_port.to_string()),
+            "restricted error must not echo blocked relay node port: {node_err}"
+        );
+        assert_eq!(
+            map_hits.load(Ordering::SeqCst),
+            1,
+            "allowlisted map server should be fetched once"
+        );
+        assert_eq!(
+            node_hits.load(Ordering::SeqCst),
+            0,
+            "unallowlisted relay node must not be probed"
+        );
+
+        // 3b. A map listing a private-network relay IP must not echo that IP.
+        let private_ip_map = serde_json::json!({ "Regions": { "901": { "RegionID": 901, "Nodes": [{
+            "Name": "901a", "RegionID": 901, "IPv4": "10.99.88.77",
+            "DERPPort": 443,
+        }] } } });
+        let (priv_map_port, _) = counting_local_server(private_ip_map.to_string()).await;
+        let priv_map_allow =
+            intent_core::EgressAllowlist::parse(Some(&format!("127.0.0.1:{priv_map_port}")))
+                .unwrap();
+        let priv_map_policy = intent_core::EgressPolicy::restricted_with_allowlist(priv_map_allow);
+        let priv_err = check_relay(
+            &format!("http://127.0.0.1:{priv_map_port}/derpmap.json"),
+            &priv_map_policy,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            !priv_err.contains("10.99.88.77"),
+            "restricted error must not echo blocked relay internal IP: {priv_err}"
+        );
+
+        // 4. Allowlisting both map server and relay node lets self-hosted
+        //    orchestrator tunnels keep working.
+        let both = intent_core::EgressAllowlist::parse(Some(&format!(
+            "127.0.0.1:{map_port},127.0.0.1:{node_port}"
+        )))
+        .unwrap();
+        let both_policy = intent_core::EgressPolicy::restricted_with_allowlist(both);
+        check_relay(&derp_url, &both_policy).await.unwrap();
+        assert_eq!(node_hits.load(Ordering::SeqCst), 1);
     }
 }

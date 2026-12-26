@@ -9,6 +9,9 @@ doc-valid-idents = ["DeepSeek", "NoMac", "OTel", ".."]
 # route through `intent_sourcecontrol::egress_http::build_pinned_client`;
 # reviewed fixed-host, desktop-only, or test-only sites opt out with a scoped
 # `#[expect(clippy::disallowed_methods, reason = "...")]`.
+# Note: `disallowed-methods` cannot ban trait methods such as
+# `reqwest::Client::default()` (0 direct uses today); banning
+# `ClientBuilder::build` catches `ClientBuilder::default().build()` as well.
 disallowed-methods = [
     { path = "std::fs::canonicalize", reason = "returns Windows verbatim `\\\\?\\` paths that break Node.js and SQLite; use `intent_core::canonicalize` (or `dunce::canonicalize` in crates without `intent-core`)" },
     { path = "std::path::Path::canonicalize", reason = "returns Windows verbatim `\\\\?\\` paths that break Node.js and SQLite; use `intent_core::canonicalize` (or `dunce::canonicalize` in crates without `intent-core`)" },
@@ -16,9 +19,11 @@ disallowed-methods = [
     { path = "reqwest::Client::new", reason = "bypasses the server SSRF egress guard; use `intent_sourcecontrol::egress_http::build_pinned_client` (or a scoped `#[expect(clippy::disallowed_methods, reason = \"...\")]` for fixed-host, desktop-only, or test-only sites)" },
     { path = "reqwest::Client::builder", reason = "bypasses the server SSRF egress guard; use `intent_sourcecontrol::egress_http::build_pinned_client` (or a scoped `#[expect(clippy::disallowed_methods, reason = \"...\")]` for fixed-host, desktop-only, or test-only sites)" },
     { path = "reqwest::ClientBuilder::new", reason = "bypasses the server SSRF egress guard; use `intent_sourcecontrol::egress_http::build_pinned_client` (or a scoped `#[expect(clippy::disallowed_methods, reason = \"...\")]` for fixed-host, desktop-only, or test-only sites)" },
+    { path = "reqwest::ClientBuilder::build", reason = "bypasses the server SSRF egress guard; use `intent_sourcecontrol::egress_http::build_pinned_client` (or a scoped `#[expect(clippy::disallowed_methods, reason = \"...\")]` for fixed-host, desktop-only, or test-only sites)" },
     { path = "reqwest::get", reason = "bypasses the server SSRF egress guard; use `intent_sourcecontrol::egress_http::build_pinned_client` (or a scoped `#[expect(clippy::disallowed_methods, reason = \"...\")]` for fixed-host, desktop-only, or test-only sites)" },
     { path = "reqwest::blocking::Client::new", allow-invalid = true, reason = "bypasses the server SSRF egress guard; use `intent_sourcecontrol::egress_http::build_pinned_client` (or a scoped `#[expect(clippy::disallowed_methods, reason = \"...\")]` for fixed-host, desktop-only, or test-only sites)" },
     { path = "reqwest::blocking::Client::builder", allow-invalid = true, reason = "bypasses the server SSRF egress guard; use `intent_sourcecontrol::egress_http::build_pinned_client` (or a scoped `#[expect(clippy::disallowed_methods, reason = \"...\")]` for fixed-host, desktop-only, or test-only sites)" },
     { path = "reqwest::blocking::ClientBuilder::new", allow-invalid = true, reason = "bypasses the server SSRF egress guard; use `intent_sourcecontrol::egress_http::build_pinned_client` (or a scoped `#[expect(clippy::disallowed_methods, reason = \"...\")]` for fixed-host, desktop-only, or test-only sites)" },
+    { path = "reqwest::blocking::ClientBuilder::build", allow-invalid = true, reason = "bypasses the server SSRF egress guard; use `intent_sourcecontrol::egress_http::build_pinned_client` (or a scoped `#[expect(clippy::disallowed_methods, reason = \"...\")]` for fixed-host, desktop-only, or test-only sites)" },
     { path = "reqwest::blocking::get", allow-invalid = true, reason = "bypasses the server SSRF egress guard; use `intent_sourcecontrol::egress_http::build_pinned_client` (or a scoped `#[expect(clippy::disallowed_methods, reason = \"...\")]` for fixed-host, desktop-only, or test-only sites)" },
 ]

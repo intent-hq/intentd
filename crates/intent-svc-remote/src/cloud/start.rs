@@ -616,7 +616,7 @@ async fn prepare(svc: &Services, cloud_machine_id: &str) -> Result<Prepared> {
     let key = config::saved_key(svc, cloud_machine_id)
         .await?
         .ok_or_else(config::not_configured)?;
-    let client = config::client(&saved, key.clone())?;
+    let client = config::client(&saved, key.clone(), svc.egress_policy())?;
     Ok(Prepared { saved, key, client })
 }
 
