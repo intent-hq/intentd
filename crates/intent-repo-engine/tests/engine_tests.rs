@@ -12,6 +12,7 @@ use intent_object_store::packs::{pack_key, PackKind};
 use intent_repo_engine::{
     EngineError, EnsureRequest, ExpectedRemoteHead, FetchRequest, PushToForgeRequest,
     ReceivePackRequest, RefExpectation, RefStore as _, RefUpdate, UploadPackRequest,
+    ValidatedRemoteUrl,
 };
 
 #[tokio::test]
@@ -56,7 +57,10 @@ async fn ensure_clones_uploads_packs_and_reuses_existing_repo() {
                 owner: "acme".into(),
                 name: "demo".into(),
                 hub_key: "hub-acme-demo".into(),
-                remote_url: "file:///nonexistent-must-not-clone".into(),
+                remote_url: ValidatedRemoteUrl::parse_file_for_tests(
+                    "file:///nonexistent-must-not-clone",
+                )
+                .unwrap(),
                 tenant_lease_epoch: LEASE_EPOCH,
             },
             None,
@@ -185,7 +189,11 @@ async fn cache_hydrates_from_object_store_and_evicts_lru_under_budget() {
                 owner: "acme".into(),
                 name: "other".into(),
                 hub_key: "hub-acme-other".into(),
-                remote_url: format!("file://{}", forge2_bare.display()),
+                remote_url: ValidatedRemoteUrl::parse_file_for_tests(&format!(
+                    "file://{}",
+                    forge2_bare.display()
+                ))
+                .unwrap(),
                 tenant_lease_epoch: LEASE_EPOCH,
             },
             None,
@@ -278,7 +286,9 @@ async fn fetch_from_forge_updates_refs_and_coalesces_within_window() {
         ],
     );
 
-    let remote_url = format!("file://{}", h.forge_bare.display());
+    let remote_url =
+        ValidatedRemoteUrl::parse_file_for_tests(&format!("file://{}", h.forge_bare.display()))
+            .unwrap();
     let first = h
         .engine
         .fetch(
@@ -307,7 +317,10 @@ async fn fetch_from_forge_updates_refs_and_coalesces_within_window() {
             &h.tenant,
             FetchRequest {
                 repo_id: repo.repo_id.clone(),
-                remote_url: "file:///must-not-be-contacted-when-coalesced".into(),
+                remote_url: ValidatedRemoteUrl::parse_file_for_tests(
+                    "file:///must-not-be-contacted-when-coalesced",
+                )
+                .unwrap(),
                 refspecs: vec![],
                 tenant_lease_epoch: LEASE_EPOCH,
                 force: false,
@@ -344,7 +357,9 @@ async fn push_to_forge_enforces_expected_remote_head_and_preserves_commit_sha() 
         .await;
     assert!(ok, "home push failed: {stderr}");
 
-    let remote_url = format!("file://{}", h.forge_bare.display());
+    let remote_url =
+        ValidatedRemoteUrl::parse_file_for_tests(&format!("file://{}", h.forge_bare.display()))
+            .unwrap();
 
     // Push to forge with a WRONG expected remote head fails.
     let wrong_expected = "1".repeat(40);
@@ -577,7 +592,11 @@ async fn ensure_times_out_with_clone_timeout_error() {
                 owner: "acme".into(),
                 name: "slow".into(),
                 hub_key: "hub-acme-slow".into(),
-                remote_url: format!("file://{}", h.forge_bare.display()),
+                remote_url: ValidatedRemoteUrl::parse_file_for_tests(&format!(
+                    "file://{}",
+                    h.forge_bare.display()
+                ))
+                .unwrap(),
                 tenant_lease_epoch: LEASE_EPOCH,
             },
             None,
@@ -600,7 +619,11 @@ async fn ensure_with_stale_lease_fails_without_creating_broken_repo() {
                 owner: "acme".into(),
                 name: "fenced".into(),
                 hub_key: "hub-acme-fenced".into(),
-                remote_url: format!("file://{}", h.forge_bare.display()),
+                remote_url: ValidatedRemoteUrl::parse_file_for_tests(&format!(
+                    "file://{}",
+                    h.forge_bare.display()
+                ))
+                .unwrap(),
                 tenant_lease_epoch: LEASE_EPOCH - 1,
             },
             None,
@@ -620,7 +643,9 @@ async fn ensure_with_stale_lease_fails_without_creating_broken_repo() {
 async fn fetch_and_push_reject_invalid_refspecs_branches_and_expected_oids() {
     let h = TestHarness::new();
     let repo = h.ensure_default_repo().await;
-    let remote_url = format!("file://{}", h.forge_bare.display());
+    let remote_url =
+        ValidatedRemoteUrl::parse_file_for_tests(&format!("file://{}", h.forge_bare.display()))
+            .unwrap();
 
     // Fetch refspec targeting refs/intent/... is refused.
     let err = h
@@ -674,4 +699,82 @@ async fn fetch_and_push_reject_invalid_refspecs_branches_and_expected_oids() {
         .await
         .unwrap_err();
     assert!(matches!(err, EngineError::InvalidInput(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn production_engine_rejects_test_file_urls_across_forge_ops() {
+    let h = TestHarness::new();
+    let repo = h.ensure_default_repo().await;
+
+    // Production EngineConfig leaves allow_file_protocol_for_tests = false.
+    let prod_cfg = intent_repo_engine::EngineConfig::new(
+        h.root.path().join("cache-prod"),
+        std::path::PathBuf::from(env!("CARGO_BIN_EXE_intent-repo-pre-receive")),
+    );
+    assert!(!prod_cfg.allow_file_protocol_for_tests);
+    let prod_engine =
+        intent_repo_engine::RepoEngine::new(std::sync::Arc::clone(&h.ref_store), prod_cfg).unwrap();
+
+    let file_url =
+        ValidatedRemoteUrl::parse_file_for_tests(&format!("file://{}", h.forge_bare.display()))
+            .unwrap();
+
+    let ensure_err = prod_engine
+        .ensure(
+            &h.tenant,
+            EnsureRequest {
+                provider: "github".into(),
+                host: "github.com".into(),
+                owner: "acme".into(),
+                name: "prod-refused".into(),
+                hub_key: "hub-prod-refused".into(),
+                remote_url: file_url.clone(),
+                tenant_lease_epoch: LEASE_EPOCH,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(ensure_err, EngineError::InvalidInput(_)),
+        "ensure must reject file:// URLs in production mode, got {ensure_err:?}"
+    );
+
+    let fetch_err = prod_engine
+        .fetch(
+            &h.tenant,
+            FetchRequest {
+                repo_id: repo.repo_id.clone(),
+                remote_url: file_url.clone(),
+                refspecs: vec![],
+                tenant_lease_epoch: LEASE_EPOCH,
+                force: true,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(fetch_err, EngineError::InvalidInput(_)),
+        "fetch must reject file:// URLs in production mode, got {fetch_err:?}"
+    );
+
+    let push_err = prod_engine
+        .push_to_forge(
+            &h.tenant,
+            PushToForgeRequest {
+                repo_id: repo.repo_id,
+                remote_url: file_url,
+                branch: "main".into(),
+                from_ref_or_commit: h.initial_sha.clone(),
+                expected_remote_head: ExpectedRemoteHead::Any,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(push_err, EngineError::InvalidInput(_)),
+        "push_to_forge must reject file:// URLs in production mode, got {push_err:?}"
+    );
 }

@@ -19,7 +19,6 @@ use crate::cache::RepoCache;
 use crate::error::{EngineError, QuotaKind, Result};
 use crate::git_exec::{
     ensure_empty_hooks_dir, forge_git, run_git_output, run_git_with_timeout, sanitized_git,
-    validate_remote_url,
 };
 use crate::pre_receive::{
     PreReceiveRequest, PreReceiveResponse, PreReceiveServer, ENDPOINT_ENV, TOKEN_ENV,
@@ -28,6 +27,7 @@ use crate::ref_store::{
     CommitPushOutcome, CreateRepoWithStateOutcome, EnsureRepository, NewRepositoryPack,
     RefExpectation, RefStore, RefUpdate,
 };
+use crate::remote_url::{ImportRemoteUrl, ValidatedRemoteUrl};
 use crate::scratch::{collect_packs, CollectedPack, ScratchRepo};
 
 /// Default clone timeout (10 minutes, A3d design §8).
@@ -128,7 +128,7 @@ pub struct EnsureRequest {
     pub owner: String,
     pub name: String,
     pub hub_key: String,
-    pub remote_url: String,
+    pub remote_url: ValidatedRemoteUrl,
     pub tenant_lease_epoch: i64,
 }
 
@@ -149,7 +149,7 @@ pub struct ImportBundleRequest {
     pub owner: String,
     pub name: String,
     pub hub_key: String,
-    pub remote_url: String,
+    pub remote_url: ImportRemoteUrl,
     pub default_branch: Option<String>,
     pub workspace_id: String,
     pub workspace_branch: String,
@@ -204,7 +204,7 @@ pub struct ReceivePackResult {
 #[derive(Debug, Clone)]
 pub struct FetchRequest {
     pub repo_id: String,
-    pub remote_url: String,
+    pub remote_url: ValidatedRemoteUrl,
     /// Refspecs to fetch (empty defaults to `+refs/heads/*:refs/remotes/origin/*` and tags).
     pub refspecs: Vec<String>,
     pub tenant_lease_epoch: i64,
@@ -236,7 +236,7 @@ pub enum ExpectedRemoteHead {
 #[derive(Debug, Clone)]
 pub struct PushToForgeRequest {
     pub repo_id: String,
-    pub remote_url: String,
+    pub remote_url: ValidatedRemoteUrl,
     /// Target branch name on the forge (without `refs/heads/`).
     pub branch: String,
     /// Source ref name in `RefStore` (e.g. `refs/intent/ws/w1/home/head`) or a raw commit OID.
@@ -287,12 +287,14 @@ fn is_safe_git_ref_suffix(s: &str) -> bool {
     })
 }
 
-fn remote_url_has_userinfo(url: &str) -> bool {
-    let Some((_, rest)) = url.split_once("://") else {
-        return false;
-    };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    rest[..authority_end].contains('@')
+fn check_remote_url_for_engine(url: &ValidatedRemoteUrl, allow_file_protocol: bool) -> Result<()> {
+    if url.is_file_for_tests() && !allow_file_protocol {
+        return Err(EngineError::InvalidInput(format!(
+            "disallowed remote URL scheme: {:?}",
+            url.as_str()
+        )));
+    }
+    Ok(())
 }
 
 fn validate_import_bundle_request(
@@ -309,13 +311,8 @@ fn validate_import_bundle_request(
             "import_bundle requires non-empty provider, host, owner, name, and hub_key".into(),
         ));
     }
-    if !req.remote_url.is_empty() {
-        validate_remote_url(&req.remote_url, allow_file_protocol)?;
-        if remote_url_has_userinfo(&req.remote_url) {
-            return Err(EngineError::InvalidInput(
-                "import_bundle remote_url must not contain userinfo".into(),
-            ));
-        }
+    if let Some(remote) = req.remote_url.remote() {
+        check_remote_url_for_engine(remote, allow_file_protocol)?;
     }
     if req.workspace_id.contains('/') || !is_safe_git_ref_suffix(&req.workspace_id) {
         return Err(EngineError::InvalidInput(format!(
@@ -593,6 +590,19 @@ impl<R: RefStore + 'static> RepoEngine<R> {
     }
 
     #[must_use]
+    pub const fn allows_file_protocol_for_tests(&self) -> bool {
+        self.config.allow_file_protocol_for_tests
+    }
+
+    /// Resolve the effective [`EgressPolicy`] for `tenant`.
+    pub async fn egress_policy_for(&self, tenant: &TenantId) -> EgressPolicy {
+        match &self.config.tenant_egress_policy {
+            Some(resolver) => resolver(tenant).await,
+            None => self.config.egress_policy.clone(),
+        }
+    }
+
+    #[must_use]
     pub(crate) fn empty_hooks_dir(&self) -> &Path {
         &self.empty_hooks_dir
     }
@@ -654,7 +664,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         self.ref_store
             .verify_lease(tenant.tenant(), req.tenant_lease_epoch)
             .await?;
-        validate_remote_url(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
+        check_remote_url_for_engine(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
         let egress_proxy = self
             .prepare_egress(tenant.tenant(), &req.remote_url)
             .await?;
@@ -672,7 +682,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         }
         clone_cmd
             .args(["clone", "--mirror", "--quiet", "--"])
-            .arg(&req.remote_url)
+            .arg(req.remote_url.as_str())
             .arg(&mirror_dir);
 
         run_git_with_timeout(clone_cmd, self.config.clone_timeout, token.as_ref(), || {
@@ -730,7 +740,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
                     owner: req.owner,
                     name: req.name,
                     hub_key: req.hub_key,
-                    remote_url: req.remote_url,
+                    remote_url: req.remote_url.into_string(),
                     default_branch: default_branch.clone(),
                 },
                 self.config.max_repos_per_tenant,
@@ -916,7 +926,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
                         owner: req.owner.clone(),
                         name: req.name.clone(),
                         hub_key: req.hub_key.clone(),
-                        remote_url: req.remote_url.clone(),
+                        remote_url: req.remote_url.as_str().to_owned(),
                         default_branch: Some(default_branch.clone()),
                     },
                     self.config.max_repos_per_tenant,
@@ -1366,7 +1376,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         req: &FetchRequest,
         token: Option<&Zeroizing<String>>,
     ) -> Result<FetchResult> {
-        validate_remote_url(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
+        check_remote_url_for_engine(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
         let egress_proxy = self
             .prepare_egress(tenant.tenant(), &req.remote_url)
             .await?;
@@ -1429,7 +1439,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             "--no-auto-gc",
             "--",
         ]);
-        cmd.arg(&req.remote_url);
+        cmd.arg(req.remote_url.as_str());
         if req.refspecs.is_empty() {
             cmd.arg("+refs/heads/*:refs/remotes/origin/*")
                 .arg("+refs/tags/*:refs/tags/*");
@@ -1539,7 +1549,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         req: PushToForgeRequest,
         token: Option<Zeroizing<String>>,
     ) -> Result<PushToForgeResult> {
-        validate_remote_url(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
+        check_remote_url_for_engine(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
         let egress_proxy = self
             .prepare_egress(tenant.tenant(), &req.remote_url)
             .await?;
@@ -1614,7 +1624,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             ExpectedRemoteHead::Any => {}
         }
         cmd.arg("--")
-            .arg(&req.remote_url)
+            .arg(req.remote_url.as_str())
             .arg(format!("{commit_oid}:{target_ref}"));
 
         run_git_with_timeout(cmd, self.config.forge_timeout, token.as_ref(), || {
@@ -1635,19 +1645,16 @@ impl<R: RefStore + 'static> RepoEngine<R> {
     async fn prepare_egress(
         &self,
         tenant: &TenantId,
-        remote_url: &str,
+        remote_url: &ValidatedRemoteUrl,
     ) -> Result<Option<EgressProxy>> {
         if self.config.allow_file_protocol_for_tests {
             return Ok(None);
         }
-        let policy = match &self.config.tenant_egress_policy {
-            Some(resolver) => resolver(tenant).await,
-            None => self.config.egress_policy.clone(),
-        };
+        let policy = self.egress_policy_for(tenant).await;
         if !policy.is_restricted() {
             return Ok(None);
         }
-        validate_https_url_with_dns(remote_url, &policy)
+        validate_https_url_with_dns(remote_url.as_str(), &policy)
             .await
             .map_err(|e| EngineError::InvalidInput(format!("remote URL egress refused: {e}")))?;
         let proxy = EgressProxy::start(policy).await?;
@@ -1912,13 +1919,19 @@ mod import_bundle_validation_tests {
     use super::*;
 
     fn valid_req() -> ImportBundleRequest {
+        let hosts = vec!["github.com".to_owned()];
         ImportBundleRequest {
             provider: "github".into(),
             host: "github.com".into(),
             owner: "acme".into(),
             name: "widget".into(),
             hub_key: "github.com/acme/widget".into(),
-            remote_url: "https://github.com/acme/widget.git".into(),
+            remote_url: ImportRemoteUrl::parse(
+                "https://github.com/acme/widget.git",
+                &hosts,
+                &EgressPolicy::restricted_default(),
+            )
+            .unwrap(),
             workspace_id: "ws-123".into(),
             workspace_branch: "feat/demo".into(),
             workspace_head_sha: "a".repeat(40),
@@ -1974,9 +1987,11 @@ mod import_bundle_validation_tests {
         validate_import_bundle_request(&valid_req(), false).unwrap();
 
         let mut local_only = valid_req();
-        local_only.remote_url = String::new();
+        local_only.remote_url = ImportRemoteUrl::LocalOnly;
         validate_import_bundle_request(&local_only, false).unwrap();
 
+        let hosts = vec!["github.com".to_owned()];
+        let policy = EgressPolicy::restricted_default();
         for bad_url in [
             "https://user:secret@github.com/acme/widget.git",
             "https://token@github.com/acme/widget.git",
@@ -1985,17 +2000,20 @@ mod import_bundle_validation_tests {
             "git@github.com:acme/widget.git",
             "file:///tmp/repo",
             "-oProxyCommand=evil",
+            "https://evil.example/acme/widget.git",
         ] {
-            let mut req = valid_req();
-            req.remote_url = bad_url.into();
             assert!(
-                validate_import_bundle_request(&req, false).is_err(),
+                ImportRemoteUrl::parse(bad_url, &hosts, &policy).is_err(),
                 "expected rejection for remote_url={bad_url:?}"
             );
         }
 
         let mut file_req = valid_req();
-        file_req.remote_url = "file:///tmp/repo".into();
+        file_req.remote_url = ImportRemoteUrl::parse_file_for_tests("file:///tmp/repo").unwrap();
+        assert!(
+            validate_import_bundle_request(&file_req, false).is_err(),
+            "production engine config must refuse test-only file:// URL"
+        );
         validate_import_bundle_request(&file_req, true).unwrap();
 
         for bad_ws in [

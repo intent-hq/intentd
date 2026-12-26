@@ -11,7 +11,7 @@ use intent_object_store::{ObjectStore, TenantId, TenantStore};
 use intent_repo_engine::{
     EngineError, EnsureRequest, ExpectedRemoteHead, FetchRequest, ImportBundleRequest,
     PushToForgeRequest, QuotaKind, ReceivePackRequest, RefExpectation, RefStore, RefUpdate,
-    RefUpdateOutcome, RepoEngine, UploadPackRequest,
+    RefUpdateOutcome, RepoEngine, UploadPackRequest, ValidatedRemoteUrl,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -23,6 +23,7 @@ use crate::api::{
 };
 use crate::config::LimitsConfig;
 use crate::error::{ApiError, ForgeOperation, QuotaLimitKind};
+use crate::limits::validate_clone_url_with_policy;
 
 /// Combines a separate reader and writer into one bidirectional `AsyncRead + AsyncWrite`
 /// stream for [`RepoEngine::upload_pack`] and [`RepoEngine::receive_pack`].
@@ -92,6 +93,27 @@ impl<R: RefStore> EngineBackend<R> {
 
     fn tenant_store(&self, tenant: &TenantId) -> TenantStore {
         TenantStore::new(Arc::clone(&self.object_store), tenant.clone())
+    }
+
+    async fn parse_stored_remote_url(
+        &self,
+        tenant: &TenantId,
+        raw: &str,
+    ) -> Result<ValidatedRemoteUrl, ApiError>
+    where
+        R: 'static,
+    {
+        if raw.is_empty() {
+            return Err(ApiError::InvalidInput(
+                "repository has no remote URL".into(),
+            ));
+        }
+        if self.engine.allows_file_protocol_for_tests() && raw.starts_with("file://") {
+            return ValidatedRemoteUrl::parse_file_for_tests(raw)
+                .map_err(|e| ApiError::CloudManaged(e.to_string()));
+        }
+        let policy = self.engine.egress_policy_for(tenant).await;
+        validate_clone_url_with_policy(raw, &self.limits.allowed_forge_hosts, &policy)
     }
 
     fn map_engine_error(&self, err: EngineError, forge_op: Option<ForgeOperation>) -> ApiError {
@@ -226,11 +248,14 @@ impl<R: RefStore + 'static> ReposBackend for EngineBackend<R> {
             .await
             .map_err(|e| self.map_engine_error(e, Some(ForgeOperation::Fetch)))?
             .ok_or_else(|| ApiError::NotFound(format!("repository {repo_id} not found")))?;
+        let remote_url = self
+            .parse_stored_remote_url(tenant, &repo.remote_url)
+            .await?;
         let store = self.tenant_store(tenant);
         let token = req.token.map(crate::api::SecretToken::into_zeroizing);
         let engine_req = FetchRequest {
             repo_id: repo_id.to_owned(),
-            remote_url: repo.remote_url,
+            remote_url,
             refspecs: req.refspecs,
             tenant_lease_epoch: req.tenant_lease_epoch,
             force: req.force,
@@ -384,11 +409,14 @@ impl<R: RefStore + 'static> ReposBackend for EngineBackend<R> {
             .await
             .map_err(|e| self.map_engine_error(e, Some(ForgeOperation::Push)))?
             .ok_or_else(|| ApiError::NotFound(format!("repository {repo_id} not found")))?;
+        let remote_url = self
+            .parse_stored_remote_url(tenant, &repo.remote_url)
+            .await?;
         let store = self.tenant_store(tenant);
         let token = req.token.map(crate::api::SecretToken::into_zeroizing);
         let engine_req = PushToForgeRequest {
             repo_id: repo_id.to_owned(),
-            remote_url: repo.remote_url,
+            remote_url,
             branch: req.branch,
             from_ref_or_commit: req.from_ref_or_commit,
             expected_remote_head: match req.expected_remote_head {

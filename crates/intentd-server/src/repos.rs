@@ -2181,7 +2181,6 @@ impl RepositoryHost for UnconfiguredOrchestratorRepositoryHost {
 #[cfg(feature = "postgres")]
 mod in_process {
     use std::collections::HashMap;
-    use std::net::IpAddr;
     use std::path::PathBuf;
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
@@ -2197,8 +2196,9 @@ mod in_process {
     };
     use intent_repo_engine::{
         EngineConfig, EngineError, EnsureRequest, ExpectedRemoteHead, FetchRequest,
-        ImportBundleRequest, PostgresRefStore, PushToForgeRequest, ReceivePackRequest,
-        RefExpectation, RefStore, RefUpdate, RefUpdateOutcome, RepoEngine, UploadPackRequest,
+        ImportBundleRequest, ImportRemoteUrl, PostgresRefStore, PushToForgeRequest,
+        ReceivePackRequest, RefExpectation, RefStore, RefUpdate, RefUpdateOutcome, RemoteUrlError,
+        RepoEngine, UploadPackRequest, ValidatedRemoteUrl,
     };
     use intent_services::repository_host::{
         CloudEnsureRequest, CloudEnsureResponse, CloudImportBundleRequest,
@@ -2567,6 +2567,28 @@ mod in_process {
             TenantStore::new(Arc::clone(&self.object_store), tenant.clone())
         }
 
+        async fn parse_remote_url(&self, tid: &TenantId, raw: &str) -> Result<ValidatedRemoteUrl> {
+            if self.allow_file_urls_for_tests && raw.starts_with("file://") {
+                return ValidatedRemoteUrl::parse_file_for_tests(raw)
+                    .map_err(|e| Error::InvalidParams(e.to_string()));
+            }
+            let policy = (self.tenant_egress_policy)(tid).await;
+            validate_clone_url_for_orchestrator(raw, &self.allowed_forge_hosts, &policy)
+        }
+
+        async fn parse_import_remote_url(
+            &self,
+            tid: &TenantId,
+            raw: &str,
+        ) -> Result<ImportRemoteUrl> {
+            if raw.is_empty() {
+                return Ok(ImportRemoteUrl::LocalOnly);
+            }
+            self.parse_remote_url(tid, raw)
+                .await
+                .map(ImportRemoteUrl::Remote)
+        }
+
         async fn acquire_slot(&self, tenant: &str) -> Result<OwnedSemaphorePermit> {
             let sem =
                 {
@@ -2619,59 +2641,14 @@ mod in_process {
         raw: &str,
         allowed_hosts: &[String],
         policy: &intent_core::EgressPolicy,
-    ) -> Result<()> {
-        let url = url::Url::parse(raw)
-            .map_err(|e| Error::InvalidParams(format!("invalid clone URL: {e}")))?;
-        if url.scheme() != "https" {
-            return Err(Error::InvalidParams(format!(
-                "clone URL scheme '{}' is not allowed; only https is permitted",
-                url.scheme()
-            )));
-        }
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err(Error::InvalidParams(
-                "clone URL must not embed credentials".into(),
-            ));
-        }
-        let host = url
-            .host_str()
-            .ok_or_else(|| Error::InvalidParams("clone URL has no host".into()))?;
-        let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
-        let host_unbracketed = host_lower.trim_start_matches('[').trim_end_matches(']');
-        let port = url.port_or_known_default().unwrap_or(443);
-        let allowlist = policy.allowlist();
-        let explicitly_allowlisted = allowlist.is_some_and(|a| {
-            a.allows_host_port(host_unbracketed, Some(port))
-                || host_unbracketed
-                    .parse::<IpAddr>()
-                    .is_ok_and(|ip| a.allows_ip_port(ip, Some(port)))
-        });
-        if url.port().is_some_and(|p| p != 443) && !explicitly_allowlisted {
-            return Err(Error::InvalidParams(
-                "non-standard port is not allowed in clone URL".into(),
-            ));
-        }
-        if (host_lower == "localhost" || host_lower.ends_with(".localhost"))
-            && !allowlist.is_some_and(|a| a.allows_host_port(&host_lower, Some(port)))
-        {
-            return Err(Error::InvalidParams("loopback host is not allowed".into()));
-        }
-        if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
-            if let Err(reason) = policy.check_ip_port(Some(host_unbracketed), ip, Some(port)) {
-                return Err(Error::InvalidParams(reason.to_string()));
-            }
-        }
-        if !explicitly_allowlisted
-            && !allowed_hosts
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(&host_lower))
-        {
-            return Err(Error::InvalidParams(format!(
-                "clone host '{host_lower}' is not in INTENTD_REPOS_ALLOWED_FORGE_HOSTS or {}",
+    ) -> Result<ValidatedRemoteUrl> {
+        ValidatedRemoteUrl::parse(raw, allowed_hosts, policy).map_err(|err| match err {
+            RemoteUrlError::DisallowedHost(host) => Error::InvalidParams(format!(
+                "clone host '{host}' is not in {ALLOWED_FORGE_HOSTS_ENV} or {}",
                 intent_core::EGRESS_ALLOWLIST_ENV
-            )));
-        }
-        Ok(())
+            )),
+            other => Error::InvalidParams(other.to_string()),
+        })
     }
 
     fn validate_receive_policy_prefix(prefix: &str) -> Result<()> {
@@ -2729,14 +2706,7 @@ mod in_process {
                     )));
                 }
             }
-            if !self.allow_file_urls_for_tests {
-                let policy = (self.tenant_egress_policy)(&tid).await;
-                validate_clone_url_for_orchestrator(
-                    &req.remote_url,
-                    &self.allowed_forge_hosts,
-                    &policy,
-                )?;
-            }
+            let remote_url = self.parse_remote_url(&tid, &req.remote_url).await?;
             let _slot = self.acquire_slot(tid.raw_id()).await?;
             let store = self.tenant_store(&tid);
             let token = req.token.as_deref().map(|t| Zeroizing::new(t.to_owned()));
@@ -2746,7 +2716,7 @@ mod in_process {
                 owner: req.owner.clone(),
                 name: req.name.clone(),
                 hub_key: req.hub_key.clone(),
-                remote_url: req.remote_url.clone(),
+                remote_url,
                 tenant_lease_epoch,
             };
             let res = self
@@ -2769,14 +2739,7 @@ mod in_process {
             req: &CloudImportBundleRequest,
         ) -> Result<CloudImportBundleResponse> {
             let tid = Self::tenant_id(tenant)?;
-            if !req.remote_url.is_empty() && !self.allow_file_urls_for_tests {
-                let policy = (self.tenant_egress_policy)(&tid).await;
-                validate_clone_url_for_orchestrator(
-                    &req.remote_url,
-                    &self.allowed_forge_hosts,
-                    &policy,
-                )?;
-            }
+            let remote_url = self.parse_import_remote_url(&tid, &req.remote_url).await?;
             let bundle_meta = tokio::fs::metadata(&req.bundle_path)
                 .await
                 .map_err(|e| Error::Internal(format!("stat transfer git bundle: {e}")))?;
@@ -2795,7 +2758,7 @@ mod in_process {
                 owner: req.owner.clone(),
                 name: req.name.clone(),
                 hub_key: req.hub_key.clone(),
-                remote_url: req.remote_url.clone(),
+                remote_url,
                 default_branch: req.default_branch.clone(),
                 workspace_id: req.workspace_id.clone(),
                 workspace_branch: req.workspace_branch.clone(),
@@ -2840,10 +2803,11 @@ mod in_process {
                 .await
                 .map_err(map_engine_err)?
                 .ok_or_else(|| Error::NotFound(format!("repository {repo_id} not found")))?;
+            let remote_url = self.parse_remote_url(&tid, &repo.remote_url).await?;
             let store = self.tenant_store(&tid);
             let engine_req = FetchRequest {
                 repo_id: repo_id.to_owned(),
-                remote_url: repo.remote_url,
+                remote_url,
                 refspecs,
                 tenant_lease_epoch,
                 force,
@@ -2960,10 +2924,11 @@ mod in_process {
                 .await
                 .map_err(map_engine_err)?
                 .ok_or_else(|| Error::NotFound(format!("repository {repo_id} not found")))?;
+            let remote_url = self.parse_remote_url(&tid, &repo.remote_url).await?;
             let store = self.tenant_store(&tid);
             let engine_req = PushToForgeRequest {
                 repo_id: repo_id.to_owned(),
-                remote_url: repo.remote_url,
+                remote_url,
                 branch: branch.to_owned(),
                 from_ref_or_commit: from_ref_or_commit.to_owned(),
                 expected_remote_head: match expected_remote_head {

@@ -29,6 +29,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use intent_git::node_git::{ReceiveRefAllow, ReceiveRefPolicy, MAX_RECEIVE_BYTES};
 use intent_object_store::TenantId;
+use intent_repo_engine::{ImportRemoteUrl, ValidatedRemoteUrl};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -102,21 +103,35 @@ impl fmt::Debug for SecretToken {
     }
 }
 
-/// Request body for `POST /v1/tenants/{t}/repos:ensure`.
+/// Wire JSON body for `POST /v1/tenants/{t}/repos:ensure` before URL policy validation.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct EnsureApiWireRequest {
+    provider: String,
+    host: String,
+    owner: String,
+    name: String,
+    hub_key: String,
+    remote_url: String,
+    #[serde(default)]
+    reported_size_bytes: Option<u64>,
+    tenant_lease_epoch: i64,
+    #[serde(default)]
+    token: Option<SecretToken>,
+}
+
+/// Validated request for [`ReposBackend::ensure`].
+#[derive(Debug)]
 pub struct EnsureApiRequest {
     pub provider: String,
     pub host: String,
     pub owner: String,
     pub name: String,
     pub hub_key: String,
-    pub remote_url: String,
+    pub remote_url: ValidatedRemoteUrl,
     /// Optional repository size reported by the forge (bytes) for the 5 GiB check.
-    #[serde(default)]
     pub reported_size_bytes: Option<u64>,
     pub tenant_lease_epoch: i64,
-    #[serde(default)]
     pub token: Option<SecretToken>,
 }
 
@@ -130,31 +145,52 @@ pub struct EnsureApiResponse {
     pub created: bool,
 }
 
-/// JSON metadata frame for `POST /v1/tenants/{t}/repos:importBundle`.
+/// Wire JSON metadata frame for `POST /v1/tenants/{t}/repos:importBundle`
+/// before URL policy validation.
 ///
-/// Request body framing: `[u32 BE json_len][JSON ImportBundleApiRequest][raw git/repo.bundle bytes]`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Request body framing: `[u32 BE json_len][JSON][raw git/repo.bundle bytes]`.
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ImportBundleApiWireRequest {
+    provider: String,
+    host: String,
+    owner: String,
+    name: String,
+    hub_key: String,
+    #[serde(default)]
+    remote_url: String,
+    #[serde(default)]
+    default_branch: Option<String>,
+    workspace_id: String,
+    workspace_branch: String,
+    workspace_head_sha: String,
+    #[serde(default)]
+    workspace_wip_commit_sha: Option<String>,
+    #[serde(default)]
+    base_ref: Option<String>,
+    #[serde(default)]
+    base_sha: Option<String>,
+    #[serde(default)]
+    tracking_refs: Vec<RefEntry>,
+    tenant_lease_epoch: i64,
+}
+
+/// Validated request for [`ReposBackend::import_bundle`].
+#[derive(Debug, Clone)]
 pub struct ImportBundleApiRequest {
     pub provider: String,
     pub host: String,
     pub owner: String,
     pub name: String,
     pub hub_key: String,
-    #[serde(default)]
-    pub remote_url: String,
-    #[serde(default)]
+    pub remote_url: ImportRemoteUrl,
     pub default_branch: Option<String>,
     pub workspace_id: String,
     pub workspace_branch: String,
     pub workspace_head_sha: String,
-    #[serde(default)]
     pub workspace_wip_commit_sha: Option<String>,
-    #[serde(default)]
     pub base_ref: Option<String>,
-    #[serde(default)]
     pub base_sha: Option<String>,
-    #[serde(default)]
     pub tracking_refs: Vec<RefEntry>,
     pub tenant_lease_epoch: i64,
 }
@@ -459,6 +495,32 @@ impl ReposApiState {
             ),
         }
     }
+
+    async fn parse_remote_url(
+        &self,
+        tenant: &TenantId,
+        raw: &str,
+    ) -> Result<ValidatedRemoteUrl, ApiError> {
+        if self.allow_file_urls_for_tests && raw.starts_with("file://") {
+            return ValidatedRemoteUrl::parse_file_for_tests(raw)
+                .map_err(|e| ApiError::CloudManaged(e.to_string()));
+        }
+        let policy = self.egress_policy_for(tenant).await;
+        validate_clone_url_with_policy(raw, &self.limits.allowed_forge_hosts, &policy)
+    }
+
+    async fn parse_import_remote_url(
+        &self,
+        tenant: &TenantId,
+        raw: &str,
+    ) -> Result<ImportRemoteUrl, ApiError> {
+        if raw.is_empty() {
+            return Ok(ImportRemoteUrl::LocalOnly);
+        }
+        self.parse_remote_url(tenant, raw)
+            .await
+            .map(ImportRemoteUrl::Remote)
+    }
 }
 
 /// Serve the internal HTTP/2 mTLS API on `listener` until `shutdown`.
@@ -613,18 +675,22 @@ async fn dispatch(
     match (&parts.method, segments.as_slice()) {
         (&Method::POST, ["v1", "tenants", raw_tenant, "repos:ensure"]) => {
             let tenant = parse_tenant(raw_tenant)?;
-            let payload: EnsureApiRequest = read_json_body(body).await?;
-            if let Some(size) = payload.reported_size_bytes {
+            let wire: EnsureApiWireRequest = read_json_body(body).await?;
+            if let Some(size) = wire.reported_size_bytes {
                 check_repo_size(size, state.limits.max_repo_bytes)?;
             }
-            if !state.allow_file_urls_for_tests {
-                let policy = state.egress_policy_for(&tenant).await;
-                validate_clone_url_with_policy(
-                    &payload.remote_url,
-                    &state.limits.allowed_forge_hosts,
-                    &policy,
-                )?;
-            }
+            let remote_url = state.parse_remote_url(&tenant, &wire.remote_url).await?;
+            let payload = EnsureApiRequest {
+                provider: wire.provider,
+                host: wire.host,
+                owner: wire.owner,
+                name: wire.name,
+                hub_key: wire.hub_key,
+                remote_url,
+                reported_size_bytes: wire.reported_size_bytes,
+                tenant_lease_epoch: wire.tenant_lease_epoch,
+                token: wire.token,
+            };
             let _slot = state.concurrency.acquire(tenant.as_str()).await?;
             let _active = state.metrics.track_active_op();
             let result = state.backend.ensure(&tenant, payload).await?;
@@ -634,16 +700,28 @@ async fn dispatch(
             let tenant = parse_tenant(raw_tenant)?;
             let _slot = state.concurrency.acquire(tenant.as_str()).await?;
             let _active = state.metrics.track_active_op();
-            let (payload, bundle_file) =
+            let (wire, bundle_file) =
                 read_import_bundle_body(body, state.limits.max_repo_bytes).await?;
-            if !payload.remote_url.is_empty() && !state.allow_file_urls_for_tests {
-                let policy = state.egress_policy_for(&tenant).await;
-                validate_clone_url_with_policy(
-                    &payload.remote_url,
-                    &state.limits.allowed_forge_hosts,
-                    &policy,
-                )?;
-            }
+            let remote_url = state
+                .parse_import_remote_url(&tenant, &wire.remote_url)
+                .await?;
+            let payload = ImportBundleApiRequest {
+                provider: wire.provider,
+                host: wire.host,
+                owner: wire.owner,
+                name: wire.name,
+                hub_key: wire.hub_key,
+                remote_url,
+                default_branch: wire.default_branch,
+                workspace_id: wire.workspace_id,
+                workspace_branch: wire.workspace_branch,
+                workspace_head_sha: wire.workspace_head_sha,
+                workspace_wip_commit_sha: wire.workspace_wip_commit_sha,
+                base_ref: wire.base_ref,
+                base_sha: wire.base_sha,
+                tracking_refs: wire.tracking_refs,
+                tenant_lease_epoch: wire.tenant_lease_epoch,
+            };
             let result = state
                 .backend
                 .import_bundle(&tenant, payload, bundle_file.path())
@@ -930,7 +1008,7 @@ fn parse_json_header<T: serde::de::DeserializeOwned>(
 async fn read_import_bundle_body(
     mut body: Incoming,
     max_bundle_bytes: u64,
-) -> Result<(ImportBundleApiRequest, tempfile::NamedTempFile), ApiError> {
+) -> Result<(ImportBundleApiWireRequest, tempfile::NamedTempFile), ApiError> {
     let mut len_buf = Vec::with_capacity(4);
     let mut json_len: Option<usize> = None;
     let mut json_buf: Vec<u8> = Vec::new();
@@ -1010,7 +1088,7 @@ async fn read_import_bundle_body(
             json_buf.len()
         )));
     }
-    let payload: ImportBundleApiRequest = serde_json::from_slice(&json_buf)
+    let payload: ImportBundleApiWireRequest = serde_json::from_slice(&json_buf)
         .map_err(|e| ApiError::InvalidInput(format!("invalid importBundle metadata JSON: {e}")))?;
     let Some((tmp, mut writer)) = bundle_file else {
         return Err(ApiError::InvalidInput(
