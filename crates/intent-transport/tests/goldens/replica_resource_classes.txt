@@ -287,6 +287,7 @@ mcp.servers.restart tenant
 mcp.servers.toggle tenant
 mcp.servers.update tenant
 mcp.testConnection tenant
+media.mintTicket machine-link/workspaceId
 metrics.getAgentStats agent-runtime/unscoped
 models.list tenant
 note.readAsset tenant

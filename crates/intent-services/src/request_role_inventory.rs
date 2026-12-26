@@ -234,6 +234,7 @@ const SERVICES: &[(&str, Kind)] = &[
     ("identity_transition", Local),
     ("identity_rekey_generation", Local),
     ("principal_revocations", Local),
+    ("media_ticket_authority", Wired("tenant-scoped HMAC signing keys for /media/<ticket>, derived from the tenant keyring on cloud and process-random on desktop")),
     ("push_relay", Local),
     ("executor_revocations", Local),
     ("machine_routes", Wired("the executor link's dial routes")),

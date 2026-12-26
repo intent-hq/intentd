@@ -1901,6 +1901,33 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
         Box::pin(async { Err(no_execution_node()) })
     }
 
+    /// Open a workspace home file for raw binary HTTP `Range` streaming
+    /// (PROTOCOL §1.5), dialing the executor's `/node/media` endpoint over
+    /// pinned TLS/tailcat and falling back to bounded `homeCall("file.readChunk")`
+    /// on older executors that answer `404` on `/node/media`.
+    #[expect(clippy::too_many_arguments)]
+    fn home_media_open<'a>(
+        &'a self,
+        svc: &'a Services,
+        home: &'a intent_core::WorkspaceHome,
+        workspace_id: &'a WorkspaceId,
+        rel_path: &'a str,
+        git_root_rel: Option<&'a str>,
+        range: Option<intent_core::media::MediaStreamRange>,
+        include_body: bool,
+    ) -> BoxFuture<'a, Result<intent_core::media::MediaOpen>> {
+        let _ = (
+            svc,
+            home,
+            workspace_id,
+            rel_path,
+            git_root_rel,
+            range,
+            include_body,
+        );
+        Box::pin(async { Err(no_execution_node()) })
+    }
+
     /// Push `home`'s `home/head` and `home/wip` to the hub now (`homePush`)
     /// and wait until the hub's copy has them.
     ///

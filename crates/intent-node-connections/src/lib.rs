@@ -39,6 +39,7 @@ pub use handle::{
     UseGuard,
 };
 pub use inbound::{LinkView, NodeInbound};
+pub use intent_node_link::{dial_media_http, DialedMediaResponse, NodeMediaError};
 pub use ownership::{
     process_head_session, Fenced, LeaseLinkOwnership, LinkClaim, LinkOwnership, LocalOwnership,
     LINK_LEASE_SCOPE, LINK_LEASE_TTL,

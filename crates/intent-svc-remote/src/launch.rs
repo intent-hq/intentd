@@ -1203,6 +1203,27 @@ impl RemoteLaunchPort for RemoteLaunch {
         ))
     }
 
+    fn home_media_open<'a>(
+        &'a self,
+        svc: &'a Services,
+        home: &'a intent_core::WorkspaceHome,
+        workspace_id: &'a intent_core::WorkspaceId,
+        rel_path: &'a str,
+        git_root_rel: Option<&'a str>,
+        range: Option<intent_core::media::MediaStreamRange>,
+        include_body: bool,
+    ) -> BoxFuture<'a, Result<intent_core::media::MediaOpen>> {
+        Box::pin(crate::home_calls::home_media_open(
+            svc,
+            home,
+            workspace_id,
+            rel_path,
+            git_root_rel,
+            range,
+            include_body,
+        ))
+    }
+
     fn push_home<'a>(
         &'a self,
         svc: &'a Services,

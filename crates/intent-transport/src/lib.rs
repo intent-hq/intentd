@@ -130,6 +130,7 @@ pub mod http_head;
 mod invite;
 pub mod lifecycle;
 pub mod listener;
+pub mod media;
 pub mod node_link;
 pub mod pairing;
 mod panic_guard;

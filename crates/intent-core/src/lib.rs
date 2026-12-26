@@ -52,6 +52,7 @@ pub mod machine_load;
 pub mod machine_order;
 pub mod machine_selection;
 pub mod machines;
+pub mod media;
 pub mod message_block_page;
 pub mod model;
 pub mod native_review;

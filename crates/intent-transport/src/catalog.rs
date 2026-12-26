@@ -311,6 +311,7 @@ pub const ROUTER_METHODS: &[&str] = &[
     "mcp.servers.toggle",
     "mcp.servers.update",
     "mcp.testConnection",
+    "media.mintTicket",
     "metrics.getAgentStats",
     "models.list",
     "note.add",
@@ -869,6 +870,7 @@ pub const COLLABORATOR_METHODS: &[(&str, &str)] = &[
     ("hook.list", "Read: background hooks of the workspace with their scripts and state. Read only; run/cancel stay owner-only."),
     ("host.status", "Client boot: OS / hostname / display probe the desktop needs to render locality. The one host.* read that reveals no path and runs nothing (matrix exception)."),
     ("host.toolAvailability", "Client boot: which optional host tools are installed (booleans only). Matrix exception alongside host.status."),
+    ("media.mintTicket", "Read: mints a short-lived signed HTTP media streaming ticket for a workspace file or note asset."),
     ("metrics.getAgentStats", "Read: usage counters of one agent. Usage/stats read."),
     ("models.list", "Client boot: the provider/model catalog the composer renders. No credentials in the payload."),
     ("note.add", "Edit: appends to a note; actor recorded. Workspace-scoped."),
@@ -1386,6 +1388,10 @@ pub const AGENT_FORBIDDEN_METHODS: &[(&str, &str)] = &[
     ("mcp.oauth.get", "Reads stored MCP OAuth credentials."),
     ("mcp.oauth.list", "Lists stored MCP OAuth credentials."),
     ("mcp.oauth.set", "Writes stored MCP OAuth credentials."),
+    (
+        "media.mintTicket",
+        "Mints an HTTP media streaming ticket (credential material).",
+    ),
     ("pairing.getInfo", "Returns pairing credentials."),
     ("pairing.getSelfInfo", "Returns pairing credentials."),
     ("principal.revokeSelf", "Revokes a principal credential."),
@@ -1639,6 +1645,7 @@ pub const NODE_MODE_HTTP_PATHS: &[&str] = &[
     intent_core::node_invite::CLAIM_PATH,
     crate::node_link::GIT_PATH,
     crate::node_link::LINK_PATH,
+    crate::node_link::MEDIA_PATH,
     "/ws",
 ];
 
@@ -2213,6 +2220,7 @@ pub const PAYLOAD_CLASSES: &[PayloadBudget] = &[
     mutation("mcp.servers.toggle", "Enables or disables an MCP server."),
     mutation("mcp.servers.update", "Updates an MCP server."),
     mutation("mcp.testConnection", "Spawns an MCP server to test it."),
+    bounded("media.mintTicket", "Short-lived signed ticket JSON for /media/<ticket> binary streaming."),
     bounded("metrics.getAgentStats", "Daemon-wide agent metrics."),
     bounded("models.list", "Model catalog."),
     mutation("note.add", "Appends to a note."),

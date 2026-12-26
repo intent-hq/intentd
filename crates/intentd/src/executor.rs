@@ -1235,6 +1235,23 @@ impl ExecutorHost for ExecutorService {
     fn link_traffic(&self) -> Option<Arc<LinkTraffic>> {
         self.deps.link_traffic.clone()
     }
+
+    fn resolve_home_media_root(
+        &self,
+        credential: &ExecutorCredential,
+        home_id: &str,
+        git_root_rel: Option<&str>,
+    ) -> intent_core::BoxFuture<'_, Option<PathBuf>> {
+        let runner = lock(&self.backends)
+            .get(&credential.id)
+            .map(|backend| backend.runner.clone());
+        let home_id = home_id.to_owned();
+        let git_root_rel = git_root_rel.map(str::to_owned);
+        Box::pin(async move {
+            let runner = runner?;
+            runner.resolve_home_media_root(&home_id, git_root_rel.as_deref())
+        })
+    }
 }
 
 impl ExecutorLiveness for ExecutorService {
@@ -1382,6 +1399,24 @@ impl ExecutorHost for ExecutorSlot {
 
     fn link_traffic(&self) -> Option<Arc<LinkTraffic>> {
         self.0.get()?.link_traffic()
+    }
+
+    fn resolve_home_media_root(
+        &self,
+        credential: &ExecutorCredential,
+        home_id: &str,
+        git_root_rel: Option<&str>,
+    ) -> intent_core::BoxFuture<'_, Option<PathBuf>> {
+        let service = self.0.get().cloned();
+        let credential = credential.clone();
+        let home_id = home_id.to_owned();
+        let git_root_rel = git_root_rel.map(str::to_owned);
+        Box::pin(async move {
+            let service = service?;
+            service
+                .resolve_home_media_root(&credential, &home_id, git_root_rel.as_deref())
+                .await
+        })
     }
 }
 

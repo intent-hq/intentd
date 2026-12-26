@@ -325,6 +325,9 @@ pub struct Shared {
     /// the agent manager takes them.
     parked: Mutex<HashMap<AgentId, Arc<RemoteAgentRuntime>>>,
     link: watch::Sender<Option<NodeLink>>,
+    /// The pinned endpoint (direct IP or tailcat) of the currently bound link,
+    /// used by `/node/media` binary HTTP `Range` streaming (PROTOCOL §1.5).
+    active_endpoint: Mutex<Option<NodeEndpoint>>,
     status: Mutex<NodeStatus>,
     /// Agents whose stop the machine has not acknowledged yet, with the
     /// stop's id: one id per queued stop, reused by every resend on any
@@ -1933,6 +1936,7 @@ impl Shared {
 
     fn disconnected(&self) {
         lock(&self.status).connected = false;
+        *lock(&self.active_endpoint) = None;
     }
 
     /// The machine's platforms: supported once it has said what it runs, and
@@ -2228,6 +2232,7 @@ impl RemoteNode {
             target: Mutex::new(target),
             parked: Mutex::new(HashMap::new()),
             link: watch::channel(None).0,
+            active_endpoint: Mutex::new(None),
             status: Mutex::new(status),
             stops: Mutex::new(BTreeMap::new()),
             in_grace: Mutex::new(std::collections::HashSet::new()),
@@ -2799,6 +2804,12 @@ impl RemoteNode {
             .map_err(|_| Error::Internal(link::codes::CLOSED.into()))?;
         pending.answered = true;
         Ok(reply)
+    }
+
+    /// The pinned endpoint of the currently connected executor link, if live.
+    #[must_use]
+    pub fn active_endpoint(&self) -> Option<NodeEndpoint> {
+        lock(&self.shared.active_endpoint).clone()
     }
 
     /// Run one wire method on a home (`homeCall`, nodeProtocol 19), waiting
@@ -3804,6 +3815,7 @@ async fn run(
             })
             .collect();
         shared.link.send_replace(Some(link.clone()));
+        *lock(&shared.active_endpoint) = Some(endpoint.clone());
         // The same check as after the dial, once the link is published: a
         // pause counts before it closes the published link, so either it
         // closed this link or the count shows it began. Nothing stays bound

@@ -1605,6 +1605,7 @@ async fn dispatch(
             crate::stack_frame::boxed_await(|| terminal_methods(api, method, params)).await
         }
         "file" => crate::stack_frame::boxed_await(|| file_methods(api, method, params)).await,
+        "media" => crate::stack_frame::boxed_await(|| media_methods(api, method, params)).await,
         "primitive" => {
             crate::stack_frame::boxed_await(|| primitive_methods(api, method, params)).await
         }
@@ -6751,6 +6752,119 @@ async fn terminal_methods(
             api.terminal_read_output(ws, terminal_id, max_lines, paginate, page_token)
                 .await
                 .map_err(domain_to_rpc)
+        }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn media_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        "media.mintTicket" => {
+            let ws = require_ws_note(params)?;
+            let source_val = params
+                .get("source")
+                .cloned()
+                .ok_or_else(|| invalid_params("missing required field 'source'"))?;
+            let source: intent_core::media::MediaSource = serde_json::from_value(source_val)
+                .map_err(|e| invalid_params(format!("invalid source: {e}")))?;
+            let meta = api
+                .media_inspect(ws.clone(), source.clone())
+                .await
+                .map_err(|err| {
+                    let msg = err.to_string();
+                    if matches!(err, intent_core::Error::InvalidParams(_))
+                        && msg.contains(intent_core::media::UNSUPPORTED_MEDIA_TYPE_CODE)
+                    {
+                        RpcErr {
+                            code: INVALID_PARAMS,
+                            message: msg,
+                            data: Some(
+                                json!({ "code": intent_core::media::UNSUPPORTED_MEDIA_TYPE_CODE }),
+                            ),
+                        }
+                    } else {
+                        domain_to_rpc(err)
+                    }
+                })?;
+            let (cred, sub) = if crate::context::is_tcp_connection() {
+                match intent_core::caller::current_wire_credential() {
+                    Some(intent_core::caller::WireCredential::Legacy {
+                        principal_id,
+                        authority,
+                    }) => {
+                        let Some(token_hash) = authority.token_hash() else {
+                            return Err(rpc(
+                                -32603,
+                                "cannot bind legacy media ticket without token hash",
+                            ));
+                        };
+                        (
+                            crate::media::MediaTicketCred::Legacy { token_hash },
+                            principal_id.as_str().to_owned(),
+                        )
+                    }
+                    Some(intent_core::caller::WireCredential::Principal {
+                        principal_id,
+                        token_hash,
+                    }) => (
+                        crate::media::MediaTicketCred::Principal { token_hash },
+                        principal_id.as_str().to_owned(),
+                    ),
+                    Some(intent_core::caller::WireCredential::Cloud {
+                        principal_id,
+                        session,
+                    }) => (
+                        crate::media::MediaTicketCred::Cloud { session },
+                        principal_id.as_str().to_owned(),
+                    ),
+                    None => {
+                        let sub = crate::context::current_caller()
+                            .and_then(|c| c.principal_id().map(|p| p.as_str().to_owned()))
+                            .unwrap_or_else(|| "dev".to_owned());
+                        (crate::media::MediaTicketCred::InsecureDev, sub)
+                    }
+                }
+            } else {
+                let sub = crate::context::current_caller()
+                    .and_then(|c| c.principal_id().map(|p| p.as_str().to_owned()))
+                    .unwrap_or_else(|| "local".to_owned());
+                (crate::media::MediaTicketCred::Uds, sub)
+            };
+            let (kid, key) = api.media_ticket_signing_key();
+            let tid = api.media_tenant_id();
+            let exp = crate::media::default_ticket_exp();
+            let payload = crate::media::MediaTicketPayload {
+                v: 1,
+                kid,
+                jti: uuid::Uuid::new_v4().to_string(),
+                tid,
+                sub,
+                cred,
+                wid: ws.as_str().to_owned(),
+                source,
+                exp,
+            };
+            let ticket = crate::media::sign_media_ticket(&key, &payload).map_err(domain_to_rpc)?;
+            let expires_at =
+                time::OffsetDateTime::from_unix_timestamp(i64::try_from(exp).unwrap_or(i64::MAX))
+                    .ok()
+                    .and_then(|dt| {
+                        dt.format(&time::format_description::well_known::Rfc3339)
+                            .ok()
+                    })
+                    .unwrap_or_else(intent_core::now_iso);
+            Ok(json!({
+                "ticket": ticket,
+                "path": format!("{}{}", crate::media::MEDIA_PATH_PREFIX, ticket),
+                "expiresAt": expires_at,
+                "mimeType": meta.mime_type,
+                "size": meta.size,
+                "etag": meta.etag,
+            }))
         }
         _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
     }

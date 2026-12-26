@@ -55,8 +55,9 @@ pub mod test_support {
 #[doc(hidden)]
 pub use dial::socket_config;
 pub use dial::{
-    dial_claim, dial_git, dial_link, ClaimDialError, DialedLink, NodeEndpoint, TailcatRoute,
-    WssRpcClient,
+    dial_claim, dial_git, dial_link, dial_media_http, ClaimDialError, DialedLink,
+    DialedMediaResponse, NodeEndpoint, NodeMediaError, TailcatRoute, WssRpcClient, HEADER_HOME_ID,
+    HEADER_MEDIA_GIT_ROOT, HEADER_MEDIA_PATH,
 };
 #[doc(hidden)]
 pub use executor::ExecutorRoute;
@@ -87,6 +88,8 @@ use intent_core::Error;
 pub const LINK_PATH: &str = "/node/link";
 /// URL path of the git connection.
 pub const GIT_PATH: &str = "/node/git";
+/// URL path of the binary HTTP `Range` media endpoint on an executor.
+pub const MEDIA_PATH: &str = "/node/media";
 
 /// Stable error codes. Each link error's message starts with one of these.
 pub mod codes {

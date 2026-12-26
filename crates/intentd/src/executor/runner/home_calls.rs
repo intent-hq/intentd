@@ -403,6 +403,28 @@ impl Runner {
         self.leased_home(&home.workspace_id, &home.home_id)
     }
 
+    /// Resolve a leased home's local checkout directory (and optional nested
+    /// `git_root_rel`) for an authenticated `/node/media` request.
+    pub(in crate::executor) fn resolve_home_media_root(
+        &self,
+        home_id: &str,
+        git_root_rel: Option<&str>,
+    ) -> Option<PathBuf> {
+        let home_id = intent_core::HomeId::from(home_id);
+        let home = {
+            let homes = lock(&self.inner.homes);
+            if !homes.lease.contains(&home_id) {
+                return None;
+            }
+            homes.open.get(&home_id).cloned()?
+        };
+        self.touch_home_activity(&home.of.home_id, false);
+        match git_root_rel.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Some(home.worktree.clone()),
+            Some(rel) => home_root(&home.worktree, &Value::String(rel.to_owned())).ok(),
+        }
+    }
+
     /// The home's hidden record, made now when its open could not.
     /// Whichever path makes the record (the open's task or, after a failed
     /// make, the first call) also starts the checkout's event watch.

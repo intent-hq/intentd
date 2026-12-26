@@ -1554,7 +1554,7 @@ where
                     hop = hop.as_str(),
                     code,
                     reason,
-                    path = %head.path,
+                    path = %intent_transport::media::redact_media_path(&head.path),
                     "rejecting upgrade during tenant selection"
                 );
                 return reject_counted(&mut stream, code, reason, &shared).await;
@@ -1580,7 +1580,7 @@ where
         tenant,
         client_ip = %client_ip,
         hop = hop.as_str(),
-        path = %head.path,
+        path = %intent_transport::media::redact_media_path(&head.path),
         "dispatching tenant upgrade"
     );
 

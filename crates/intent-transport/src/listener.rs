@@ -257,6 +257,7 @@ where
     reverse_registry.spawn_client_event_publisher(api.clone());
 
     let read_listener = crate::context::ReadListenerGuard::default();
+    let media_limiter = crate::media::MediaStreamLimiter::default();
     tokio::pin!(shutdown);
     let mut backoff = AcceptBackoff::default();
     loop {
@@ -274,6 +275,7 @@ where
                         let reverse_registry = reverse_registry.clone();
                         let limiter = limiter.clone();
                         let read_owners = read_listener.0.clone();
+                        let media_limiter = media_limiter.clone();
                         // Closing the set ends the connection: the serve
                         // future (and with it the socket) is dropped.
                         let closed = Arc::new(tokio::sync::Notify::new());
@@ -293,14 +295,13 @@ where
                         };
                         tokio::spawn(async move {
                             let _membership = membership;
-                            let (read_half, write_half) = stream.into_split();
                             tokio::select! {
                                 // The close wins over a frame already read.
                                 biased;
                                 () = closed.notified() => {
                                     tracing::debug!("uds connection closed by its connection set");
                                 }
-                                served = handle_connection(read_half, write_half, api, bus, control, server_pairing_info, reverse_registry, limiter, read_owners) => {
+                                served = dispatch_local_stream(stream, api, bus, control, server_pairing_info, reverse_registry, limiter, read_owners, media_limiter) => {
                                     if let Err(e) = served {
                                         tracing::debug!(error = %e, "uds connection ended");
                                     }
@@ -345,6 +346,104 @@ impl Drop for AbortWriter {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+#[cfg(any(unix, windows))]
+struct PrefixedStream<S> {
+    first: Option<u8>,
+    inner: S,
+}
+
+#[cfg(any(unix, windows))]
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(byte) = self.first.take() {
+            if buf.remaining() > 0 {
+                buf.put_slice(&[byte]);
+                return std::task::Poll::Ready(Ok(()));
+            }
+            self.first = Some(byte);
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// First-byte protocol dispatch on the local UDS / Windows named pipe
+/// (PROTOCOL §1.1, §1.5): connections beginning with `G` or `H` (`GET`/`HEAD`)
+/// are handled as HTTP/1.1 binary media requests; all other connections enter
+/// the newline-delimited JSON-RPC loop unchanged.
+#[cfg(any(unix, windows))]
+#[expect(clippy::too_many_arguments)]
+async fn dispatch_local_stream<S>(
+    mut stream: S,
+    api: Arc<dyn WorkspaceApi>,
+    bus: EventBus,
+    control: Option<Arc<dyn SystemControl>>,
+    server_pairing_info: Option<Arc<dyn crate::server::ServerPairingInfo>>,
+    reverse_registry: Arc<PrimaryReverseRegistry>,
+    limiter: RpcLimiter,
+    read_owners: Arc<crate::context::ReadConnectionOwners>,
+    media_limiter: crate::media::MediaStreamLimiter,
+) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use tokio::io::AsyncReadExt as _;
+
+    let mut first = [0u8; 1];
+    let n = stream.read(&mut first).await?;
+    if n == 0 {
+        return Ok(());
+    }
+    let prefixed = PrefixedStream {
+        first: Some(first[0]),
+        inner: stream,
+    };
+    if matches!(first[0], b'G' | b'H') {
+        return crate::media::serve_uds_media_http(prefixed, api, media_limiter).await;
+    }
+    let (read_half, write_half) = tokio::io::split(prefixed);
+    handle_connection(
+        read_half,
+        write_half,
+        api,
+        bus,
+        control,
+        server_pairing_info,
+        reverse_registry,
+        limiter,
+        read_owners,
+    )
+    .await
 }
 
 /// Serve one in-process connection with exactly the UDS semantics (primary
@@ -707,6 +806,7 @@ where
     reverse_registry.spawn_client_event_publisher(api.clone());
 
     let read_listener = crate::context::ReadListenerGuard::default();
+    let media_limiter = crate::media::MediaStreamLimiter::default();
     tokio::pin!(shutdown);
     let mut backoff = AcceptBackoff::default();
     'accept: loop {
@@ -753,9 +853,9 @@ where
                         let reverse_registry = reverse_registry.clone();
                         let limiter = limiter.clone();
                         let read_owners = read_listener.0.clone();
+                        let media_limiter = crate::media::MediaStreamLimiter::default();
                         tokio::spawn(async move {
-                            let (read_half, write_half) = tokio::io::split(stream);
-                            if let Err(e) = handle_connection(read_half, write_half, api, bus, control, server_pairing_info, reverse_registry, limiter, read_owners).await {
+                            if let Err(e) = dispatch_local_stream(stream, api, bus, control, server_pairing_info, reverse_registry, limiter, read_owners, media_limiter).await {
                                 tracing::debug!(error = %e, "named-pipe connection ended");
                             }
                         });

@@ -1,5 +1,6 @@
 //! Head side: dial a configured node.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,7 +20,9 @@ use intent_core::{Error, Result};
 
 use super::link::Tuning;
 use super::pin::{self, CertificatePin, PIN_MISMATCH};
-use super::{codes, ExecutorToken, GitConnection, LinkEvents, NodeLink, GIT_PATH, LINK_PATH};
+use super::{
+    codes, ExecutorToken, GitConnection, LinkEvents, NodeLink, GIT_PATH, LINK_PATH, MEDIA_PATH,
+};
 
 /// Bound on connecting, the TLS and WebSocket handshakes and the bind
 /// exchange.
@@ -30,6 +33,50 @@ pub(super) const HEADER_HEAD: &str = "x-intent-head-id";
 pub(super) const HEADER_NODE: &str = "x-intent-node-id";
 pub(super) const HEADER_LEASE: &str = "x-intent-lease-id";
 pub(super) const HEADER_GENERATION: &str = "x-intent-generation";
+
+/// Headers naming the target home and file for `/node/media` (PROTOCOL §1.5).
+pub const HEADER_HOME_ID: &str = "x-intent-home-id";
+pub const HEADER_MEDIA_PATH: &str = "x-intent-path";
+pub const HEADER_MEDIA_GIT_ROOT: &str = "x-intent-git-root";
+
+/// Outcome of dialing an executor's binary HTTP `Range` endpoint (`/node/media`).
+pub struct DialedMediaResponse {
+    pub status: u16,
+    pub mime_type: String,
+    pub total_size: u64,
+    pub content_length: u64,
+    pub etag: String,
+    pub body: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>,
+}
+
+impl std::fmt::Debug for DialedMediaResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DialedMediaResponse")
+            .field("status", &self.status)
+            .field("mime_type", &self.mime_type)
+            .field("total_size", &self.total_size)
+            .field("content_length", &self.content_length)
+            .field("etag", &self.etag)
+            .field("has_body", &self.body.is_some())
+            .finish()
+    }
+}
+
+/// Failure dialing `/node/media` on a remote executor.
+#[derive(Debug)]
+pub enum NodeMediaError {
+    /// Executor returned `404` on `/node/media` (older executor — caller falls
+    /// back to `homeCall("file.readChunk")`) or missing resource.
+    NotFound,
+    /// Executor returned `415 Unsupported Media Type`.
+    UnsupportedMediaType,
+    /// Executor returned `416 Range Not Satisfiable`.
+    RangeNotSatisfiable { total_size: Option<u64> },
+    /// Executor returned `413 Payload Too Large`.
+    PayloadTooLarge,
+    /// Transport, TLS pin, auth, or protocol failure.
+    Transport(Error),
+}
 
 /// How head reaches one node: its `wss://host:port` base URL, the pinned
 /// certificate and the lease token. `Debug` never shows the token.
@@ -257,6 +304,217 @@ pub async fn dial_git(endpoint: &NodeEndpoint, binding: &LeaseBinding) -> Result
         .await
         .map_err(|_| super::unavailable())??;
     Ok(GitConnection::start(socket, binding.clone(), None))
+}
+
+/// Dial `/node/media` over pinned TLS (or tailcat) to stream a workspace home
+/// file as raw HTTP `Range` bytes without base64 inflation (PROTOCOL §1.5).
+///
+/// # Errors
+///
+/// Returns [`NodeMediaError::NotFound`] when the executor lacks `/node/media`
+/// (older executor) or does not hold the requested file, or a typed status /
+/// transport error.
+pub async fn dial_media_http(
+    endpoint: &NodeEndpoint,
+    method: &str,
+    home_id: &str,
+    rel_path: &str,
+    git_root_rel: Option<&str>,
+    range_header: Option<&str>,
+    if_range: Option<&str>,
+) -> std::result::Result<DialedMediaResponse, NodeMediaError> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (host, port) = parse_endpoint_host_port(endpoint).map_err(NodeMediaError::Transport)?;
+    let mut tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect_tls(endpoint, &host, port))
+        .await
+        .map_err(|_| NodeMediaError::Transport(super::unavailable()))?
+        .map_err(NodeMediaError::Transport)?;
+
+    let encoded_path = percent_encode_header(rel_path);
+    let mut req = format!(
+        "{method} {MEDIA_PATH} HTTP/1.1\r\nHost: {host}:{port}\r\nAuthorization: Bearer {}\r\n{HEADER_HOME_ID}: {home_id}\r\n{HEADER_MEDIA_PATH}: {encoded_path}\r\nConnection: close\r\n",
+        endpoint.token.expose()
+    );
+    if let Some(root) = git_root_rel {
+        let encoded_root = percent_encode_header(root);
+        let _ = write!(req, "{HEADER_MEDIA_GIT_ROOT}: {encoded_root}\r\n");
+    }
+    if let Some(range) = range_header {
+        let _ = write!(req, "Range: {range}\r\n");
+    }
+    if let Some(ir) = if_range {
+        let _ = write!(req, "If-Range: {ir}\r\n");
+    }
+    req.push_str("\r\n");
+
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        tls.write_all(req.as_bytes()).await?;
+        tls.flush().await
+    })
+    .await
+    .map_err(|_| NodeMediaError::Transport(super::unavailable()))?
+    .map_err(|_| NodeMediaError::Transport(super::unavailable()))?;
+
+    // Read HTTP response head up to `\r\n\r\n` (capped at 16 KiB).
+    let mut head_buf = Vec::with_capacity(1024);
+    let mut byte = [0u8; 1];
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        loop {
+            let n = tls.read(&mut byte).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "eof before media response head",
+                ));
+            }
+            head_buf.push(byte[0]);
+            if head_buf.ends_with(b"\r\n\r\n") {
+                return Ok(());
+            }
+            if head_buf.len() > 16 * 1024 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "media response head too large",
+                ));
+            }
+        }
+    })
+    .await
+    .map_err(|_| NodeMediaError::Transport(super::unavailable()))?
+    .map_err(|_| NodeMediaError::Transport(super::unavailable()))?;
+
+    let head_str = std::str::from_utf8(&head_buf)
+        .map_err(|_| NodeMediaError::Transport(super::protocol("invalid media response head")))?;
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| NodeMediaError::Transport(super::protocol("empty media response")))?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| NodeMediaError::Transport(super::protocol("invalid media status line")))?;
+
+    let mut mime_type = String::new();
+    let mut content_length: Option<u64> = None;
+    let mut content_range: Option<String> = None;
+    let mut etag = String::new();
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, val)) = line.split_once(':') {
+            let val = val.trim();
+            if name.eq_ignore_ascii_case("content-type") {
+                val.clone_into(&mut mime_type);
+            } else if name.eq_ignore_ascii_case("content-length") {
+                content_length = val.parse().ok();
+            } else if name.eq_ignore_ascii_case("content-range") {
+                content_range = Some(val.to_owned());
+            } else if name.eq_ignore_ascii_case("etag") {
+                val.clone_into(&mut etag);
+            }
+        }
+    }
+
+    match status {
+        200 | 206 => {
+            let cl = content_length.unwrap_or(0);
+            let total_size = content_range
+                .as_deref()
+                .and_then(parse_content_range_total)
+                .unwrap_or(cl);
+            let body = if method.eq_ignore_ascii_case("HEAD") || cl == 0 {
+                None
+            } else {
+                Some(Box::new(tls) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)
+            };
+            Ok(DialedMediaResponse {
+                status,
+                mime_type,
+                total_size,
+                content_length: cl,
+                etag,
+                body,
+            })
+        }
+        404 => Err(NodeMediaError::NotFound),
+        413 => Err(NodeMediaError::PayloadTooLarge),
+        415 => Err(NodeMediaError::UnsupportedMediaType),
+        416 => Err(NodeMediaError::RangeNotSatisfiable {
+            total_size: content_range.as_deref().and_then(parse_content_range_total),
+        }),
+        401 | 403 => Err(NodeMediaError::Transport(Error::Forbidden(format!(
+            "{}: the node rejected the media request",
+            codes::UNAUTHORIZED
+        )))),
+        _ => Err(NodeMediaError::Transport(super::unavailable())),
+    }
+}
+
+fn parse_content_range_total(header: &str) -> Option<u64> {
+    let (_, total) = header.rsplit_once('/')?;
+    total.trim().parse().ok()
+}
+
+fn percent_encode_header(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        let safe = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/');
+        if safe {
+            out.push(*byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn parse_endpoint_host_port(endpoint: &NodeEndpoint) -> Result<(String, u16)> {
+    let base = endpoint.url.trim_end_matches('/');
+    let request = format!("{base}{LINK_PATH}")
+        .into_client_request()
+        .map_err(|_| super::config("node endpoint must be wss://host:port"))?;
+    let uri = request.uri();
+    if uri.scheme_str() != Some("wss")
+        || uri.authority().is_none_or(|a| a.as_str().contains('@'))
+        || uri.query().is_some()
+    {
+        return Err(super::config("node endpoint must be wss://host:port"));
+    }
+    let host = uri
+        .host()
+        .ok_or_else(|| super::config("node endpoint must be wss://host:port"))?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let port = uri.port_u16().unwrap_or(443);
+    Ok((host, port))
+}
+
+async fn connect_tls(
+    endpoint: &NodeEndpoint,
+    host: &str,
+    port: u16,
+) -> Result<TlsStream<DialStream>> {
+    let server_name = rustls_pki_types::ServerName::try_from(host.to_owned())
+        .map_err(|_| super::config("node endpoint host is invalid"))?;
+    let tls = TlsConnector::from(Arc::new(pin::client_config(endpoint.pin)?));
+    let transport = match &endpoint.tailcat {
+        None => {
+            let tcp = TcpStream::connect((host, port))
+                .await
+                .map_err(|_| super::unavailable())?;
+            let _ = tcp.set_nodelay(true);
+            DialStream::Tcp(tcp)
+        }
+        Some(route) => DialStream::tailcat(route, port)?,
+    };
+    tls.connect(server_name, transport)
+        .await
+        .map_err(|e| tls_error(&e))
 }
 
 /// Read the node's welcome for `binding` from `socket`.

@@ -74,6 +74,19 @@ pub trait ExecutorHost: Send + Sync {
     fn link_traffic(&self) -> Option<Arc<LinkTraffic>> {
         None
     }
+    /// Resolve the local checkout directory for a `/node/media` request owned
+    /// by `credential`, honoring optional `git_root_rel` within that checkout.
+    /// Returns `None` when this executor holds no matching home or the root
+    /// escapes the home checkout.
+    fn resolve_home_media_root(
+        &self,
+        credential: &ExecutorCredential,
+        home_id: &str,
+        git_root_rel: Option<&str>,
+    ) -> intent_core::BoxFuture<'_, Option<std::path::PathBuf>> {
+        let _ = (credential, home_id, git_root_rel);
+        Box::pin(async { None })
+    }
 }
 
 /// The tap recording `credential`'s link, when the host has a capture.
@@ -160,6 +173,19 @@ impl ExecutorLinks {
     #[must_use]
     pub fn ready(&self) -> bool {
         self.host.ready()
+    }
+
+    /// Resolve a workspace home's checkout root for an authenticated
+    /// `/node/media` request.
+    pub async fn resolve_home_media_root(
+        &self,
+        credential: &ExecutorCredential,
+        home_id: &str,
+        git_root_rel: Option<&str>,
+    ) -> Option<std::path::PathBuf> {
+        self.host
+            .resolve_home_media_root(credential, home_id, git_root_rel)
+            .await
     }
 
     /// Admit a git upgrade only for the credential's current binding, named
