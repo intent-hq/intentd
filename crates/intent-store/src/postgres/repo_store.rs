@@ -25,9 +25,10 @@ const REPOS_LEASE_SCOPE_PREFIX: &str = "repos.";
 ///
 /// The role has no access to `tenant_writer`, `tenant_secrets`, `workspace`,
 /// or any other tenant table, only `SELECT` on the `lease` columns needed to
-/// verify a caller-supplied tenant-lease epoch, `SELECT (tenant, status)` on
-/// cluster-scoped `tenant_placement` for background sweep discovery, and
-/// `EXECUTE` on the `repos.*`-scoped lease helpers.
+/// verify a caller-supplied tenant-lease epoch, `SELECT (tenant, kind, status)`
+/// on cluster-scoped `tenant_placement` for background sweep discovery and
+/// per-tenant egress allow-list scoping, and `EXECUTE` on the `repos.*`-scoped
+/// lease helpers.
 pub const REPOSITORY_SERVICE_GRANTS: &[&str] = &[
     "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE repository",
     "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE repository_pack",

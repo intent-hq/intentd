@@ -180,25 +180,62 @@ async fn serve(cfg: ReposConfig) -> Result<(), String> {
         );
     }
 
+    let max_cached_tenant_kinds: usize = 16_384;
     let placement_pool = pool.clone();
     let operator_allowlist = cfg.limits.egress_allowlist.clone();
+    let kind_cache: Arc<
+        std::sync::RwLock<std::collections::HashMap<String, intent_store::postgres::PlacementKind>>,
+    > = Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
     let tenant_egress_policy: intent_repo_engine::TenantEgressPolicyResolver = Arc::new(
         move |tenant| {
             let pool = placement_pool.clone();
             let allowlist = operator_allowlist.clone();
+            let cache = Arc::clone(&kind_cache);
             let tenant_str = tenant.as_str().to_owned();
             Box::pin(async move {
                 if allowlist.is_empty() {
                     return intent_git::egress_proxy::EgressPolicy::restricted_default();
                 }
+                let cached = cache
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&tenant_str)
+                    .copied();
+                if let Some(kind) = cached {
+                    return match kind {
+                        intent_store::postgres::PlacementKind::Cloud => {
+                            intent_git::egress_proxy::EgressPolicy::restricted_default()
+                        }
+                        intent_store::postgres::PlacementKind::Static => {
+                            intent_git::egress_proxy::EgressPolicy::restricted_with_allowlist(
+                                allowlist,
+                            )
+                        }
+                    };
+                }
                 let Ok(store_tenant) = intent_store::postgres::TenantId::new(&tenant_str) else {
                     return intent_git::egress_proxy::EgressPolicy::restricted_default();
                 };
                 match intent_store::postgres::tenant_placement_kind(&pool, &store_tenant).await {
-                    Ok(Some(intent_store::postgres::PlacementKind::Cloud)) => {
-                        intent_git::egress_proxy::EgressPolicy::restricted_default()
+                    Ok(Some(kind)) => {
+                        let mut guard = cache
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if guard.len() < max_cached_tenant_kinds {
+                            guard.insert(tenant_str, kind);
+                        }
+                        match kind {
+                            intent_store::postgres::PlacementKind::Cloud => {
+                                intent_git::egress_proxy::EgressPolicy::restricted_default()
+                            }
+                            intent_store::postgres::PlacementKind::Static => {
+                                intent_git::egress_proxy::EgressPolicy::restricted_with_allowlist(
+                                    allowlist,
+                                )
+                            }
+                        }
                     }
-                    Ok(Some(intent_store::postgres::PlacementKind::Static) | None) => {
+                    Ok(None) => {
                         intent_git::egress_proxy::EgressPolicy::restricted_with_allowlist(allowlist)
                     }
                     Err(error) => {

@@ -2205,15 +2205,34 @@ mod in_process {
             let operator_allowlist = config.egress_allowlist;
             let egress_policy =
                 intent_core::EgressPolicy::restricted_with_allowlist(operator_allowlist.clone());
+            let max_cached_tenant_kinds: usize = 16_384;
             let placement_pool = pool.clone();
+            let kind_cache: Arc<
+                std::sync::RwLock<
+                    std::collections::HashMap<String, intent_store::postgres::PlacementKind>,
+                >,
+            > = Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
             let tenant_egress_policy: intent_repo_engine::TenantEgressPolicyResolver = Arc::new(
                 move |tenant| {
                     let pool = placement_pool.clone();
                     let allowlist = operator_allowlist.clone();
+                    let cache = Arc::clone(&kind_cache);
                     let tenant_str = tenant.as_str().to_owned();
                     Box::pin(async move {
                         if allowlist.is_empty() {
                             return intent_core::EgressPolicy::restricted_default();
+                        }
+                        let cached = cache
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get(&tenant_str)
+                            .copied();
+                        if let Some(kind) = cached {
+                            return intent_core::EgressPolicy::for_daemon(
+                                kind.tenant_kind(),
+                                true,
+                                &allowlist,
+                            );
                         }
                         let Ok(store_tenant) = intent_store::postgres::TenantId::new(&tenant_str)
                         else {
@@ -2222,11 +2241,19 @@ mod in_process {
                         match intent_store::postgres::tenant_placement_kind(&pool, &store_tenant)
                             .await
                         {
-                            Ok(Some(kind)) => intent_core::EgressPolicy::for_daemon(
-                                kind.tenant_kind(),
-                                true,
-                                &allowlist,
-                            ),
+                            Ok(Some(kind)) => {
+                                let mut guard = cache
+                                    .write()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if guard.len() < max_cached_tenant_kinds {
+                                    guard.insert(tenant_str, kind);
+                                }
+                                intent_core::EgressPolicy::for_daemon(
+                                    kind.tenant_kind(),
+                                    true,
+                                    &allowlist,
+                                )
+                            }
                             Ok(None) => intent_core::EgressPolicy::for_daemon(
                                 intent_core::TenantKind::SelfHosted,
                                 true,

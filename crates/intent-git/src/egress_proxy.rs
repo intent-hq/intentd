@@ -37,6 +37,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 const MAX_CONNECT_HEAD_BYTES: usize = 16 * 1024;
 const CONNECT_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+const DNS_RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const TUNNEL_MAX_DURATION: Duration = Duration::from_secs(900);
 const DEFAULT_MAX_CONCURRENT_TUNNELS: usize = 32;
@@ -151,9 +152,19 @@ pub async fn validate_https_url_with_resolver(
             if let Ok(ip) = unbracketed.parse::<IpAddr>() {
                 (unbracketed, vec![SocketAddr::new(ip, port)])
             } else {
-                let lookup_addrs = resolver(unbracketed.clone(), port).await.map_err(|_| {
-                    EgressUrlError::DnsResolution(format!("host `{unbracketed}` does not resolve"))
-                })?;
+                let lookup_addrs =
+                    tokio::time::timeout(DNS_RESOLVE_TIMEOUT, resolver(unbracketed.clone(), port))
+                        .await
+                        .map_err(|_| {
+                            EgressUrlError::DnsResolution(format!(
+                                "DNS resolution timed out for host `{unbracketed}`"
+                            ))
+                        })?
+                        .map_err(|_| {
+                            EgressUrlError::DnsResolution(format!(
+                                "host `{unbracketed}` does not resolve"
+                            ))
+                        })?;
                 (unbracketed, lookup_addrs)
             }
         }
@@ -311,15 +322,26 @@ impl EgressProxy {
     /// disabled, non-HTTPS protocols blocked, and ambient proxy/git env vars
     /// stripped.
     ///
-    /// **Important:** Call this **before** appending the git subcommand
-    /// (`clone`, `fetch`, `ls-remote`, `push`, etc.) so `-c` flags are
-    /// process-scoped and never written into a cloned repository's `.git/config`.
+    /// **Important:**
+    /// - Call this **before** appending the git subcommand (`clone`, `fetch`,
+    ///   `ls-remote`, `push`, etc.) so `-c` flags are process-scoped and never
+    ///   written into a cloned repository's `.git/config`.
+    /// - Do **not** pre-set `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_*` /
+    ///   `GIT_CONFIG_VALUE_*` on `cmd`: this method strips ambient `GIT_*` vars
+    ///   and sets `GIT_CONFIG_COUNT=1` with slot `0` bound to `http.proxy`.
+    ///   Pass any additional process-scoped git config via `-c key=value`
+    ///   before the subcommand.
     pub fn configure_tokio_command(&self, cmd: &mut tokio::process::Command) {
         Self::configure_tokio_command_with_url(cmd, &self.proxy_url());
     }
 
     /// Configure a `tokio::process::Command` using an explicit authenticated
     /// proxy URL produced by [`Self::proxy_url`].
+    ///
+    /// Callers must call this **before** appending the git subcommand and must
+    /// **not** pre-set `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_*` /
+    /// `GIT_CONFIG_VALUE_*` on `cmd` (overwritten with `GIT_CONFIG_COUNT=1`
+    /// for `http.proxy`).
     pub fn configure_tokio_command_with_url(cmd: &mut tokio::process::Command, proxy_url: &str) {
         for var in AMBIENT_PROXY_ENV_VARS {
             cmd.env_remove(var);
@@ -355,13 +377,21 @@ impl EgressProxy {
     /// Configure a `std::process::Command` running `git` to route all HTTPS
     /// traffic through this proxy with full git config/LFS isolation.
     ///
-    /// **Important:** Call this **before** appending the git subcommand.
+    /// **Important:** Call this **before** appending the git subcommand, and do
+    /// **not** pre-set `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_*` /
+    /// `GIT_CONFIG_VALUE_*` on `cmd` (overwritten with `GIT_CONFIG_COUNT=1`
+    /// for `http.proxy`).
     pub fn configure_std_command(&self, cmd: &mut std::process::Command) {
         Self::configure_std_command_with_url(cmd, &self.proxy_url());
     }
 
     /// Configure a `std::process::Command` using an explicit authenticated
     /// proxy URL produced by [`Self::proxy_url`].
+    ///
+    /// Callers must call this **before** appending the git subcommand and must
+    /// **not** pre-set `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_*` /
+    /// `GIT_CONFIG_VALUE_*` on `cmd` (overwritten with `GIT_CONFIG_COUNT=1`
+    /// for `http.proxy`).
     pub fn configure_std_command_with_url(cmd: &mut std::process::Command, proxy_url: &str) {
         for var in AMBIENT_PROXY_ENV_VARS {
             cmd.env_remove(var);
@@ -542,8 +572,8 @@ async fn handle_client(
     let addrs = if let Ok(ip) = host.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, port)]
     } else {
-        match resolver(host.clone(), port).await {
-            Ok(list) if !list.is_empty() => list,
+        match tokio::time::timeout(DNS_RESOLVE_TIMEOUT, resolver(host.clone(), port)).await {
+            Ok(Ok(list)) if !list.is_empty() => list,
             _ => {
                 write_http_error(&mut client, 502, "Bad Gateway", "DNS resolution failed").await;
                 return;

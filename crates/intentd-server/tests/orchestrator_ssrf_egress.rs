@@ -41,6 +41,7 @@ async fn sqlite_orchestrator(
             .with_reverse_dispatch(reverse)
             .with_workspaces_root(root.join("workspaces"))
             .with_orchestrator_mode(true)
+            .with_orchestrator_allow_head_execution(true)
             .with_egress_allowlist(allowlist)
             .with_tenant_kind(kind),
     )
