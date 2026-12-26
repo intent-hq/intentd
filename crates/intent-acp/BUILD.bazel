@@ -1,0 +1,72 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "test_fixtures",
+    srcs = glob(
+        ["tests/fixtures/**"],
+        allow_empty = True,
+    ),
+)
+
+_SRCS = glob(["src/**/*.rs"])
+
+_COMPILE_DATA = glob([
+    "resources/**",
+    "src/**/*.md",
+])
+
+_SHARED_DEPS = [
+    "//crates/intent-core",
+    "//crates/intent-git",
+    "//crates/intent-js",
+] + all_crate_deps(normal = True)
+
+rust_library(
+    name = "intent-acp",
+    srcs = _SRCS,
+    aliases = aliases(),
+    compile_data = _COMPILE_DATA,
+    crate_name = "intent_acp",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    deps = _SHARED_DEPS + [
+        "//crates/intent-providers",
+    ],
+)
+
+rust_library(
+    name = "intent_acp_test_hooks",
+    srcs = _SRCS,
+    aliases = aliases(),
+    compile_data = _COMPILE_DATA,
+    crate_features = ["test-hooks"],
+    crate_name = "intent_acp",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "0.11.417",
+    deps = _SHARED_DEPS + [
+        "//crates/intent-providers:intent_providers_test_support",
+    ],
+)
+
+rust_test(
+    name = "intent_acp_test",
+    aliases = aliases(
+        normal_dev = True,
+        proc_macro_dev = True,
+    ),
+    compile_data = [":test_fixtures"],
+    crate = ":intent-acp",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = [
+        "//crates/intent-pty",
+        "//crates/intent-services",
+        "//crates/intentd-test-support",
+    ] + all_crate_deps(normal_dev = True),
+)
