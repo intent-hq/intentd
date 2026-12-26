@@ -35,11 +35,15 @@ use intentd_repos::backend::EngineBackend;
 use intentd_repos::config::LimitsConfig;
 use intentd_repos::metrics::ReposMetrics;
 use intentd_repos::tls::{repos_tls_config, PEER_ROLE_REPOS, PEER_ROLE_SERVER};
+use intentd_server::object_storage::{
+    ObjectStorageBackend, DEFAULT_QUOTA_BYTES, DEFAULT_STAGING_BUDGET_BYTES,
+};
 use intentd_server::repos::{
     InProcessReposConfig, InProcessReposTransport, ReposServiceClient, ReposTransport,
 };
 use intentd_server::serve::{
     serve_tenant_with_kind_and_repos, serve_tenant_with_kind_and_repos_transport,
+    serve_tenant_with_kind_and_transports,
 };
 use lease_timing::lease_timing;
 use serde_json::Value;
@@ -902,7 +906,7 @@ async fn sqlite_export_imports_into_in_process_repos_without_spawning_git() {
     let mut cfg = InProcessReposConfig::from_env(dir.path(), |_| None).expect("config");
     cfg.pre_receive_bin = Some(std::env::current_exe().unwrap());
     let in_proc = Arc::new(
-        InProcessReposTransport::new(pool.clone(), object_store, cfg)
+        InProcessReposTransport::new(pool.clone(), Arc::clone(&object_store), cfg)
             .expect("init InProcessReposTransport"),
     );
 
@@ -1058,7 +1062,7 @@ async fn unconfigured_and_local_mirror_orchestrators_refuse_git_bundle_import() 
     let orch_data = dir.path().join("orch-unconf");
     std::fs::create_dir_all(&orch_data).unwrap();
     let mut served = serve_tenant_with_kind_and_repos(
-        pool,
+        pool.clone(),
         &tenant,
         &orch_data,
         "srv-t1-unconf",
@@ -1140,4 +1144,278 @@ async fn unconfigured_and_local_mirror_orchestrators_refuse_git_bundle_import() 
         "expected refusal to name INTENTD_ORCHESTRATOR_ALLOW_HEAD_EXECUTION, got: {local_err}"
     );
     assert_no_checkout_under(&local_orch_ws, false);
+
+    // 3. `TenantKind::Cloud` without a repository service fails closed via
+    //    `UnconfiguredCloudRepositoryHost` with `Error::CloudManaged` and zero `git`.
+    let cloud_tenant = format!("t-t1-cloud-unconf-{}", run_id());
+    let cloud_data = dir.path().join("cloud-unconf");
+    std::fs::create_dir_all(&cloud_data).unwrap();
+    let mut served_cloud = serve_tenant_with_kind_and_repos(
+        pool,
+        &cloud_tenant,
+        &cloud_data,
+        "srv-t1-cloud-unconf",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::Cloud,
+        None,
+    )
+    .await
+    .expect("serve unconfigured cloud tenant");
+
+    assert!(!served_cloud
+        .services()
+        .repository_host()
+        .holds_local_mirror());
+    let cloud_err = {
+        let no_git = NoGitPathGuard::activate();
+        let err = import_into_target(served_cloud.services(), &archive)
+            .await
+            .expect_err("unconfigured cloud tenant must refuse git bundle import");
+        no_git.assert_zero_git_invocations();
+        err
+    };
+    assert!(
+        matches!(cloud_err, Error::CloudManaged(_)),
+        "expected CloudManaged from UnconfiguredCloudRepositoryHost, got {cloud_err:?}"
+    );
+    assert_no_checkout_under(
+        &cloud_data
+            .join("tenants")
+            .join(&cloud_tenant)
+            .join("workspaces"),
+        false,
+    );
+    served_cloud.fence().fire("test: done");
+    served_cloud.stopped().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn post_import_rollback_cleans_workspace_refs_and_idempotent_retry_succeeds() {
+    let Some(pool) = pool().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Seed a SQLite workspace with a git repo AND a note asset so that a
+    //    Cloud tenant with a configured repository service but unconfigured
+    //    object asset store succeeds in `materialize_imported_git` and then
+    //    fails in `place_imported_assets`, exercising `rollback_imported_git`.
+    let sqlite_db = dir.path().join("source-rollback.db");
+    let sqlite_store = Store::open(&sqlite_db).await.expect("open sqlite store");
+    let source_bus = EventBus::new(sqlite_store.clone());
+    let source_ws_root = dir.path().join("source-workspaces");
+    let source_assets_root = dir.path().join("source-assets");
+    std::fs::create_dir_all(&source_ws_root).unwrap();
+    std::fs::create_dir_all(&source_assets_root).unwrap();
+    let source_svc = intent_app::compose(
+        Services::new_isolated(sqlite_store)
+            .with_workspaces_root(source_ws_root)
+            .with_assets_root(source_assets_root)
+            .with_event_bus(source_bus.clone()),
+    );
+
+    let repo_dir = dir.path().join("rollback-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    git(&repo_dir, &["init", "--initial-branch=main"]);
+    git(
+        &repo_dir,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://user:secret-tok@github.com/acme/rollback-e2e.git",
+        ],
+    );
+    std::fs::write(repo_dir.join("README.md"), "rollback test\n").unwrap();
+    git(&repo_dir, &["add", "README.md"]);
+    git(&repo_dir, &["commit", "-m", "initial"]);
+    let c0 = git(&repo_dir, &["rev-parse", "HEAD"]);
+    git(&repo_dir, &["checkout", "-b", "feat/rollback-branch"]);
+    std::fs::write(repo_dir.join("feature.txt"), "feature\n").unwrap();
+    git(&repo_dir, &["add", "feature.txt"]);
+    git(&repo_dir, &["commit", "-m", "feature commit"]);
+    let c1 = git(&repo_dir, &["rev-parse", "HEAD"]);
+
+    let ws = with_caller(
+        owner(),
+        source_svc.create_workspace(
+            WorkspaceCreate {
+                title: Some("Rollback & Retry".into()),
+                repository_path: Some(repo_dir.to_string_lossy().into_owned()),
+                worktree_path: Some(repo_dir.to_string_lossy().into_owned()),
+                branch: Some("feat/rollback-branch".into()),
+                base_ref: Some("main".into()),
+                base_commit_sha: Some(c0.clone()),
+                ..Default::default()
+            },
+            None,
+        ),
+    )
+    .await
+    .expect("create ws")
+    .workspace;
+
+    // Attach a tiny 1x1 PNG asset to the workspace so `place_imported_assets`
+    // has an asset to upload during import.
+    let png_1x1_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    with_caller(
+        owner(),
+        source_svc.save_asset(
+            ws.id.clone(),
+            png_1x1_b64.to_owned(),
+            "image/png".to_owned(),
+            Some("dot.png".to_owned()),
+        ),
+    )
+    .await
+    .expect("save asset");
+
+    let archive = export_from_sqlite(&source_svc, &source_bus, &ws.id).await;
+
+    // 2. Wire an InProcessReposTransport shared across both phases on the SAME
+    //    tenant. Phase 1 runs as `TenantKind::Cloud` (unconfigured object asset
+    //    store -> fails right after `materialize_imported_git`).
+    let object_store: Arc<dyn ObjectStore> =
+        Arc::new(FsObjectStore::new(dir.path().join("objects")));
+    let mut cfg = InProcessReposConfig::from_env(dir.path(), |_| None).expect("config");
+    cfg.pre_receive_bin = Some(std::env::current_exe().unwrap());
+    let in_proc = Arc::new(
+        InProcessReposTransport::new(pool.clone(), Arc::clone(&object_store), cfg)
+            .expect("init InProcessReposTransport"),
+    );
+
+    let tenant = format!("t-t1-rollback-{}", run_id());
+    let orch_data = dir.path().join("orch-rollback");
+    std::fs::create_dir_all(&orch_data).unwrap();
+    let mut served_fail = serve_tenant_with_kind_and_repos_transport(
+        pool.clone(),
+        &tenant,
+        &orch_data,
+        "srv-t1-rollback-1",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::Cloud,
+        Some(Arc::clone(&in_proc) as Arc<dyn ReposTransport>),
+    )
+    .await
+    .expect("serve cloud tenant for rollback test");
+
+    let fail_err = {
+        let no_git = NoGitPathGuard::activate();
+        let err = import_into_target(served_fail.services(), &archive)
+            .await
+            .expect_err("unconfigured cloud asset store must fail import after git ingestion");
+        no_git.assert_zero_git_invocations();
+        err
+    };
+    assert!(
+        matches!(fail_err, Error::CloudManaged(_)),
+        "expected CloudManaged from place_imported_assets, got {fail_err:?}"
+    );
+    // Workspace row must NOT have been committed.
+    assert!(
+        matches!(
+            served_fail.services().store().get_workspace(&ws.id).await,
+            Err(Error::NotFound(_))
+        ),
+        "workspace row must not exist after failed commit"
+    );
+
+    // Repository was created with sanitized credential-free remote_url, and
+    // rollback deleted all workspace-scoped refs (`refs/intent/ws/<ws_id>/`).
+    let repo_store = RepositoryStore::new(pool.clone());
+    let pg_tenant = PgTenantId::new(&tenant).unwrap();
+    let repo = repo_store
+        .get_repository_by_hub_key(&pg_tenant, "github.com/acme/rollback-e2e")
+        .await
+        .expect("query repo")
+        .expect("repository must exist after materialize_imported_git");
+    assert_eq!(
+        repo.remote_url, "https://github.com/acme/rollback-e2e.git",
+        "embedded credentials must be stripped from persisted remote_url"
+    );
+    let ws_prefix = format!("refs/intent/ws/{}/", ws.id.0);
+    let leftover_ws_refs = repo_store
+        .list_refs_by_prefix(&pg_tenant, &repo.repo_id, &ws_prefix)
+        .await
+        .expect("list ws refs after rollback");
+    assert!(
+        leftover_ws_refs.is_empty(),
+        "rollback_imported_git must delete workspace refs, found {leftover_ws_refs:?}"
+    );
+
+    served_fail.drain(None).await;
+    served_fail.fence().fire("test: phase 1 done");
+    served_fail.stopped().await;
+    served_fail
+        .lease()
+        .release()
+        .await
+        .expect("release phase 1 tenant lease");
+
+    // 3. Phase 2: retry importing the exact same archive on the same tenant
+    //    with object storage configured (`serve_tenant_with_kind_and_transports`)
+    //    -> reuses the existing repository idempotently and recreates workspace
+    //    refs + assets cleanly.
+    let object_storage_backend = Arc::new(ObjectStorageBackend::new(
+        object_store,
+        DEFAULT_QUOTA_BYTES,
+        DEFAULT_STAGING_BUDGET_BYTES,
+    ));
+    let mut served_retry = serve_tenant_with_kind_and_transports(
+        pool.clone(),
+        &tenant,
+        &orch_data,
+        "srv-t1-rollback-1",
+        lease_timing(),
+        TenantSweepTiming::default(),
+        keyring(),
+        OrchestratorOnly::for_tests(),
+        TenantKind::Cloud,
+        Some(in_proc as Arc<dyn ReposTransport>),
+        Some(object_storage_backend),
+    )
+    .await
+    .expect("serve cloud tenant with object storage for idempotent retry");
+
+    {
+        let no_git = NoGitPathGuard::activate();
+        import_into_target(served_retry.services(), &archive)
+            .await
+            .expect("idempotent retry of same archive must succeed");
+        no_git.assert_zero_git_invocations();
+    }
+
+    let imported_ws = served_retry
+        .services()
+        .store()
+        .get_workspace(&ws.id)
+        .await
+        .expect("workspace committed on retry");
+    assert_eq!(
+        imported_ws.repo_id.as_deref(),
+        Some(repo.repo_id.as_str()),
+        "idempotent retry must reuse existing repo_id"
+    );
+    assert!(imported_ws.repository_path.is_none());
+    assert!(imported_ws.worktree_path.is_none());
+
+    let restored_ws_refs = repo_store
+        .list_refs_by_prefix(&pg_tenant, &repo.repo_id, &ws_prefix)
+        .await
+        .expect("list ws refs after retry");
+    assert!(
+        restored_ws_refs.iter().any(|r| {
+            r.name == format!("refs/intent/ws/{}/home/head", ws.id.0) && r.target == c1
+        }),
+        "expected restored home/head={c1}, got {restored_ws_refs:?}"
+    );
+
+    served_retry.fence().fire("test: phase 2 done");
+    served_retry.stopped().await;
 }

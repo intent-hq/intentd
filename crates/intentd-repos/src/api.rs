@@ -636,6 +636,14 @@ async fn dispatch(
             let _active = state.metrics.track_active_op();
             let (payload, bundle_file) =
                 read_import_bundle_body(body, state.limits.max_repo_bytes).await?;
+            if !payload.remote_url.is_empty() && !state.allow_file_urls_for_tests {
+                let policy = state.egress_policy_for(&tenant).await;
+                validate_clone_url_with_policy(
+                    &payload.remote_url,
+                    &state.limits.allowed_forge_hosts,
+                    &policy,
+                )?;
+            }
             let result = state
                 .backend
                 .import_bundle(&tenant, payload, bundle_file.path())

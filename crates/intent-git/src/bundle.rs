@@ -60,7 +60,13 @@ pub fn parse_bundle_header(reader: &mut impl BufRead) -> Result<BundleHeader> {
 
     let read_line = |r: &mut dyn BufRead, buf: &mut Vec<u8>, total: &mut usize| -> Result<usize> {
         buf.clear();
+        let remaining = MAX_BUNDLE_HEADER_BYTES.saturating_sub(*total);
+        // Bound the allocation/read to `remaining + 1` bytes BEFORE scanning
+        // for `\n` so a malformed bundle without newlines cannot allocate
+        // past `MAX_BUNDLE_HEADER_BYTES`.
+        let limit = u64::try_from(remaining.saturating_add(1)).unwrap_or(u64::MAX);
         let n = r
+            .take(limit)
             .read_until(b'\n', buf)
             .map_err(|e| Error::Internal(format!("read git bundle header: {e}")))?;
         *total = total.saturating_add(n);
@@ -109,14 +115,12 @@ pub fn parse_bundle_header(reader: &mut impl BufRead) -> Result<BundleHeader> {
                     "git bundle v{version} cannot declare capability @{cap}"
                 )));
             }
-            if let Some(fmt) = cap.strip_prefix("object-format=") {
-                if fmt != "sha1" {
-                    return Err(Error::InvalidParams(format!(
-                        "unsupported git bundle object-format={fmt} (only sha1 is supported)"
-                    )));
-                }
+            if cap == "object-format=sha1" {
+                continue;
             }
-            continue;
+            return Err(Error::InvalidParams(format!(
+                "unsupported git bundle v3 capability @{cap} (only @object-format=sha1 is supported)"
+            )));
         }
         if text.starts_with('-') {
             return Err(Error::InvalidParams(
@@ -397,11 +401,48 @@ mod tests {
         let err = parse_bundle_header(&mut Cursor::new(&sha256[..])).unwrap_err();
         assert!(err.to_string().contains("object-format"), "got: {err}");
 
+        let filtered = b"# v3 git bundle\n@filter=blob:none\n0123456789abcdef0123456789abcdef01234567 refs/heads/main\n\nPACK";
+        let err = parse_bundle_header(&mut Cursor::new(&filtered[..])).unwrap_err();
+        assert!(err.to_string().contains("@filter=blob:none"), "got: {err}");
+
         let v3 = b"# v3 git bundle\n@object-format=sha1\n0123456789abcdef0123456789abcdef01234567 refs/heads/main\n\nPACK";
         let hdr = parse_bundle_header(&mut Cursor::new(&v3[..])).unwrap();
         assert_eq!(hdr.version, 3);
         assert_eq!(hdr.refs.len(), 1);
         assert_eq!(&v3[usize::try_from(hdr.pack_offset).unwrap()..], b"PACK");
+    }
+
+    #[test]
+    fn parse_header_rejects_oversized_line_without_newline_bounded() {
+        // First line exceeds MAX_BUNDLE_HEADER_BYTES with no newline at all.
+        let oversized = vec![b'a'; MAX_BUNDLE_HEADER_BYTES + 64 * 1024];
+        let mut cursor = Cursor::new(oversized);
+        let err = parse_bundle_header(&mut cursor).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidParams(_)),
+            "expected InvalidParams, got: {err:?}"
+        );
+        assert!(err.to_string().contains("exceeds"), "got: {err}");
+        assert!(
+            cursor.position() <= u64::try_from(MAX_BUNDLE_HEADER_BYTES + 1).unwrap(),
+            "reader consumed {} bytes past the header budget",
+            cursor.position()
+        );
+
+        // Second line exceeds remaining budget after a valid version line.
+        let mut second = b"# v2 git bundle\n".to_vec();
+        second.resize(MAX_BUNDLE_HEADER_BYTES + 32 * 1024, b'x');
+        let mut cursor2 = Cursor::new(second);
+        let err2 = parse_bundle_header(&mut cursor2).unwrap_err();
+        assert!(
+            matches!(err2, Error::InvalidParams(_)),
+            "expected InvalidParams, got: {err2:?}"
+        );
+        assert!(
+            cursor2.position() <= u64::try_from(MAX_BUNDLE_HEADER_BYTES + 1).unwrap(),
+            "reader consumed {} bytes past the header budget on line 2",
+            cursor2.position()
+        );
     }
 
     #[test]

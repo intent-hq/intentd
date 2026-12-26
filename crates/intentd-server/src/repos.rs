@@ -1599,7 +1599,8 @@ impl RepositoryHost for ReposServiceHost {
                 self.remote_urls
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(res.repo_id.clone(), req.remote_url.clone());
+                    .entry(res.repo_id.clone())
+                    .or_insert_with(|| req.remote_url.clone());
             }
             Ok(Some(res))
         })
@@ -2768,6 +2769,14 @@ mod in_process {
             req: &CloudImportBundleRequest,
         ) -> Result<CloudImportBundleResponse> {
             let tid = Self::tenant_id(tenant)?;
+            if !req.remote_url.is_empty() && !self.allow_file_urls_for_tests {
+                let policy = (self.tenant_egress_policy)(&tid).await;
+                validate_clone_url_for_orchestrator(
+                    &req.remote_url,
+                    &self.allowed_forge_hosts,
+                    &policy,
+                )?;
+            }
             let bundle_meta = tokio::fs::metadata(&req.bundle_path)
                 .await
                 .map_err(|e| Error::Internal(format!("stat transfer git bundle: {e}")))?;

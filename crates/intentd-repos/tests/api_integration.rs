@@ -1317,6 +1317,30 @@ async fn import_bundle_endpoint_parses_framing_enforces_size_limit_and_fencing()
     assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400, got {resp}");
     assert_eq!(resp["error"], "invalid-input");
 
+    // Disallowed forge host (not in allowed_forge_hosts) is rejected with 403 cloud-managed.
+    let mut bad_host = meta.clone();
+    bad_host["remoteUrl"] = json!("https://evil.example/acme/demo.git");
+    let (st, resp) =
+        send_framed_import_bundle(&mut client, "tenant-a", build_framed(&bad_host, b"ok")).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "expected 403, got {resp}");
+    assert_eq!(resp["error"], "cloud-managed");
+
+    // Embedded credentials in remoteUrl are rejected with 403 cloud-managed.
+    let mut cred_url = meta.clone();
+    cred_url["remoteUrl"] = json!("https://user:secret@github.com/acme/demo.git");
+    let (st, resp) =
+        send_framed_import_bundle(&mut client, "tenant-a", build_framed(&cred_url, b"ok")).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "expected 403, got {resp}");
+    assert_eq!(resp["error"], "cloud-managed");
+
+    // Local-only transfer (empty remoteUrl) is allowed through URL validation.
+    let mut local_only = meta.clone();
+    local_only["remoteUrl"] = json!("");
+    local_only["tenantLeaseEpoch"] = json!(2);
+    let (st, resp) =
+        send_framed_import_bundle(&mut client, "tenant-a", build_framed(&local_only, b"ok")).await;
+    assert_eq!(st, StatusCode::OK, "expected 200, got {resp}");
+
     stop_tx.send_replace(true);
     let _ = server_task.await;
 }

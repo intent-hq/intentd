@@ -264,22 +264,41 @@ fn is_valid_sha1_hex(s: &str) -> bool {
 }
 
 fn is_safe_git_ref_suffix(s: &str) -> bool {
-    !s.is_empty()
-        && !s.starts_with('/')
-        && !s.ends_with('/')
-        && !s.contains("//")
-        && !s.contains("..")
-        && !s.contains("@{")
-        && !Path::new(s)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
-        && !s.bytes().any(|b| {
+    if s.is_empty()
+        || s == "@"
+        || s.starts_with('-')
+        || s.starts_with('/')
+        || s.ends_with('/')
+        || s.contains("//")
+        || s.contains("..")
+        || s.contains("@{")
+        || s.bytes().any(|b| {
             b.is_ascii_control()
                 || matches!(b, b' ' | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
         })
+    {
+        return false;
+    }
+    s.split('/').all(|seg| {
+        !seg.is_empty()
+            && !seg.starts_with('.')
+            && !seg.ends_with('.')
+            && !seg.to_ascii_lowercase().ends_with(".lock")
+    })
 }
 
-fn validate_import_bundle_request(req: &ImportBundleRequest) -> Result<()> {
+fn remote_url_has_userinfo(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    rest[..authority_end].contains('@')
+}
+
+fn validate_import_bundle_request(
+    req: &ImportBundleRequest,
+    allow_file_protocol: bool,
+) -> Result<()> {
     if req.provider.trim().is_empty()
         || req.host.trim().is_empty()
         || req.owner.trim().is_empty()
@@ -290,19 +309,15 @@ fn validate_import_bundle_request(req: &ImportBundleRequest) -> Result<()> {
             "import_bundle requires non-empty provider, host, owner, name, and hub_key".into(),
         ));
     }
-    if req.remote_url.bytes().any(|b| b.is_ascii_control()) {
-        return Err(EngineError::InvalidInput(
-            "import_bundle remote_url contains control characters".into(),
-        ));
+    if !req.remote_url.is_empty() {
+        validate_remote_url(&req.remote_url, allow_file_protocol)?;
+        if remote_url_has_userinfo(&req.remote_url) {
+            return Err(EngineError::InvalidInput(
+                "import_bundle remote_url must not contain userinfo".into(),
+            ));
+        }
     }
-    if req.workspace_id.is_empty()
-        || req.workspace_id.contains('/')
-        || req.workspace_id.contains("..")
-        || req
-            .workspace_id
-            .bytes()
-            .any(|b| b.is_ascii_control() || b == b' ')
-    {
+    if req.workspace_id.contains('/') || !is_safe_git_ref_suffix(&req.workspace_id) {
         return Err(EngineError::InvalidInput(format!(
             "invalid workspace_id for bundle import: {:?}",
             req.workspace_id
@@ -770,7 +785,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         req: ImportBundleRequest,
         bundle_path: &Path,
     ) -> Result<ImportBundleResponse> {
-        validate_import_bundle_request(&req)?;
+        validate_import_bundle_request(&req, self.config.allow_file_protocol_for_tests)?;
         self.ref_store
             .verify_lease(tenant.tenant(), req.tenant_lease_epoch)
             .await?;
@@ -838,14 +853,6 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         .await
         .map_err(|e| EngineError::Internal(format!("bundle index task failed: {e}")))??;
 
-        let default_branch = req
-            .default_branch
-            .as_deref()
-            .filter(|b| !b.is_empty())
-            .or_else(|| req.base_ref.as_deref().filter(|b| !b.is_empty()))
-            .unwrap_or(req.workspace_branch.as_str())
-            .to_owned();
-
         // Workspace-scoped refs uniquely belong to this imported workspace.
         let mut ws_refs: Vec<(String, String)> = vec![(
             format!("refs/intent/ws/{}/home/head", req.workspace_id),
@@ -858,22 +865,15 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             ));
         }
 
-        // Shared branch & tracking refs: written unconditionally for a new repo,
-        // or added only when absent if attaching to an existing repository.
-        let mut shared_refs: Vec<(String, String)> = Vec::new();
-        let ws_branch_ref = format!("refs/heads/{}", req.workspace_branch);
-        shared_refs.push((ws_branch_ref.clone(), resolved_head_sha.clone()));
-        if let (Some(base_ref), Some(base_oid)) = (req.base_ref.as_deref(), base_sha.as_ref()) {
-            let base_branch_ref = format!("refs/heads/{base_ref}");
-            if base_branch_ref != ws_branch_ref {
-                shared_refs.push((base_branch_ref, base_oid.clone()));
-            }
-        }
-        for (name, sha) in tracking_refs {
-            if !shared_refs.iter().any(|(existing, _)| existing == &name) {
-                shared_refs.push((name, sha));
-            }
-        }
+        // Shared branch & tracking refs plus guaranteed non-dangling default_branch.
+        let (default_branch, shared_refs) = resolve_import_shared_refs_and_default_branch(
+            &req.workspace_branch,
+            &resolved_head_sha,
+            req.base_ref.as_deref(),
+            base_sha.as_deref(),
+            req.default_branch.as_deref(),
+            tracking_refs,
+        );
 
         let pack_row = NewRepositoryPack {
             pack_sha: collected_pack.pack_sha.clone(),
@@ -1854,4 +1854,206 @@ async fn is_ancestor(
     }
     cmd.args(["merge-base", "--is-ancestor", ancestor, descendant]);
     cmd.output().await.is_ok_and(|out| out.status.success())
+}
+
+/// Build the shared branch/tracking ref set for an imported bundle and choose
+/// a `default_branch` whose `refs/heads/<default_branch>` is guaranteed to
+/// exist in the returned `shared_refs` (preventing a dangling `HEAD` symref).
+fn resolve_import_shared_refs_and_default_branch(
+    workspace_branch: &str,
+    resolved_head_sha: &str,
+    base_ref: Option<&str>,
+    base_sha: Option<&str>,
+    requested_default_branch: Option<&str>,
+    tracking_refs: Vec<(String, String)>,
+) -> (String, Vec<(String, String)>) {
+    let mut shared_refs: Vec<(String, String)> = Vec::new();
+    let ws_branch_ref = format!("refs/heads/{workspace_branch}");
+    shared_refs.push((ws_branch_ref.clone(), resolved_head_sha.to_owned()));
+    if let (Some(base_ref), Some(base_oid)) = (base_ref, base_sha) {
+        let base_branch_ref = format!("refs/heads/{base_ref}");
+        if base_branch_ref != ws_branch_ref {
+            shared_refs.push((base_branch_ref, base_oid.to_owned()));
+        }
+    }
+    for (name, sha) in tracking_refs {
+        if !shared_refs.iter().any(|(existing, _)| existing == &name) {
+            shared_refs.push((name, sha));
+        }
+    }
+
+    let candidate = requested_default_branch
+        .filter(|b| !b.is_empty())
+        .or_else(|| base_ref.filter(|b| !b.is_empty()))
+        .unwrap_or(workspace_branch);
+    let candidate_head_ref = format!("refs/heads/{candidate}");
+
+    let default_branch = if shared_refs.iter().any(|(r, _)| r == &candidate_head_ref) {
+        candidate.to_owned()
+    } else {
+        let origin_ref = format!("refs/remotes/origin/{candidate}");
+        if let Some(sha) = shared_refs
+            .iter()
+            .find(|(r, _)| r == &origin_ref)
+            .map(|(_, sha)| sha.clone())
+        {
+            shared_refs.push((candidate_head_ref, sha));
+            candidate.to_owned()
+        } else {
+            workspace_branch.to_owned()
+        }
+    };
+
+    (default_branch, shared_refs)
+}
+
+#[cfg(test)]
+mod import_bundle_validation_tests {
+    use super::*;
+
+    fn valid_req() -> ImportBundleRequest {
+        ImportBundleRequest {
+            provider: "github".into(),
+            host: "github.com".into(),
+            owner: "acme".into(),
+            name: "widget".into(),
+            hub_key: "github.com/acme/widget".into(),
+            remote_url: "https://github.com/acme/widget.git".into(),
+            workspace_id: "ws-123".into(),
+            workspace_branch: "feat/demo".into(),
+            workspace_head_sha: "a".repeat(40),
+            workspace_wip_commit_sha: None,
+            base_ref: Some("main".into()),
+            base_sha: Some("b".repeat(40)),
+            default_branch: Some("main".into()),
+            tracking_refs: vec![("refs/remotes/origin/main".into(), "b".repeat(40))],
+            tenant_lease_epoch: 1,
+            max_pack_bytes: 1024 * 1024,
+        }
+    }
+
+    #[test]
+    fn git_ref_suffix_validation_matches_check_ref_format_rules() {
+        for good in ["main", "feat/demo", "release/v1.2.3", "ws_1-a.b", "a/b/c"] {
+            assert!(is_safe_git_ref_suffix(good), "should accept {good:?}");
+        }
+        for bad in [
+            "",
+            "@",
+            "-leading",
+            "/leading",
+            "trailing/",
+            "a//b",
+            "a..b",
+            "a@{b}",
+            "foo.lock",
+            "foo.lock/bar",
+            "foo.LOCK/bar",
+            "a/bar.lock",
+            ".hidden",
+            "a/.hidden",
+            "trailing.",
+            "a./b",
+            "a b",
+            "a~1",
+            "a^1",
+            "a:b",
+            "a?b",
+            "a*b",
+            "a[b",
+            "a\\b",
+            "a\x00b",
+            "a\x7fb",
+        ] {
+            assert!(!is_safe_git_ref_suffix(bad), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn validate_import_bundle_request_rejects_bad_urls_and_workspace_ids() {
+        validate_import_bundle_request(&valid_req(), false).unwrap();
+
+        let mut local_only = valid_req();
+        local_only.remote_url = String::new();
+        validate_import_bundle_request(&local_only, false).unwrap();
+
+        for bad_url in [
+            "https://user:secret@github.com/acme/widget.git",
+            "https://token@github.com/acme/widget.git",
+            "http://github.com/acme/widget.git",
+            "ssh://git@github.com/acme/widget.git",
+            "git@github.com:acme/widget.git",
+            "file:///tmp/repo",
+            "-oProxyCommand=evil",
+        ] {
+            let mut req = valid_req();
+            req.remote_url = bad_url.into();
+            assert!(
+                validate_import_bundle_request(&req, false).is_err(),
+                "expected rejection for remote_url={bad_url:?}"
+            );
+        }
+
+        let mut file_req = valid_req();
+        file_req.remote_url = "file:///tmp/repo".into();
+        validate_import_bundle_request(&file_req, true).unwrap();
+
+        for bad_ws in [
+            "", "a/b", "@", "-ws", ".ws", "ws.", "ws.lock", "ws..1", "ws@{1}", "ws~1", "ws:1",
+            "ws\x7f",
+        ] {
+            let mut req = valid_req();
+            req.workspace_id = bad_ws.into();
+            assert!(
+                validate_import_bundle_request(&req, false).is_err(),
+                "expected rejection for workspace_id={bad_ws:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_default_branch_never_leaves_dangling_head() {
+        let head = "1".repeat(40);
+        let origin_main = "2".repeat(40);
+
+        // Case 1: base_ref=Some("main"), base_sha=None, but origin/main tracking ref exists ->
+        // seeds refs/heads/main from origin/main so HEAD -> refs/heads/main is valid.
+        let (default_branch, shared) = resolve_import_shared_refs_and_default_branch(
+            "feat/x",
+            &head,
+            Some("main"),
+            None,
+            None,
+            vec![("refs/remotes/origin/main".into(), origin_main.clone())],
+        );
+        assert_eq!(default_branch, "main");
+        assert!(
+            shared
+                .iter()
+                .any(|(r, s)| r == "refs/heads/main" && s == &origin_main),
+            "expected refs/heads/main seeded from origin/main, got {shared:?}"
+        );
+
+        // Case 2: base_ref=Some("main"), base_sha=None, no origin/main tracking ref ->
+        // falls back to workspace_branch so HEAD points at an existing branch.
+        let (default_branch2, shared2) = resolve_import_shared_refs_and_default_branch(
+            "feat/x",
+            &head,
+            Some("main"),
+            None,
+            None,
+            Vec::new(),
+        );
+        assert_eq!(default_branch2, "feat/x");
+        assert!(
+            shared2
+                .iter()
+                .any(|(r, s)| r == "refs/heads/feat/x" && s == &head),
+            "expected refs/heads/feat/x present, got {shared2:?}"
+        );
+        assert!(
+            !shared2.iter().any(|(r, _)| r == "refs/heads/main"),
+            "unexpected dangling refs/heads/main: {shared2:?}"
+        );
+    }
 }
