@@ -194,11 +194,7 @@ async fn geometric_compaction_merges_packs_and_preserves_concurrent_pushes() {
                 owner: "acme".into(),
                 name: "compact".into(),
                 hub_key: "hub-compact".into(),
-                remote_url: intent_repo_engine::RemoteUrl::parse_engine(
-                    &format!("file://{}", forge_bare.display()),
-                    true,
-                )
-                .unwrap(),
+                remote_url: format!("file://{}", forge_bare.display()),
                 tenant_lease_epoch: 1,
             },
             None,
@@ -318,11 +314,7 @@ async fn full_repack_checks_connectivity_and_drops_unreachable_objects() {
                 owner: "acme".into(),
                 name: "repack".into(),
                 hub_key: "hub-repack".into(),
-                remote_url: intent_repo_engine::RemoteUrl::parse_engine(
-                    &format!("file://{}", forge_bare.display()),
-                    true,
-                )
-                .unwrap(),
+                remote_url: format!("file://{}", forge_bare.display()),
                 tenant_lease_epoch: 1,
             },
             None,

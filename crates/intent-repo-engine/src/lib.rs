@@ -34,7 +34,7 @@ pub use engine::{
 };
 pub use error::{EngineError, QuotaKind, Result};
 pub use intent_git::node_git::{ReceiveRefAllow, ReceiveRefPolicy, MAX_RECEIVE_BYTES};
-pub use intent_git::{RefName, RemoteUrl, RemoteUrlScheme};
+pub use intent_git::RefName;
 pub use maintenance::{
     needs_full_repack, needs_full_repack_now, needs_geometric_compaction, parse_repo_pack_key,
     select_packs_for_geometric_compaction, CompactionConfig, CompactionReport, FullRepackReport,

@@ -64,6 +64,12 @@ impl RefName {
         {
             return Err(RefNameError::Invalid);
         }
+        if let Some(rest) = raw.strip_prefix("refs/remotes/") {
+            let (remote, branch) = rest.split_once('/').unwrap_or((rest, ""));
+            if remote.starts_with('-') || branch.starts_with('-') {
+                return Err(RefNameError::Invalid);
+            }
+        }
         if raw
             .split('/')
             .any(|seg| seg.is_empty() || seg == "@" || seg.ends_with('.') || has_lock_suffix(seg))
@@ -260,6 +266,10 @@ mod tests {
         assert!(RefName::parse("refs/heads/main").is_ok());
         assert!(RefName::parse("refs/heads/-flag").is_err());
         assert!(RefName::parse("refs/tags/-flag").is_err());
+        assert!(RefName::parse("refs/remotes/origin/main").is_ok());
+        assert!(RefName::parse("refs/remotes/origin/feat/ok").is_ok());
+        assert!(RefName::parse("refs/remotes/origin/-flag").is_err());
+        assert!(RefName::parse("refs/remotes/-origin/main").is_err());
     }
 
     #[test]
@@ -299,6 +309,7 @@ mod tests {
         assert_eq!(back, good);
 
         assert!(serde_json::from_str::<RefName>("\"refs/heads/-evil\"").is_err());
+        assert!(serde_json::from_str::<RefName>("\"refs/remotes/origin/-flag\"").is_err());
         assert!(serde_json::from_str::<RefName>("\"refs/heads/a..b\"").is_err());
     }
 }

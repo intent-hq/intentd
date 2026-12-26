@@ -11,7 +11,7 @@ use intent_object_store::{ObjectStore, TenantId, TenantStore};
 use intent_repo_engine::{
     EngineError, EnsureRequest, ExpectedRemoteHead, FetchRequest, ImportBundleRequest,
     PushToForgeRequest, QuotaKind, ReceivePackRequest, RefExpectation, RefName, RefStore,
-    RefUpdate, RefUpdateOutcome, RemoteUrl, RepoEngine, UploadPackRequest,
+    RefUpdate, RefUpdateOutcome, RepoEngine, UploadPackRequest,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -147,16 +147,13 @@ impl<R: RefStore + 'static> ReposBackend for EngineBackend<R> {
     ) -> Result<EnsureApiResponse, ApiError> {
         let store = self.tenant_store(tenant);
         let token = req.token.map(crate::api::SecretToken::into_zeroizing);
-        let remote_url =
-            RemoteUrl::parse_engine(&req.remote_url, self.engine.allow_file_protocol_for_tests())
-                .map_err(|e| ApiError::InvalidInput(format!("invalid remote_url: {e}")))?;
         let engine_req = EnsureRequest {
             provider: req.provider,
             host: req.host,
             owner: req.owner,
             name: req.name,
             hub_key: req.hub_key,
-            remote_url,
+            remote_url: req.remote_url,
             tenant_lease_epoch: req.tenant_lease_epoch,
         };
         let res = self
@@ -179,15 +176,6 @@ impl<R: RefStore + 'static> ReposBackend for EngineBackend<R> {
         bundle_path: &Path,
     ) -> Result<ImportBundleApiResponse, ApiError> {
         let store = self.tenant_store(tenant);
-        let allow_file = self.engine.allow_file_protocol_for_tests();
-        let remote_url = if req.remote_url.is_empty() {
-            None
-        } else {
-            Some(
-                RemoteUrl::parse_engine(&req.remote_url, allow_file)
-                    .map_err(|e| ApiError::InvalidInput(format!("invalid remote_url: {e}")))?,
-            )
-        };
         let default_branch = req
             .default_branch
             .as_deref()
@@ -223,7 +211,7 @@ impl<R: RefStore + 'static> ReposBackend for EngineBackend<R> {
             owner: req.owner,
             name: req.name,
             hub_key: req.hub_key,
-            remote_url,
+            remote_url: req.remote_url,
             default_branch,
             workspace_id: req.workspace_id,
             workspace_branch,
@@ -265,14 +253,9 @@ impl<R: RefStore + 'static> ReposBackend for EngineBackend<R> {
             .ok_or_else(|| ApiError::NotFound(format!("repository {repo_id} not found")))?;
         let store = self.tenant_store(tenant);
         let token = req.token.map(crate::api::SecretToken::into_zeroizing);
-        let remote_url = RemoteUrl::parse_engine(
-            &repo.remote_url,
-            self.engine.allow_file_protocol_for_tests(),
-        )
-        .map_err(|e| ApiError::InvalidInput(format!("invalid remote_url: {e}")))?;
         let engine_req = FetchRequest {
             repo_id: repo_id.to_owned(),
-            remote_url,
+            remote_url: repo.remote_url,
             refspecs: req.refspecs,
             tenant_lease_epoch: req.tenant_lease_epoch,
             force: req.force,
@@ -428,16 +411,11 @@ impl<R: RefStore + 'static> ReposBackend for EngineBackend<R> {
             .ok_or_else(|| ApiError::NotFound(format!("repository {repo_id} not found")))?;
         let store = self.tenant_store(tenant);
         let token = req.token.map(crate::api::SecretToken::into_zeroizing);
-        let remote_url = RemoteUrl::parse_engine(
-            &repo.remote_url,
-            self.engine.allow_file_protocol_for_tests(),
-        )
-        .map_err(|e| ApiError::InvalidInput(format!("invalid remote_url: {e}")))?;
         let branch = RefName::branch(&req.branch)
             .map_err(|e| ApiError::InvalidInput(format!("invalid branch name: {e}")))?;
         let engine_req = PushToForgeRequest {
             repo_id: repo_id.to_owned(),
-            remote_url,
+            remote_url: repo.remote_url,
             branch,
             from_ref_or_commit: req.from_ref_or_commit,
             expected_remote_head: match req.expected_remote_head {

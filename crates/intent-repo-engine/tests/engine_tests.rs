@@ -11,8 +11,7 @@ use intent_git::node_git::AgentRemote;
 use intent_object_store::packs::{pack_key, PackKind};
 use intent_repo_engine::{
     EngineError, EnsureRequest, ExpectedRemoteHead, FetchRequest, PushToForgeRequest,
-    ReceivePackRequest, RefExpectation, RefName, RefStore as _, RefUpdate, RemoteUrl,
-    UploadPackRequest,
+    ReceivePackRequest, RefExpectation, RefName, RefStore as _, RefUpdate, UploadPackRequest,
 };
 
 #[tokio::test]
@@ -57,8 +56,7 @@ async fn ensure_clones_uploads_packs_and_reuses_existing_repo() {
                 owner: "acme".into(),
                 name: "demo".into(),
                 hub_key: "hub-acme-demo".into(),
-                remote_url: RemoteUrl::parse_engine("file:///nonexistent-must-not-clone", true)
-                    .unwrap(),
+                remote_url: "file:///nonexistent-must-not-clone".into(),
                 tenant_lease_epoch: LEASE_EPOCH,
             },
             None,
@@ -187,11 +185,7 @@ async fn cache_hydrates_from_object_store_and_evicts_lru_under_budget() {
                 owner: "acme".into(),
                 name: "other".into(),
                 hub_key: "hub-acme-other".into(),
-                remote_url: RemoteUrl::parse_engine(
-                    &format!("file://{}", forge2_bare.display()),
-                    true,
-                )
-                .unwrap(),
+                remote_url: format!("file://{}", forge2_bare.display()),
                 tenant_lease_epoch: LEASE_EPOCH,
             },
             None,
@@ -284,8 +278,7 @@ async fn fetch_from_forge_updates_refs_and_coalesces_within_window() {
         ],
     );
 
-    let remote_url =
-        RemoteUrl::parse_engine(&format!("file://{}", h.forge_bare.display()), true).unwrap();
+    let remote_url = format!("file://{}", h.forge_bare.display());
     let first = h
         .engine
         .fetch(
@@ -314,11 +307,7 @@ async fn fetch_from_forge_updates_refs_and_coalesces_within_window() {
             &h.tenant,
             FetchRequest {
                 repo_id: repo.repo_id.clone(),
-                remote_url: RemoteUrl::parse_engine(
-                    "file:///must-not-be-contacted-when-coalesced",
-                    true,
-                )
-                .unwrap(),
+                remote_url: "file:///must-not-be-contacted-when-coalesced".into(),
                 refspecs: vec![],
                 tenant_lease_epoch: LEASE_EPOCH,
                 force: false,
@@ -355,8 +344,7 @@ async fn push_to_forge_enforces_expected_remote_head_and_preserves_commit_sha() 
         .await;
     assert!(ok, "home push failed: {stderr}");
 
-    let remote_url =
-        RemoteUrl::parse_engine(&format!("file://{}", h.forge_bare.display()), true).unwrap();
+    let remote_url = format!("file://{}", h.forge_bare.display());
 
     // Push to forge with a WRONG expected remote head fails.
     let wrong_expected = "1".repeat(40);
@@ -515,12 +503,11 @@ async fn pushed_commits_hydrate_on_a_cold_replica_and_serve_via_upload_pack() {
 
 #[test]
 fn git_exec_enforces_safe_protocols_and_redacts_tokens() {
-    use intent_repo_engine::git_exec::{ensure_allowed_remote_url, forge_git, redact_token};
+    use intent_repo_engine::git_exec::{forge_git, redact_token, validate_remote_url};
     use zeroize::Zeroizing;
 
     // Production default (allow_file_protocol = false) allows only https://.
-    let https = RemoteUrl::parse_engine("https://github.com/acme/demo.git", false).unwrap();
-    assert!(ensure_allowed_remote_url(&https, false).is_ok());
+    assert!(validate_remote_url("https://github.com/acme/demo.git", false).is_ok());
     for bad in [
         "file:///etc/passwd",
         "ssh://git@github.com/acme/demo.git",
@@ -529,11 +516,9 @@ fn git_exec_enforces_safe_protocols_and_redacts_tokens() {
         "https://github.com/acme/demo.git\n",
         "",
     ] {
-        assert!(RemoteUrl::parse_engine(bad, false).is_err(), "{bad:?}");
+        assert!(validate_remote_url(bad, false).is_err(), "{bad:?}");
     }
-    let file = RemoteUrl::parse_engine("file:///tmp/test.git", true).unwrap();
-    assert!(ensure_allowed_remote_url(&file, false).is_err());
-    assert!(ensure_allowed_remote_url(&file, true).is_ok());
+    assert!(validate_remote_url("file:///tmp/test.git", true).is_ok());
 
     // Token is redacted from diagnostics and never embedded in command arguments.
     let secret = Zeroizing::new("ghp_superSecretTokenValue12345".to_owned());
@@ -592,11 +577,7 @@ async fn ensure_times_out_with_clone_timeout_error() {
                 owner: "acme".into(),
                 name: "slow".into(),
                 hub_key: "hub-acme-slow".into(),
-                remote_url: RemoteUrl::parse_engine(
-                    &format!("file://{}", h.forge_bare.display()),
-                    true,
-                )
-                .unwrap(),
+                remote_url: format!("file://{}", h.forge_bare.display()),
                 tenant_lease_epoch: LEASE_EPOCH,
             },
             None,
@@ -619,11 +600,7 @@ async fn ensure_with_stale_lease_fails_without_creating_broken_repo() {
                 owner: "acme".into(),
                 name: "fenced".into(),
                 hub_key: "hub-acme-fenced".into(),
-                remote_url: RemoteUrl::parse_engine(
-                    &format!("file://{}", h.forge_bare.display()),
-                    true,
-                )
-                .unwrap(),
+                remote_url: format!("file://{}", h.forge_bare.display()),
                 tenant_lease_epoch: LEASE_EPOCH - 1,
             },
             None,
@@ -643,8 +620,7 @@ async fn ensure_with_stale_lease_fails_without_creating_broken_repo() {
 async fn fetch_and_push_reject_invalid_refspecs_branches_and_expected_oids() {
     let h = TestHarness::new();
     let repo = h.ensure_default_repo().await;
-    let remote_url =
-        RemoteUrl::parse_engine(&format!("file://{}", h.forge_bare.display()), true).unwrap();
+    let remote_url = format!("file://{}", h.forge_bare.display());
 
     // Fetch refspec targeting refs/intent/... is refused.
     let err = h

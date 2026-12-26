@@ -26080,18 +26080,13 @@ impl WorkspaceApi for Services {
                                     let key = format!("file/{}", url.trim_end_matches('/'));
                                     ("local".to_owned(), "local".to_owned(), fallback_name, key)
                                 };
-                                let remote_url = intent_git::RemoteUrl::parse_engine(
-                                    url,
-                                    services.allows_test_clone_urls(),
-                                )
-                                .map_err(|e| Error::InvalidParams(e.to_string()))?;
                                 let ensure_req = repository_host::CloudEnsureRequest {
                                     provider: "github".to_owned(),
                                     host,
                                     owner: owner.clone(),
                                     name: name.clone(),
                                     hub_key,
-                                    remote_url,
+                                    remote_url: url.to_owned(),
                                     reported_size_bytes: None,
                                     token: token.map(zeroize::Zeroizing::new),
                                 };

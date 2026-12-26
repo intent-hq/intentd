@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use intent_git::egress_proxy::{validate_https_url_with_dns, EgressPolicy, EgressProxy};
 use intent_git::node_git::ReceiveRefPolicy;
-use intent_git::{RefName, RemoteUrl};
+use intent_git::RefName;
 use intent_object_store::packs::put_pack;
 use intent_object_store::{PutBody, TenantId, TenantStore};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
@@ -19,8 +19,8 @@ use zeroize::Zeroizing;
 use crate::cache::RepoCache;
 use crate::error::{EngineError, QuotaKind, Result};
 use crate::git_exec::{
-    ensure_allowed_remote_url, ensure_empty_hooks_dir, forge_git, run_git_output,
-    run_git_with_timeout, sanitized_git,
+    ensure_empty_hooks_dir, forge_git, run_git_output, run_git_with_timeout, sanitized_git,
+    validate_remote_url,
 };
 use crate::pre_receive::{
     PreReceiveRequest, PreReceiveResponse, PreReceiveServer, ENDPOINT_ENV, TOKEN_ENV,
@@ -129,7 +129,7 @@ pub struct EnsureRequest {
     pub owner: String,
     pub name: String,
     pub hub_key: String,
-    pub remote_url: RemoteUrl,
+    pub remote_url: String,
     pub tenant_lease_epoch: i64,
 }
 
@@ -150,7 +150,7 @@ pub struct ImportBundleRequest {
     pub owner: String,
     pub name: String,
     pub hub_key: String,
-    pub remote_url: Option<RemoteUrl>,
+    pub remote_url: String,
     pub default_branch: Option<RefName>,
     pub workspace_id: String,
     pub workspace_branch: RefName,
@@ -205,7 +205,7 @@ pub struct ReceivePackResult {
 #[derive(Debug, Clone)]
 pub struct FetchRequest {
     pub repo_id: String,
-    pub remote_url: RemoteUrl,
+    pub remote_url: String,
     /// Refspecs to fetch (empty defaults to `+refs/heads/*:refs/remotes/origin/*` and tags).
     pub refspecs: Vec<String>,
     pub tenant_lease_epoch: i64,
@@ -237,7 +237,7 @@ pub enum ExpectedRemoteHead {
 #[derive(Debug, Clone)]
 pub struct PushToForgeRequest {
     pub repo_id: String,
-    pub remote_url: RemoteUrl,
+    pub remote_url: String,
     /// Target branch on the forge (`refs/heads/<branch>`).
     pub branch: RefName,
     /// Source ref name in `RefStore` (e.g. `refs/intent/ws/w1/home/head`) or a raw commit OID.
@@ -264,6 +264,14 @@ fn is_valid_sha1_hex(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn remote_url_has_userinfo(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    rest[..authority_end].contains('@')
+}
+
 fn validate_import_bundle_request(
     req: &ImportBundleRequest,
     allow_file_protocol: bool,
@@ -278,8 +286,13 @@ fn validate_import_bundle_request(
             "import_bundle requires non-empty provider, host, owner, name, and hub_key".into(),
         ));
     }
-    if let Some(remote_url) = &req.remote_url {
-        ensure_allowed_remote_url(remote_url, allow_file_protocol)?;
+    if !req.remote_url.is_empty() {
+        validate_remote_url(&req.remote_url, allow_file_protocol)?;
+        if remote_url_has_userinfo(&req.remote_url) {
+            return Err(EngineError::InvalidInput(
+                "import_bundle remote_url must not contain userinfo".into(),
+            ));
+        }
     }
     if req.workspace_id.contains('/')
         || RefName::under("refs/intent/ws/", &req.workspace_id).is_err()
@@ -332,7 +345,11 @@ fn validate_import_bundle_request(
         }
     }
     for (ref_name, sha) in &req.tracking_refs {
-        if ref_name.strip_prefix("refs/remotes/origin/").is_none() || !is_valid_sha1_hex(sha) {
+        if ref_name
+            .strip_prefix("refs/remotes/origin/")
+            .is_none_or(|suffix| suffix.is_empty() || suffix.starts_with('-'))
+            || !is_valid_sha1_hex(sha)
+        {
             return Err(EngineError::InvalidInput(format!(
                 "invalid tracking ref entry: {:?} -> {sha:?}",
                 ref_name.as_str()
@@ -534,11 +551,6 @@ impl<R: RefStore + 'static> RepoEngine<R> {
     }
 
     #[must_use]
-    pub fn allow_file_protocol_for_tests(&self) -> bool {
-        self.config.allow_file_protocol_for_tests
-    }
-
-    #[must_use]
     pub(crate) fn empty_hooks_dir(&self) -> &Path {
         &self.empty_hooks_dir
     }
@@ -600,9 +612,9 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         self.ref_store
             .verify_lease(tenant.tenant(), req.tenant_lease_epoch)
             .await?;
-        ensure_allowed_remote_url(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
+        validate_remote_url(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
         let egress_proxy = self
-            .prepare_egress(tenant.tenant(), req.remote_url.as_str())
+            .prepare_egress(tenant.tenant(), &req.remote_url)
             .await?;
 
         let scratch = ScratchRepo::new_temp()?;
@@ -618,7 +630,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         }
         clone_cmd
             .args(["clone", "--mirror", "--quiet", "--"])
-            .arg(req.remote_url.as_str())
+            .arg(&req.remote_url)
             .arg(&mirror_dir);
 
         run_git_with_timeout(clone_cmd, self.config.clone_timeout, token.as_ref(), || {
@@ -676,7 +688,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
                     owner: req.owner,
                     name: req.name,
                     hub_key: req.hub_key,
-                    remote_url: req.remote_url.into_string(),
+                    remote_url: req.remote_url,
                     default_branch: default_branch.clone(),
                 },
                 self.config.max_repos_per_tenant,
@@ -868,10 +880,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
                         owner: req.owner.clone(),
                         name: req.name.clone(),
                         hub_key: req.hub_key.clone(),
-                        remote_url: req
-                            .remote_url
-                            .as_ref()
-                            .map_or_else(String::new, |u| u.as_str().to_owned()),
+                        remote_url: req.remote_url.clone(),
                         default_branch: Some(default_branch.clone()),
                     },
                     self.config.max_repos_per_tenant,
@@ -1321,9 +1330,9 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         req: &FetchRequest,
         token: Option<&Zeroizing<String>>,
     ) -> Result<FetchResult> {
-        ensure_allowed_remote_url(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
+        validate_remote_url(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
         let egress_proxy = self
-            .prepare_egress(tenant.tenant(), req.remote_url.as_str())
+            .prepare_egress(tenant.tenant(), &req.remote_url)
             .await?;
 
         let live_packs = self
@@ -1384,7 +1393,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             "--no-auto-gc",
             "--",
         ]);
-        cmd.arg(req.remote_url.as_str());
+        cmd.arg(&req.remote_url);
         if req.refspecs.is_empty() {
             cmd.arg("+refs/heads/*:refs/remotes/origin/*")
                 .arg("+refs/tags/*:refs/tags/*");
@@ -1494,9 +1503,9 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         req: PushToForgeRequest,
         token: Option<Zeroizing<String>>,
     ) -> Result<PushToForgeResult> {
-        ensure_allowed_remote_url(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
+        validate_remote_url(&req.remote_url, self.config.allow_file_protocol_for_tests)?;
         let egress_proxy = self
-            .prepare_egress(tenant.tenant(), req.remote_url.as_str())
+            .prepare_egress(tenant.tenant(), &req.remote_url)
             .await?;
         let short_branch = req
             .branch
@@ -1578,7 +1587,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             ExpectedRemoteHead::Any => {}
         }
         cmd.arg("--")
-            .arg(req.remote_url.as_str())
+            .arg(&req.remote_url)
             .arg(format!("{commit_oid}:{target_ref}"));
 
         run_git_with_timeout(cmd, self.config.forge_timeout, token.as_ref(), || {
@@ -1882,9 +1891,7 @@ mod import_bundle_validation_tests {
             owner: "acme".into(),
             name: "widget".into(),
             hub_key: "github.com/acme/widget".into(),
-            remote_url: Some(
-                RemoteUrl::parse_engine("https://github.com/acme/widget.git", false).unwrap(),
-            ),
+            remote_url: "https://github.com/acme/widget.git".into(),
             workspace_id: "ws-123".into(),
             workspace_branch: RefName::branch("feat/demo").unwrap(),
             workspace_head_sha: "a".repeat(40),
@@ -1943,7 +1950,7 @@ mod import_bundle_validation_tests {
         validate_import_bundle_request(&valid_req(), false).unwrap();
 
         let mut local_only = valid_req();
-        local_only.remote_url = None;
+        local_only.remote_url = String::new();
         validate_import_bundle_request(&local_only, false).unwrap();
 
         for bad_url in [
@@ -1955,23 +1962,30 @@ mod import_bundle_validation_tests {
             "file:///tmp/repo",
             "-oProxyCommand=evil",
         ] {
+            let mut req = valid_req();
+            req.remote_url = bad_url.into();
             assert!(
-                RemoteUrl::parse_engine(bad_url, false).is_err(),
+                validate_import_bundle_request(&req, false).is_err(),
                 "expected rejection for remote_url={bad_url:?}"
             );
         }
 
         let mut file_req = valid_req();
-        file_req.remote_url = Some(RemoteUrl::parse_engine("file:///tmp/repo", true).unwrap());
-        assert!(
-            validate_import_bundle_request(&file_req, false).is_err(),
-            "file:// RemoteUrl must be rejected when allow_file_protocol is false"
-        );
+        file_req.remote_url = "file:///tmp/repo".into();
         validate_import_bundle_request(&file_req, true).unwrap();
 
         let mut non_branch_req = valid_req();
         non_branch_req.workspace_branch = RefName::parse("refs/tags/v1").unwrap();
         assert!(validate_import_bundle_request(&non_branch_req, false).is_err());
+
+        assert!(RefName::parse("refs/remotes/origin/-flag").is_err());
+        assert!(RefName::parse_under("refs/remotes/origin/-flag", "refs/remotes/origin/").is_err());
+        let mut wrong_remote_req = valid_req();
+        wrong_remote_req.tracking_refs = vec![(
+            RefName::parse("refs/remotes/other/main").unwrap(),
+            "b".repeat(40),
+        )];
+        assert!(validate_import_bundle_request(&wrong_remote_req, false).is_err());
 
         for bad_ws in [
             "", "a/b", "@", "-ws", ".ws", "ws.", "ws.lock", "ws..1", "ws@{1}", "ws~1", "ws:1",

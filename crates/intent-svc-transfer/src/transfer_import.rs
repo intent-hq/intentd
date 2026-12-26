@@ -1254,7 +1254,7 @@ struct DerivedImportRepoIdentity {
     name: String,
     display_name: String,
     hub_key: String,
-    remote_url: Option<intent_git::RemoteUrl>,
+    remote_url: String,
     has_portable_remote: bool,
 }
 
@@ -1280,26 +1280,24 @@ fn derive_import_repo_identity(
         .or_else(|| refs.remotes.first());
 
     if let Some(remote) = preferred_remote {
-        if let Ok(sanitized) = intent_git::RemoteUrl::parse(&remote.url) {
-            if let Some(parsed) = intent_core::GitRemoteUrl::parse(sanitized.as_str()) {
+        if let Ok(sanitized) = crate::transfer_remotes::sanitize_remote_url(&remote.url) {
+            if let Some(parsed) = intent_core::GitRemoteUrl::parse(&sanitized) {
                 let host = parsed.host().to_ascii_lowercase();
                 if !host.is_empty() && host != "localhost" {
                     if let Some(slug) = parsed.repo_slug() {
-                        let resolved = if let Some(gh) = parsed.github_repo() {
-                            intent_git::RemoteUrl::parse_https(&format!(
-                                "https://github.com/{}/{}.git",
-                                gh.owner, gh.name
-                            ))
-                            .ok()
-                            .map(|url| ("github".to_owned(), url))
+                        let (provider, remote_url) = if let Some(gh) = parsed.github_repo() {
+                            (
+                                "github".to_owned(),
+                                format!("https://github.com/{}/{}.git", gh.owner, gh.name),
+                            )
                         } else {
                             let provider = if host.contains("gitlab") {
                                 "gitlab".to_owned()
                             } else {
                                 "git".to_owned()
                             };
-                            let url = if sanitized.scheme() == intent_git::RemoteUrlScheme::Https {
-                                Some(sanitized)
+                            let url = if sanitized.starts_with("https://") {
+                                sanitized
                             } else {
                                 let raw_path = parsed.path().trim_start_matches('/');
                                 let clean_path = if raw_path
@@ -1311,26 +1309,21 @@ fn derive_import_repo_identity(
                                 } else {
                                     raw_path
                                 };
-                                intent_git::RemoteUrl::parse_https(&format!(
-                                    "https://{host}/{clean_path}.git"
-                                ))
-                                .ok()
+                                format!("https://{host}/{clean_path}.git")
                             };
-                            url.map(|u| (provider, u))
+                            (provider, url)
                         };
-                        if let Some((provider, remote_url)) = resolved {
-                            let hub_key = format!("{host}/{}", slug.identity_key());
-                            return DerivedImportRepoIdentity {
-                                provider,
-                                host,
-                                owner: slug.owner,
-                                name: slug.name.clone(),
-                                display_name: slug.name,
-                                hub_key,
-                                remote_url: Some(remote_url),
-                                has_portable_remote: true,
-                            };
-                        }
+                        let hub_key = format!("{host}/{}", slug.identity_key());
+                        return DerivedImportRepoIdentity {
+                            provider,
+                            host,
+                            owner: slug.owner,
+                            name: slug.name.clone(),
+                            display_name: slug.name,
+                            hub_key,
+                            remote_url,
+                            has_portable_remote: true,
+                        };
                     }
                 }
             }
@@ -1354,7 +1347,7 @@ fn derive_import_repo_identity(
         name: safe_slug.clone(),
         display_name,
         hub_key: format!("transfer/{}/{}", workspace_id.0, safe_slug),
-        remote_url: None,
+        remote_url: String::new(),
         has_portable_remote: false,
     }
 }
@@ -5571,30 +5564,16 @@ mod tests {
         assert_eq!(github_creds.provider, "github");
         assert_eq!(github_creds.hub_key, "github.com/acme/widget");
         assert_eq!(
-            github_creds
-                .remote_url
-                .as_ref()
-                .map(intent_git::RemoteUrl::as_str),
-            Some("https://github.com/acme/widget.git")
+            github_creds.remote_url,
+            "https://github.com/acme/widget.git"
         );
-        assert!(!github_creds
-            .remote_url
-            .as_ref()
-            .unwrap()
-            .as_str()
-            .contains("ghp_secret123"));
+        assert!(!github_creds.remote_url.contains("ghp_secret123"));
 
         // SSH GitHub -> normalized to credential-free HTTPS.
         let github_ssh =
             derive_import_repo_identity(&ws_id, &ws, &make_refs("git@github.com:acme/widget.git"));
         assert!(github_ssh.has_portable_remote);
-        assert_eq!(
-            github_ssh
-                .remote_url
-                .as_ref()
-                .map(intent_git::RemoteUrl::as_str),
-            Some("https://github.com/acme/widget.git")
-        );
+        assert_eq!(github_ssh.remote_url, "https://github.com/acme/widget.git");
 
         // Self-hosted GitLab HTTPS with credentials -> userinfo stripped.
         let gitlab_creds = derive_import_repo_identity(
@@ -5605,18 +5584,10 @@ mod tests {
         assert!(gitlab_creds.has_portable_remote);
         assert_eq!(gitlab_creds.provider, "gitlab");
         assert_eq!(
-            gitlab_creds
-                .remote_url
-                .as_ref()
-                .map(intent_git::RemoteUrl::as_str),
-            Some("https://gitlab.corp.example/team/sub/app.git")
+            gitlab_creds.remote_url,
+            "https://gitlab.corp.example/team/sub/app.git"
         );
-        assert!(!gitlab_creds
-            .remote_url
-            .as_ref()
-            .unwrap()
-            .as_str()
-            .contains("glpat_secret"));
+        assert!(!gitlab_creds.remote_url.contains("glpat_secret"));
 
         // Self-hosted GitLab SSH -> normalized to HTTPS.
         let gitlab_ssh = derive_import_repo_identity(
@@ -5627,11 +5598,8 @@ mod tests {
         assert!(gitlab_ssh.has_portable_remote);
         assert_eq!(gitlab_ssh.provider, "gitlab");
         assert_eq!(
-            gitlab_ssh
-                .remote_url
-                .as_ref()
-                .map(intent_git::RemoteUrl::as_str),
-            Some("https://gitlab.corp.example/team/app.git")
+            gitlab_ssh.remote_url,
+            "https://gitlab.corp.example/team/app.git"
         );
 
         // Plain HTTP / SSH generic git host -> normalized to HTTPS.
@@ -5642,13 +5610,7 @@ mod tests {
         );
         assert!(git_http.has_portable_remote);
         assert_eq!(git_http.provider, "git");
-        assert_eq!(
-            git_http
-                .remote_url
-                .as_ref()
-                .map(intent_git::RemoteUrl::as_str),
-            Some("https://git.corp.example/org/svc.git")
-        );
+        assert_eq!(git_http.remote_url, "https://git.corp.example/org/svc.git");
 
         // Multi-byte UTF-8 char straddling `len - 4` must never panic on `.git` check.
         let utf8_ssh = derive_import_repo_identity(
@@ -5658,19 +5620,16 @@ mod tests {
         );
         assert!(utf8_ssh.has_portable_remote);
         assert_eq!(
-            utf8_ssh
-                .remote_url
-                .as_ref()
-                .map(intent_git::RemoteUrl::as_str),
-            Some("https://gitlab.corp.example/team/caf\u{00e9}123.git")
+            utf8_ssh.remote_url,
+            "https://gitlab.corp.example/team/caf\u{00e9}123.git"
         );
 
-        // Unportable file:// remote -> falls back to local-only transfer identity with no remote URL.
+        // Unportable file:// remote -> falls back to local-only transfer identity with empty URL.
         let local_file =
             derive_import_repo_identity(&ws_id, &ws, &make_refs("file:///tmp/local/repo"));
         assert!(!local_file.has_portable_remote);
         assert_eq!(local_file.provider, "local");
-        assert_eq!(local_file.remote_url, None);
+        assert_eq!(local_file.remote_url, "");
         assert!(local_file.hub_key.starts_with("transfer/ws-remote-norm/"));
     }
 }

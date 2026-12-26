@@ -338,7 +338,7 @@ async fn server_binary_validates_egress_allowlist_and_in_process_repos_enforces_
             owner: "org".into(),
             name: "repo".into(),
             hub_key: "gh:org/repo".into(),
-            remote_url: intent_git::RemoteUrl::parse(bad_url).unwrap(),
+            remote_url: bad_url.into(),
             token: None,
             reported_size_bytes: None,
         };
@@ -368,7 +368,7 @@ async fn server_binary_validates_egress_allowlist_and_in_process_repos_enforces_
         owner: "org".into(),
         name: "repo".into(),
         hub_key: "gh:org/repo".into(),
-        remote_url: intent_git::RemoteUrl::parse("https://10.20.0.5:8443/org/repo.git").unwrap(),
+        remote_url: "https://10.20.0.5:8443/org/repo.git".into(),
         token: None,
         reported_size_bytes: None,
     };

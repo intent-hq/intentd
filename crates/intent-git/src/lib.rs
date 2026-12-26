@@ -15,7 +15,6 @@ pub use intent_core::{
 pub use cow::{cow_clone, cow_probe, CowSupport, TEST_COW_CLONE_UNSUPPORTED_PATH_ENV};
 pub use local_changes::{head_reached_by, local_changes, LocalChanges, MAX_UNPUSHED_COUNT};
 pub use ref_name::{RefName, RefNameError};
-pub use remote_url::{RemoteUrl, RemoteUrlError, RemoteUrlScheme};
 
 pub mod attribution;
 pub mod auth;
@@ -46,7 +45,6 @@ pub mod ref_name;
 pub mod ref_storage;
 pub mod refs;
 pub mod remote;
-pub mod remote_url;
 pub mod repo_cache;
 pub mod reset;
 pub mod show;

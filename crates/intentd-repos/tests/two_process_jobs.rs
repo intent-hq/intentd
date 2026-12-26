@@ -174,11 +174,7 @@ async fn two_replicas_compaction_single_runner_and_lease_takeover() {
                 owner: "acme".into(),
                 name: "two-proc".into(),
                 hub_key: "hub-two-proc".into(),
-                remote_url: intent_repo_engine::RemoteUrl::parse_engine(
-                    &format!("file://{}", bare.display()),
-                    true,
-                )
-                .unwrap(),
+                remote_url: format!("file://{}", bare.display()),
                 tenant_lease_epoch: epoch,
             },
             None,

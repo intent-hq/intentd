@@ -17,8 +17,7 @@ use intent_git::node_git::AgentRemote;
 use intent_object_store::{FsObjectStore, TenantId, TenantStore};
 use intent_repo_engine::{
     EngineConfig, EngineError, EnsureRequest, ExpectedRemoteHead, FetchRequest, PostgresRefStore,
-    PushToForgeRequest, ReceivePackRequest, RefName, RefStore as _, RemoteUrl, RepoEngine,
-    UploadPackRequest,
+    PushToForgeRequest, ReceivePackRequest, RefName, RefStore as _, RepoEngine, UploadPackRequest,
 };
 use intent_store::postgres::{
     connect_with, migrate, PoolSettings, PostgresOptions, RepositoryStore, TenantId as PgTenantId,
@@ -75,8 +74,7 @@ async fn repo_engine_round_trip_against_real_postgres() {
     cfg.allow_file_protocol_for_tests = true;
     let engine = Arc::new(RepoEngine::new(Arc::clone(&pg_store), cfg).unwrap());
 
-    let remote_url =
-        RemoteUrl::parse_engine(&format!("file://{}", forge_bare.display()), true).unwrap();
+    let remote_url = format!("file://{}", forge_bare.display());
 
     // 1. Atomic rollback: byte quota exceeded on ensure leaves NO Ready repository row.
     let mut tiny_cfg = EngineConfig::new(root.path().join("cache-tiny"), pre_receive_bin);

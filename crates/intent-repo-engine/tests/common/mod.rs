@@ -235,11 +235,7 @@ impl TestHarness {
                     owner: "acme".into(),
                     name: "demo".into(),
                     hub_key: "hub-acme-demo".into(),
-                    remote_url: intent_repo_engine::RemoteUrl::parse_engine(
-                        &format!("file://{}", self.forge_bare.display()),
-                        true,
-                    )
-                    .unwrap(),
+                    remote_url: format!("file://{}", self.forge_bare.display()),
                     tenant_lease_epoch: LEASE_EPOCH,
                 },
                 None,

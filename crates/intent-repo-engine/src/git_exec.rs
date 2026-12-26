@@ -130,22 +130,25 @@ pub async fn run_git_with_timeout(
         .map_err(|_| on_timeout())?
 }
 
-/// Enforce that a validated [`intent_git::RemoteUrl`] uses a scheme permitted
-/// by the repository engine (`https://`, or `file://` only when
-/// `allow_file_protocol` is enabled for tests).
+/// Validate a remote URL before passing it to `git` (no leading `-` option
+/// injection, no control characters, and `https://` unless `allow_file_protocol`
+/// is enabled for tests).
 ///
 /// # Errors
-/// Returns [`EngineError::InvalidInput`] on disallowed schemes.
-pub fn ensure_allowed_remote_url(
-    url: &intent_git::RemoteUrl,
-    allow_file_protocol: bool,
-) -> Result<()> {
-    match url.scheme() {
-        intent_git::RemoteUrlScheme::Https => Ok(()),
-        intent_git::RemoteUrlScheme::File if allow_file_protocol => Ok(()),
-        _ => Err(EngineError::InvalidInput(format!(
-            "disallowed remote URL scheme: {:?}",
-            url.as_str()
-        ))),
+/// Returns [`EngineError::InvalidInput`] on disallowed URLs.
+pub fn validate_remote_url(url: &str, allow_file_protocol: bool) -> Result<()> {
+    if url.is_empty() || url.starts_with('-') || url.chars().any(char::is_control) {
+        return Err(EngineError::InvalidInput(format!(
+            "invalid remote URL: {url:?}"
+        )));
     }
+    if url.starts_with("https://") {
+        return Ok(());
+    }
+    if allow_file_protocol && url.starts_with("file://") {
+        return Ok(());
+    }
+    Err(EngineError::InvalidInput(format!(
+        "disallowed remote URL scheme: {url:?}"
+    )))
 }
