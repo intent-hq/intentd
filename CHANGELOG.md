@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.562] - 2026-12-26
+
+### 🚀 Features
+
+- *(lint)* Disallow direct reqwest client construction via Clippy ([#4756](https://github.com/intent-hq/intentd/pull/4756))
+
+
 ## [0.11.561] - 2026-12-26
 
 ### 🐛 Bug Fixes
