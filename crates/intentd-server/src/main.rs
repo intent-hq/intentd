@@ -207,9 +207,10 @@ fn main() -> ExitCode {
         });
     let object_fs_dir =
         intentd_server::object_storage::fs_dir_from_env(|name| std::env::var(name).ok());
-    let storage_mode = intentd_server::object_storage::OrchestratorStorageMode::from_env(|name| {
-        std::env::var(name).ok()
-    });
+    let deprecated_storage_mode =
+        intentd_server::object_storage::validate_deprecated_storage_mode_env(|name| {
+            std::env::var(name).ok()
+        });
     std::env::remove_var(intentd_server::object_storage::S3_SECRET_KEY_ENV);
     if matches!(command, Command::Migrate) {
         let Ok(url) = url else {
@@ -217,6 +218,19 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         };
         return migrate(&url);
+    }
+    match deprecated_storage_mode {
+        Ok(true) => {
+            tracing::warn!(
+                "{} is deprecated and has no effect; object storage is now the only mode",
+                intentd_server::object_storage::ORCHESTRATOR_STORAGE_MODE_ENV
+            );
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::error!("{error}");
+            return ExitCode::FAILURE;
+        }
     }
     let ceiling =
         std::env::var_os(WORKLOAD_MEMORY_ENV).map(|value| value.into_string().unwrap_or_default());
@@ -267,13 +281,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let storage_mode = match storage_mode {
-        Ok(mode) => mode,
-        Err(error) => {
-            tracing::error!("{error}");
-            return ExitCode::FAILURE;
-        }
-    };
     let egress_allowlist = match intentd_server::init_egress_allowlist(
         std::env::var(intentd_server::EGRESS_ALLOWLIST_ENV)
             .ok()
@@ -308,7 +315,6 @@ fn main() -> ExitCode {
         object_storage_cfg,
         object_storage_limits,
         object_fs_dir,
-        storage_mode,
     )) {
         Ok(code) => code,
         Err(error) => {
@@ -382,7 +388,6 @@ async fn run(
     object_storage_cfg: Option<intentd_server::object_storage::ObjectStorageConfig>,
     object_storage_limits: intentd_server::object_storage::ObjectStorageLimits,
     object_fs_dir: Option<std::path::PathBuf>,
-    storage_mode: intentd_server::object_storage::OrchestratorStorageMode,
 ) -> Result<ExitCode, String> {
     let peer_drain = std::sync::OnceLock::new();
     let result = serve(
@@ -391,7 +396,6 @@ async fn run(
         object_storage_cfg,
         object_storage_limits,
         object_fs_dir,
-        storage_mode,
         &peer_drain,
     )
     .await;
@@ -417,7 +421,6 @@ async fn serve(
     object_storage_cfg: Option<intentd_server::object_storage::ObjectStorageConfig>,
     object_storage_limits: intentd_server::object_storage::ObjectStorageLimits,
     object_fs_dir: Option<std::path::PathBuf>,
-    storage_mode: intentd_server::object_storage::OrchestratorStorageMode,
     peer_drain: &std::sync::OnceLock<intentd_server::forward::PeerLinkDrain>,
 ) -> Result<ExitCode, String> {
     // Process-owned, like the containment it cleans up after: every tenant's
@@ -584,47 +587,41 @@ async fn serve(
     #[cfg(unix)]
     intentd_server::repos::install_from_env(|name| std::env::var(name).ok())?;
     let multi_replica = dynamic || replica || forwarding || mode == StopMode::Handoff;
-    intentd_server::object_storage::install_orchestrator_storage_mode(storage_mode)?;
     if let Some(obj_cfg) = object_storage_cfg {
         let backend =
             intentd_server::object_storage::ObjectStorageBackend::from_config(obj_cfg).await?;
         intentd_server::object_storage::install_object_storage(Arc::new(backend))?;
-    } else if storage_mode == intentd_server::object_storage::OrchestratorStorageMode::Object {
-        if let Some(root) = object_fs_dir.clone() {
-            let backend = intentd_server::object_storage::ObjectStorageBackend::from_fs_dir(
-                root,
-                object_storage_limits,
-            );
-            intentd_server::object_storage::install_orchestrator_object_storage(Arc::new(backend))?;
-        } else if !multi_replica {
-            let backend = intentd_server::object_storage::ObjectStorageBackend::from_fs_dir(
-                data_dir.join("objects"),
-                object_storage_limits,
-            );
-            intentd_server::object_storage::install_orchestrator_object_storage(Arc::new(backend))?;
-        } else {
-            tracing::warn!(
-                "multi-replica mode in object storage mode without INTENTD_OBJECTS_S3_BUCKET or \
-                 INTENTD_OBJECTS_FS_DIR: refusing implicit pod-local <data_dir>/objects default; \
-                 self-hosted object storage operations will fail closed"
-            );
-        }
+    } else if let Some(root) = object_fs_dir.clone() {
+        let backend = intentd_server::object_storage::ObjectStorageBackend::from_fs_dir(
+            root,
+            object_storage_limits,
+        );
+        intentd_server::object_storage::install_orchestrator_object_storage(Arc::new(backend))?;
+    } else if !multi_replica {
+        let backend = intentd_server::object_storage::ObjectStorageBackend::from_fs_dir(
+            data_dir.join("objects"),
+            object_storage_limits,
+        );
+        intentd_server::object_storage::install_orchestrator_object_storage(Arc::new(backend))?;
+    } else {
+        tracing::warn!(
+            "multi-replica mode without INTENTD_OBJECTS_S3_BUCKET or \
+             INTENTD_OBJECTS_FS_DIR: refusing implicit pod-local <data_dir>/objects default; \
+             self-hosted object storage operations will fail closed"
+        );
     }
 
     // In-process repository engine for single-host self-hosted orchestrators
-    // (dev, CI, single-server) when `INTENTD_REPOS_URL` is unset and storage
-    // mode is `object`. Multi-replica / container / EKS modes (`PLACEMENT=dynamic`,
-    // `REPLICA=1`, `FORWARDING=1`, `HANDOFF=1`) always use the repository service
-    // (`INTENTD_REPOS_URL`) so distroless server images never require `git` on
-    // PATH and never fall back to pod-local `<data_dir>/objects`. A bare
-    // distroless container without `git` and without an explicit
-    // `INTENTD_OBJECTS_FS_DIR` also skips in-process init so `/health` and
-    // `/ready` boot cleanly while repository operations fail closed via
-    // `UnconfiguredOrchestratorRepositoryHost`.
+    // (dev, CI, single-server) when `INTENTD_REPOS_URL` is unset. Multi-replica
+    // / container / EKS modes (`PLACEMENT=dynamic`, `REPLICA=1`, `FORWARDING=1`,
+    // `HANDOFF=1`) always use the repository service (`INTENTD_REPOS_URL`) so
+    // distroless server images never require `git` on PATH and never fall back
+    // to pod-local `<data_dir>/objects`. A bare distroless container without
+    // `git` and without an explicit `INTENTD_OBJECTS_FS_DIR` also skips
+    // in-process init so `/health` and `/ready` boot cleanly while repository
+    // operations fail closed via `UnconfiguredOrchestratorRepositoryHost`.
     let mut _repos_maintenance: Option<ReposMaintenanceGuard> = None;
-    if storage_mode == intentd_server::object_storage::OrchestratorStorageMode::Object
-        && intentd_server::repos::repos_client().is_none()
-    {
+    if intentd_server::repos::repos_client().is_none() {
         let explicit_fs = object_fs_dir.is_some();
         if multi_replica {
             tracing::info!(

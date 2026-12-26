@@ -8,8 +8,6 @@
 //! (`intentd`) keeps refusing Postgres.
 //!
 //! Per tenant, [`serve::serve_tenant`] runs, in order:
-//! 0. head's git receive hooks, once per process, so machines' pushes into
-//!    this head are accepted (`intentd` installs them at its start);
 //! 1. `Store::open_postgres_owned`: the schema gate, then the tenant's lease
 //!    claim, then provisioning, before anything else writes;
 //! 2. `TenantLeaseKeeper::spawn_with_margin`: keeps the tenant lease (a
@@ -62,8 +60,6 @@ pub mod serve;
 pub mod settings;
 #[cfg(feature = "postgres")]
 pub mod specialists;
-#[cfg(feature = "postgres")]
-pub mod startup_migration;
 #[cfg(feature = "postgres")]
 mod tenant_watch;
 
@@ -342,14 +338,12 @@ pub const REPLICA_ENV: &str = "INTENTD_SERVER_REPLICA";
 /// it (`Closing`, then `Closed`, which stops its replicas). Read once at
 /// start ([`handoff_from_env`]).
 ///
-/// Setting `HANDOFF_ENV=1` marks the server as multi-replica: in default
-/// `object` storage mode it refuses the implicit pod-local
-/// `<data_dir>/objects` fallback and in-process repo engine, requiring an
-/// explicit shared object store (`INTENTD_OBJECTS_S3_BUCKET` or
-/// `INTENTD_OBJECTS_FS_DIR`) and `INTENTD_REPOS_URL` (or
-/// `INTENTD_ORCHESTRATOR_STORAGE_MODE=legacy`). Single-server deployments do
-/// not need `HANDOFF_ENV=1` because default `StopMode::Close` already releases
-/// leases cleanly on `SIGTERM`.
+/// Setting `HANDOFF_ENV=1` marks the server as multi-replica: it refuses the
+/// implicit pod-local `<data_dir>/objects` fallback and in-process repo engine,
+/// requiring an explicit shared object store (`INTENTD_OBJECTS_S3_BUCKET` or
+/// `INTENTD_OBJECTS_FS_DIR`) and `INTENTD_REPOS_URL`. Single-server deployments
+/// do not need `HANDOFF_ENV=1` because default `StopMode::Close` already
+/// releases leases cleanly on `SIGTERM`.
 pub const HANDOFF_ENV: &str = "INTENTD_SERVER_HANDOFF";
 
 /// What a stop does with each tenant it stopped cleanly ([`HANDOFF_ENV`]).

@@ -76,61 +76,45 @@ pub const STAGING_BUDGET_BYTES_ENV: &str = "INTENTD_OBJECTS_STAGING_BUDGET_BYTES
 /// Optional local filesystem object store root for self-hosted orchestrators
 /// (never used for `TenantKind::Cloud`).
 pub const FS_DIR_ENV: &str = "INTENTD_OBJECTS_FS_DIR";
-/// Storage mode for self-hosted orchestrator tenants: `"legacy"` (default until
-/// Storage mode for self-hosted orchestrators (`TenantKind::SelfHosted`):
-/// `"object"` (default: shared object store + Postgres metadata, with one-off
-/// start-up migration for legacy tenants) or `"legacy"` (escape hatch keeping
-/// on-disk hub repositories and local A7 directories).
+/// Deprecated storage mode env var for self-hosted orchestrators.
+///
+/// Object storage is now the only supported mode: unset is accepted silently,
+/// `"object"` (case-insensitive) is accepted with a deprecation warning, and
+/// `"legacy"` (or any other value) fails start-up.
 pub const ORCHESTRATOR_STORAGE_MODE_ENV: &str = "INTENTD_ORCHESTRATOR_STORAGE_MODE";
 
-/// Storage mode selected for `TenantKind::SelfHosted` orchestrator tenants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OrchestratorStorageMode {
-    /// Use the shared object store + Postgres metadata path (default).
-    Object,
-    /// Legacy on-disk hub repositories under `<tenant_dir>/workspaces`
-    /// (explicit escape hatch via `INTENTD_ORCHESTRATOR_STORAGE_MODE=legacy`).
-    Legacy,
-}
-
-impl OrchestratorStorageMode {
-    /// Parse [`ORCHESTRATOR_STORAGE_MODE_ENV`] (`"object"` or unset -> `Object`,
-    /// `"legacy"` -> `Legacy`).
-    ///
-    /// # Errors
-    /// Returns a human-readable error for any unrecognized value.
-    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> std::result::Result<Self, String> {
-        match non_empty(&get, ORCHESTRATOR_STORAGE_MODE_ENV) {
-            None => Ok(Self::Object),
-            Some(raw) => match raw.to_ascii_lowercase().as_str() {
-                "object" => Ok(Self::Object),
-                "legacy" => Ok(Self::Legacy),
-                _ => Err(format!(
-                    "{ORCHESTRATOR_STORAGE_MODE_ENV}={raw:?}: expected \"object\" or \"legacy\""
-                )),
-            },
-        }
-    }
-}
-
-static ORCHESTRATOR_STORAGE_MODE: OnceLock<OrchestratorStorageMode> = OnceLock::new();
-
-/// Install the process-wide orchestrator storage mode (called once at `intentd-server` startup).
+/// Validate the deprecated [`ORCHESTRATOR_STORAGE_MODE_ENV`] environment
+/// variable at server start-up.
+///
+/// - Unset or blank -> `Ok(false)` (no warning).
+/// - `"object"` (case-insensitive, trimmed) -> `Ok(true)` (caller logs a
+///   one-line deprecation warning).
+/// - `"legacy"` (case-insensitive, trimmed) -> `Err` explaining that legacy
+///   orchestrator storage mode has been removed and naming the last release
+///   carrying the one-off migration (`v0.11.557`).
+/// - Any other value -> `Err`.
 ///
 /// # Errors
-/// When a mode is already installed.
-pub fn install_orchestrator_storage_mode(
-    mode: OrchestratorStorageMode,
-) -> std::result::Result<(), String> {
-    ORCHESTRATOR_STORAGE_MODE
-        .set(mode)
-        .map_err(|_| "an orchestrator storage mode is already installed".to_owned())
-}
-
-/// The installed orchestrator storage mode, if `intentd-server` startup set it.
-#[must_use]
-pub fn orchestrator_storage_mode_if_installed() -> Option<OrchestratorStorageMode> {
-    ORCHESTRATOR_STORAGE_MODE.get().copied()
+/// Returns a human-readable start-up error for `"legacy"` or any unrecognized
+/// value.
+pub fn validate_deprecated_storage_mode_env(
+    get: impl Fn(&str) -> Option<String>,
+) -> std::result::Result<bool, String> {
+    match non_empty(&get, ORCHESTRATOR_STORAGE_MODE_ENV) {
+        None => Ok(false),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "object" => Ok(true),
+            "legacy" => Err(format!(
+                "{ORCHESTRATOR_STORAGE_MODE_ENV}={raw:?}: legacy orchestrator storage mode has \
+                 been removed; object storage is now the only supported mode (last release with \
+                 legacy start-up migration: v0.11.557; unset {ORCHESTRATOR_STORAGE_MODE_ENV})"
+            )),
+            _ => Err(format!(
+                "{ORCHESTRATOR_STORAGE_MODE_ENV}={raw:?}: unsupported value (variable is \
+                 deprecated; unset it or set \"object\")"
+            )),
+        },
+    }
 }
 
 /// Parse [`FS_DIR_ENV`] for self-hosted orchestrators, failing fast if both
@@ -773,34 +757,21 @@ pub fn orchestrator_object_storage() -> Option<Arc<ObjectStorageBackend>> {
 ///
 /// - `TenantKind::Cloud` ONLY ever receives the S3 backend ([`object_storage`]),
 ///   never the local filesystem backend (R14).
-/// - `TenantKind::SelfHosted` returns `None` unless
-///   `INTENTD_ORCHESTRATOR_STORAGE_MODE=object` is installed; when active, it
-///   uses S3 if configured, otherwise the local filesystem backend.
+/// - `TenantKind::SelfHosted` uses S3 if configured, otherwise the local
+///   filesystem backend.
 #[must_use]
 pub fn object_storage_for_tenant(kind: TenantKind) -> Option<Arc<ObjectStorageBackend>> {
-    resolve_object_storage_for_tenant(
-        kind,
-        orchestrator_storage_mode_if_installed(),
-        object_storage(),
-        orchestrator_object_storage(),
-    )
+    resolve_object_storage_for_tenant(kind, object_storage(), orchestrator_object_storage())
 }
 
 fn resolve_object_storage_for_tenant(
     kind: TenantKind,
-    storage_mode: Option<OrchestratorStorageMode>,
     s3_backend: Option<Arc<ObjectStorageBackend>>,
     fs_backend: Option<Arc<ObjectStorageBackend>>,
 ) -> Option<Arc<ObjectStorageBackend>> {
     match kind {
         TenantKind::Cloud => s3_backend,
-        TenantKind::SelfHosted => {
-            if storage_mode == Some(OrchestratorStorageMode::Object) {
-                s3_backend.or(fs_backend)
-            } else {
-                None
-            }
-        }
+        TenantKind::SelfHosted => s3_backend.or(fs_backend),
     }
 }
 
@@ -829,32 +800,23 @@ fn ready_object_storage_health_from(
 /// Resolve `(backend, include_cloud, include_static)` for
 /// [`TenantObjectDeletionRunner`] across both static and dynamic server modes.
 ///
-/// - When S3 is installed, deletes deleted `Cloud` tenants and (when
-///   `INTENTD_ORCHESTRATOR_STORAGE_MODE=object`) deleted `Static` tenants.
+/// - When S3 is installed, deletes deleted `Cloud` and `Static` tenants.
 /// - When only the local `FsObjectStore` backend is installed, deletes ONLY
 ///   deleted `Static` tenants (never `Cloud`, R14).
 #[must_use]
 pub fn tenant_deletion_target() -> Option<(Arc<ObjectStorageBackend>, bool, bool)> {
-    resolve_tenant_deletion_target(
-        orchestrator_storage_mode_if_installed(),
-        object_storage(),
-        orchestrator_object_storage(),
-    )
+    resolve_tenant_deletion_target(object_storage(), orchestrator_object_storage())
 }
 
 fn resolve_tenant_deletion_target(
-    storage_mode: Option<OrchestratorStorageMode>,
     s3_backend: Option<Arc<ObjectStorageBackend>>,
     fs_backend: Option<Arc<ObjectStorageBackend>>,
 ) -> Option<(Arc<ObjectStorageBackend>, bool, bool)> {
-    let include_static = storage_mode == Some(OrchestratorStorageMode::Object);
     if let Some(s3) = s3_backend {
-        return Some((s3, true, include_static));
+        return Some((s3, true, true));
     }
-    if include_static {
-        if let Some(fs) = fs_backend {
-            return Some((fs, false, true));
-        }
+    if let Some(fs) = fs_backend {
+        return Some((fs, false, true));
     }
     None
 }
@@ -866,7 +828,7 @@ fn unconfigured_err() -> Error {
 fn unconfigured_orchestrator_err() -> Error {
     Error::StorageUnavailable(format!(
         "object storage is not configured for this orchestrator server; \
-         set {S3_BUCKET_ENV} or {FS_DIR_ENV}, or set {ORCHESTRATOR_STORAGE_MODE_ENV}=legacy"
+         set {S3_BUCKET_ENV} or {FS_DIR_ENV}"
     ))
 }
 
@@ -886,7 +848,7 @@ fn map_store_error(backend: &ObjectStorageBackend, err: ObjectStoreError, op: &s
 }
 
 #[cfg(feature = "postgres")]
-pub(crate) fn hex_sha256(digest: [u8; 32]) -> String {
+fn hex_sha256(digest: [u8; 32]) -> String {
     use std::fmt::Write as _;
     let mut hex = String::with_capacity(64);
     for b in digest {
@@ -2397,7 +2359,7 @@ fn format_utc_rfc3339(time: SystemTime) -> String {
 /// `intent-object-store` `validate_segment`-safe ASCII segment (`[A-Za-z0-9_-]`,
 /// <= 255 bytes).
 #[cfg(feature = "postgres")]
-pub(crate) fn encode_s3_segment(raw: &str) -> String {
+fn encode_s3_segment(raw: &str) -> String {
     use sha2::Digest as _;
     use std::fmt::Write as _;
 
@@ -3401,28 +3363,42 @@ mod config_tests {
     use std::collections::HashMap;
 
     #[test]
-    fn orchestrator_storage_mode_from_env_parses_default_object_legacy_and_rejects_unknown() {
+    fn validate_deprecated_storage_mode_env_accepts_unset_and_object_rejects_legacy_and_unknown() {
         let empty: HashMap<&str, &str> = HashMap::new();
-        assert_eq!(
-            OrchestratorStorageMode::from_env(|k| empty.get(k).map(|v| (*v).to_owned())).unwrap(),
-            OrchestratorStorageMode::Object
+        assert!(
+            !validate_deprecated_storage_mode_env(|k| empty.get(k).map(|v| (*v).to_owned()))
+                .unwrap()
         );
 
-        for (raw, expected) in [
-            ("object", OrchestratorStorageMode::Object),
-            ("OBJECT", OrchestratorStorageMode::Object),
-            ("legacy", OrchestratorStorageMode::Legacy),
-            (" Legacy ", OrchestratorStorageMode::Legacy),
-        ] {
+        let blank = HashMap::from([(ORCHESTRATOR_STORAGE_MODE_ENV, "   ")]);
+        assert!(
+            !validate_deprecated_storage_mode_env(|k| blank.get(k).map(|v| (*v).to_owned()))
+                .unwrap()
+        );
+
+        for raw in ["object", "OBJECT", " Object "] {
             let env = HashMap::from([(ORCHESTRATOR_STORAGE_MODE_ENV, raw)]);
-            assert_eq!(
-                OrchestratorStorageMode::from_env(|k| env.get(k).map(|v| (*v).to_owned())).unwrap(),
-                expected
+            assert!(
+                validate_deprecated_storage_mode_env(|k| env.get(k).map(|v| (*v).to_owned()))
+                    .unwrap(),
+                "raw={raw:?} must be accepted with deprecation warning"
+            );
+        }
+
+        for raw in ["legacy", "LEGACY", " Legacy "] {
+            let env = HashMap::from([(ORCHESTRATOR_STORAGE_MODE_ENV, raw)]);
+            let err = validate_deprecated_storage_mode_env(|k| env.get(k).map(|v| (*v).to_owned()))
+                .expect_err("legacy storage mode must fail startup");
+            assert!(
+                err.contains(ORCHESTRATOR_STORAGE_MODE_ENV)
+                    && err.contains("removed")
+                    && err.contains("v0.11.557"),
+                "raw={raw:?}: unexpected error: {err}"
             );
         }
 
         let bad = HashMap::from([(ORCHESTRATOR_STORAGE_MODE_ENV, "disk")]);
-        let err = OrchestratorStorageMode::from_env(|k| bad.get(k).map(|v| (*v).to_owned()))
+        let err = validate_deprecated_storage_mode_env(|k| bad.get(k).map(|v| (*v).to_owned()))
             .expect_err("unknown storage mode must error");
         assert!(err.contains(ORCHESTRATOR_STORAGE_MODE_ENV));
     }
@@ -3489,45 +3465,31 @@ mod config_tests {
             ObjectStorageLimits::default(),
         ));
 
-        // Cloud NEVER receives fs_backend even in object mode (R14).
-        assert!(resolve_object_storage_for_tenant(
-            TenantKind::Cloud,
-            Some(OrchestratorStorageMode::Object),
-            None,
-            Some(Arc::clone(&fs)),
-        )
-        .is_none());
-        // SelfHosted gets fs_backend only in Object mode, never in Legacy mode.
+        // Cloud NEVER receives fs_backend (R14).
+        assert!(
+            resolve_object_storage_for_tenant(TenantKind::Cloud, None, Some(Arc::clone(&fs)),)
+                .is_none()
+        );
+        // SelfHosted prefers S3, otherwise uses fs_backend.
         assert!(resolve_object_storage_for_tenant(
             TenantKind::SelfHosted,
-            Some(OrchestratorStorageMode::Legacy),
-            None,
-            Some(Arc::clone(&fs)),
-        )
-        .is_none());
-        assert!(resolve_object_storage_for_tenant(
-            TenantKind::SelfHosted,
-            Some(OrchestratorStorageMode::Object),
             None,
             Some(Arc::clone(&fs)),
         )
         .is_some());
 
         // Deletion target for Fs-only never includes Cloud placements (R14).
-        let (_, include_cloud, include_static) = resolve_tenant_deletion_target(
-            Some(OrchestratorStorageMode::Object),
-            None,
-            Some(Arc::clone(&fs)),
-        )
-        .expect("fs target in object mode");
+        let (_, include_cloud, include_static) =
+            resolve_tenant_deletion_target(None, Some(Arc::clone(&fs)))
+                .expect("fs target for self-hosted");
         assert!(!include_cloud);
         assert!(include_static);
-        assert!(resolve_tenant_deletion_target(
-            Some(OrchestratorStorageMode::Legacy),
-            None,
-            Some(Arc::clone(&fs)),
-        )
-        .is_none());
+        let (_, s3_cloud, s3_static) =
+            resolve_tenant_deletion_target(Some(Arc::clone(&s3_like)), None)
+                .expect("s3 target covers cloud and static");
+        assert!(s3_cloud);
+        assert!(s3_static);
+        assert!(resolve_tenant_deletion_target(None, None).is_none());
 
         // Ready health reflects Fs and S3 backends (R12).
         assert_eq!(ready_object_storage_health_from(None, None), None);
@@ -3565,6 +3527,10 @@ mod config_tests {
             .await
             .expect_err("attachment place must fail closed");
         assert!(matches!(att_err, Error::StorageUnavailable(_)));
+        assert!(
+            !att_err.to_string().contains(ORCHESTRATOR_STORAGE_MODE_ENV),
+            "unconfigured error must not mention removed env var: {att_err}"
+        );
 
         let asset_err = UnconfiguredOrchestratorAssetBlobs
             .save(

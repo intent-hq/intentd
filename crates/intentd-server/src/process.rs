@@ -1,8 +1,7 @@
 //! Process-wide startup, as `intentd serve` does it: the descriptor limit
-//! and workload memory containment once per process, before any tenant
-//! opens; the copy-on-write probe of each tenant's workspaces root.
+//! and workload memory containment once per process, before any tenant opens.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use intent_core::workload::Ceiling;
 
@@ -90,22 +89,6 @@ async fn sweep_leaves(
             );
         }
     }
-}
-
-/// Probe `workspaces` (a tenant's workspaces root) for copy-on-write
-/// support off the async runtime, so its first workspace checkout reads
-/// the cached result. Best-effort: a failure is retried on first use.
-pub fn probe_cow(workspaces: PathBuf) {
-    tokio::task::spawn_blocking(move || {
-        if let Err(error) = std::fs::create_dir_all(&workspaces) {
-            tracing::debug!(%error, "copy-on-write probe skipped");
-            return;
-        }
-        match intent_git::cow_probe(&workspaces, &workspaces) {
-            Ok(support) => tracing::debug!(?support, "copy-on-write probe"),
-            Err(error) => tracing::debug!(%error, "copy-on-write probe failed"),
-        }
-    });
 }
 
 #[cfg(test)]

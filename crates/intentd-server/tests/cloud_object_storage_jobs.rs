@@ -1052,15 +1052,15 @@ async fn quota_and_staging_budget_enforce_limits_and_self_hosted_stays_unchanged
 
     cloud.drain(None).await;
 
-    // 2. Self-hosted tenant in legacy mode (no object storage backend) stays unchanged:
+    // 2. Unconfigured self-hosted tenant (no object storage backend):
     // no maintenance port, orphan sweep unwanted, workspace delete does not enqueue
     // storage.workspace-delete.
-    let sh_tenant = format!("t-o8-sh-legacy-{}", run_id());
-    let self_hosted_legacy = serve_tenant_with_kind_and_deps(
+    let sh_tenant = format!("t-o8-sh-unconf-{}", run_id());
+    let self_hosted_unconf = serve_tenant_with_kind_and_deps(
         pool.clone(),
         &sh_tenant,
-        &tmp.path().join("sh-legacy"),
-        "server-sh-legacy",
+        &tmp.path().join("sh-unconf"),
+        "server-sh-unconf",
         lease_timing(),
         TenantSweepTiming::default(),
         test_keyring(),
@@ -1071,22 +1071,22 @@ async fn quota_and_staging_budget_enforce_limits_and_self_hosted_stays_unchanged
     )
     .await
     .unwrap();
-    assert!(self_hosted_legacy
+    assert!(self_hosted_unconf
         .services()
         .object_storage_maintenance()
         .is_none());
     assert!(
         !ObjectOrphanSweepJob::default()
-            .wanted(self_hosted_legacy.services())
+            .wanted(self_hosted_unconf.services())
             .await
     );
-    let sh_ws = WorkspaceId::from_string(format!("ws-sh-legacy-{}", run_id()));
-    self_hosted_legacy
+    let sh_ws = WorkspaceId::from_string(format!("ws-sh-unconf-{}", run_id()));
+    self_hosted_unconf
         .services()
         .store()
         .insert_workspace(&Workspace {
             id: sh_ws.clone(),
-            title: "sh-legacy".into(),
+            title: "sh-unconf".into(),
             branch: "main".into(),
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:00Z".into(),
@@ -1096,23 +1096,23 @@ async fn quota_and_staging_budget_enforce_limits_and_self_hosted_stays_unchanged
         .unwrap();
     with_caller(
         owner(),
-        self_hosted_legacy
+        self_hosted_unconf
             .services()
             .delete_workspace(sh_ws.clone()),
     )
     .await
     .unwrap();
     assert!(
-        self_hosted_legacy
+        self_hosted_unconf
             .services()
             .store()
             .job_status(WORKSPACE_OBJECT_DELETE_JOB, sh_ws.as_str())
             .await
             .unwrap()
             .is_none(),
-        "legacy self-hosted tenant must not enqueue storage.workspace-delete"
+        "unconfigured self-hosted tenant must not enqueue storage.workspace-delete"
     );
-    self_hosted_legacy.drain(None).await;
+    self_hosted_unconf.drain(None).await;
 
     // 3. Self-hosted tenant in object mode (with ObjectStorageBackend) uses the
     // shared maintenance port, enables ObjectOrphanSweepJob, enforces quota, and

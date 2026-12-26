@@ -652,7 +652,7 @@ async fn server_binary_dedicated_health_listen_e2e() {
         .env("NO_COLOR", "1")
         .env("INTENTD_SECRETS_KEY", &secrets_key_b64)
         .env("INTENTD_SECRETS_KEY_ID", "k1")
-        .env(ORCHESTRATOR_STORAGE_MODE_ENV, "object")
+        .env_remove(ORCHESTRATOR_STORAGE_MODE_ENV)
         .env(FS_DIR_ENV, &fs_dir)
         .env_remove(intentd_server::object_storage::S3_BUCKET_ENV)
         .env_remove(intentd_server::repos::REPOS_URL_ENV)

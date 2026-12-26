@@ -31,7 +31,10 @@ use intent_core::node_link::{
 };
 use intent_core::nodes::{NodeArch, NodeCounter, NodeOs};
 use intent_core::placement::AgentPlatform;
-use intent_core::{AgentId, ExecutorCredentialId, WorkspaceId};
+use intent_core::{AgentId, ExecutorCredentialId, TenantKind, WorkspaceId};
+use intent_object_store::{FsObjectStore, ObjectStore};
+use intent_services::repository_host::CloudEnsureRequest;
+use intent_services::retention::TenantSweepTiming;
 use intent_services::{EventBus, Services};
 use intent_store::postgres::{self, PgPool};
 use intent_store::{OrchestratorOnly, Store};
@@ -43,7 +46,8 @@ use intent_transport::{
     WsOptions,
 };
 use intentd_server::listen::ListenConfig;
-use intentd_server::serve::{serve_tenant, ServedTenant};
+use intentd_server::repos::{InProcessReposConfig, InProcessReposTransport, ReposTransport};
+use intentd_server::serve::{serve_tenant_with_kind_and_repos_transport, ServedTenant};
 use lease_timing::lease_timing;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -105,6 +109,51 @@ fn repository(dir: &Path) {
             "base",
         ],
     );
+}
+
+fn make_repos_transport(pool: &PgPool, dir: &Path) -> Arc<dyn ReposTransport> {
+    let store: Arc<dyn ObjectStore> = Arc::new(FsObjectStore::new(dir.join("objects")));
+    let mut cfg = InProcessReposConfig::from_env(dir, |_| None).expect("in-process repos config");
+    cfg.allow_file_urls_for_tests = true;
+    Arc::new(
+        InProcessReposTransport::new(pool.clone(), store, cfg).expect("in-process repos transport"),
+    )
+}
+
+async fn seed_object_workspace(services: &Services, dir: &Path, title: &str) -> WorkspaceId {
+    let origin = dir.join(format!("origin-{}", uuid::Uuid::new_v4().simple()));
+    repository(&origin);
+    let ensured = services
+        .repository_host()
+        .ensure_cloud_repository(&CloudEnsureRequest {
+            provider: "github".into(),
+            host: "github.com".into(),
+            owner: "test".into(),
+            name: "remote-turn".into(),
+            hub_key: format!("remote-turn-{}", uuid::Uuid::new_v4().simple()),
+            remote_url: format!("file://{}", origin.display()),
+            reported_size_bytes: None,
+            token: None,
+        })
+        .await
+        .expect("ensure repository in object store")
+        .expect("object-backed repository host returns CloudEnsureResponse");
+    let workspace = WorkspaceId(format!("ws-{}", uuid::Uuid::new_v4().simple()));
+    let now = intent_core::now_iso();
+    services
+        .store()
+        .insert_workspace(&intent_core::Workspace {
+            id: workspace.clone(),
+            title: title.into(),
+            branch: "main".into(),
+            repo_id: Some(ensured.repo_id),
+            created_at: now.clone(),
+            updated_at: now,
+            ..Default::default()
+        })
+        .await
+        .expect("seed the workspace");
+    workspace
 }
 
 /// What the machine runs: Linux with two agent slots and the mock provider
@@ -423,14 +472,18 @@ impl RunningTurn {
             seed_tenant_settings(&pool, tenant, config).await;
         }
         crate::common::request_writes_from_env();
-        let served = serve_tenant(
+        let transport = make_repos_transport(&pool, dir.path());
+        let served = serve_tenant_with_kind_and_repos_transport(
             pool,
             tenant,
             dir.path(),
             &format!("orchestrator-test-{tenant}"),
             timing,
+            TenantSweepTiming::default(),
             keyring(),
             OrchestratorOnly::for_tests(),
+            TenantKind::SelfHosted,
+            Some(transport),
         )
         .await
         .expect("serve the tenant");
@@ -478,25 +531,9 @@ impl RunningTurn {
         );
 
         // In orchestrator mode `workspace.create` needs a home machine, so the
-        // workspace is put in the tenant's store directly, over a repository on
-        // head; everything after that goes over the wire.
-        let repo = dir.path().join("repo");
-        repository(&repo);
-        let workspace = WorkspaceId(format!("ws-{}", uuid::Uuid::new_v4().simple()));
-        let now = intent_core::now_iso();
-        services
-            .store()
-            .insert_workspace(&intent_core::Workspace {
-                id: workspace.clone(),
-                title: "Remote turn".into(),
-                branch: "main".into(),
-                repository_path: Some(repo.to_string_lossy().into_owned()),
-                created_at: now.clone(),
-                updated_at: now,
-                ..Default::default()
-            })
-            .await
-            .expect("seed the workspace");
+        // workspace is registered directly in the object-backed repository store;
+        // everything after that goes over the wire.
+        let workspace = seed_object_workspace(&services, dir.path(), "Remote turn").await;
 
         // An unplaced agent runs on the machine once it reports its providers.
         let deadline = tokio::time::Instant::now() + wait();
@@ -896,14 +933,18 @@ async fn claim(
     socket: &str,
 ) -> (ServedTenant, intentd_server::listen::ClientListeners, Uds) {
     crate::common::request_writes_from_env();
-    let served = serve_tenant(
+    let transport = make_repos_transport(pool, dir);
+    let served = serve_tenant_with_kind_and_repos_transport(
         pool.clone(),
         tenant,
         dir,
         instance,
         lease_timing(),
+        TenantSweepTiming::default(),
         keyring(),
         OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        Some(transport),
     )
     .await
     .expect("serve the tenant");
@@ -992,24 +1033,7 @@ async fn a_claimed_tenant_resumes_an_interrupted_agent_exactly_once() {
             .rpc(3, "remoteMachines.add", machine.add_params())
             .await,
     );
-    let repo = dir.path().join("repo");
-    repository(&repo);
-    let workspace = WorkspaceId(format!("ws-{}", uuid::Uuid::new_v4().simple()));
-    let now = intent_core::now_iso();
-    first
-        .services()
-        .store()
-        .insert_workspace(&intent_core::Workspace {
-            id: workspace.clone(),
-            title: "Resume".into(),
-            branch: "main".into(),
-            repository_path: Some(repo.to_string_lossy().into_owned()),
-            created_at: now.clone(),
-            updated_at: now,
-            ..Default::default()
-        })
-        .await
-        .expect("seed the workspace");
+    let workspace = seed_object_workspace(first.services(), dir.path(), "Resume").await;
     let deadline = tokio::time::Instant::now() + wait();
     let mut id = 10;
     let agent = loop {
@@ -1442,14 +1466,18 @@ async fn serve_with_client(
     Uds,
 ) {
     crate::common::request_writes_from_env();
-    let served = serve_tenant(
+    let transport = make_repos_transport(&pool, dir);
+    let served = serve_tenant_with_kind_and_repos_transport(
         pool,
         tenant,
         dir,
         instance,
         lease_timing(),
+        TenantSweepTiming::default(),
         keyring(),
         OrchestratorOnly::for_tests(),
+        TenantKind::SelfHosted,
+        Some(transport),
     )
     .await
     .expect("serve the tenant");
@@ -1574,24 +1602,7 @@ async fn a_tenant_http_mcp_server_reaches_its_machine_agents_and_stdio_is_refuse
             .rpc(31, "remoteMachines.add", machine.add_params())
             .await,
     );
-    let repo = dir.path().join("repo");
-    repository(&repo);
-    let workspace = WorkspaceId(format!("ws-{}", uuid::Uuid::new_v4().simple()));
-    let now = intent_core::now_iso();
-    served
-        .services()
-        .store()
-        .insert_workspace(&intent_core::Workspace {
-            id: workspace.clone(),
-            title: "MCP".into(),
-            branch: "main".into(),
-            repository_path: Some(repo.to_string_lossy().into_owned()),
-            created_at: now.clone(),
-            updated_at: now,
-            ..Default::default()
-        })
-        .await
-        .expect("seed the workspace");
+    let workspace = seed_object_workspace(served.services(), dir.path(), "MCP").await;
     let deadline = tokio::time::Instant::now() + wait();
     let mut id = 40;
     let agent = loop {

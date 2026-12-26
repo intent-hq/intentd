@@ -1,11 +1,9 @@
-//! A tenant's repository context and file watchers run as `intentd serve`
-//! runs them: after the tenant restarts on another instance, a workspace on
-//! head reports its repository (the metadata prewarm fills its owner and
-//! name) and a file edit in it refreshes its git status
-//! (`changes:git-status`). A workspace whose home is on a machine gets its
-//! status from that home only: head's own copy of it is neither watched nor
-//! scanned. (A tenant's settings live in its Postgres row; live settings
-//! changes are covered by `tenant_settings.rs`.)
+//! A tenant's repository context and watchers on `intentd-server`: after the
+//! tenant restarts on another instance, repository metadata prewarm runs, while
+//! head NEVER watches or scans local checkout directories on pod disk (object
+//! storage is the only orchestrator storage mode; machines own checkouts and
+//! relay `homeEvents`). (A tenant's settings live in its Postgres row; live
+//! settings changes are covered by `tenant_settings.rs`.)
 //!
 //! Needs `--features postgres` and `INTENT_STORE_TEST_PG_URL` (the
 //! `store-postgres` CI job sets both); skipped without the URL unless
@@ -128,7 +126,7 @@ async fn stop(mut served: ServedTenant) {
 const MACHINE: &str = "machine-1";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restarted_tenant_reports_its_repository_and_git_status() {
+async fn a_restarted_tenant_prewarms_metadata_and_never_watches_local_checkouts() {
     let Some(pool) = pool().await else { return };
     if Command::new("git").arg("--version").output().is_err() {
         eprintln!("skipping: git is not on PATH");
@@ -232,45 +230,39 @@ async fn a_restarted_tenant_reports_its_repository_and_git_status() {
     .await
     .expect("the restarted tenant reports the workspace's repository");
 
-    // Its git status: an edit in the checkout refreshes it. The watch goes
-    // live in the background, so the edit repeats until the refresh comes.
-    // Each round the homed workspace's head copy is edited too, and its
-    // machine relays a file event (its home is dirty, head's copy clean).
-    let refreshed = tokio::time::timeout(wait(), async {
-        let mut edit = 0;
-        loop {
-            edit += 1;
-            std::fs::write(repo.join("notes.txt"), format!("edit {edit}\n")).unwrap();
-            std::fs::write(homed_repo.join("README.md"), "base\n").unwrap();
-            second
-                .services()
-                .publish_home_events(
-                    MACHINE,
-                    HomeEvents {
-                        workspace_id: homed.clone(),
-                        home_id: home_id.clone(),
-                        events: vec![HomeEvent {
-                            event_type: "file:changed".into(),
-                            data: serde_json::json!({ "path": "notes.txt" }),
-                        }],
-                    },
-                )
-                .await;
-            // timing-guard: one edit per debounce window while the watch registers
-            // fixed-deadline: allow — the re-edit interval, not a hang guard; `wait()` bounds the loop
-            let next = tokio::time::timeout(Duration::from_secs(2), git_status.recv()).await;
-            if let Ok(Some(batch)) = next {
-                if let Some(event) = batch.into_iter().next() {
-                    return event;
-                }
-            }
-        }
-    })
-    .await
-    .expect("an edit in the workspace refreshes its git status");
-    assert_eq!(refreshed.workspace_id, workspace);
-    // Longer than the refresher's debounce: a head scan of the homed
-    // workspace would have published by now.
+    // Object-mode orchestrators hold no local mirror on head: editing local
+    // directories on pod disk must NOT trigger head git-status scans for either
+    // workspace.
+    assert!(
+        !second.services().repository_host().holds_local_mirror(),
+        "orchestrator tenants never hold a local mirror"
+    );
+    std::fs::write(repo.join("notes.txt"), "edit 1\n").unwrap();
+    std::fs::write(homed_repo.join("README.md"), "base\n").unwrap();
+    second
+        .services()
+        .publish_home_events(
+            MACHINE,
+            HomeEvents {
+                workspace_id: homed.clone(),
+                home_id: home_id.clone(),
+                events: vec![HomeEvent {
+                    event_type: "file:changed".into(),
+                    data: serde_json::json!({ "path": "notes.txt" }),
+                }],
+            },
+        )
+        .await;
+    // Longer than the refresher's debounce: head must publish no local scan.
+    let head_scan = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(3)),
+        git_status.recv(),
+    )
+    .await;
+    assert!(
+        head_scan.is_err(),
+        "head must not scan local directories on pod disk: {head_scan:?}"
+    );
     let homed_scan = tokio::time::timeout(
         intentd_test_support::test_timeout(Duration::from_secs(3)),
         homed_status.recv(),
@@ -342,13 +334,12 @@ async fn publish_opened(served: &ServedTenant, id: &WorkspaceId) {
         .expect("publish workspace:opened");
 }
 
-/// While the tenant serves, a workspace homed on a machine never gets a
-/// watch on head's copy: not when it is opened, and not when a workspace
-/// head already watches moves its home to a machine. Head publishes no file
-/// event for edits to those copies; the machine's relayed events still
+/// While the tenant serves, head NEVER watches local checkout directories on
+/// pod disk (neither homed nor unhomed workspaces). Head publishes no file
+/// events for edits on pod disk, while relayed `homeEvents` from machines still
 /// arrive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn head_does_not_watch_a_copy_of_a_workspace_homed_on_a_machine() {
+async fn head_never_watches_local_checkouts_and_still_relays_machine_home_events() {
     let Some(pool) = pool().await else { return };
     if Command::new("git").arg("--version").output().is_err() {
         eprintln!("skipping: git is not on PATH");
@@ -373,7 +364,7 @@ async fn head_does_not_watch_a_copy_of_a_workspace_homed_on_a_machine() {
     home_on_machine(&services, &opened, &opened_home).await;
     publish_opened(&served, &opened).await;
 
-    // Watched on head, then homed on a machine.
+    // Opened unhomed, then homed on a machine.
     let moved = WorkspaceId(format!("ws-moved-{run}"));
     let moved_repo = data.path().join("moved");
     repository(&moved_repo);
@@ -387,48 +378,14 @@ async fn head_does_not_watch_a_copy_of_a_workspace_homed_on_a_machine() {
     .await;
     services.publish_workspace_home_changed(&moved).await;
 
-    // The control: a workspace on head, opened after both. Once an edit to
-    // it is seen, the registry has handled every event above.
-    let control = WorkspaceId(format!("ws-control-{run}"));
-    let control_repo = data.path().join("control");
-    repository(&control_repo);
-    seed_workspace(&services, &control, &control_repo).await;
-    publish_opened(&served, &control).await;
+    // Unhomed workspace with a local path on disk: still never watched on head.
+    let unhomed = WorkspaceId(format!("ws-unhomed-{run}"));
+    let unhomed_repo = data.path().join("unhomed");
+    repository(&unhomed_repo);
+    seed_workspace(&services, &unhomed, &unhomed_repo).await;
+    publish_opened(&served, &unhomed).await;
 
-    let mut seen = Vec::new();
-    tokio::time::timeout(wait(), async {
-        let mut edit = 0;
-        loop {
-            edit += 1;
-            for repo in [&opened_repo, &moved_repo, &control_repo] {
-                std::fs::write(repo.join("notes.txt"), format!("edit {edit}\n")).unwrap();
-            }
-            // fixed-deadline: allow — the re-edit interval, not a hang guard; `wait()` bounds the loop
-            let next = tokio::time::timeout(Duration::from_secs(2), files.recv()).await;
-            if let Ok(Some(batch)) = next {
-                let done = batch.iter().any(|event| event.workspace_id == control);
-                seen.extend(batch);
-                if done {
-                    return;
-                }
-            }
-        }
-    })
-    .await
-    .expect("head watches the control workspace's checkout");
-
-    // `moved` was watched until its home changed: drop what head published
-    // before then (and what it was still debouncing), then edit both copies
-    // again while the machine relays an edit in its home.
-    // fixed-deadline: allow — a settle window longer than the watcher's debounce; it only discards events
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        while let Some(batch) = files.recv().await {
-            seen.extend(batch);
-        }
-    })
-    .await;
-    seen.retain(|event| event.workspace_id != moved);
-    for repo in [&opened_repo, &moved_repo] {
+    for repo in [&opened_repo, &moved_repo, &unhomed_repo] {
         std::fs::write(repo.join("notes.txt"), "after\n").unwrap();
     }
     services
@@ -444,8 +401,10 @@ async fn head_does_not_watch_a_copy_of_a_workspace_homed_on_a_machine() {
             },
         )
         .await;
-    // Longer than the file watcher's debounce: head's events for the homed
-    // copies would have arrived by now.
+
+    let mut seen = Vec::new();
+    // Longer than the file watcher's debounce: any head watch event would have
+    // arrived by now.
     let _ = tokio::time::timeout(
         intentd_test_support::test_timeout(Duration::from_secs(3)),
         async {
@@ -456,15 +415,10 @@ async fn head_does_not_watch_a_copy_of_a_workspace_homed_on_a_machine() {
     )
     .await;
     let relayed = |event: &intent_core::Event| event.data["path"] == "relayed.txt";
-    let from_head: Vec<_> = seen
-        .iter()
-        .filter(|event| {
-            (event.workspace_id == opened || event.workspace_id == moved) && !relayed(event)
-        })
-        .collect();
+    let from_head: Vec<_> = seen.iter().filter(|event| !relayed(event)).collect();
     assert!(
         from_head.is_empty(),
-        "head published file events for copies of workspaces homed on a machine: {from_head:?}"
+        "head must not publish local file events for any workspace: {from_head:?}"
     );
     assert!(
         seen.iter()

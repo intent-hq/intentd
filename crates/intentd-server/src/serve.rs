@@ -137,9 +137,8 @@ impl Admission for Unfenced {
 /// # Errors
 /// For an invalid tenant id; `Error::SchemaMismatch` when the schema does
 /// not match this build; `Error::NotOwner` when another instance holds a
-/// live lease (nothing was written); when head's git receive hooks, the
-/// tenant's directory or its settings cannot be set up; when the runtime is
-/// not multi-thread.
+/// live lease (nothing was written); when the tenant's directory or its
+/// settings cannot be set up; when the runtime is not multi-thread.
 pub async fn serve_tenant(
     pool: PgPool,
     tenant: &str,
@@ -509,118 +508,16 @@ async fn give_back(
 ///
 /// - `TenantKind::Cloud` only ever uses the remote `intentd-repos` client
 ///   (`INTENTD_REPOS_URL`), never the in-process engine.
-/// - `TenantKind::SelfHosted` returns `None` unless `INTENTD_ORCHESTRATOR_STORAGE_MODE=object`
-///   is active; when active, prefers `INTENTD_REPOS_URL` and falls back to `in_process_repos()`.
+/// - `TenantKind::SelfHosted` prefers `INTENTD_REPOS_URL` and falls back to
+///   `in_process_repos()`.
 fn default_repos_transport(kind: TenantKind) -> Option<Arc<dyn crate::repos::ReposTransport>> {
     if kind.is_cloud() {
         return crate::repos::repos_client().map(|c| c as Arc<dyn crate::repos::ReposTransport>);
-    }
-    if crate::object_storage::orchestrator_storage_mode_if_installed()
-        != Some(crate::object_storage::OrchestratorStorageMode::Object)
-    {
-        return None;
     }
     if let Some(client) = crate::repos::repos_client() {
         return Some(client as Arc<dyn crate::repos::ReposTransport>);
     }
     crate::repos::in_process_repos().map(|t| t as Arc<dyn crate::repos::ReposTransport>)
-}
-
-/// Whether opening a tenant of `kind` with `repos_transport` keeps a local
-/// hub mirror under `<tenant_dir>/workspaces`.
-fn uses_local_mirror(
-    kind: TenantKind,
-    repos_transport: Option<&Arc<dyn crate::repos::ReposTransport>>,
-) -> bool {
-    if kind.is_cloud() || repos_transport.is_some() {
-        return false;
-    }
-    crate::object_storage::orchestrator_storage_mode_if_installed()
-        != Some(crate::object_storage::OrchestratorStorageMode::Object)
-}
-
-/// Whether a tenant of `kind` with `object_storage` uses object-backed A7
-/// storage ports rather than legacy tenant-dir disk roots.
-fn uses_object_backed_storage(
-    kind: TenantKind,
-    object_storage: Option<&Arc<crate::object_storage::ObjectStorageBackend>>,
-) -> bool {
-    kind.is_cloud()
-        || object_storage.is_some()
-        || crate::object_storage::orchestrator_storage_mode_if_installed()
-            == Some(crate::object_storage::OrchestratorStorageMode::Object)
-}
-
-/// Preflight guard for `TenantKind::SelfHosted` tenants opening in object mode:
-/// refuse to open if legacy on-disk repositories or A7 files/rows exist so
-/// existing data is never silently hidden (R22, R23).
-async fn check_legacy_storage_preflight(
-    store: &Store,
-    dir: &Path,
-    tenant: &str,
-    check_repos: bool,
-    check_a7: bool,
-) -> Result<()> {
-    let mut findings = Vec::new();
-    if check_repos {
-        let workspaces_dir = dir.join("workspaces");
-        if crate::startup_migration::dir_is_non_empty(&workspaces_dir).await? {
-            findings.push(format!("non-empty {}", workspaces_dir.display()));
-        }
-        let workspaces = store
-            .list_workspaces(intent_core::WorkspaceListFilter {
-                include_archived: true,
-                include_retired: true,
-            })
-            .await?;
-        let unmigrated_rows = workspaces
-            .iter()
-            .filter(|ws| crate::startup_migration::workspace_has_legacy_paths(ws))
-            .count();
-        if unmigrated_rows > 0 {
-            findings.push(format!(
-                "{unmigrated_rows} workspace row(s) with repo_id IS NULL and local repo/worktree path set"
-            ));
-        }
-    }
-    if check_a7 {
-        for legacy_dir in [
-            dir.join("assets"),
-            dir.join("apps"),
-            dir.join("script-output"),
-            chief_cwd_root(dir).join(".intent").join("attachments"),
-        ] {
-            if crate::startup_migration::dir_is_non_empty(&legacy_dir).await? {
-                findings.push(format!("non-empty {}", legacy_dir.display()));
-            }
-        }
-        let obj_store = intent_store::postgres::TenantObjectStore::new(store)?;
-        let unmigrated_attachments = obj_store.count_unmigrated_attachments().await?;
-        if unmigrated_attachments > 0 {
-            findings.push(format!(
-                "{unmigrated_attachments} attachment row(s) with object_key IS NULL"
-            ));
-        }
-        let app_records = store.list_app_records().await?;
-        let unmigrated_apps = app_records
-            .iter()
-            .filter(|json| crate::startup_migration::app_record_missing_bundle_files(json))
-            .count();
-        if unmigrated_apps > 0 {
-            findings.push(format!(
-                "{unmigrated_apps} installed app(s) without object-backed bundleFiles"
-            ));
-        }
-    }
-    if findings.is_empty() {
-        return Ok(());
-    }
-    Err(Error::Internal(format!(
-        "tenant {tenant}: unmigrated legacy on-disk storage detected ({}); \
-         set {}=legacy to keep serving on-disk storage until migration runs",
-        findings.join("; "),
-        crate::object_storage::ORCHESTRATOR_STORAGE_MODE_ENV,
-    )))
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -640,7 +537,6 @@ async fn try_serve_tenant_with(
 ) -> Result<Claimed> {
     let pool_for_repos = pool.clone();
     let id = TenantId::new(tenant)?;
-    let local_mirror = uses_local_mirror(kind, repos_transport.as_ref());
     // The tenant's secret store blocks on the multi-thread runtime; refuse
     // any other before the lease is claimed, so nothing is set up.
     if tokio::runtime::Handle::current().runtime_flavor()
@@ -649,15 +545,6 @@ async fn try_serve_tenant_with(
         return Err(Error::Internal(format!(
             "tenant {tenant}: serving needs the multi-thread Tokio runtime"
         )));
-    }
-    // Machines push their agents' and homes' work into this head: in legacy
-    // local-mirror mode, without the hooks every push is refused. In object
-    // mode `RepoEngine` / `intentd-repos` installs its own `pre-receive` hook
-    // per scratch repo. Before the claim, so a failure claims nothing.
-    if local_mirror {
-        install_receive_hooks(data_dir).map_err(|e| {
-            Error::Internal(format!("tenant {tenant}: node git receive hooks: {e}"))
-        })?;
     }
     let (store, lease) = match mode {
         ClaimMode::Start => {
@@ -717,55 +604,6 @@ async fn try_serve_tenant_with(
             crate::tenant_scratch_dir(&dir).display()
         ))
     }));
-    let object_backed = uses_object_backed_storage(kind, object_storage.as_ref());
-    if local_mirror {
-        crate::process::probe_cow(dir.join("workspaces"));
-    }
-    if !kind.is_cloud() {
-        if !local_mirror || object_backed {
-            let report = or_give_back!(
-                crate::startup_migration::migrate_tenant_on_startup(
-                    crate::startup_migration::MigrationParams {
-                        pool: &pool_for_repos,
-                        store: &store,
-                        dir: &dir,
-                        scratch: &scratch,
-                        tenant,
-                        lease_epoch: epoch,
-                        fence: &fence,
-                        migrate_repos: !local_mirror,
-                        migrate_a7: object_backed,
-                        object_storage: object_storage.as_ref(),
-                    }
-                )
-                .await
-            );
-            // Skip redundant table scans when the O(1) marker + empty-dirs fast
-            // path already proved the tenant clean (R25).
-            if !report.fast_path {
-                or_give_back!(
-                    check_legacy_storage_preflight(
-                        &store,
-                        &dir,
-                        tenant,
-                        !local_mirror,
-                        object_backed
-                    )
-                    .await
-                );
-            }
-        }
-        // Any legacy-mode open (repos or A7) can create new legacy rows/files
-        // on disk: clear the O(1) migration marker so a subsequent upgrade to
-        // `object` mode runs migration + preflight in full instead of skipping.
-        if local_mirror || !object_backed {
-            or_give_back!(
-                store
-                    .delete_setting(crate::startup_migration::MIGRATION_VERSION_SETTING_KEY)
-                    .await
-            );
-        }
-    }
     let bus = or_give_back!(crate::tenant_bus(&store, tenant).await);
     let reverse = Arc::new(PrimaryReverseRegistry::new());
     let secrets = Arc::new(or_give_back!(crate::secrets::TenantSecrets::new(
@@ -1021,29 +859,9 @@ fn spawn_idle_reap(
     intent_app::agents::spawn_idle_reap_loop(agents.clone(), minutes, false)
 }
 
-/// The tenant's chief cwd, as [`tenant_services`] configures it.
+/// The tenant's chief cwd, as [`recover_tenant`] configures it.
 fn chief_cwd_root(dir: &Path) -> PathBuf {
     intent_core::chief_cwd_root(dir)
-}
-
-/// Install head's git receive hooks under `data_dir`, once per process
-/// (`intent_git::node_git::configure_receive_hooks`, as `intentd` does at
-/// start). The hooks are process-wide and the same for every tenant, so
-/// only the first open installs them: installing clears the hooks
-/// directory first, and a push running then would see no `update` hook and
-/// land unchecked. Later opens (any `data_dir`) keep the first install;
-/// every push re-verifies it and reinstalls it in place when altered. A
-/// failed install is retried by the next open.
-fn install_receive_hooks(data_dir: &Path) -> Result<()> {
-    static INSTALLED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
-    let mut installed = INSTALLED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !*installed {
-        intent_git::node_git::configure_receive_hooks(data_dir)?;
-        *installed = true;
-    }
-    Ok(())
 }
 
 /// How often, in milliseconds, a tenant's settings follower polls when no
@@ -1129,53 +947,32 @@ fn apply_object_storage_ports(
 ///   when `object_storage` is configured, or fails closed with `cloud-managed`
 ///   (`UnconfiguredCloud*`) when absent.
 /// - `TenantKind::SelfHosted` uses the same object-backed ports whenever
-///   `object_storage` is supplied (S3 or `FsObjectStore`), fails closed with
-///   `UnconfiguredOrchestrator*` when `INTENTD_ORCHESTRATOR_STORAGE_MODE=object`
-///   is active without a backend (e.g. multi-replica without explicit shared
-///   storage), and keeps local disk implementations in legacy mode.
+///   `object_storage` is supplied (S3 or `FsObjectStore`), and fails closed with
+///   `UnconfiguredOrchestrator*` when absent (e.g. multi-replica without
+///   explicit shared storage).
 fn apply_tenant_storage_ports(
     services: Services,
     kind: TenantKind,
     tenant: &str,
-    dir: &Path,
     scratch: &Path,
     object_storage: Option<Arc<crate::object_storage::ObjectStorageBackend>>,
 ) -> Result<Services> {
     match kind {
         TenantKind::SelfHosted => match object_storage {
             Some(backend) => apply_object_storage_ports(services, tenant, scratch, &backend),
-            None if crate::object_storage::orchestrator_storage_mode_if_installed()
-                == Some(crate::object_storage::OrchestratorStorageMode::Object) =>
-            {
-                Ok(services
-                    .with_attachment_blobs(Arc::new(
-                        crate::object_storage::UnconfiguredOrchestratorAttachmentBlobs,
-                    ))
-                    .with_asset_blobs(Arc::new(
-                        crate::object_storage::UnconfiguredOrchestratorAssetBlobs,
-                    ))
-                    .with_app_bundles(Arc::new(
-                        crate::object_storage::UnconfiguredOrchestratorAppBundles,
-                    ))
-                    .with_script_output_archive(Arc::new(
-                        crate::object_storage::UnconfiguredOrchestratorScriptOutputArchive::new(
-                            scratch,
-                        ),
-                    )))
-            }
             None => Ok(services
                 .with_attachment_blobs(Arc::new(
-                    intent_services::storage_ports::LocalAttachmentBlobs,
+                    crate::object_storage::UnconfiguredOrchestratorAttachmentBlobs,
                 ))
                 .with_asset_blobs(Arc::new(
-                    intent_services::storage_ports::LocalAssetBlobs::new(Some(dir.join("assets"))),
+                    crate::object_storage::UnconfiguredOrchestratorAssetBlobs,
                 ))
                 .with_app_bundles(Arc::new(
-                    intent_services::storage_ports::LocalAppBundles::new(dir.join("apps")),
+                    crate::object_storage::UnconfiguredOrchestratorAppBundles,
                 ))
                 .with_script_output_archive(Arc::new(
-                    intent_services::storage_ports::LocalScriptOutputArchive::new(
-                        dir.to_path_buf(),
+                    crate::object_storage::UnconfiguredOrchestratorScriptOutputArchive::new(
+                        scratch,
                     ),
                 ))),
         },
@@ -1249,50 +1046,32 @@ fn tenant_services(
     }
     // Cloud tenants use `intentd-repos` when configured, or fail closed with
     // `cloud-managed` (no fallback to server-local disk). Self-hosted tenants
-    // use the same `ReposServiceHost` over `ReposTransport` (`intentd-repos`
-    // or in-process `RepoEngine`) in object mode, fail closed in unconfigured
-    // multi-replica object mode, and keep `LocalRepositoryHost` only in legacy
-    // mode (or standalone library callers without a transport).
-    if kind.is_cloud() {
-        let host: Arc<dyn intent_services::repository_host::RepositoryHost> = match repos_transport
-        {
-            Some(transport) => {
-                let mut h = crate::repos::ReposServiceHost::from_transport(
-                    transport,
-                    tenant,
-                    lease_epoch,
-                    tokio::runtime::Handle::current(),
-                )
-                .with_is_cloud(true);
-                if let Some(pool) = pg_pool {
-                    h = h.with_pg_pool(pool);
-                }
-                Arc::new(h)
-            }
-            None => Arc::new(intent_services::repository_host::UnconfiguredCloudRepositoryHost),
-        };
-        services = services.with_repository_host(host);
-    } else if let Some(transport) = repos_transport {
-        let mut h = crate::repos::ReposServiceHost::from_transport(
-            transport,
-            tenant,
-            lease_epoch,
-            tokio::runtime::Handle::current(),
-        )
-        .with_is_cloud(false);
-        if let Some(pool) = pg_pool {
-            h = h.with_pg_pool(pool);
-        }
-        services = services.with_repository_host(Arc::new(h));
-    } else if crate::object_storage::orchestrator_storage_mode_if_installed()
-        == Some(crate::object_storage::OrchestratorStorageMode::Object)
+    // use `ReposServiceHost` over `ReposTransport` (`intentd-repos` or
+    // in-process `RepoEngine`), or fail closed via
+    // `UnconfiguredOrchestratorRepositoryHost` when no transport is configured.
+    let repo_host: Arc<dyn intent_services::repository_host::RepositoryHost> = match repos_transport
     {
-        services = services.with_repository_host(Arc::new(
-            crate::repos::UnconfiguredOrchestratorRepositoryHost,
-        ));
-    }
+        Some(transport) => {
+            let mut h = crate::repos::ReposServiceHost::from_transport(
+                transport,
+                tenant,
+                lease_epoch,
+                tokio::runtime::Handle::current(),
+            )
+            .with_is_cloud(kind.is_cloud());
+            if let Some(pool) = pg_pool {
+                h = h.with_pg_pool(pool);
+            }
+            Arc::new(h)
+        }
+        None if kind.is_cloud() => {
+            Arc::new(intent_services::repository_host::UnconfiguredCloudRepositoryHost)
+        }
+        None => Arc::new(crate::repos::UnconfiguredOrchestratorRepositoryHost),
+    };
+    services = services.with_repository_host(repo_host);
     let scratch = crate::tenant_scratch_dir(dir);
-    let mut services = services
+    let services = services
         .with_event_bus(bus)
         .with_reverse_dispatch(reverse)
         .with_settings_registry(settings)
@@ -1307,26 +1086,16 @@ fn tenant_services(
         .with_workspaces_root(dir.join("workspaces"))
         .with_scratch_root(scratch.clone())
         .with_models_cache_dir(&scratch)
+        .with_script_output_dir(&scratch)
         .with_provider_profiles_store(provider_profiles)
         .with_orchestrator_mode(true)
         .with_orchestrator_allow_head_execution(crate::orchestrator_allow_head_execution())
         .with_egress_allowlist(crate::egress_allowlist())
         .with_tenant_kind(kind);
-    let object_backed_storage = uses_object_backed_storage(kind, object_storage.as_ref());
-    if object_backed_storage {
-        services = services.with_script_output_dir(&scratch);
-    } else {
-        services = services
-            .with_apps_dir(dir)
-            .with_script_output_dir(dir)
-            .with_assets_root(dir.join("assets"))
-            .with_chief_cwd_root(chief_cwd_root(dir));
-    }
     let services = intent_app::compose(apply_tenant_storage_ports(
         services,
         kind,
         tenant,
-        dir,
         &scratch,
         object_storage,
     )?);
