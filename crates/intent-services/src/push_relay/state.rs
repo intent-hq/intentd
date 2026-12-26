@@ -6,8 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use intent_core::{
-    AgentId, AgentLite, Workspace, WorkspaceActivity, WorkspaceAttention, WorkspaceDisplayStatus,
-    WorkspaceId,
+    AgentId, AgentLite, AgentStatus, Workspace, WorkspaceActivity, WorkspaceAttention, WorkspaceId,
 };
 use serde::Serialize;
 use tokio::time::Instant;
@@ -15,6 +14,7 @@ use tokio::time::Instant;
 use crate::presence::Desk;
 
 pub(crate) const DEBOUNCE: Duration = Duration::from_secs(1);
+pub(crate) const ATTENTION_IDLE_SUPPRESS: Duration = Duration::from_secs(5);
 const MAX_TITLE: usize = 300;
 const MAX_TEXT: usize = 1000;
 
@@ -23,7 +23,6 @@ const MAX_TEXT: usize = 1000;
 pub(crate) enum NoticeKind {
     Done,
     NeedsAttention,
-    ReviewRequired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -55,22 +54,6 @@ pub(crate) struct WorkspaceState {
     pub notice: Option<Notice>,
 }
 
-/// The fields notice transitions compare between two observations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Facts {
-    pub attention: WorkspaceAttention,
-    pub display_status: Option<WorkspaceDisplayStatus>,
-}
-
-impl Facts {
-    pub(crate) fn of(ws: &Workspace) -> Self {
-        Self {
-            attention: ws.attention,
-            display_status: ws.display_status,
-        }
-    }
-}
-
 fn truncate(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
@@ -87,6 +70,35 @@ pub(crate) fn agent_is_active(agent: &AgentLite) -> bool {
         || agent.is_processing
         || agent.is_responding
         || agent.status.is_running_turn()
+}
+
+/// Whether an agent is eligible to raise iOS notifications: top-level (no
+/// delegating parent or creator, not background), not retired or deleted, and
+/// not muted.
+pub(crate) fn is_top_level_notifiable(agent: &AgentLite) -> bool {
+    agent.parent_agent_id.is_none()
+        && agent.metadata.created_by_agent_id.is_none()
+        && !agent.metadata.is_background
+        && agent.retired_at.is_none()
+        && agent.status != AgentStatus::Deleted
+        && !agent.notifications_muted
+}
+
+pub(crate) fn agent_has_pending_question(agent: &AgentLite) -> bool {
+    match agent.metadata.pending_questions_message_id.as_deref() {
+        Some(pending) if !pending.is_empty() => {
+            agent.metadata.dismissed_questions_message_id.as_deref() != Some(pending)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn agent_is_waiting_externally(agent: &AgentLite) -> bool {
+    agent.is_waiting_for_other_agents
+        || !agent.waiting_for_agent_ids.is_empty()
+        || !agent.waiting_on_hooks.is_empty()
+        || !agent.waiting_on_pr_monitors.is_empty()
+        || !agent.waiting_on_script_monitors.is_empty()
 }
 
 /// Whether a workspace is published at all; anything else publishes
@@ -106,13 +118,15 @@ pub(crate) fn build_state(ws: &Workspace, agents: &[AgentLite], now: &str) -> Wo
     };
     let agent = agents
         .iter()
-        .filter(|a| agent_is_active(a))
+        .filter(|a| agent_is_active(a) && !a.notifications_muted)
         .max_by_key(|a| {
             (
+                is_top_level_notifiable(a),
                 !a.metadata.is_background,
                 a.last_activity.as_deref().unwrap_or(""),
             )
         });
+    let only_muted_active = agents.iter().any(agent_is_active) && agent.is_none();
     let last_activity = ws
         .last_activity
         .as_deref()
@@ -130,7 +144,7 @@ pub(crate) fn build_state(ws: &Workspace, agents: &[AgentLite], now: &str) -> Wo
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| truncate(s, MAX_TEXT)),
-        running: ws.activity == WorkspaceActivity::AgentRunning,
+        running: ws.activity == WorkspaceActivity::AgentRunning && !only_muted_active,
         display_status: ws.display_status.as_ref().and_then(snake),
         attention: match ws.attention {
             WorkspaceAttention::None => None,
@@ -144,41 +158,19 @@ pub(crate) fn build_state(ws: &Workspace, agents: &[AgentLite], now: &str) -> Wo
     }
 }
 
-/// A notice from an attention or display-status transition. The first
-/// observation of a workspace is a baseline and never notifies.
-pub(crate) fn transition_notice(prev: Option<Facts>, next: Facts) -> Option<NoticeKind> {
-    let prev = prev?;
-    if next.attention == WorkspaceAttention::ReviewRequired
-        && prev.attention != WorkspaceAttention::ReviewRequired
-    {
-        return Some(NoticeKind::ReviewRequired);
-    }
-    let needs = |s: Option<WorkspaceDisplayStatus>| {
-        matches!(
-            s,
-            Some(WorkspaceDisplayStatus::NeedsAttention | WorkspaceDisplayStatus::Blocked)
-        )
-    };
-    (needs(next.display_status) && !needs(prev.display_status))
-        .then_some(NoticeKind::NeedsAttention)
-}
-
-/// The app's idle-alert suppression (`shouldSuppressIdleAlert`), inverted:
-/// skip background and muted agents and agents waiting on sub-agents, and
-/// stay quiet while another unmuted agent in the workspace is still active.
+/// Whether `idle` should raise a completion alert: the agent must be present
+/// in `agents`, top-level, unmuted, not waiting on sub-agents/hooks/monitors,
+/// and no other unmuted top-level agent in the workspace is still active.
 pub(crate) fn idle_alert_allowed(idle: &AgentId, agents: &[AgentLite]) -> bool {
-    if let Some(agent) = agents.iter().find(|a| &a.id == idle) {
-        if agent.metadata.is_background
-            || agent.notifications_muted
-            || agent.is_waiting_for_other_agents
-            || !agent.waiting_for_agent_ids.is_empty()
-        {
-            return false;
-        }
+    let Some(agent) = agents.iter().find(|a| &a.id == idle) else {
+        return false;
+    };
+    if !is_top_level_notifiable(agent) || agent_is_waiting_externally(agent) {
+        return false;
     }
     !agents
         .iter()
-        .any(|a| &a.id != idle && agent_is_active(a) && !a.notifications_muted)
+        .any(|a| &a.id != idle && agent_is_active(a) && is_top_level_notifiable(a))
 }
 
 /// An agent that went idle, kept until its workspace flushes.
@@ -188,18 +180,74 @@ pub(crate) struct IdleAgent {
     pub name: Option<String>,
 }
 
-/// The notice to attach: a transition wins over a completion.
-pub(crate) fn choose_notice(
-    transition: Option<NoticeKind>,
-    idle: &[IdleAgent],
+/// A top-level attention trigger observed before the workspace flushes:
+/// blocker, discussion, or pending question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AttentionTrigger {
+    Request { id: AgentId, name: Option<String> },
+    Question { id: AgentId, message_id: String },
+}
+
+/// Queued notification triggers coalesced for one workspace debounce window.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PendingEvents {
+    pub idle: Vec<IdleAgent>,
+    pub attention: Vec<AttentionTrigger>,
+}
+
+/// Verify an attention trigger against the current workspace agents: only
+/// top-level unmuted agents whose blocker, discussion, or question is still
+/// pending qualify.
+pub(crate) fn attention_trigger_allowed(
+    trigger: &AttentionTrigger,
     agents: &[AgentLite],
-) -> Option<(NoticeKind, Option<IdleAgent>)> {
-    if let Some(kind) = transition {
-        return Some((kind, None));
+) -> Option<IdleAgent> {
+    let (id, fallback_name) = match trigger {
+        AttentionTrigger::Request { id, name } => (id, name.clone()),
+        AttentionTrigger::Question { id, .. } => (id, None),
+    };
+    let agent = agents.iter().find(|a| &a.id == id)?;
+    if !is_top_level_notifiable(agent) {
+        return None;
     }
-    idle.iter()
+    let active = match trigger {
+        AttentionTrigger::Request { .. } => matches!(
+            agent.metadata.attention_request_kind.as_deref(),
+            Some("blocker" | "discussion")
+        ),
+        AttentionTrigger::Question { message_id, .. } => {
+            agent_has_pending_question(agent)
+                && agent.metadata.pending_questions_message_id.as_deref()
+                    == Some(message_id.as_str())
+        }
+    };
+    active.then(|| IdleAgent {
+        id: agent.id.clone(),
+        name: fallback_name.or_else(|| Some(agent.name.clone())),
+    })
+}
+
+/// The notice to attach: an eligible top-level question/blocker/discussion wins
+/// over a completion; completions for agents that just raised an attention
+/// notice are suppressed.
+pub(crate) fn choose_notice(
+    events: &PendingEvents,
+    agents: &[AgentLite],
+    suppressed_idle: &HashSet<AgentId>,
+) -> Option<(NoticeKind, IdleAgent)> {
+    if let Some(who) = events
+        .attention
+        .iter()
         .rev()
-        .find(|a| idle_alert_allowed(&a.id, agents))
+        .find_map(|trigger| attention_trigger_allowed(trigger, agents))
+    {
+        return Some((NoticeKind::NeedsAttention, who));
+    }
+    events
+        .idle
+        .iter()
+        .rev()
+        .find(|a| !suppressed_idle.contains(&a.id) && idle_alert_allowed(&a.id, agents))
         .map(|a| {
             let name = a.name.clone().or_else(|| {
                 agents
@@ -209,12 +257,29 @@ pub(crate) fn choose_notice(
             });
             (
                 NoticeKind::Done,
-                Some(IdleAgent {
+                IdleAgent {
                     id: a.id.clone(),
                     name,
-                }),
+                },
             )
         })
+}
+
+/// Tracks agents that recently emitted an attention/question notice so a
+/// paired turn-end `agent:idle` landing in the next debounce window does not
+/// emit a duplicate `Done` notice.
+#[derive(Debug, Default)]
+pub(crate) struct RecentAttention(HashMap<AgentId, Instant>);
+
+impl RecentAttention {
+    pub(crate) fn record(&mut self, agent_id: AgentId, now: Instant) {
+        self.0.insert(agent_id, now);
+    }
+
+    pub(crate) fn active_ids(&mut self, now: Instant) -> HashSet<AgentId> {
+        self.0.retain(|_, at| now < *at + ATTENTION_IDLE_SUPPRESS);
+        self.0.keys().cloned().collect()
+    }
 }
 
 /// How long an Intent window still counts as in use after it was last
@@ -258,6 +323,17 @@ impl DesktopActivity {
     }
 }
 
+/// Observed running state of a workspace for [`Settled::running`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkspaceRun {
+    /// Workspace is idle or only muted agents are active.
+    Idle,
+    /// Workspace is in intentd's 3 s idle grace window with no unmuted turn in flight.
+    Grace { was_running: bool, noticed: bool },
+    /// An unmuted turn is actively in flight.
+    InFlight,
+}
+
 /// Workspaces whose agents finished while intentd's idle grace window still
 /// reports `AgentRunning`. Any notice ends `running` at once, so the phone
 /// gets the alert and the end of the Live Activity together.
@@ -266,22 +342,29 @@ pub(crate) struct Settled(HashSet<WorkspaceId>);
 
 impl Settled {
     /// The `running` value to publish. A turn in flight always runs and clears
-    /// the mark; during the grace window a notice sets it.
-    pub(crate) fn running(
-        &mut self,
-        workspace: &WorkspaceId,
-        activity_running: bool,
-        turn_in_flight: bool,
-        noticed: bool,
-    ) -> bool {
-        if turn_in_flight || !activity_running {
-            self.0.remove(workspace);
-            return turn_in_flight;
+    /// the mark; during the grace window a notice sets it, and a workspace that
+    /// was not already published as running (e.g. a muted-only run) never flips
+    /// `false -> true` during the grace window.
+    pub(crate) fn running(&mut self, workspace: &WorkspaceId, run: WorkspaceRun) -> bool {
+        match run {
+            WorkspaceRun::InFlight => {
+                self.0.remove(workspace);
+                true
+            }
+            WorkspaceRun::Idle => {
+                self.0.remove(workspace);
+                false
+            }
+            WorkspaceRun::Grace {
+                was_running,
+                noticed,
+            } => {
+                if noticed || !was_running {
+                    self.0.insert(workspace.clone());
+                }
+                !self.0.contains(workspace)
+            }
         }
-        if noticed {
-            self.0.insert(workspace.clone());
-        }
-        !self.0.contains(workspace)
     }
 }
 
@@ -290,18 +373,27 @@ impl Settled {
 /// once a second.
 #[derive(Debug, Default)]
 pub(crate) struct Pending {
-    entries: HashMap<WorkspaceId, (Instant, Vec<IdleAgent>)>,
+    entries: HashMap<WorkspaceId, (Instant, PendingEvents)>,
 }
 
 impl Pending {
-    pub(crate) fn note(&mut self, workspace: WorkspaceId, now: Instant, idle: Option<IdleAgent>) {
+    pub(crate) fn note(
+        &mut self,
+        workspace: WorkspaceId,
+        now: Instant,
+        idle: Option<IdleAgent>,
+        attention: Option<AttentionTrigger>,
+    ) {
         let entry = self
             .entries
             .entry(workspace)
-            .or_insert_with(|| (now + DEBOUNCE, Vec::new()));
+            .or_insert_with(|| (now + DEBOUNCE, PendingEvents::default()));
         if let Some(agent) = idle {
-            entry.1.retain(|a| a.id != agent.id);
-            entry.1.push(agent);
+            entry.1.idle.retain(|a| a.id != agent.id);
+            entry.1.idle.push(agent);
+        }
+        if let Some(trigger) = attention {
+            entry.1.attention.push(trigger);
         }
     }
 
@@ -309,7 +401,7 @@ impl Pending {
         self.entries.values().map(|(due, _)| *due).min()
     }
 
-    pub(crate) fn take_due(&mut self, now: Instant) -> Vec<(WorkspaceId, Vec<IdleAgent>)> {
+    pub(crate) fn take_due(&mut self, now: Instant) -> Vec<(WorkspaceId, PendingEvents)> {
         let due: Vec<WorkspaceId> = self
             .entries
             .iter()
@@ -317,7 +409,7 @@ impl Pending {
             .map(|(id, _)| id.clone())
             .collect();
         due.into_iter()
-            .filter_map(|id| self.entries.remove(&id).map(|(_, idle)| (id, idle)))
+            .filter_map(|id| self.entries.remove(&id).map(|(_, events)| (id, events)))
             .collect()
     }
 
