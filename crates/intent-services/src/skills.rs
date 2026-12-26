@@ -684,10 +684,15 @@ fn scan_skills_sync_with_policy(
         .or_else(crate::plugins::PluginPaths::user);
     let intent_apps = intent_apps_lab();
     // Unit tests list only the skills they write.
-    let bundled_root = plugin_paths
-        .as_ref()
-        .filter(|_| !cfg!(test))
-        .map(crate::plugins::PluginPaths::bundled_skills_dir);
+    let bundled_root = if cfg!(test) {
+        None
+    } else {
+        let data_dir = policy
+            .is_isolated()
+            .then(|| intent_core::config::resolve_data_dir().ok())
+            .flatten();
+        bundled_skills_root(policy, plugin_paths.as_ref(), data_dir.as_deref())
+    };
     // Visit the winning tier first so canonical deduplication cannot erase it.
     for target in get_scan_targets(workspace_path, home_override, policy)
         .into_iter()
@@ -1072,6 +1077,22 @@ fn intent_apps_lab() -> bool {
         .as_ref()
         .and_then(Weak::upgrade)
         .is_some_and(|registry| registry.snapshot().effective.labs.intent_apps)
+}
+
+/// Where intentd writes the skills it ships. A desktop (`HostLocal`) uses the
+/// user tier's `bundled-skills`. A server (`TenantIsolated`) uses
+/// `<data_dir>/bundled-skills`, so it never writes the process user's
+/// `~/.intent` tier that a desktop daemon on the same host also owns.
+fn bundled_skills_root(
+    policy: intent_core::HostCatalogPolicy,
+    user: Option<&crate::plugins::PluginPaths>,
+    data_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if policy.is_isolated() {
+        data_dir.map(|dir| dir.join("bundled-skills"))
+    } else {
+        user.map(crate::plugins::PluginPaths::bundled_skills_dir)
+    }
 }
 
 /// The marker file holding the written kit's [`intent_acp::intent_app_kit::skill_version`].
@@ -2185,6 +2206,32 @@ mod tests {
         ] {
             assert!(dir.join(file).is_file(), "{file}");
         }
+    }
+
+    /// A server (`TenantIsolated`) writes the skills it ships under its own
+    /// data dir, never the process user's `~/.intent` tier; a desktop keeps
+    /// `~/.intent/bundled-skills`.
+    #[test]
+    fn isolated_servers_write_bundled_skills_under_the_data_dir() {
+        use intent_core::HostCatalogPolicy::{HostLocal, TenantIsolated};
+        let home = Path::new("/home/op/.intent");
+        let user = Some(crate::plugins::PluginPaths::new(home));
+        let data = Path::new("/var/lib/intentd");
+
+        assert_eq!(
+            bundled_skills_root(TenantIsolated, user.as_ref(), Some(data)),
+            Some(data.join("bundled-skills"))
+        );
+        assert_eq!(
+            bundled_skills_root(TenantIsolated, user.as_ref(), None),
+            None,
+            "no data dir: list no bundled skills rather than fall back to $HOME"
+        );
+        assert_eq!(
+            bundled_skills_root(HostLocal, user.as_ref(), Some(data)),
+            Some(home.join("bundled-skills"))
+        );
+        assert_eq!(bundled_skills_root(HostLocal, None, Some(data)), None);
     }
 
     /// intentd writes the intent-app kit once per kit version and lists it
