@@ -5518,6 +5518,7 @@ impl AgentManager {
                     .any(|k| k.eq_ignore_ascii_case("authorization"));
                 if !has_auth {
                     let auth = crate::mcp_oauth::McpOauthService::new(&self.services.store)
+                        .with_egress_policy(self.services.egress_policy())
                         .authorization_header(id)
                         .await?;
                     if let Some(auth) = auth {

@@ -245,6 +245,7 @@ impl Services {
             self.source_control.clone(),
             self.github_api_base_uri.as_deref(),
             &self.secret_source(),
+            &self.egress_policy(),
         )
         .await
         {

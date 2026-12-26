@@ -367,11 +367,15 @@ impl Services {
                 let base =
                     crate::invite_ops::resolve_api_base_uri(self.github_api_base_uri.as_deref());
                 let (user, scopes) =
-                    intent_sourcecontrol::github::GitHubSourceControl::new(token, base.as_deref())
-                        .map_err(crate::pr_ops::map_sc_err)?
-                        .get_user_with_scopes()
-                        .await
-                        .map_err(|e| map_auth_error(target, e))?;
+                    intent_sourcecontrol::github::GitHubSourceControl::new_with_egress(
+                        token,
+                        base.as_deref(),
+                        self.egress_policy(),
+                    )
+                    .map_err(crate::pr_ops::map_sc_err)?
+                    .get_user_with_scopes()
+                    .await
+                    .map_err(|e| map_auth_error(target, e))?;
                 check_scopes(target, scopes.as_deref())?;
                 Account::new(
                     ForgeUser::github(&user),
@@ -381,9 +385,11 @@ impl Services {
                 )
             }
             Target::Gitlab { host } => {
-                let (user, scopes) = gitlab_auth::validate_pat_with_scopes(host, token)
-                    .await
-                    .map_err(|e| map_auth_error(target, e))?;
+                let egress_policy = self.egress_policy();
+                let (user, scopes) =
+                    gitlab_auth::validate_pat_with_scopes_and_egress(host, token, &egress_policy)
+                        .await
+                        .map_err(|e| map_auth_error(target, e))?;
                 let mut account = Account::new(
                     ForgeUser::gitlab(host.host(), &user),
                     repository::gitlab_user_to_wire(&user),
@@ -410,7 +416,15 @@ impl Services {
         let Target::Gitlab { host } = target else {
             return Ok(false);
         };
-        match gitlab_auth::refresh_grant(host, client_id, entry.store.clone()).await {
+        let egress_policy = self.egress_policy();
+        match gitlab_auth::refresh_grant_with_egress(
+            host,
+            client_id,
+            entry.store.clone(),
+            &egress_policy,
+        )
+        .await
+        {
             Ok(grant) => {
                 let scopes = grant.granted_scopes().map(<[String]>::to_vec);
                 secrets.persist_gitlab_grant(grant, lease.clone()).await?;
@@ -864,6 +878,23 @@ impl Services {
         token: Option<String>,
     ) -> Result<Value> {
         let target = self.collaboration_connect_target(provider, host)?;
+        let egress_policy = self.egress_policy();
+        if egress_policy.is_restricted() {
+            if let Target::Gitlab { host: gl_host } = &target {
+                intent_sourcecontrol::egress_http::validate_admission_url(
+                    gl_host.base_url(),
+                    &egress_policy,
+                )
+                .await
+                .map_err(|e| self.refuse_egress_url("collaboration.connect", e))?;
+                intent_sourcecontrol::egress_http::validate_admission_url(
+                    &gl_host.api_base(),
+                    &egress_policy,
+                )
+                .await
+                .map_err(|e| self.refuse_egress_url("collaboration.connect", e))?;
+            }
+        }
         let entry = self.collaboration_credential(&target).await?;
         let method = method.unwrap_or("device");
         if !matches!(method, "device" | "pat") {
@@ -912,11 +943,12 @@ impl Services {
             Target::Github => {
                 let base =
                     github_auth_ops::resolve_login_base_uri(self.github_login_base_uri.as_deref());
-                intent_sourcecontrol::device_flow::start_at_with_store(
+                intent_sourcecontrol::device_flow::start_at_with_store_and_egress(
                     &base,
                     &client_id,
                     target.scopes(),
                     entry.store.clone(),
+                    self.egress_policy(),
                 )
                 .await
                 .map(|(auth, flow)| {
@@ -931,19 +963,22 @@ impl Services {
                     )
                 })
             }
-            Target::Gitlab { host } => {
-                gitlab_auth::start_device_grant_with_store(host, &client_id, entry.store.clone())
-                    .await
-                    .map(|(a, f)| {
-                        (
-                            a.user_code,
-                            a.verification_uri_complete.unwrap_or(a.verification_uri),
-                            a.expires_in,
-                            a.interval,
-                            Flow::Gitlab(f, client_id.clone()),
-                        )
-                    })
-            }
+            Target::Gitlab { host } => gitlab_auth::start_device_grant_with_store_and_egress(
+                host,
+                &client_id,
+                entry.store.clone(),
+                self.egress_policy(),
+            )
+            .await
+            .map(|(a, f)| {
+                (
+                    a.user_code,
+                    a.verification_uri_complete.unwrap_or(a.verification_uri),
+                    a.expires_in,
+                    a.interval,
+                    Flow::Gitlab(f, client_id.clone()),
+                )
+            }),
         };
         let mut state = entry.state.lock().await;
         if self.settings_tasks.is_closed() {
@@ -1191,8 +1226,9 @@ impl Services {
             (Target::Github, Grant::Github(g)) => {
                 let base =
                     crate::invite_ops::resolve_api_base_uri(self.github_api_base_uri.as_deref());
+                let egress_policy = self.egress_policy();
                 let (user, scopes) = g
-                    .verify(base.as_deref())
+                    .verify_with_egress(base.as_deref(), egress_policy)
                     .await
                     .map_err(crate::pr_ops::map_sc_err)?;
                 check_scopes(target, scopes.as_deref())?;
@@ -1204,7 +1240,11 @@ impl Services {
                 )
             }
             (Target::Gitlab { host }, Grant::Gitlab(g, client_id)) => {
-                let (user, scopes) = g.verify(host).await.map_err(crate::pr_ops::map_sc_err)?;
+                let egress_policy = self.egress_policy();
+                let (user, scopes) = g
+                    .verify_with_egress(host, &egress_policy)
+                    .await
+                    .map_err(crate::pr_ops::map_sc_err)?;
                 check_scopes(target, scopes.as_deref())?;
                 let mut account = Account::new(
                     ForgeUser::gitlab(host.host(), &user),
@@ -1337,8 +1377,9 @@ impl Services {
             return Err(Error::IdentityMismatch);
         }
         let proof = self.proof_provider(&target);
+        let egress_policy = self.egress_policy();
         let created = proof
-            .create(&token, &nonce, &label)
+            .create_with_egress(&token, &nonce, &label, &egress_policy)
             .await
             .map_err(|e| github_auth_ops::map_identity_proof_err_for(target.provider(), e))?;
         let verified = self
@@ -1347,7 +1388,9 @@ impl Services {
         match verified {
             Ok(a) if a.identity == expected => {}
             other => {
-                let _ = proof.delete(&token, &created.proof_id).await;
+                let _ = proof
+                    .delete_with_egress(&token, &created.proof_id, &egress_policy)
+                    .await;
                 return Err(other.err().unwrap_or(Error::IdentityMismatch));
             }
         }
@@ -1361,7 +1404,9 @@ impl Services {
                 .as_ref()
                 .is_some_and(|id| id != &expected.external_user_id)
         {
-            let _ = proof.delete(&token, &created.proof_id).await;
+            let _ = proof
+                .delete_with_egress(&token, &created.proof_id, &egress_policy)
+                .await;
             return Err(Error::IdentityMismatch);
         }
         // Cleanup authorizes only proofs published by this precise credential
@@ -1369,7 +1414,9 @@ impl Services {
         let key = format!("identity.proof.{}", created.proof_id);
         let receipt = account.generation.clone();
         if let Err(e) = secrets.store(&key, &receipt).await {
-            let _ = proof.delete(&token, &created.proof_id).await;
+            let _ = proof
+                .delete_with_egress(&token, &created.proof_id, &egress_policy)
+                .await;
             return Err(e);
         }
         Ok((proof, created))
@@ -1420,7 +1467,7 @@ impl Services {
             return Err(Error::IdentityMismatch);
         }
         proof
-            .delete(&token, proof_id)
+            .delete_with_egress(&token, proof_id, &self.egress_policy())
             .await
             .map_err(|e| github_auth_ops::map_identity_proof_err_for(target.provider(), e))?;
         // Retain the receipt so repeat cleanup stays idempotent for this account.

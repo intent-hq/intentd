@@ -253,11 +253,12 @@ GitLab is supported alongside GitHub; there is no Labs switch. Connect a GitLab.
 self-managed GitLab account in **Settings → Connections** or during onboarding, by
 device sign-in or a personal access token. With it connected, sharing can pin
 invitations to GitLab accounts and a guest can join with a GitLab identity; on hosts
-that support GitLab checkout, **Add GitLab repo → Clone** lists GitLab projects. An
-older connected daemon shows an update note instead of the GitLab setup. On a
-self-hosted orchestrator, private-network GitHub or GitLab clone targets are blocked by
-default until the operator allowlists their host or CIDR via `INTENTD_EGRESS_ALLOWLIST`
-(cloud metadata endpoints stay blocked even when allowlisted).
+that support GitLab checkout, **Add GitLab repo → Clone** lists GitLab projects. An older connected daemon shows an update note instead of the GitLab setup. On a
+self-hosted orchestrator, private-network GitHub and GitLab connections (repository
+clones, API calls, sign-in, and PR monitoring) are blocked by default until the
+operator allowlists their host or CIDR via `INTENTD_EGRESS_ALLOWLIST` (cloud tenants
+cannot allowlist private endpoints, and cloud metadata endpoints stay blocked even
+when allowlisted).
 
 <!-- Sources: packages/intentd/crates/intent-services/src/{capability,invite_ops}.rs; packages/cloudlands-fe/src/lib/components/modals/ShareWorkspaceDialog.svelte; packages/cloudlands-fe/src/store/renderer/slices/user-preferences/user-preferences-slice.ts; packages/cloudlands-fe/src/features/deeplink/main/invite-attempt.ts; packages/cloudlands-fe/src/main/invite-window.ts; packages/cloudlands-fe/src/main/intent-protocol-client.ts; packages/cloudlands-fe/src/features/invite-progress/invite-progress-service.ts; packages/cloudlands-fe/src/routes/(app)/+layout.svelte; packages/cloudlands-fe/src/lib/components/settings/GitLabAuthConnection.svelte; packages/cloudlands-fe/src/features/onboarding/steps/OnboardingForgeStep.svelte; packages/cloudlands-fe/src/features/collaboration-auth/renderer/CollaborationSignInModal.svelte. -->
 
@@ -661,7 +662,7 @@ For MCP configuration, open **Connections → MCP servers**; its reference route
 
 Check the provider's official setup instructions before choosing a URL or local command. Creation connects by default; `enabled: false` saves a disabled server. For edits, read the full configuration first and preserve redacted credential placeholders; omitted keys are removed. When MCP is enabled, saving edits to an enabled server reconnects with the saved settings. Preserve its enabled value unless asked to change it. Check the returned status: saved does not mean connected. For `auth_required`, direct the user to the existing sign-in flow in **Connections → MCP servers**; keep tokens out of chat. Disabled MCP and connection errors must be reported as such.
 
-A failed local server start or restart reports `error` with `lastError`. Fix its configuration and retry; the failure remains visible until the server is stopped or another start replaces it.
+A failed local server start or restart reports `error` with `lastError`. Fix its configuration and retry; the failure remains visible until the server is stopped or another start replaces it. On a self-hosted orchestrator, remote HTTP/SSE MCP servers and OAuth token endpoints on a private network are blocked by default until the operator allowlists their host or CIDR via `INTENTD_EGRESS_ALLOWLIST`; private-network remote MCP endpoints are not available on Cloud tenants, and cloud metadata endpoints stay blocked even when allowlisted.
 
 **Skills in the sidebar.** The workspace sidebar's **Skills** section lists the project's skills first, then two collapsed groups: **Global** (skills the user installed in their home folder) and **Provider** (skills a provider syncs in, such as Claude account skills, plus the skills Intent ships). Clicking a skill opens it. Skills outside the project open read-only; to change one, edit its file in its own folder. Older versions show one flat list and cannot open skills outside the project.
 

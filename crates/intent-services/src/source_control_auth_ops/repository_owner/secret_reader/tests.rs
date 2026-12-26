@@ -182,13 +182,15 @@ pub(crate) async fn refresh_original(
         )
         .unwrap();
     let client = service.gitlab_client_id(host);
+    let egress_policy = service.egress_policy();
     assert!(crate::source_control_auth_ops::try_refresh(
         host,
         client.as_deref(),
         (*service.gitlab_secret_store).clone(),
         &service.secrets,
         &guard,
-        write
+        write,
+        &egress_policy,
     )
     .await
     .is_ok());

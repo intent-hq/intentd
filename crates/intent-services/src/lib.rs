@@ -2793,6 +2793,7 @@ impl Services {
     #[must_use]
     pub fn with_allow_test_clone_urls(mut self, allow: bool) -> Self {
         self.allow_test_clone_urls = allow.then_some(());
+        self.sync_egress_policy();
         self
     }
 
@@ -3041,6 +3042,7 @@ impl Services {
             intent_core::settings_file::DaemonMode::Regular
         };
         self.sync_mcp_stdio_policy();
+        self.sync_egress_policy();
         self
     }
 
@@ -3057,6 +3059,7 @@ impl Services {
     pub fn with_tenant_kind(mut self, kind: intent_core::TenantKind) -> Self {
         self.tenant_kind = kind;
         self.sync_mcp_stdio_policy();
+        self.sync_egress_policy();
         self
     }
 
@@ -3086,12 +3089,126 @@ impl Services {
     #[must_use]
     pub fn with_egress_allowlist(mut self, allowlist: intent_core::EgressAllowlist) -> Self {
         self.egress_allowlist = (!allowlist.is_empty()).then(|| Arc::new(allowlist));
+        self.sync_egress_policy();
         self
+    }
+
+    /// Synchronize the effective [`intent_core::EgressPolicy`] onto long-lived
+    /// sub-components (`McpHub` and `RepositoryConnectionDirectory`).
+    ///
+    /// Note: both sub-components hold shared `Arc<RwLock<EgressPolicy>>` cells
+    /// across `Services::clone()`. In production, builder methods run once per
+    /// tenant before sharing `Services`; tests needing independent policies
+    /// should construct separate `Services` instances instead of cloning one
+    /// and mutating its policy.
+    fn sync_egress_policy(&self) {
+        let policy = self.egress_policy();
+        self.mcp_hub.set_egress_policy(policy.clone());
+        self.repository_connection_directory
+            .set_egress_policy(policy);
+    }
+
+    /// Format an SSRF egress refusal consistently with clone-URL admission.
+    pub(crate) fn refuse_egress_url(&self, context: &str, detail: impl std::fmt::Display) -> Error {
+        match self.tenant_kind() {
+            intent_core::TenantKind::Cloud => Error::CloudManaged(format!(
+                "{context}: URL is not allowed for an Intent cloud tenant: {detail}"
+            )),
+            intent_core::TenantKind::SelfHosted => Error::OrchestratorMode(format!(
+                "{context}: URL refused by orchestrator SSRF policy: {detail}; \
+                 add the host or CIDR to {} to allow a private endpoint",
+                intent_core::EGRESS_ALLOWLIST_ENV
+            )),
+        }
+    }
+
+    async fn validate_settings_egress_admission(&self, changes: &serde_json::Value) -> Result<()> {
+        let egress_policy = self.egress_policy();
+        if !egress_policy.is_restricted() {
+            return Ok(());
+        }
+        let Some(entries) = changes.as_array() else {
+            return Ok(());
+        };
+        for entry in entries {
+            let Some(path) = entry.get("path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if path == "mcp.servers" {
+                let parsed_map = match entry.get("value") {
+                    Some(serde_json::Value::Object(map)) => Some(map.clone()),
+                    Some(serde_json::Value::String(raw)) if !raw.trim().is_empty() => {
+                        serde_json::from_str::<serde_json::Value>(raw)
+                            .ok()
+                            .and_then(|v| v.as_object().cloned())
+                    }
+                    _ => None,
+                };
+                if let Some(map) = parsed_map {
+                    for cfg in map.values() {
+                        let transport = cfg.get("transport").and_then(|v| v.as_str());
+                        if transport == Some("stdio") {
+                            continue;
+                        }
+                        if let Some(url) = cfg
+                            .get("url")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            intent_sourcecontrol::egress_http::validate_admission_url(
+                                url,
+                                &egress_policy,
+                            )
+                            .await
+                            .map_err(|e| self.refuse_egress_url(path, e))?;
+                        }
+                    }
+                }
+                continue;
+            }
+            let Some(raw) = entry.get("value").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match path {
+                "sourceControl.github.apiBaseUrl"
+                | "sourceControl.gitlab.instanceBaseUrl"
+                | "sourceControl.gitlab.apiBaseUrl" => {
+                    intent_sourcecontrol::egress_http::validate_admission_url(
+                        trimmed,
+                        &egress_policy,
+                    )
+                    .await
+                    .map_err(|e| self.refuse_egress_url(path, e))?;
+                }
+                "sourceControl.gitlab.host" => {
+                    let parsed = intent_sourcecontrol::gitlab_auth::GitlabHost::parse(trimmed)
+                        .map_err(|e| {
+                            Error::InvalidParams(format!("invalid sourceControl.gitlab.host: {e}"))
+                        })?;
+                    intent_sourcecontrol::egress_http::validate_admission_url(
+                        &parsed.api_base(),
+                        &egress_policy,
+                    )
+                    .await
+                    .map_err(|e| self.refuse_egress_url(path, e))?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Outbound SSRF egress policy for this daemon or server tenant.
     #[must_use]
     pub fn egress_policy(&self) -> intent_core::EgressPolicy {
+        if self.allows_test_clone_urls() {
+            return intent_core::EgressPolicy::Unrestricted;
+        }
         let empty = intent_core::EgressAllowlist::default();
         let allowlist = self.egress_allowlist.as_deref().unwrap_or(&empty);
         intent_core::EgressPolicy::for_daemon(self.tenant_kind, self.orchestrator_mode(), allowlist)
@@ -7384,7 +7501,7 @@ impl Services {
     /// their own `mcp_oauth_tokens` table (§9.4); wire reads are presence-only,
     /// so no secret store or hub dependency is needed here.
     fn mcp_oauth_service(&self) -> mcp_oauth::McpOauthService<'_> {
-        mcp_oauth::McpOauthService::new(&self.store)
+        mcp_oauth::McpOauthService::new(&self.store).with_egress_policy(self.egress_policy())
     }
 
     /// Borrow the underlying store (composition-root / diagnostics use).
@@ -8030,6 +8147,7 @@ impl Services {
             self.source_control.clone(),
             self.github_api_base_uri.as_deref(),
             &self.secret_source(),
+            &self.egress_policy(),
         )
         .await?;
         for (root_id, repo, numbers) in targets {
@@ -8146,6 +8264,7 @@ impl Services {
             self.source_control.clone(),
             self.github_api_base_uri.as_deref(),
             &self.secret_source(),
+            &self.egress_policy(),
         )
         .await?;
         self.refresh_workspace_pr_with_sc(ws, &sc).await
@@ -23203,7 +23322,10 @@ impl WorkspaceApi for Services {
                     }
                 }
             }
-            Ok(mcp_servers::test_connection(&url, &headers).await)
+            Ok(
+                mcp_servers::test_connection_with_egress(&url, &headers, &self.egress_policy())
+                    .await,
+            )
         })
     }
 
@@ -26568,11 +26690,13 @@ impl WorkspaceApi for Services {
                         let source_control = services.source_control.clone();
                         let api_base = services.github_api_base_uri.clone();
                         let secrets = services.secret_source();
+                        let egress_policy = services.egress_policy();
                         match boxed_await(|| async move {
                             pr_ops::resolve_source_control(
                                 source_control,
                                 api_base.as_deref(),
                                 &secrets,
+                                &egress_policy,
                             )
                             .await
                         })
@@ -37601,6 +37725,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let pr = sc
@@ -37802,6 +37927,7 @@ impl WorkspaceApi for Services {
                     self.source_control.clone(),
                     self.github_api_base_uri.as_deref(),
                     &self.secret_source(),
+                    &self.egress_policy(),
                 )
                 .await
                 .ok()?;
@@ -37959,6 +38085,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
@@ -38022,6 +38149,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
@@ -38056,6 +38184,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
@@ -38095,6 +38224,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
@@ -38137,6 +38267,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
@@ -38197,6 +38328,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let page = sc
@@ -38256,6 +38388,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let page = sc
@@ -38310,6 +38443,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
@@ -38356,6 +38490,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let page = sc
@@ -38387,6 +38522,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
@@ -38415,6 +38551,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let page = sc
@@ -38465,6 +38602,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
@@ -38527,6 +38665,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let page = sc
@@ -38575,6 +38714,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
@@ -38612,6 +38752,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
@@ -38641,6 +38782,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
@@ -38670,6 +38812,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let is_resolved = sc
@@ -38692,6 +38835,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let is_resolved = sc
@@ -38714,6 +38858,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             match sc.get_repo(&owner, &repo).await {
@@ -38736,6 +38881,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let owners = sc.list_repo_owners().await.map_err(pr_ops::map_sc_err)?;
@@ -38754,6 +38900,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let created = sc
@@ -38799,6 +38946,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let page = sc
@@ -38910,6 +39058,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner.clone(), repo.clone());
@@ -38970,6 +39119,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner.clone(), repo.clone());
@@ -39023,6 +39173,7 @@ impl WorkspaceApi for Services {
                     injected,
                     self.github_api_base_uri.as_deref(),
                     &self.secret_source(),
+                    &self.egress_policy(),
                 )
                 .await
                 {
@@ -39081,11 +39232,12 @@ impl WorkspaceApi for Services {
             // Fix the flow's store to this instance's file store (the daemon
             // default in production) instead of letting `start_at` resolve
             // and migrate the home default behind an injected store.
-            let (auth, flow) = intent_sourcecontrol::device_flow::start_at_with_store(
+            let (auth, flow) = intent_sourcecontrol::device_flow::start_at_with_store_and_egress(
                 &base_uri,
                 &client_id,
                 intent_sourcecontrol::device_flow::DEFAULT_SCOPES,
                 (*self.gitlab_secret_store).clone(),
+                self.egress_policy(),
             )
             .await
             .map_err(pr_ops::map_sc_err)?;
@@ -39213,6 +39365,7 @@ impl WorkspaceApi for Services {
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
+                &self.egress_policy(),
             )
             .await?;
             let users = sc
@@ -39438,6 +39591,7 @@ impl WorkspaceApi for Services {
                             self.source_control.clone(),
                             self.github_api_base_uri.as_deref(),
                             &self.secret_source(),
+                            &self.egress_policy(),
                         )
                         .await
                         {
@@ -39668,6 +39822,7 @@ impl WorkspaceApi for Services {
                         None => match pr_ops::default_forge_registry(
                             self.github_api_base_uri.as_deref(),
                             &self.secret_source(),
+                            &self.egress_policy(),
                         )
                         .await
                         {
@@ -42847,6 +43002,7 @@ impl Services {
             self.source_control.clone(),
             self.github_api_base_uri.as_deref(),
             &self.secret_source(),
+            &self.egress_policy(),
         )
         .await?;
 
@@ -42905,6 +43061,7 @@ impl Services {
             self.source_control.clone(),
             self.github_api_base_uri.as_deref(),
             &self.secret_source(),
+            &self.egress_policy(),
         )
         .await?;
         let options = intent_sourcecontrol::MergeOptions {
@@ -45350,6 +45507,7 @@ impl Services {
         }
         // Reject malformed/pinned mixed batches before any secret write.
         self.settings_service().validate_update(&changes)?;
+        self.validate_settings_egress_admission(&changes).await?;
         let repository_write =
             self.prepare_gitlab_repository_settings(&changes, credential_guard)?;
         native.lock().unwrap().write.clone_from(&repository_write);

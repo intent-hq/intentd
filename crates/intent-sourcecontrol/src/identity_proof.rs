@@ -164,8 +164,13 @@ fn map_octocrab(err: octocrab::Error) -> IdentityProofError {
     }
 }
 
-fn client(token: &str, api_base_url: Option<&str>) -> Result<GitHubSourceControl> {
-    GitHubSourceControl::new(token, api_base_url).map_err(IdentityProofError::Other)
+fn client(
+    token: &str,
+    api_base_url: Option<&str>,
+    egress_policy: intent_core::EgressPolicy,
+) -> Result<GitHubSourceControl> {
+    GitHubSourceControl::new_with_egress(token, api_base_url, egress_policy)
+        .map_err(IdentityProofError::Other)
 }
 
 /// `GET /user`: the token owner's login plus the granted-scopes header.
@@ -204,7 +209,28 @@ pub async fn create_proof_gist(
     nonce: &str,
     host_label: &str,
 ) -> Result<ProofGist> {
-    let sc = client(token, api_base_url)?;
+    create_proof_gist_with_egress(
+        token,
+        api_base_url,
+        nonce,
+        host_label,
+        intent_core::EgressPolicy::Unrestricted,
+    )
+    .await
+}
+
+/// [`create_proof_gist`] enforcing `egress_policy`.
+///
+/// # Errors
+/// As [`create_proof_gist`].
+pub async fn create_proof_gist_with_egress(
+    token: &str,
+    api_base_url: Option<&str>,
+    nonce: &str,
+    host_label: &str,
+    egress_policy: intent_core::EgressPolicy,
+) -> Result<ProofGist> {
+    let sc = client(token, api_base_url, egress_policy)?;
     let crab = sc.client();
     let (login, scopes) = user_and_scopes(&crab).await?;
     if !has_gist_scope(scopes.as_deref()) {
@@ -281,7 +307,26 @@ pub async fn delete_proof_gist(
     api_base_url: Option<&str>,
     gist_id: &str,
 ) -> Result<()> {
-    let sc = client(token, api_base_url)?;
+    delete_proof_gist_with_egress(
+        token,
+        api_base_url,
+        gist_id,
+        intent_core::EgressPolicy::Unrestricted,
+    )
+    .await
+}
+
+/// [`delete_proof_gist`] enforcing `egress_policy`.
+///
+/// # Errors
+/// As [`delete_proof_gist`].
+pub async fn delete_proof_gist_with_egress(
+    token: &str,
+    api_base_url: Option<&str>,
+    gist_id: &str,
+    egress_policy: intent_core::EgressPolicy,
+) -> Result<()> {
+    let sc = client(token, api_base_url, egress_policy)?;
     let crab = sc.client();
     let (_login, scopes) = user_and_scopes(&crab).await?;
     if !has_gist_scope(scopes.as_deref()) {

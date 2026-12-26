@@ -76,6 +76,7 @@ impl crate::Services {
                             .map(Reply::Token)
                     } else {
                         let client_id = worker.gitlab_client_id(&host);
+                        let egress_policy = worker.egress_policy();
                         probe_gitlab_owned(
                             &worker.secrets,
                             &worker_gate,
@@ -86,6 +87,7 @@ impl crate::Services {
                             &worker.gitlab_credential_gate,
                             worker.event_bus.as_ref(),
                             worker.secret_source().allows_host_credentials(),
+                            &egress_policy,
                         )
                         .await
                         .map(Reply::Probe)
@@ -160,6 +162,7 @@ impl crate::Services {
             ));
         }
         let client_id = self.gitlab_client_id(host);
+        let egress_policy = self.egress_policy();
         let (refreshed, guard) = refresh_stored_credential_if_needed(
             &self.secrets,
             host,
@@ -169,6 +172,7 @@ impl crate::Services {
             &self.gitlab_credential_gate,
             guard,
             retained,
+            &egress_policy,
         )
         .await?;
         let Some((credential, _)) = refreshed else {

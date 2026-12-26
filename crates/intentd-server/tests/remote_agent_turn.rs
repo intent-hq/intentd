@@ -1515,6 +1515,16 @@ async fn a_tenant_http_mcp_server_reaches_its_machine_agents_and_stdio_is_refuse
         return;
     }
     let mcp_url = http_mcp_server().await;
+    // The mock HTTP MCP server listens on loopback; self-hosted orchestrators
+    // block private/loopback MCP targets by default unless allowlisted.
+    let mcp_host_port = mcp_url
+        .strip_prefix("http://")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap();
+    intentd_server::init_egress_allowlist(Some(mcp_host_port))
+        .expect("allow test loopback MCP server");
     let dir = tempfile::tempdir().unwrap();
     let tenant = format!("mcp-{}", uuid::Uuid::new_v4().simple());
 

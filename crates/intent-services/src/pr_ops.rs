@@ -65,6 +65,7 @@ pub(crate) async fn resolve_source_control(
     injected: Option<Arc<dyn SourceControl>>,
     override_uri: Option<&str>,
     secrets: &intent_core::SharedSecretStore,
+    egress_policy: &intent_core::EgressPolicy,
 ) -> Result<Arc<dyn SourceControl>> {
     if let Some(reason) = secrets.quarantine_reason(intent_sourcecontrol::token::SECRET_ACCOUNT) {
         tracing::warn!(
@@ -80,7 +81,7 @@ pub(crate) async fn resolve_source_control(
     if let Some(sc) = injected {
         return Ok(sc);
     }
-    default_forge_registry(override_uri, secrets)
+    default_forge_registry(override_uri, secrets, egress_policy)
         .await
         .map_err(map_sc_err)
 }
@@ -96,9 +97,11 @@ pub(crate) async fn resolve_source_control(
 pub(crate) async fn default_forge_registry(
     override_uri: Option<&str>,
     secrets: &intent_core::SharedSecretStore,
+    egress_policy: &intent_core::EgressPolicy,
 ) -> std::result::Result<Arc<dyn SourceControl>, intent_sourcecontrol::Error> {
     let mut settings = SourceControlSettings::default();
     settings.github.api_base_url = crate::invite_ops::resolve_api_base_uri(override_uri);
+    settings.egress_policy = egress_policy.clone();
     SourceControlRegistry::from_settings(&settings, secrets).await
 }
 

@@ -379,6 +379,7 @@ async fn refresh_original(
         )
         .map_err(|_| Error::Indeterminate)?;
     let client = service.gitlab_client_id(host);
+    let egress_policy = service.egress_policy();
     crate::source_control_auth_ops::try_refresh(
         host,
         client.as_deref(),
@@ -386,6 +387,7 @@ async fn refresh_original(
         &service.secrets,
         &guard,
         write,
+        &egress_policy,
     )
     .await
     .map_err(|_| Error::Indeterminate)

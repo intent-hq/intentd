@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 
 use super::{IdentityProofError, Result, PROOF_FILE_NAME};
 use crate::error::Error;
-use crate::gitlab_auth::{http_client, GitlabHost};
+use crate::gitlab_auth::{http_client_for_url, GitlabHost};
 
 /// The `author` of a proof snippet, as `GET /api/v4/snippets/:id` reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,19 +156,35 @@ pub async fn create_proof_snippet(
     nonce: &str,
     host_label: &str,
 ) -> Result<ProofSnippet> {
-    let client = http_client()?;
+    create_proof_snippet_with_egress(
+        host,
+        token,
+        nonce,
+        host_label,
+        &intent_core::EgressPolicy::Unrestricted,
+    )
+    .await
+}
+
+/// [`create_proof_snippet`] enforcing `egress_policy` (DNS-pinned, `.no_proxy()`, no redirects).
+///
+/// # Errors
+/// As [`create_proof_snippet`].
+pub async fn create_proof_snippet_with_egress(
+    host: &GitlabHost,
+    token: &str,
+    nonce: &str,
+    host_label: &str,
+    egress_policy: &intent_core::EgressPolicy,
+) -> Result<ProofSnippet> {
+    let url = format!("{}/snippets", host.api_base());
+    let client = http_client_for_url(&url, egress_policy).await?;
     let body = json!({
         "title": proof_title(host_label),
         "visibility": "public",
         "files": [{ "file_path": PROOF_FILE_NAME, "content": proof_content(nonce, host_label) }],
     });
-    let response = send(
-        client
-            .post(format!("{}/snippets", host.api_base()))
-            .json(&body),
-        Some(token),
-    )
-    .await?;
+    let response = send(client.post(url).json(&body), Some(token)).await?;
     let status = response.status();
     match status.as_u16() {
         401 => {
@@ -261,11 +277,31 @@ async fn snippet_json(response: reqwest::Response) -> Result<Value> {
 /// (`403` — a token without the `api` scope, same as `create`);
 /// [`IdentityProofError::Unreachable`] on transport failure.
 pub async fn delete_proof_snippet(host: &GitlabHost, token: &str, snippet_id: &str) -> Result<()> {
+    delete_proof_snippet_with_egress(
+        host,
+        token,
+        snippet_id,
+        &intent_core::EgressPolicy::Unrestricted,
+    )
+    .await
+}
+
+/// [`delete_proof_snippet`] enforcing `egress_policy` (DNS-pinned, `.no_proxy()`, no redirects).
+///
+/// # Errors
+/// As [`delete_proof_snippet`].
+pub async fn delete_proof_snippet_with_egress(
+    host: &GitlabHost,
+    token: &str,
+    snippet_id: &str,
+    egress_policy: &intent_core::EgressPolicy,
+) -> Result<()> {
     if !valid_snippet_id(snippet_id) {
         return Ok(());
     }
-    let client = http_client()?;
     let path = format!("/snippets/{snippet_id}");
+    let url = format!("{}{path}", host.api_base());
+    let client = http_client_for_url(&url, egress_policy).await?;
     let snippet = match read_snippet(host, &client, &path, Some(token)).await? {
         Read::Ok(response) => snippet_json(response).await?,
         Read::Missing => return Ok(()),
@@ -370,6 +406,25 @@ pub async fn verify_proof_snippet(
     snippet_id: &str,
     own_token: Option<&str>,
 ) -> Result<ProofSnippetView> {
+    verify_proof_snippet_with_egress(
+        host,
+        snippet_id,
+        own_token,
+        &intent_core::EgressPolicy::Unrestricted,
+    )
+    .await
+}
+
+/// [`verify_proof_snippet`] enforcing `egress_policy` (DNS-pinned, `.no_proxy()`, no redirects).
+///
+/// # Errors
+/// As [`verify_proof_snippet`].
+pub async fn verify_proof_snippet_with_egress(
+    host: &GitlabHost,
+    snippet_id: &str,
+    own_token: Option<&str>,
+    egress_policy: &intent_core::EgressPolicy,
+) -> Result<ProofSnippetView> {
     if !valid_snippet_id(snippet_id) {
         return Err(IdentityProofError::NotFound {
             proof_id: snippet_id.to_string(),
@@ -378,7 +433,8 @@ pub async fn verify_proof_snippet(
     let unverifiable = || IdentityProofError::Unverifiable {
         host: host.host().to_string(),
     };
-    let client = http_client()?;
+    let url = format!("{}/snippets/{snippet_id}", host.api_base());
+    let client = http_client_for_url(&url, egress_policy).await?;
     if let Read::Ok(view) = read_view(host, &client, snippet_id, None).await? {
         return Ok(view);
     }

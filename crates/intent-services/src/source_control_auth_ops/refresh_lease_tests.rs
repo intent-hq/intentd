@@ -133,6 +133,7 @@ async fn processes(count: usize) -> (tempfile::TempDir, Vec<Services>) {
 
 async fn refresh(svc: &Services, host: &GitlabHost) -> Result<(), RefreshFailure> {
     let guard = svc.gitlab_credential_gate.lock().await;
+    let egress_policy = svc.egress_policy();
     try_refresh(
         host,
         Some("lease-client"),
@@ -140,6 +141,7 @@ async fn refresh(svc: &Services, host: &GitlabHost) -> Result<(), RefreshFailure
         &svc.secrets,
         &guard,
         None,
+        &egress_policy,
     )
     .await
 }

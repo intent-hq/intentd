@@ -131,6 +131,7 @@ pub struct DeviceFlow {
     device_code: SecretString,
     interval: u64,
     store: FileSecretStore,
+    egress_policy: intent_core::EgressPolicy,
     /// Optional pre-persist hook plus the API base its client talks to
     /// (`None` = api.github.com).
     identity_guard: Option<(Option<String>, IdentityGuard)>,
@@ -145,8 +146,11 @@ pub const DEFAULT_LOGIN_BASE_URI: &str = "https://github.com";
 /// shares the API client's proxy-aware pool and connect/read/write timeouts,
 /// so a dead connection fails instead of pending forever
 /// (intent-hq/monorepo#1988) and a configured proxy carries the sign-in.
-fn login_client(base_uri: &str) -> Result<octocrab::Octocrab> {
-    crate::github_transport::login_client(base_uri)
+fn login_client(
+    base_uri: &str,
+    egress_policy: intent_core::EgressPolicy,
+) -> Result<octocrab::Octocrab> {
+    crate::github_transport::login_client_with_egress(base_uri, egress_policy)
 }
 
 /// Start a device flow against the login `base_uri` (github.com in
@@ -168,6 +172,28 @@ pub async fn start_at_with_store(
     scopes: &[&str],
     store: FileSecretStore,
 ) -> Result<(DeviceAuthorization, DeviceFlow)> {
+    start_at_with_store_and_egress(
+        base_uri,
+        client_id,
+        scopes,
+        store,
+        intent_core::EgressPolicy::Unrestricted,
+    )
+    .await
+}
+
+/// [`start_at_with_store`] enforcing `egress_policy` on the login client and
+/// any post-grant identity-guard API calls.
+///
+/// # Errors
+/// As [`start_at_with_store`].
+pub async fn start_at_with_store_and_egress(
+    base_uri: &str,
+    client_id: &str,
+    scopes: &[&str],
+    store: FileSecretStore,
+    egress_policy: intent_core::EgressPolicy,
+) -> Result<(DeviceAuthorization, DeviceFlow)> {
     if client_id.trim().is_empty() {
         return Err(Error::Config(
             "github device flow requires a non-empty oauth client id \
@@ -175,7 +201,7 @@ pub async fn start_at_with_store(
                 .to_string(),
         ));
     }
-    let crab = login_client(base_uri)?;
+    let crab = login_client(base_uri, egress_policy.clone())?;
     let client_id = SecretString::from(client_id.to_string());
     let codes = crab.authenticate_as_device(&client_id, scopes).await?;
     let auth = DeviceAuthorization {
@@ -190,6 +216,7 @@ pub async fn start_at_with_store(
         device_code: SecretString::from(codes.device_code),
         interval: codes.interval,
         store,
+        egress_policy,
         identity_guard: None,
         persistence: None,
     };
@@ -241,9 +268,10 @@ impl DeviceFlow {
                 let mut lease = None;
                 if let Some((api_base_uri, guard)) = &self.identity_guard {
                     let client: Arc<dyn SourceControl> =
-                        Arc::new(crate::github::GitHubSourceControl::new(
+                        Arc::new(crate::github::GitHubSourceControl::new_with_egress(
                             grant.access_token.expose_secret(),
                             api_base_uri.as_deref(),
+                            self.egress_policy.clone(),
                         )?);
                     match guard(client).await {
                         Ok(held) => lease = Some(held),
@@ -366,10 +394,26 @@ impl GithubGrant {
         &self,
         api_base: Option<&str>,
     ) -> Result<(crate::UserIdentity, Option<Vec<String>>)> {
-        let (user, scopes) =
-            crate::github::GitHubSourceControl::new(self.access_token.expose_secret(), api_base)?
-                .get_user_with_scopes()
-                .await?;
+        self.verify_with_egress(api_base, intent_core::EgressPolicy::Unrestricted)
+            .await
+    }
+
+    /// [`Self::verify`] enforcing `egress_policy`.
+    ///
+    /// # Errors
+    /// As [`Self::verify`].
+    pub async fn verify_with_egress(
+        &self,
+        api_base: Option<&str>,
+        egress_policy: intent_core::EgressPolicy,
+    ) -> Result<(crate::UserIdentity, Option<Vec<String>>)> {
+        let (user, scopes) = crate::github::GitHubSourceControl::new_with_egress(
+            self.access_token.expose_secret(),
+            api_base,
+            egress_policy,
+        )?
+        .get_user_with_scopes()
+        .await?;
         Ok((user, scopes.or_else(|| self.scopes.clone())))
     }
 

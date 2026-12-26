@@ -1132,6 +1132,7 @@ async fn github_quarantined_credential_blocks_shared_resolver_env_fallback() {
                 None,
                 svc.github_api_base_uri.as_deref(),
                 &svc.secret_source(),
+                &svc.egress_policy(),
             )
             .await
             .is_err(),

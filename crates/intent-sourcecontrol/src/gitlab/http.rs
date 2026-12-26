@@ -95,7 +95,23 @@ impl GitLabSourceControl {
                 None,
             )
         };
-        let mut request = self.client.request(method, url).query(query);
+        let pinned_client = if self.egress_policy.is_restricted() {
+            Some(
+                crate::egress_http::build_pinned_client_no_retry(
+                    url.as_str(),
+                    &self.egress_policy,
+                    Some(std::time::Duration::from_secs(10)),
+                    std::time::Duration::from_secs(30),
+                    Some("intent-sourcecontrol"),
+                )
+                .await
+                .map_err(Error::Config)?,
+            )
+        } else {
+            None
+        };
+        let active_client = pinned_client.as_ref().unwrap_or(&self.client);
+        let mut request = active_client.request(method, url).query(query);
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -115,8 +131,7 @@ impl GitLabSourceControl {
         // The pinned transport may continue an already admitted request (including
         // a recovered unstarted pooled request); retirement cannot recall it.
         let (request, receipt) = admitted.into_parts();
-        let mut response = self
-            .client
+        let mut response = active_client
             .execute(request)
             .await
             .map_err(|_| uncertain())?;
