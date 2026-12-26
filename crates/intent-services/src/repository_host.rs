@@ -44,6 +44,39 @@ pub struct CloudEnsureResponse {
     pub created: bool,
 }
 
+/// Parameters for importing a transfer git bundle directly into the central
+/// repository service (`POST /v1/tenants/{t}/repos:importBundle`), without
+/// spawning pod-local `git` or writing a server checkout.
+#[derive(Debug, Clone)]
+pub struct CloudImportBundleRequest {
+    pub provider: String,
+    pub host: String,
+    pub owner: String,
+    pub name: String,
+    pub hub_key: String,
+    pub remote_url: String,
+    pub default_branch: Option<String>,
+    pub workspace_id: String,
+    pub workspace_branch: String,
+    pub workspace_head_sha: String,
+    pub workspace_wip_commit_sha: Option<String>,
+    pub base_ref: Option<String>,
+    pub base_sha: Option<String>,
+    pub tracking_refs: Vec<(String, String)>,
+    pub bundle_path: PathBuf,
+}
+
+/// Result of importing a transfer git bundle into the central repository service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudImportBundleResponse {
+    pub repo_id: String,
+    pub default_branch: Option<String>,
+    pub bytes: i64,
+    pub created: bool,
+    pub refs_updated: usize,
+    pub head_sha: String,
+}
+
 /// The directory name prefix of a local home-push sink: an empty bare
 /// repository in the temp folder that takes a discarded home push and is
 /// removed after it.
@@ -117,6 +150,20 @@ pub trait RepositoryHost: Send + Sync + 'static {
         &'a self,
         req: &'a CloudEnsureRequest,
     ) -> BoxFuture<'a, Result<Option<CloudEnsureResponse>>> {
+        let _ = req;
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Import a transfer `git/repo.bundle` directly into the repository service
+    /// without materializing a local checkout on the server.
+    ///
+    /// Returns `Ok(None)` for [`LocalRepositoryHost`], `Ok(Some(_))` when the
+    /// repository service ingested the bundle, or an error when a repository
+    /// service is required but unconfigured.
+    fn import_cloud_bundle<'a>(
+        &'a self,
+        req: &'a CloudImportBundleRequest,
+    ) -> BoxFuture<'a, Result<Option<CloudImportBundleResponse>>> {
         let _ = req;
         Box::pin(async { Ok(None) })
     }
@@ -756,6 +803,13 @@ impl RepositoryHost for UnconfiguredCloudRepositoryHost {
         &'a self,
         _req: &'a CloudEnsureRequest,
     ) -> BoxFuture<'a, Result<Option<CloudEnsureResponse>>> {
+        Box::pin(async { Err(Self::refused()) })
+    }
+
+    fn import_cloud_bundle<'a>(
+        &'a self,
+        _req: &'a CloudImportBundleRequest,
+    ) -> BoxFuture<'a, Result<Option<CloudImportBundleResponse>>> {
         Box::pin(async { Err(Self::refused()) })
     }
 

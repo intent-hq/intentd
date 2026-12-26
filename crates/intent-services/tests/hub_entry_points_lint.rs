@@ -59,6 +59,7 @@ const PORT_CALLS: &[&str] = &[
     "forge_upload_pack_command",
     "forge_upload_pack_session",
     "holds_local_mirror",
+    "import_cloud_bundle",
     "open_forge_upload_pack_session",
     "open_receive_pack_session",
     "open_upload_pack_session",
@@ -109,6 +110,7 @@ const NODE_GIT: &str = "crates/intent-node-connections/src/git.rs";
 const NODE_INBOUND: &str = "crates/intent-node-connections/src/inbound.rs";
 const LINK_CHECKOUT: &str = "crates/intent-node-connections/src/link/checkout.rs";
 const REMOTE_INBOUND: &str = "crates/intent-svc-remote/src/inbound.rs";
+const TRANSFER_IMPORT: &str = "crates/intent-svc-transfer/src/transfer_import.rs";
 
 /// Golden table of every §12 hub and mirror entry point, sorted by
 /// `(file, function)`.
@@ -661,6 +663,22 @@ const ENTRY_POINTS: &[EntryPoint] = &[
         file: "crates/intent-svc-remote/src/lib.rs",
         function: "git_storage",
         route: Route::Port(&["git_storage"]),
+    },
+    // §12 #1 — workspace transfer import directly into the repository service
+    EntryPoint {
+        file: TRANSFER_IMPORT,
+        function: "materialize_imported_git",
+        route: Route::Port(&["holds_local_mirror", "import_cloud_bundle"]),
+    },
+    EntryPoint {
+        file: TRANSFER_IMPORT,
+        function: "rollback_imported_git",
+        route: Route::Port(&["delete_workspace_refs"]),
+    },
+    EntryPoint {
+        file: TRANSFER_IMPORT,
+        function: "workspace_import_commit_body",
+        route: Route::Port(&["holds_local_mirror"]),
     },
     // §12 #9 — server watcher gate
     EntryPoint {

@@ -3,6 +3,7 @@
 //! refusals, stale fence refusals, busy concurrency limits, and streaming.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,9 +17,10 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use intent_object_store::TenantId;
 use intentd_repos::api::{
     serve_internal_h2, BoxAsyncRead, BoxAsyncWrite, EnsureApiRequest, EnsureApiResponse,
-    FetchApiRequest, FetchApiResponse, PushToForgeApiRequest, PushToForgeApiResponse,
-    ReceivePackHeader, RefEntry, RefExpectationDto, ReposApiState, ReposBackend, SecretToken,
-    UpdateRefsRequest, UploadPackHeader, RECEIVE_PACK_HEADER, UPLOAD_PACK_HEADER,
+    FetchApiRequest, FetchApiResponse, ImportBundleApiRequest, ImportBundleApiResponse,
+    PushToForgeApiRequest, PushToForgeApiResponse, ReceivePackHeader, RefEntry, RefExpectationDto,
+    ReposApiState, ReposBackend, SecretToken, UpdateRefsRequest, UploadPackHeader,
+    RECEIVE_PACK_HEADER, UPLOAD_PACK_HEADER,
 };
 use intentd_repos::config::{LimitsConfig, ReposConfig};
 use intentd_repos::error::{ApiError, QuotaLimitKind};
@@ -255,6 +257,50 @@ impl ReposBackend for FakeBackend {
             default_branch: Some("main".into()),
             bytes: i64::try_from(add_bytes).unwrap_or(1024),
             created: true,
+        })
+    }
+
+    async fn import_bundle(
+        &self,
+        tenant: &TenantId,
+        req: ImportBundleApiRequest,
+        bundle_path: &Path,
+    ) -> Result<ImportBundleApiResponse, ApiError> {
+        self.check_fence(tenant.as_str(), req.tenant_lease_epoch)?;
+        let bundle_len = std::fs::metadata(bundle_path)
+            .map_err(|e| ApiError::Internal(format!("stat bundle: {e}")))?
+            .len();
+        let mut repos = self.repos.lock().unwrap();
+        let repo_id = format!("repo-{}", repos.len() + 1);
+        let mut refs = BTreeMap::from([
+            (
+                format!("refs/heads/{}", req.workspace_branch),
+                req.workspace_head_sha.clone(),
+            ),
+            (
+                format!("refs/intent/ws/{}/home/head", req.workspace_id),
+                req.workspace_head_sha.clone(),
+            ),
+        ]);
+        if let Some(wip) = req.workspace_wip_commit_sha {
+            refs.insert(format!("refs/intent/ws/{}/home/wip", req.workspace_id), wip);
+        }
+        let refs_updated = refs.len();
+        repos.insert(
+            repo_id.clone(),
+            FakeRepo {
+                owner_tenant: tenant.as_str().to_owned(),
+                refs,
+                bytes: i64::try_from(bundle_len).unwrap_or(0),
+            },
+        );
+        Ok(ImportBundleApiResponse {
+            repo_id,
+            default_branch: req.default_branch.or(Some(req.workspace_branch)),
+            bytes: i64::try_from(bundle_len).unwrap_or(0),
+            created: true,
+            refs_updated,
+            head_sha: req.workspace_head_sha,
         })
     }
 
@@ -1166,4 +1212,111 @@ async fn health_ready_and_metrics_endpoints() {
 
     stop_tx.send_replace(true);
     let _ = task.await;
+}
+
+async fn send_framed_import_bundle(
+    client: &mut hyper::client::conn::http2::SendRequest<Full<Bytes>>,
+    tenant: &str,
+    body: Bytes,
+) -> (StatusCode, Value) {
+    let uri = format!("https://localhost/v1/tenants/{tenant}/repos:importBundle");
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        )
+        .body(Full::new(body))
+        .unwrap();
+    let resp = client.send_request(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, val)
+}
+
+#[tokio::test]
+async fn import_bundle_endpoint_parses_framing_enforces_size_limit_and_fencing() {
+    let pki = generate_pki();
+    let tls = repos_tls_config(&pki.repos_cert_pem, &pki.repos_key_pem, &pki.ca_pem).unwrap();
+    let backend = Arc::new(FakeBackend::new(100, 1024 * 1024));
+    let limits = LimitsConfig {
+        max_repo_bytes: 64,
+        ..LimitsConfig::default()
+    };
+    let state = Arc::new(ReposApiState::new(
+        Arc::clone(&backend) as Arc<dyn ReposBackend>,
+        limits,
+        Arc::new(ReposMetrics::new()),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let server_task = tokio::spawn(serve_internal_h2(listener, tls, state, async move {
+        let _ = stop_rx.wait_for(|v| *v).await;
+    }));
+
+    let client_cfg = client_tls_config(&pki.ca_pem, &pki.server_cert_pem, &pki.server_key_pem);
+    let mut client = connect_h2(addr, client_cfg).await.unwrap();
+
+    let build_framed = |meta: &Value, bundle_bytes: &[u8]| -> Bytes {
+        let meta_bytes = serde_json::to_vec(meta).unwrap();
+        let len = u32::try_from(meta_bytes.len()).unwrap().to_be_bytes();
+        let mut out = Vec::with_capacity(4 + meta_bytes.len() + bundle_bytes.len());
+        out.extend_from_slice(&len);
+        out.extend_from_slice(&meta_bytes);
+        out.extend_from_slice(bundle_bytes);
+        Bytes::from(out)
+    };
+
+    let meta = json!({
+        "provider": "github",
+        "host": "github.com",
+        "owner": "acme",
+        "name": "demo",
+        "hubKey": "github.com/acme/demo",
+        "remoteUrl": "https://github.com/acme/demo.git",
+        "defaultBranch": "main",
+        "workspaceId": "ws-1",
+        "workspaceBranch": "feat/demo",
+        "workspaceHeadSha": "1111111111111111111111111111111111111111",
+        "tenantLeaseEpoch": 1,
+    });
+
+    // Happy path: framed metadata + bundle payload succeeds and writes refs.
+    let (st, resp) =
+        send_framed_import_bundle(&mut client, "tenant-a", build_framed(&meta, b"bundle-data"))
+            .await;
+    assert_eq!(st, StatusCode::OK, "expected 200, got {resp}");
+    assert_eq!(resp["created"], true);
+    assert_eq!(resp["bytes"], 11);
+    assert_eq!(resp["headSha"], "1111111111111111111111111111111111111111");
+
+    // Payload larger than max_repo_bytes (64) is rejected with 413 repository-too-large.
+    let oversized = vec![b'x'; 65];
+    let (st, resp) =
+        send_framed_import_bundle(&mut client, "tenant-a", build_framed(&meta, &oversized)).await;
+    assert_eq!(
+        st,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "expected 413, got {resp}"
+    );
+    assert_eq!(resp["error"], "repository-too-large");
+
+    // Stale lease epoch is rejected with 409 fenced.
+    backend.set_epoch("tenant-a", 2);
+    let (st, resp) =
+        send_framed_import_bundle(&mut client, "tenant-a", build_framed(&meta, b"ok")).await;
+    assert_eq!(st, StatusCode::CONFLICT, "expected 409, got {resp}");
+    assert_eq!(resp["error"], "fenced");
+
+    // Empty bundle body is rejected with 400 invalid-input.
+    let (st, resp) =
+        send_framed_import_bundle(&mut client, "tenant-a", build_framed(&meta, b"")).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400, got {resp}");
+    assert_eq!(resp["error"], "invalid-input");
+
+    stop_tx.send_replace(true);
+    let _ = server_task.await;
 }

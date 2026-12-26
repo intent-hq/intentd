@@ -2,6 +2,7 @@
 //!
 //! Endpoints:
 //! - `POST /v1/tenants/{t}/repos:ensure`
+//! - `POST /v1/tenants/{t}/repos:importBundle`
 //! - `POST /v1/tenants/{t}/repos/{r}:fetch`
 //! - `POST /v1/tenants/{t}/repos/{r}:uploadPack` (full-duplex HTTP/2 git stream)
 //! - `POST /v1/tenants/{t}/repos/{r}:receivePack` (full-duplex HTTP/2 git stream)
@@ -13,6 +14,7 @@
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -126,6 +128,47 @@ pub struct EnsureApiResponse {
     pub default_branch: Option<String>,
     pub bytes: i64,
     pub created: bool,
+}
+
+/// JSON metadata frame for `POST /v1/tenants/{t}/repos:importBundle`.
+///
+/// Request body framing: `[u32 BE json_len][JSON ImportBundleApiRequest][raw git/repo.bundle bytes]`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportBundleApiRequest {
+    pub provider: String,
+    pub host: String,
+    pub owner: String,
+    pub name: String,
+    pub hub_key: String,
+    #[serde(default)]
+    pub remote_url: String,
+    #[serde(default)]
+    pub default_branch: Option<String>,
+    pub workspace_id: String,
+    pub workspace_branch: String,
+    pub workspace_head_sha: String,
+    #[serde(default)]
+    pub workspace_wip_commit_sha: Option<String>,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub tracking_refs: Vec<RefEntry>,
+    pub tenant_lease_epoch: i64,
+}
+
+/// Response body for `POST /v1/tenants/{t}/repos:importBundle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportBundleApiResponse {
+    pub repo_id: String,
+    pub default_branch: Option<String>,
+    pub bytes: i64,
+    pub created: bool,
+    pub refs_updated: usize,
+    pub head_sha: String,
 }
 
 /// Request body for `POST /v1/tenants/{t}/repos/{r}:fetch`.
@@ -296,6 +339,13 @@ pub trait ReposBackend: Send + Sync + 'static {
         tenant: &TenantId,
         req: EnsureApiRequest,
     ) -> Result<EnsureApiResponse, ApiError>;
+
+    async fn import_bundle(
+        &self,
+        tenant: &TenantId,
+        req: ImportBundleApiRequest,
+        bundle_path: &Path,
+    ) -> Result<ImportBundleApiResponse, ApiError>;
 
     async fn fetch(
         &self,
@@ -580,6 +630,18 @@ async fn dispatch(
             let result = state.backend.ensure(&tenant, payload).await?;
             Ok(json_response(StatusCode::OK, &result))
         }
+        (&Method::POST, ["v1", "tenants", raw_tenant, "repos:importBundle"]) => {
+            let tenant = parse_tenant(raw_tenant)?;
+            let _slot = state.concurrency.acquire(tenant.as_str()).await?;
+            let _active = state.metrics.track_active_op();
+            let (payload, bundle_file) =
+                read_import_bundle_body(body, state.limits.max_repo_bytes).await?;
+            let result = state
+                .backend
+                .import_bundle(&tenant, payload, bundle_file.path())
+                .await?;
+            Ok(json_response(StatusCode::OK, &result))
+        }
         (&Method::POST, ["v1", "tenants", raw_tenant, "repos", action]) => {
             let tenant = parse_tenant(raw_tenant)?;
             if let Some(repo_id) = action.strip_suffix(":fetch") {
@@ -855,6 +917,109 @@ fn parse_json_header<T: serde::de::DeserializeOwned>(
         .map_err(|e| ApiError::InvalidInput(format!("header '{name}' is not UTF-8: {e}")))?;
     serde_json::from_str(text)
         .map_err(|e| ApiError::InvalidInput(format!("invalid JSON in header '{name}': {e}")))
+}
+
+async fn read_import_bundle_body(
+    mut body: Incoming,
+    max_bundle_bytes: u64,
+) -> Result<(ImportBundleApiRequest, tempfile::NamedTempFile), ApiError> {
+    let mut len_buf = Vec::with_capacity(4);
+    let mut json_len: Option<usize> = None;
+    let mut json_buf: Vec<u8> = Vec::new();
+    let mut bundle_file: Option<(tempfile::NamedTempFile, tokio::fs::File)> = None;
+    let mut bundle_written: u64 = 0;
+
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res
+            .map_err(|e| ApiError::InvalidInput(format!("read importBundle body: {e}")))?;
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        let mut slice = data.as_ref();
+        while !slice.is_empty() {
+            if json_len.is_none() {
+                let need = 4 - len_buf.len();
+                let take = need.min(slice.len());
+                len_buf.extend_from_slice(&slice[..take]);
+                slice = &slice[take..];
+                if len_buf.len() == 4 {
+                    let declared =
+                        u32::from_be_bytes([len_buf[0], len_buf[1], len_buf[2], len_buf[3]])
+                            as usize;
+                    if declared == 0 || declared > MAX_JSON_BODY_BYTES {
+                        return Err(ApiError::InvalidInput(format!(
+                            "importBundle metadata frame length {declared} is out of range (1..={MAX_JSON_BODY_BYTES})"
+                        )));
+                    }
+                    json_len = Some(declared);
+                    json_buf = Vec::with_capacity(declared);
+                }
+                continue;
+            }
+            let target_len = json_len.expect("json_len set");
+            if json_buf.len() < target_len {
+                let need = target_len - json_buf.len();
+                let take = need.min(slice.len());
+                json_buf.extend_from_slice(&slice[..take]);
+                slice = &slice[take..];
+                continue;
+            }
+            let next_total = bundle_written.saturating_add(slice.len() as u64);
+            if next_total > max_bundle_bytes {
+                return Err(ApiError::RepositoryTooLarge {
+                    size_bytes: next_total,
+                    limit_bytes: max_bundle_bytes,
+                });
+            }
+            let (_, writer) = if let Some(pair) = &mut bundle_file {
+                pair
+            } else {
+                let tmp = tempfile::NamedTempFile::new().map_err(|e| {
+                    ApiError::Internal(format!("create importBundle temp file: {e}"))
+                })?;
+                let reopened = tmp.reopen().map_err(|e| {
+                    ApiError::Internal(format!("reopen importBundle temp file: {e}"))
+                })?;
+                bundle_file.insert((tmp, tokio::fs::File::from_std(reopened)))
+            };
+            writer
+                .write_all(slice)
+                .await
+                .map_err(|e| ApiError::Internal(format!("write importBundle temp file: {e}")))?;
+            bundle_written = next_total;
+            slice = &[];
+        }
+    }
+
+    let Some(target_len) = json_len else {
+        return Err(ApiError::InvalidInput(
+            "importBundle body ended before 4-byte metadata length prefix".into(),
+        ));
+    };
+    if json_buf.len() != target_len {
+        return Err(ApiError::InvalidInput(format!(
+            "importBundle metadata frame truncated: got {} of {target_len} bytes",
+            json_buf.len()
+        )));
+    }
+    let payload: ImportBundleApiRequest = serde_json::from_slice(&json_buf)
+        .map_err(|e| ApiError::InvalidInput(format!("invalid importBundle metadata JSON: {e}")))?;
+    let Some((tmp, mut writer)) = bundle_file else {
+        return Err(ApiError::InvalidInput(
+            "importBundle body carries no git bundle bytes".into(),
+        ));
+    };
+    if bundle_written == 0 {
+        return Err(ApiError::InvalidInput(
+            "importBundle body carries no git bundle bytes".into(),
+        ));
+    }
+    writer
+        .flush()
+        .await
+        .map_err(|e| ApiError::Internal(format!("flush importBundle temp file: {e}")))?;
+    drop(writer);
+    Ok((payload, tmp))
 }
 
 async fn read_json_body<T: serde::de::DeserializeOwned>(body: Incoming) -> Result<T, ApiError> {

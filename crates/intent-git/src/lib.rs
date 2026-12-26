@@ -18,6 +18,7 @@ pub use local_changes::{head_reached_by, local_changes, LocalChanges, MAX_UNPUSH
 pub mod attribution;
 pub mod auth;
 pub mod branches;
+pub mod bundle;
 pub mod checkpoint;
 pub mod commit;
 pub mod conflicts;

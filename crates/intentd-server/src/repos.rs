@@ -29,7 +29,10 @@ use intent_git::node_git::{
 use intent_git::push::PushOutcome;
 use intent_git::ref_storage::{GitStorage, RefExpect, RefRepository};
 use intent_git::repo_cache::{CacheEnsureProgress, ProgressChunkFn};
-use intent_services::repository_host::{CloudEnsureRequest, CloudEnsureResponse, RepositoryHost};
+use intent_services::repository_host::{
+    CloudEnsureRequest, CloudEnsureResponse, CloudImportBundleRequest, CloudImportBundleResponse,
+    RepositoryHost,
+};
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -154,6 +157,13 @@ pub trait ReposTransport: Send + Sync {
         tenant_lease_epoch: i64,
         req: &CloudEnsureRequest,
     ) -> Result<CloudEnsureResponse>;
+
+    async fn import_bundle(
+        &self,
+        tenant: &str,
+        tenant_lease_epoch: i64,
+        req: &CloudImportBundleRequest,
+    ) -> Result<CloudImportBundleResponse>;
 
     async fn fetch(
         &self,
@@ -323,6 +333,48 @@ struct EnsureWireResponse {
     default_branch: Option<String>,
     bytes: i64,
     created: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RefEntryWireOut<'a> {
+    name: &'a str,
+    target: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportBundleWireRequest<'a> {
+    provider: &'a str,
+    host: &'a str,
+    owner: &'a str,
+    name: &'a str,
+    hub_key: &'a str,
+    remote_url: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_branch: Option<&'a str>,
+    workspace_id: &'a str,
+    workspace_branch: &'a str,
+    workspace_head_sha: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_wip_commit_sha: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_ref: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_sha: Option<&'a str>,
+    tracking_refs: Vec<RefEntryWireOut<'a>>,
+    tenant_lease_epoch: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportBundleWireResponse {
+    repo_id: String,
+    default_branch: Option<String>,
+    bytes: i64,
+    created: bool,
+    refs_updated: usize,
+    head_sha: String,
 }
 
 #[derive(Serialize)]
@@ -621,6 +673,126 @@ impl ReposServiceClient {
             default_branch: resp.default_branch,
             bytes: resp.bytes,
             created: resp.created,
+        })
+    }
+
+    /// Stream `POST /v1/tenants/{t}/repos:importBundle` using the length-prefixed
+    /// framing `[u32 BE json_len][JSON][raw git/repo.bundle stream]`.
+    ///
+    /// # Errors
+    /// When the bundle file cannot be read, the service refuses the import,
+    /// the tenant is fenced, or the service is unreachable.
+    pub async fn import_bundle(
+        &self,
+        tenant: &str,
+        tenant_lease_epoch: i64,
+        req: &CloudImportBundleRequest,
+    ) -> Result<CloudImportBundleResponse> {
+        let wire = ImportBundleWireRequest {
+            provider: &req.provider,
+            host: &req.host,
+            owner: &req.owner,
+            name: &req.name,
+            hub_key: &req.hub_key,
+            remote_url: &req.remote_url,
+            default_branch: req.default_branch.as_deref(),
+            workspace_id: &req.workspace_id,
+            workspace_branch: &req.workspace_branch,
+            workspace_head_sha: &req.workspace_head_sha,
+            workspace_wip_commit_sha: req.workspace_wip_commit_sha.as_deref(),
+            base_ref: req.base_ref.as_deref(),
+            base_sha: req.base_sha.as_deref(),
+            tracking_refs: req
+                .tracking_refs
+                .iter()
+                .map(|(name, target)| RefEntryWireOut { name, target })
+                .collect(),
+            tenant_lease_epoch,
+        };
+        let meta_bytes = serde_json::to_vec(&wire)
+            .map_err(|e| Error::Internal(format!("serialize importBundle request: {e}")))?;
+        let meta_len = u32::try_from(meta_bytes.len())
+            .map_err(|_| Error::InvalidParams("importBundle metadata exceeds u32 length".into()))?;
+
+        let mut file = tokio::fs::File::open(&req.bundle_path)
+            .await
+            .map_err(|e| Error::Internal(format!("open git bundle for upload: {e}")))?;
+
+        let (tx, rx) = mpsc::channel::<std::io::Result<Frame<Bytes>>>(16);
+        let mut header_frame = Vec::with_capacity(4 + meta_bytes.len());
+        header_frame.extend_from_slice(&meta_len.to_be_bytes());
+        header_frame.extend_from_slice(&meta_bytes);
+        tokio::spawn(async move {
+            if tx
+                .send(Ok(Frame::data(Bytes::from(header_frame))))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match file.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx
+                            .send(Ok(Frame::data(Bytes::copy_from_slice(&buf[..n]))))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let req_body: ReqBody = StreamBody::new(stream).boxed();
+        let uri = format!(
+            "https://{}/v1/tenants/{tenant}/repos:importBundle",
+            self.authority
+        );
+        let http_req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            )
+            .body(req_body)
+            .map_err(|e| Error::Internal(format!("build importBundle request: {e}")))?;
+
+        let resp = self.send_raw(http_req).await?;
+        let status = resp.status();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| {
+                Error::Internal(format!(
+                    "repository-unavailable: read importBundle response body: {e}"
+                ))
+            })?
+            .to_bytes();
+        if !status.is_success() {
+            return Err(parse_error_response(status, &bytes).into_core_error());
+        }
+        let decoded: ImportBundleWireResponse = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Internal(format!("decode importBundle response: {e}")))?;
+        Ok(CloudImportBundleResponse {
+            repo_id: decoded.repo_id,
+            default_branch: decoded.default_branch,
+            bytes: decoded.bytes,
+            created: decoded.created,
+            refs_updated: decoded.refs_updated,
+            head_sha: decoded.head_sha,
         })
     }
 
@@ -937,6 +1109,15 @@ impl ReposTransport for ReposServiceClient {
         req: &CloudEnsureRequest,
     ) -> Result<CloudEnsureResponse> {
         Self::ensure(self, tenant, tenant_lease_epoch, req).await
+    }
+
+    async fn import_bundle(
+        &self,
+        tenant: &str,
+        tenant_lease_epoch: i64,
+        req: &CloudImportBundleRequest,
+    ) -> Result<CloudImportBundleResponse> {
+        Self::import_bundle(self, tenant, tenant_lease_epoch, req).await
     }
 
     async fn fetch(
@@ -1405,6 +1586,25 @@ impl RepositoryHost for ReposServiceHost {
         })
     }
 
+    fn import_cloud_bundle<'a>(
+        &'a self,
+        req: &'a CloudImportBundleRequest,
+    ) -> BoxFuture<'a, Result<Option<CloudImportBundleResponse>>> {
+        Box::pin(async move {
+            let res = self
+                .transport
+                .import_bundle(&self.tenant, self.lease_epoch, req)
+                .await?;
+            if !req.remote_url.is_empty() {
+                self.remote_urls
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(res.repo_id.clone(), req.remote_url.clone());
+            }
+            Ok(Some(res))
+        })
+    }
+
     fn ensure_cached_repo<'a>(
         &'a self,
         _cache_root: &'a Path,
@@ -1805,6 +2005,13 @@ impl RepositoryHost for UnconfiguredOrchestratorRepositoryHost {
         Box::pin(async { Err(Self::refused("ensure_cloud_repository")) })
     }
 
+    fn import_cloud_bundle<'a>(
+        &'a self,
+        _req: &'a CloudImportBundleRequest,
+    ) -> BoxFuture<'a, Result<Option<CloudImportBundleResponse>>> {
+        Box::pin(async { Err(Self::refused("import_cloud_bundle")) })
+    }
+
     fn ensure_cached_repo<'a>(
         &'a self,
         _cache_root: &'a Path,
@@ -1989,10 +2196,13 @@ mod in_process {
     };
     use intent_repo_engine::{
         EngineConfig, EngineError, EnsureRequest, ExpectedRemoteHead, FetchRequest,
-        PostgresRefStore, PushToForgeRequest, ReceivePackRequest, RefExpectation, RefStore,
-        RefUpdate, RefUpdateOutcome, RepoEngine, UploadPackRequest,
+        ImportBundleRequest, PostgresRefStore, PushToForgeRequest, ReceivePackRequest,
+        RefExpectation, RefStore, RefUpdate, RefUpdateOutcome, RepoEngine, UploadPackRequest,
     };
-    use intent_services::repository_host::{CloudEnsureRequest, CloudEnsureResponse};
+    use intent_services::repository_host::{
+        CloudEnsureRequest, CloudEnsureResponse, CloudImportBundleRequest,
+        CloudImportBundleResponse,
+    };
     use intent_store::postgres::{PgPool, RepositoryStore};
     use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
     use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -2548,6 +2758,58 @@ mod in_process {
                 default_branch: res.default_branch,
                 bytes: res.bytes,
                 created: res.created,
+            })
+        }
+
+        async fn import_bundle(
+            &self,
+            tenant: &str,
+            tenant_lease_epoch: i64,
+            req: &CloudImportBundleRequest,
+        ) -> Result<CloudImportBundleResponse> {
+            let tid = Self::tenant_id(tenant)?;
+            let bundle_meta = tokio::fs::metadata(&req.bundle_path)
+                .await
+                .map_err(|e| Error::Internal(format!("stat transfer git bundle: {e}")))?;
+            if bundle_meta.len() > self.max_repo_bytes {
+                return Err(Error::InvalidParams(format!(
+                    "repository bundle size {} exceeds limit {}",
+                    bundle_meta.len(),
+                    self.max_repo_bytes
+                )));
+            }
+            let _slot = self.acquire_slot(tid.raw_id()).await?;
+            let store = self.tenant_store(&tid);
+            let engine_req = ImportBundleRequest {
+                provider: req.provider.clone(),
+                host: req.host.clone(),
+                owner: req.owner.clone(),
+                name: req.name.clone(),
+                hub_key: req.hub_key.clone(),
+                remote_url: req.remote_url.clone(),
+                default_branch: req.default_branch.clone(),
+                workspace_id: req.workspace_id.clone(),
+                workspace_branch: req.workspace_branch.clone(),
+                workspace_head_sha: req.workspace_head_sha.clone(),
+                workspace_wip_commit_sha: req.workspace_wip_commit_sha.clone(),
+                base_ref: req.base_ref.clone(),
+                base_sha: req.base_sha.clone(),
+                tracking_refs: req.tracking_refs.clone(),
+                tenant_lease_epoch,
+                max_pack_bytes: self.max_repo_bytes,
+            };
+            let res = self
+                .engine
+                .import_bundle(&store, engine_req, &req.bundle_path)
+                .await
+                .map_err(map_engine_err)?;
+            Ok(CloudImportBundleResponse {
+                repo_id: res.repo_id,
+                default_branch: res.default_branch,
+                bytes: res.bytes,
+                created: res.created,
+                refs_updated: res.refs_updated,
+                head_sha: res.head_sha,
             })
         }
 
