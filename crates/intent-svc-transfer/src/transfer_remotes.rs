@@ -74,162 +74,28 @@ pub(crate) fn validate_remote_name(name: &str) -> std::result::Result<(), Remote
 }
 
 /// Reduce a remote URL to a portable, credential-free form or explain why it
-/// cannot travel. Accepted: `https://`, `http://`, `ssh://`, `git://` URLs
-/// and scp-like `[user@]host:path`. `http(s)` userinfo is dropped entirely;
-/// `ssh` / `git` keep the username and drop any password.
+/// cannot travel. Delegates to [`intent_git::RemoteUrl::parse`].
 pub(crate) fn sanitize_remote_url(url: &str) -> std::result::Result<String, RemoteSkip> {
-    if url.contains(['?', '#']) {
-        return Err(RemoteSkip::Ambiguous);
-    }
-    if url.is_empty()
-        || url.starts_with('-')
-        || url
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
-    {
-        return Err(RemoteSkip::Unportable);
-    }
-    // git's remote-helper detection: a leading run of URL-scheme characters
-    // followed by `::` selects `git-remote-<helper>` (ext, fd, …).
-    let scheme_end = url
-        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')))
-        .unwrap_or(url.len());
-    if url[scheme_end..].starts_with("::") {
-        return Err(RemoteSkip::Unportable);
-    }
-    if let Some(rest) = url[scheme_end..].strip_prefix("://") {
-        let scheme = url[..scheme_end].to_ascii_lowercase();
-        if !matches!(scheme.as_str(), "https" | "http" | "ssh" | "git") {
-            return Err(RemoteSkip::Unportable);
-        }
-        let parsed = reqwest::Url::parse(url).map_err(|_| RemoteSkip::Unportable)?;
-        if parsed.host_str().is_none() || parsed.cannot_be_a_base() {
-            return Err(RemoteSkip::Unportable);
-        }
-        let (authority, path) = match rest.find('/') {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, ""),
-        };
-        let (userinfo, host) = match authority.rsplit_once('@') {
-            Some((u, h)) => (Some(u), h),
-            None => (None, authority),
-        };
-        // Reject encoded authority outright: URL parsers and Git/SSH differ
-        // in when they decode it. In particular, encoded controls, separators
-        // and leading options must not acquire meaning on the target.
-        if authority.contains('%')
-            || authority.matches('@').count() > 1
-            || !safe_host_port(host)
-            || userinfo.is_some_and(|u| !safe_user(u.split(':').next().unwrap_or("")))
-        {
-            return Err(RemoteSkip::Unportable);
-        }
-        return match scheme.as_str() {
-            "https" | "http" => Ok(format!("{scheme}://{host}{path}")),
-            "ssh" | "git" => {
-                match userinfo.map(|u| u.split_once(':').map_or(u, |(user, _)| user)) {
-                    Some("") => Err(RemoteSkip::Unportable),
-                    Some(user) => Ok(format!("{scheme}://{user}@{host}{path}")),
-                    None => Ok(format!("{scheme}://{host}{path}")),
-                }
-            }
-            _ => Err(RemoteSkip::Unportable),
-        };
-    }
-    // scp-like: `[user@]host:path`, where no `/` precedes the first `:`
-    // (otherwise git reads it as a local path). A single-letter prefix is a
-    // Windows drive, i.e. local.
-    let Some((prefix, path)) = url.split_once(':') else {
-        return Err(RemoteSkip::Unportable);
-    };
-    let (user, host) = prefix
-        .rsplit_once('@')
-        .map_or((None, prefix), |(u, h)| (Some(u), h));
-    if prefix.contains('/')
-        || prefix.len() < 2
-        || !safe_host_port(host)
-        || prefix.contains('%')
-        || user.is_some_and(|u| !safe_user(u))
-        || prefix.starts_with('@')
-        || path.is_empty()
-    {
-        return Err(RemoteSkip::Unportable);
-    }
-    Ok(url.to_string())
-}
-
-fn safe_user(user: &str) -> bool {
-    !user.is_empty()
-        && !user.starts_with('-')
-        && user
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'~'))
-}
-
-fn safe_host_port(host: &str) -> bool {
-    let (host, port) = if let Some(ipv6) = host.strip_prefix('[') {
-        let Some((address, tail)) = ipv6.split_once(']') else {
-            return false;
-        };
-        if address.parse::<std::net::Ipv6Addr>().is_err() {
-            return false;
-        }
-        (
-            address,
-            if tail.is_empty() {
-                None
-            } else {
-                let Some(port) = tail.strip_prefix(':') else {
-                    return false;
-                };
-                Some(port)
-            },
-        )
-    } else {
-        let (host, port) = host
-            .split_once(':')
-            .map_or((host, None), |(h, p)| (h, Some(p)));
-        if host.is_empty()
-            || host.starts_with('-')
-            || !host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-        {
-            return false;
-        }
-        (host, port)
-    };
-    !host.is_empty() && port.is_none_or(|p| !p.is_empty() && p.parse::<u16>().is_ok())
+    intent_git::RemoteUrl::parse(url)
+        .map(intent_git::RemoteUrl::into_string)
+        .map_err(|err| match err {
+            intent_git::RemoteUrlError::Ambiguous => RemoteSkip::Ambiguous,
+            intent_git::RemoteUrlError::EmbeddedCredentials
+            | intent_git::RemoteUrlError::DisallowedScheme
+            | intent_git::RemoteUrlError::Invalid => RemoteSkip::Unportable,
+        })
 }
 
 /// Validate a full ref name under a fixed `prefix` (`refs/remotes/<name>/`
-/// or `refs/heads/`) against git's ref-format rules, so a manifest can never
+/// or `refs/heads/`) against [`intent_git::RefName`], so a manifest can never
 /// steer a fetch or upstream at an unexpected destination.
 pub(crate) fn validate_ref_under(name: &str, prefix: &str) -> std::result::Result<(), String> {
-    let Some(rest) = name.strip_prefix(prefix) else {
+    if !name.starts_with(prefix) {
         return Err(format!("ref {name:?} is not under {prefix}"));
-    };
-    let bad = |c: char| {
-        c.is_control() || c.is_whitespace() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
-    };
-    if rest.is_empty()
-        || rest.contains("..")
-        || rest.contains("@{")
-        || rest.ends_with('.')
-        || rest.chars().any(bad)
-    {
-        return Err(format!("ref {name:?} is not a valid ref name"));
     }
-    for component in rest.split('/') {
-        if component.is_empty()
-            || component.starts_with('.')
-            || has_lock_suffix(component)
-            || component == "@"
-        {
-            return Err(format!("ref {name:?} is not a valid ref name"));
-        }
-    }
-    Ok(())
+    intent_git::RefName::parse_under(name, prefix)
+        .map(|_| ())
+        .map_err(|_| format!("ref {name:?} is not a valid ref name"))
 }
 
 fn has_lock_suffix(s: &str) -> bool {

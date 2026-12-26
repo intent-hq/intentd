@@ -19,6 +19,7 @@ use intent_git::node_git::{
 use intent_git::push::PushOutcome;
 use intent_git::ref_storage::{GitStorage, LocalGitStorage};
 use intent_git::repo_cache::{CacheEnsureProgress, ProgressChunkFn};
+use intent_git::{RefName, RemoteUrl};
 use tokio::time::Instant;
 
 /// Parameters for registering or reusing a cloud repository in `intentd-repos`
@@ -30,7 +31,7 @@ pub struct CloudEnsureRequest {
     pub owner: String,
     pub name: String,
     pub hub_key: String,
-    pub remote_url: String,
+    pub remote_url: RemoteUrl,
     pub reported_size_bytes: Option<u64>,
     pub token: Option<zeroize::Zeroizing<String>>,
 }
@@ -54,15 +55,15 @@ pub struct CloudImportBundleRequest {
     pub owner: String,
     pub name: String,
     pub hub_key: String,
-    pub remote_url: String,
-    pub default_branch: Option<String>,
+    pub remote_url: Option<RemoteUrl>,
+    pub default_branch: Option<RefName>,
     pub workspace_id: String,
-    pub workspace_branch: String,
+    pub workspace_branch: RefName,
     pub workspace_head_sha: String,
     pub workspace_wip_commit_sha: Option<String>,
-    pub base_ref: Option<String>,
+    pub base_ref: Option<RefName>,
     pub base_sha: Option<String>,
-    pub tracking_refs: Vec<(String, String)>,
+    pub tracking_refs: Vec<(RefName, String)>,
     pub bundle_path: PathBuf,
 }
 

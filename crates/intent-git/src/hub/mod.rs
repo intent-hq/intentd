@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use git2::{ErrorCode, Oid, Reference, Repository};
+use git2::{ErrorCode, Oid, Repository};
 use intent_core::{Error, GitRemoteUrl, RepoRef, Result};
 use sha2::{Digest, Sha256};
 
@@ -143,11 +143,9 @@ pub fn checkpoint_ref(checkpoint: &str, repo_key: &str, kind: CheckpointRef) -> 
 /// # Errors
 /// Rejects invalid branch names, including refspecs and traversal.
 pub fn publish_ref(branch: &str) -> Result<String> {
-    let name = format!("refs/intent/publish/{branch}");
-    if branch.is_empty() || branch.starts_with('-') || !Reference::is_valid_name(&name) {
-        return Err(Error::InvalidParams("invalid hub publish branch".into()));
-    }
-    Ok(name)
+    let name = crate::RefName::under("refs/intent/publish/", branch)
+        .map_err(|_| Error::InvalidParams("invalid hub publish branch".into()))?;
+    Ok(name.into_string())
 }
 
 pub(crate) fn component(value: &str) -> Result<()> {
@@ -156,7 +154,7 @@ pub(crate) fn component(value: &str) -> Result<()> {
         || !value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-        || !Reference::is_valid_name(&format!("refs/intent/{value}"))
+        || crate::RefName::under("refs/intent/", value).is_err()
     {
         return Err(Error::InvalidParams(
             "invalid hub identity/ref component".into(),

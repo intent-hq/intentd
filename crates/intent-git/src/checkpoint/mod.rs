@@ -378,7 +378,7 @@ fn validate(repo: &Repository, snapshot: &Snapshot) -> Result<(Oid, Oid, Oid)> {
         return Err(invalid("unsupported object format"));
     }
     if let Some(branch) = &snapshot.branch {
-        if !git2::Reference::is_valid_name(&format!("refs/heads/{branch}")) {
+        if crate::RefName::branch(branch).is_err() {
             return Err(invalid("invalid branch"));
         }
     }

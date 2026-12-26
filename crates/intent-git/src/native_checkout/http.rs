@@ -223,7 +223,7 @@ fn discover(
         let oid = Oid::from_str(oid).map_err(|_| unavailable())?;
         if let Some(branch) = name.strip_prefix("refs/heads/") {
             if oid.is_zero()
-                || !git2::Reference::is_valid_name(name)
+                || crate::RefName::parse_under(name, "refs/heads/").is_err()
                 || heads.insert(branch.to_owned(), oid).is_some()
             {
                 return Err(unavailable());

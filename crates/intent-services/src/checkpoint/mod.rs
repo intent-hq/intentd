@@ -156,7 +156,7 @@ fn validate_repositories(repos: &[RepositoryEntry]) -> Result<()> {
             .snapshot
             .branch
             .as_ref()
-            .is_some_and(|b| !git2::Reference::is_valid_name(&format!("refs/heads/{b}")))
+            .is_some_and(|b| intent_git::RefName::branch(b).is_err())
         {
             return Err(invalid("invalid branch"));
         }

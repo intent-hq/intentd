@@ -131,7 +131,11 @@ async fn seed_object_workspace(services: &Services, dir: &Path, title: &str) -> 
             owner: "test".into(),
             name: "remote-turn".into(),
             hub_key: format!("remote-turn-{}", uuid::Uuid::new_v4().simple()),
-            remote_url: format!("file://{}", origin.display()),
+            remote_url: intent_git::RemoteUrl::parse_engine(
+                &format!("file://{}", origin.display()),
+                true,
+            )
+            .unwrap(),
             reported_size_bytes: None,
             token: None,
         })

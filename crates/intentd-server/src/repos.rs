@@ -654,7 +654,7 @@ impl ReposServiceClient {
             owner: &req.owner,
             name: &req.name,
             hub_key: &req.hub_key,
-            remote_url: &req.remote_url,
+            remote_url: req.remote_url.as_str(),
             reported_size_bytes: req.reported_size_bytes,
             tenant_lease_epoch,
             token: req.token.as_deref().map(String::as_str),
@@ -694,18 +694,33 @@ impl ReposServiceClient {
             owner: &req.owner,
             name: &req.name,
             hub_key: &req.hub_key,
-            remote_url: &req.remote_url,
-            default_branch: req.default_branch.as_deref(),
+            remote_url: req
+                .remote_url
+                .as_ref()
+                .map_or("", intent_git::RemoteUrl::as_str),
+            default_branch: req
+                .default_branch
+                .as_ref()
+                .and_then(intent_git::RefName::branch_name),
             workspace_id: &req.workspace_id,
-            workspace_branch: &req.workspace_branch,
+            workspace_branch: req
+                .workspace_branch
+                .branch_name()
+                .unwrap_or(req.workspace_branch.as_str()),
             workspace_head_sha: &req.workspace_head_sha,
             workspace_wip_commit_sha: req.workspace_wip_commit_sha.as_deref(),
-            base_ref: req.base_ref.as_deref(),
+            base_ref: req
+                .base_ref
+                .as_ref()
+                .and_then(intent_git::RefName::branch_name),
             base_sha: req.base_sha.as_deref(),
             tracking_refs: req
                 .tracking_refs
                 .iter()
-                .map(|(name, target)| RefEntryWireOut { name, target })
+                .map(|(name, target)| RefEntryWireOut {
+                    name: name.as_str(),
+                    target,
+                })
                 .collect(),
             tenant_lease_epoch,
         };
@@ -1581,7 +1596,7 @@ impl RepositoryHost for ReposServiceHost {
             self.remote_urls
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(res.repo_id.clone(), req.remote_url.clone());
+                .insert(res.repo_id.clone(), req.remote_url.as_str().to_owned());
             Ok(Some(res))
         })
     }
@@ -1595,12 +1610,12 @@ impl RepositoryHost for ReposServiceHost {
                 .transport
                 .import_bundle(&self.tenant, self.lease_epoch, req)
                 .await?;
-            if !req.remote_url.is_empty() {
+            if let Some(remote_url) = &req.remote_url {
                 self.remote_urls
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .entry(res.repo_id.clone())
-                    .or_insert_with(|| req.remote_url.clone());
+                    .or_insert_with(|| remote_url.as_str().to_owned());
             }
             Ok(Some(res))
         })
@@ -2732,7 +2747,7 @@ mod in_process {
             if !self.allow_file_urls_for_tests {
                 let policy = (self.tenant_egress_policy)(&tid).await;
                 validate_clone_url_for_orchestrator(
-                    &req.remote_url,
+                    req.remote_url.as_str(),
                     &self.allowed_forge_hosts,
                     &policy,
                 )?;
@@ -2769,13 +2784,15 @@ mod in_process {
             req: &CloudImportBundleRequest,
         ) -> Result<CloudImportBundleResponse> {
             let tid = Self::tenant_id(tenant)?;
-            if !req.remote_url.is_empty() && !self.allow_file_urls_for_tests {
-                let policy = (self.tenant_egress_policy)(&tid).await;
-                validate_clone_url_for_orchestrator(
-                    &req.remote_url,
-                    &self.allowed_forge_hosts,
-                    &policy,
-                )?;
+            if let Some(remote_url) = &req.remote_url {
+                if !self.allow_file_urls_for_tests {
+                    let policy = (self.tenant_egress_policy)(&tid).await;
+                    validate_clone_url_for_orchestrator(
+                        remote_url.as_str(),
+                        &self.allowed_forge_hosts,
+                        &policy,
+                    )?;
+                }
             }
             let bundle_meta = tokio::fs::metadata(&req.bundle_path)
                 .await
@@ -2841,9 +2858,14 @@ mod in_process {
                 .map_err(map_engine_err)?
                 .ok_or_else(|| Error::NotFound(format!("repository {repo_id} not found")))?;
             let store = self.tenant_store(&tid);
+            let remote_url = intent_git::RemoteUrl::parse_engine(
+                &repo.remote_url,
+                self.allow_file_urls_for_tests,
+            )
+            .map_err(|e| Error::InvalidParams(format!("invalid remote_url: {e}")))?;
             let engine_req = FetchRequest {
                 repo_id: repo_id.to_owned(),
-                remote_url: repo.remote_url,
+                remote_url,
                 refspecs,
                 tenant_lease_epoch,
                 force,
@@ -2961,10 +2983,17 @@ mod in_process {
                 .map_err(map_engine_err)?
                 .ok_or_else(|| Error::NotFound(format!("repository {repo_id} not found")))?;
             let store = self.tenant_store(&tid);
+            let remote_url = intent_git::RemoteUrl::parse_engine(
+                &repo.remote_url,
+                self.allow_file_urls_for_tests,
+            )
+            .map_err(|e| Error::InvalidParams(format!("invalid remote_url: {e}")))?;
+            let branch = intent_git::RefName::branch(branch)
+                .map_err(|e| Error::InvalidParams(format!("invalid branch name: {e}")))?;
             let engine_req = PushToForgeRequest {
                 repo_id: repo_id.to_owned(),
-                remote_url: repo.remote_url,
-                branch: branch.to_owned(),
+                remote_url,
+                branch,
                 from_ref_or_commit: from_ref_or_commit.to_owned(),
                 expected_remote_head: match expected_remote_head {
                     ExpectedRemoteHeadWire::Absent => ExpectedRemoteHead::Absent,

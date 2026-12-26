@@ -31,8 +31,7 @@ impl PreparedNativePush {
         fetch: &[String],
         destinations: &[String],
     ) -> Result<Self> {
-        if !reference.starts_with("refs/heads/")
-            || !git2::Reference::is_valid_name(reference)
+        if crate::RefName::parse_under(reference, "refs/heads/").is_err()
             || git2::Oid::from_str(sha).is_err()
             || destinations.is_empty()
             || destinations.len() > 16
