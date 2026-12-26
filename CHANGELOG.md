@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.561] - 2026-12-26
+
+### 🐛 Bug Fixes
+
+- *(skills)* Write bundled skills under the data dir on isolated servers ([#4755](https://github.com/intent-hq/intentd/pull/4755))
+
+
 ## [0.11.560] - 2026-12-26
 
 ### 🚀 Features
