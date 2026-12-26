@@ -323,6 +323,17 @@ impl DesktopActivity {
     }
 }
 
+/// Observed running state of a workspace for [`Settled::running`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkspaceRun {
+    /// Workspace is idle or only muted agents are active.
+    Idle,
+    /// Workspace is in intentd's 3 s idle grace window with no unmuted turn in flight.
+    Grace { was_running: bool, noticed: bool },
+    /// An unmuted turn is actively in flight.
+    InFlight,
+}
+
 /// Workspaces whose agents finished while intentd's idle grace window still
 /// reports `AgentRunning`. Any notice ends `running` at once, so the phone
 /// gets the alert and the end of the Live Activity together.
@@ -331,22 +342,29 @@ pub(crate) struct Settled(HashSet<WorkspaceId>);
 
 impl Settled {
     /// The `running` value to publish. A turn in flight always runs and clears
-    /// the mark; during the grace window a notice sets it.
-    pub(crate) fn running(
-        &mut self,
-        workspace: &WorkspaceId,
-        activity_running: bool,
-        turn_in_flight: bool,
-        noticed: bool,
-    ) -> bool {
-        if turn_in_flight || !activity_running {
-            self.0.remove(workspace);
-            return turn_in_flight;
+    /// the mark; during the grace window a notice sets it, and a workspace that
+    /// was not already published as running (e.g. a muted-only run) never flips
+    /// `false -> true` during the grace window.
+    pub(crate) fn running(&mut self, workspace: &WorkspaceId, run: WorkspaceRun) -> bool {
+        match run {
+            WorkspaceRun::InFlight => {
+                self.0.remove(workspace);
+                true
+            }
+            WorkspaceRun::Idle => {
+                self.0.remove(workspace);
+                false
+            }
+            WorkspaceRun::Grace {
+                was_running,
+                noticed,
+            } => {
+                if noticed || !was_running {
+                    self.0.insert(workspace.clone());
+                }
+                !self.0.contains(workspace)
+            }
         }
-        if noticed {
-            self.0.insert(workspace.clone());
-        }
-        !self.0.contains(workspace)
     }
 }
 

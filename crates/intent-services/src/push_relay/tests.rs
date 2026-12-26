@@ -14,7 +14,8 @@ use tokio::time::Instant;
 use super::state::{
     attention_trigger_allowed, build_state, choose_notice, idle_alert_allowed,
     is_top_level_notifiable, AttentionTrigger, DesktopActivity, IdleAgent, NoticeKind, Pending,
-    PendingEvents, RecentAttention, Settled, ATTENTION_IDLE_SUPPRESS, DEBOUNCE, DESKTOP_GRACE,
+    PendingEvents, RecentAttention, Settled, WorkspaceRun, ATTENTION_IDLE_SUPPRESS, DEBOUNCE,
+    DESKTOP_GRACE,
 };
 use super::{proof::DaemonKey, subject_for, Publisher};
 use crate::presence::Desk;
@@ -83,34 +84,104 @@ fn a_done_notice_ends_running_during_the_idle_grace_window() {
     let mut settled = Settled::default();
     let ws = WorkspaceId::new();
     assert!(
-        settled.running(&ws, true, true, false),
+        settled.running(&ws, WorkspaceRun::InFlight),
         "a turn in flight runs"
     );
     assert!(
-        settled.running(&ws, true, false, false),
-        "the grace window alone keeps running, so turns back to back do not end the activity"
+        settled.running(
+            &ws,
+            WorkspaceRun::Grace {
+                was_running: true,
+                noticed: false,
+            },
+        ),
+        "the grace window alone keeps running when already running, so turns back to back do not end the activity"
     );
     assert!(
-        !settled.running(&ws, true, false, true),
+        !settled.running(
+            &ws,
+            WorkspaceRun::Grace {
+                was_running: true,
+                noticed: true,
+            },
+        ),
         "done ends it at once"
     );
     assert!(
-        !settled.running(&ws, true, false, false),
+        !settled.running(
+            &ws,
+            WorkspaceRun::Grace {
+                was_running: false,
+                noticed: false,
+            },
+        ),
         "later publishes in the same grace window stay ended"
     );
     assert!(
-        settled.running(&ws, true, true, false),
+        settled.running(&ws, WorkspaceRun::InFlight),
         "a new turn runs again"
     );
     assert!(
-        settled.running(&ws, true, false, false),
+        settled.running(
+            &ws,
+            WorkspaceRun::Grace {
+                was_running: true,
+                noticed: false,
+            },
+        ),
         "and clears the mark"
     );
-    assert!(!settled.running(&ws, true, false, true));
-    assert!(!settled.running(&ws, false, false, false));
+    assert!(!settled.running(
+        &ws,
+        WorkspaceRun::Grace {
+            was_running: true,
+            noticed: true,
+        },
+    ));
+    assert!(!settled.running(&ws, WorkspaceRun::Idle));
     assert!(
-        settled.running(&ws, true, false, false),
+        settled.running(
+            &ws,
+            WorkspaceRun::Grace {
+                was_running: true,
+                noticed: false,
+            },
+        ),
         "the window closing clears the mark too"
+    );
+}
+
+#[test]
+fn muted_completion_does_not_flip_running_true_during_idle_grace_window() {
+    let mut settled = Settled::default();
+    let ws = WorkspaceId::new();
+    assert!(
+        !settled.running(&ws, WorkspaceRun::Idle),
+        "while only a muted agent runs, build_state reports activity_running = false"
+    );
+    assert!(
+        !settled.running(
+            &ws,
+            WorkspaceRun::Grace {
+                was_running: false,
+                noticed: false,
+            },
+        ),
+        "when the muted agent finishes during the 3s AgentRunning grace window, running stays false"
+    );
+    assert!(
+        !settled.running(
+            &ws,
+            WorkspaceRun::Grace {
+                was_running: false,
+                noticed: false,
+            },
+        ),
+        "subsequent publishes during the same grace window also stay false"
+    );
+    assert!(
+        settled.running(&ws, WorkspaceRun::InFlight),
+        "a subsequent unmuted turn in flight still flips running true"
     );
 }
 

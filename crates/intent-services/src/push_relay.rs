@@ -1129,9 +1129,18 @@ impl Services {
             let mut state = state::build_state(ws, &agents, &now);
             state.desktop_active = publisher.desktop.active();
             let turn_in_flight = state.running && self.agent_turn_in_flight(&ws.id);
-            state.running = publisher
-                .settled
-                .running(&ws.id, state.running, turn_in_flight, false);
+            let was_running = publisher.sent.get(&ws.id).is_some_and(|s| s.running);
+            let run = if turn_in_flight {
+                state::WorkspaceRun::InFlight
+            } else if state.running {
+                state::WorkspaceRun::Grace {
+                    was_running,
+                    noticed: false,
+                }
+            } else {
+                state::WorkspaceRun::Idle
+            };
+            state.running = publisher.settled.running(&ws.id, run);
             states.insert(ws.id.0.clone(), state);
         }
         let counts = self
@@ -1187,10 +1196,18 @@ impl Services {
                 .record(who.id.clone(), now_instant);
         }
         let turn_in_flight = next.running && self.agent_turn_in_flight(workspace);
-        next.running =
-            publisher
-                .settled
-                .running(workspace, next.running, turn_in_flight, notice.is_some());
+        let was_running = publisher.sent.get(workspace).is_some_and(|s| s.running);
+        let run = if turn_in_flight {
+            state::WorkspaceRun::InFlight
+        } else if next.running {
+            state::WorkspaceRun::Grace {
+                was_running,
+                noticed: notice.is_some(),
+            }
+        } else {
+            state::WorkspaceRun::Idle
+        };
+        next.running = publisher.settled.running(workspace, run);
         if notice.is_none() && publisher.sent.get(workspace) == Some(&next) {
             return Ok(());
         }
