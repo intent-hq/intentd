@@ -118,9 +118,11 @@ impl Services {
         let Some(path) = crate::git_ops::worktree_path(&ws) else {
             return Ok(Vec::new());
         };
+        let bundled_root = self.bundled_skills_root();
         let skills = crate::skills::discover_skills_for_catalog(
             &path.to_string_lossy(),
             self.host_catalog_policy(),
+            bundled_root.as_deref(),
         )
         .await;
         Ok(skills

@@ -413,6 +413,7 @@ fn a_cloud_tenant_gets_no_plugin_skills_from_the_shared_folder() {
         None,
         Some(home.path().to_path_buf()),
         HostCatalogPolicy::TenantIsolated,
+        None,
     );
     assert!(isolated_direct.is_empty(), "{isolated_direct:?}");
     // `skill.read` reads from the tenant's list: an isolated tenant cannot open
@@ -528,6 +529,7 @@ fn a_cloud_tenant_reads_no_skill_from_the_servers_user_tiers() {
         Some(workspace.path()),
         Some(home.path().to_path_buf()),
         HostCatalogPolicy::TenantIsolated,
+        None,
     )
     .into_iter()
     .map(|s| s.name)

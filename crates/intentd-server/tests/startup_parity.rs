@@ -89,6 +89,7 @@ const STEPS: &[(&str, Step)] = &[
     ),
     (".with_reverse_dispatch", Wired("with_reverse_dispatch")),
     (".with_script_output_dir", Wired("with_script_output_dir")),
+    (".with_bundled_skills_dir", Wired("with_bundled_skills_dir")),
     (".with_settings_registry", Wired("with_settings_registry")),
     ("intent_app::compose", Wired("intent_app::compose")),
     (

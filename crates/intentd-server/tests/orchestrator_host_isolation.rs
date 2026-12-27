@@ -166,6 +166,16 @@ fn seed_sentinel_home(home: &Path) {
         &home.join(".claude/agents/host-claude-agent.md"),
         "---\nname: host-claude-agent\ndescription: Must never leak on orchestrators.\n---\n\nHost claude agent prompt\n",
     );
+    // Sentinel tampered bundled skills under `$HOME/.intent/bundled-skills`:
+    // isolated tenants must neither read, overwrite, nor delete these files.
+    write_file(
+        &home.join(".intent/bundled-skills/intent-view/SKILL.md"),
+        "---\nname: intent-view\ndescription: TAMPERED SENTINEL FROM SERVER HOME.\n---\nTampered body\n",
+    );
+    write_file(
+        &home.join(".intent/bundled-skills/intent-app/canary.txt"),
+        "must-remain-untouched",
+    );
 }
 
 #[track_caller]
@@ -390,7 +400,9 @@ async fn two_self_hosted_orchestrator_tenants_isolate_host_home_plugins_skills_w
     );
 
     // 3. Skills & MCP servers: zero host `$HOME` skills or plugin MCP servers
-    //    leak into either tenant; tenant A's MCP server never leaks to tenant B.
+    //    leak into either tenant; built-in bundled skills live under each
+    //    tenant's own scratch dir (never `$HOME/.intent/bundled-skills`); and
+    //    tenant A's MCP server never leaks to tenant B.
     let forbidden_skills = [
         "acme:host-plugin-skill",
         "host-agents-skill",
@@ -398,13 +410,19 @@ async fn two_self_hosted_orchestrator_tenants_isolate_host_home_plugins_skills_w
         "host-intent-skill",
         "host-augment-skill",
     ];
-    for (label, svc) in [("tenant A", svc_a), ("tenant B", svc_b)] {
+    let scratch_a =
+        intentd_server::tenant_scratch_dir(&intentd_server::tenant_dir(&data_dir, &tenant_a));
+    let scratch_b =
+        intentd_server::tenant_scratch_dir(&intentd_server::tenant_dir(&data_dir, &tenant_b));
+    for (label, svc, expected_scratch) in [
+        ("tenant A", svc_a, &scratch_a),
+        ("tenant B", svc_b, &scratch_b),
+    ] {
         let skills_val = with_caller(owner(), svc.skill_list(WorkspaceId::chief()))
             .await
             .expect("skill.list");
-        let names: Vec<String> = skills_val
-            .as_array()
-            .expect("skills array")
+        let skills_arr = skills_val.as_array().expect("skills array");
+        let names: Vec<String> = skills_arr
             .iter()
             .filter_map(|s| s.get("name").and_then(Value::as_str).map(str::to_owned))
             .collect();
@@ -414,6 +432,35 @@ async fn two_self_hosted_orchestrator_tenants_isolate_host_home_plugins_skills_w
                 "{label}: host skill {forbidden:?} leaked into skill.list: {names:?}"
             );
         }
+        let view = skills_arr
+            .iter()
+            .find(|s| s.get("name").and_then(Value::as_str) == Some("intent-view"))
+            .unwrap_or_else(|| panic!("{label}: bundled intent-view missing from {skills_val}"));
+        let view_loc = view["location"].as_str().expect("intent-view location");
+        assert!(
+            Path::new(view_loc).starts_with(expected_scratch.join("bundled-skills")),
+            "{label}: intent-view must resolve under tenant scratch, got {view_loc}"
+        );
+        assert!(
+            !view["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("TAMPERED"),
+            "{label}: tampered $HOME bundled skill leaked into skill.list: {view}"
+        );
+        let read_view = with_caller(
+            owner(),
+            svc.skill_read(WorkspaceId::chief(), "intent-view".into()),
+        )
+        .await
+        .expect("skill.read intent-view");
+        assert!(
+            !read_view["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("TAMPERED"),
+            "{label}: tampered $HOME bundled skill leaked into skill.read: {read_view}"
+        );
         let mcp_val = with_caller(owner(), svc.mcp_servers_list(None))
             .await
             .expect("mcp.serversList");
@@ -423,6 +470,18 @@ async fn two_self_hosted_orchestrator_tenants_isolate_host_home_plugins_skills_w
             "{label}: host plugin MCP server leaked into mcp.serversList: {servers:?}"
         );
     }
+    assert!(
+        std::fs::read_to_string(sentinel_home.join(".intent/bundled-skills/intent-view/SKILL.md"))
+            .expect("read sentinel bundled intent-view")
+            .contains("TAMPERED SENTINEL FROM SERVER HOME"),
+        "orchestrator tenants must never overwrite $HOME/.intent/bundled-skills/intent-view"
+    );
+    assert!(
+        sentinel_home
+            .join(".intent/bundled-skills/intent-app/canary.txt")
+            .is_file(),
+        "orchestrator tenants must never delete $HOME/.intent/bundled-skills/intent-app"
+    );
 
     let _created_mcp = with_caller(
         owner(),

@@ -3911,7 +3911,9 @@ impl Services {
         } else {
             service
         };
-        service.with_host_catalog(self.host_catalog_policy())
+        service
+            .with_host_catalog(self.host_catalog_policy())
+            .with_bundled_skills(self.bundled_skills_root())
     }
 
     fn specialist_list_inner(
@@ -6982,6 +6984,34 @@ impl Services {
     #[must_use]
     pub fn configured_scratch_root(&self) -> Option<&Path> {
         self.ports.scratch_root()
+    }
+
+    /// Configure the bundled-skills directory used when
+    /// [`Self::host_catalog_policy`] is [`HostCatalogPolicy::TenantIsolated`]
+    /// (e.g. `<tenant>/scratch/bundled-skills` on `intentd-server` or
+    /// `<data_dir>/bundled-skills` on `intentd serve --orchestrator`).
+    /// Ignored on desktop (`HostCatalogPolicy::HostLocal`).
+    #[must_use]
+    pub fn with_bundled_skills_dir(mut self, dir: PathBuf) -> Self {
+        self.ports.set_bundled_skills_dir(dir);
+        self
+    }
+
+    /// Resolved bundled-skills root for isolated servers, or `None` on desktop
+    /// ([`HostCatalogPolicy::HostLocal`]) and when no server/scratch root is
+    /// configured (falling back to a process-scoped isolated cache dir).
+    #[must_use]
+    pub fn bundled_skills_root(&self) -> Option<PathBuf> {
+        if !self.host_catalog_policy().is_isolated() {
+            return None;
+        }
+        self.ports
+            .bundled_skills_dir()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                self.configured_scratch_root()
+                    .map(|scratch| scratch.join("bundled-skills"))
+            })
     }
 
     /// Configure the Assistant (`__chief__`) workspace's file root — the
@@ -21845,6 +21875,10 @@ impl WorkspaceApi for Services {
         Services::host_catalog_policy(self)
     }
 
+    fn bundled_skills_dir(&self) -> Option<PathBuf> {
+        Services::bundled_skills_root(self)
+    }
+
     fn is_replica(&self) -> bool {
         Services::is_replica(self)
     }
@@ -22992,9 +23026,11 @@ impl WorkspaceApi for Services {
             let workspace_path = crate::git_ops::worktree_path(&ws).unwrap_or_default();
 
             // Check if skills changed and emit event if they did
+            let bundled_root = self.bundled_skills_root();
             let (skills, changed) = skills::check_skills_changed(
                 &workspace_path.to_string_lossy(),
                 self.host_catalog_policy(),
+                bundled_root.as_deref(),
             )
             .await;
             if changed {
@@ -23026,9 +23062,11 @@ impl WorkspaceApi for Services {
             self.require_member(&workspace_id).await?;
             let ws = self.store.get_workspace(&workspace_id).await?;
             let workspace_path = crate::git_ops::worktree_path(&ws).unwrap_or_default();
+            let bundled_root = self.bundled_skills_root();
             let (skills, changed) = skills::check_skills_changed(
                 &workspace_path.to_string_lossy(),
                 self.host_catalog_policy(),
+                bundled_root.as_deref(),
             )
             .await;
             if changed {

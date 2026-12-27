@@ -3359,6 +3359,7 @@ macro_rules! feature_port_registry {
         struct FeaturePortsInner {
             $($name: PortSlot<dyn $port>,)*
             scratch_root: Option<PathBuf>,
+            bundled_skills_dir: Option<PathBuf>,
             object_storage_maintenance: Option<Arc<dyn crate::storage_ports::ObjectStorageMaintenance>>,
         }
 
@@ -3370,6 +3371,7 @@ macro_rules! feature_port_registry {
                         registered: false,
                     },)*
                     scratch_root: None,
+                    bundled_skills_dir: None,
                     object_storage_maintenance: None,
                 }
             }
@@ -3506,6 +3508,16 @@ impl FeaturePorts {
     /// Set the ephemeral scratch root on this port bundle.
     pub(crate) fn set_scratch_root(&mut self, root: PathBuf) {
         Arc::make_mut(&mut self.0).scratch_root = Some(root);
+    }
+
+    /// Explicit bundled-skills directory for isolated servers, if configured.
+    pub(crate) fn bundled_skills_dir(&self) -> Option<&std::path::Path> {
+        self.0.bundled_skills_dir.as_deref()
+    }
+
+    /// Set the explicit bundled-skills directory on this port bundle.
+    pub(crate) fn set_bundled_skills_dir(&mut self, dir: PathBuf) {
+        Arc::make_mut(&mut self.0).bundled_skills_dir = Some(dir);
     }
 
     /// The cloud tenant object storage maintenance port, when configured.

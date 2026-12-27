@@ -217,6 +217,10 @@ impl WorkspaceApi for HeadCheckouts {
         WorkspaceApi::host_catalog_policy(&self.services)
     }
 
+    fn bundled_skills_dir(&self) -> Option<std::path::PathBuf> {
+        WorkspaceApi::bundled_skills_dir(&self.services)
+    }
+
     fn specialists_user_dir(&self) -> Option<std::path::PathBuf> {
         WorkspaceApi::specialists_user_dir(&self.services)
     }
@@ -445,9 +449,11 @@ mod tests {
             .await
             .unwrap();
         let user_store = Arc::new(intent_services::UserSpecialistsStore::in_memory());
+        let bundled_dir = dir.path().join("tenant-scratch/bundled-skills");
         let services = Services::new(store)
             .with_orchestrator_mode(true)
             .with_tenant_kind(intent_core::TenantKind::SelfHosted)
+            .with_bundled_skills_dir(bundled_dir.clone())
             .with_user_specialists_store(user_store);
         let checkouts = HeadCheckouts::new(services.clone());
         assert_eq!(
@@ -457,6 +463,10 @@ mod tests {
         assert_eq!(
             WorkspaceApi::host_catalog_policy(&checkouts),
             intent_core::HostCatalogPolicy::TenantIsolated
+        );
+        assert_eq!(
+            WorkspaceApi::bundled_skills_dir(&checkouts),
+            Some(bundled_dir)
         );
 
         let api: Arc<dyn WorkspaceApi> = Arc::new(checkouts);

@@ -1085,6 +1085,7 @@ fn tenant_services(
         .with_secret_store(secrets)
         .with_workspaces_root(dir.join("workspaces"))
         .with_scratch_root(scratch.clone())
+        .with_bundled_skills_dir(scratch.join("bundled-skills"))
         .with_models_cache_dir(&scratch)
         .with_script_output_dir(&scratch)
         .with_provider_profiles_store(provider_profiles)
@@ -1870,6 +1871,9 @@ impl ServedReplica {
                     budget_ms = writers_budget.as_millis(),
                     "replica store-writer shutdown aborted stuck steps"
                 );
+            }
+            if let Some(bundled_root) = services.bundled_skills_root() {
+                intent_services::skills::evict_bundled_root(&bundled_root);
             }
             tracing::info!(tenant, closed, "stopped serving the tenant as a replica");
         }

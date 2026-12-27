@@ -869,6 +869,7 @@ async fn assemble_system_prompt_layers(
         let skills = crate::skills::discover_skills_for_prompt(
             &repo_path.to_string_lossy(),
             environment.host_catalog(),
+            environment.bundled_skills(),
         )
         .await;
         match (entry.context.skills_block)(&crate::harness::SkillsBlockInputs {

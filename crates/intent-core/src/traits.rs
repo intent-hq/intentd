@@ -145,6 +145,15 @@ pub trait WorkspaceApi: Send + Sync {
         self.host_isolation_policy().catalog
     }
 
+    /// Explicit bundled-skills root for isolated servers
+    /// ([`crate::HostCatalogPolicy::TenantIsolated`]), such as the tenant's
+    /// scratch directory or the orchestrator's data directory. `None` on
+    /// desktop ([`crate::HostCatalogPolicy::HostLocal`]) or when falling back
+    /// to the process-scoped isolated cache directory.
+    fn bundled_skills_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// Whether this `WorkspaceApi` serves its tenant as a replica (stage D,
     /// orchestrator replica mode): another instance holds the tenant lease,
     /// and this one runs none of the tenant's owner work. Fixed for the
