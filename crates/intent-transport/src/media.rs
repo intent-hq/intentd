@@ -380,6 +380,19 @@ pub(crate) struct MediaServeContext {
     pub is_cloud: bool,
     pub router_mtls: bool,
     pub expected_tenant: Option<String>,
+    pub connections: Option<crate::connection_set::ConnectionHook>,
+}
+
+async fn wait_watch_true(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 /// Serve one or more HTTP/1.1 `GET`/`HEAD /media/<ticket>` requests over a
@@ -392,24 +405,48 @@ pub(crate) async fn serve_media_http<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let (close_tx, mut close_rx) = tokio::sync::watch::channel(false);
+    let _conn_guard = if let Some(hook) = &ctx.connections {
+        let Some(guard) = hook.register(move || {
+            let _ = close_tx.send(true);
+        }) else {
+            return reject(&mut stream, 503, "Service Unavailable").await;
+        };
+        Some(guard)
+    } else {
+        None
+    };
+
     let mut current = first_head;
     for req_idx in 0..MAX_KEEPALIVE_REQUESTS {
+        if *close_rx.borrow() {
+            break;
+        }
         let wants_keep_alive = req_idx + 1 < MAX_KEEPALIVE_REQUESTS
             && current
                 .connection
                 .as_deref()
                 .is_none_or(|c| !c.eq_ignore_ascii_case("close"));
         let keep_alive =
-            serve_one_media_request(&mut stream, &current, &ctx, wants_keep_alive).await?;
-        if !keep_alive {
+            serve_one_media_request(&mut stream, &current, &ctx, wants_keep_alive, &mut close_rx)
+                .await?;
+        if !keep_alive || *close_rx.borrow() {
             let _ = stream.shutdown().await;
             return Ok(());
         }
-        let Ok(Ok(next_raw)) =
-            tokio::time::timeout(KEEPALIVE_IDLE_TIMEOUT, read_request_head(&mut stream)).await
-        else {
-            let _ = stream.shutdown().await;
-            return Ok(());
+        let next_raw = tokio::select! {
+            biased;
+            () = wait_watch_true(&mut close_rx) => {
+                let _ = stream.shutdown().await;
+                return Ok(());
+            }
+            res = tokio::time::timeout(KEEPALIVE_IDLE_TIMEOUT, read_request_head(&mut stream)) => {
+                let Ok(Ok(raw)) = res else {
+                    let _ = stream.shutdown().await;
+                    return Ok(());
+                };
+                raw
+            }
         };
         let Some(next_head) = parse_upgrade_head(&next_raw) else {
             return reject(&mut stream, 400, "Bad Request").await;
@@ -455,6 +492,7 @@ where
         is_uds: true,
         is_cloud: false,
         router_mtls: false,
+        connections: None,
     };
     serve_media_http(stream, head, ctx).await
 }
@@ -465,6 +503,7 @@ async fn serve_one_media_request<S>(
     head: &ParsedUpgradeHead,
     ctx: &MediaServeContext,
     wants_keep_alive: bool,
+    conn_closed: &mut tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<bool>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -507,6 +546,7 @@ where
     let mut principal_revocations = ctx.api.subscribe_principal_revocations();
     let mut legacy_rotation: Option<LegacyRotation> = None;
     let mut revoked_principal: Option<PrincipalId> = None;
+    let mut cloud_session: Option<CloudSession> = None;
 
     let caller = match &payload.cred {
         MediaTicketCred::Uds => {
@@ -602,6 +642,7 @@ where
                 return Ok(false);
             };
             revoked_principal = Some(principal_id.clone());
+            cloud_session = Some(session.clone());
             Caller::Wire {
                 principal_id,
                 host_role: role,
@@ -615,6 +656,43 @@ where
     };
 
     let workspace_id = WorkspaceId::from(payload.wid.clone());
+    let has_conditional_or_range = head.range.is_some() || head.if_none_match.is_some();
+
+    // Fast path for unconditional `GET`: open once without a separate `media_inspect`.
+    if !is_head && !has_conditional_or_range {
+        let opened = match intent_core::with_caller(
+            caller,
+            ctx.api
+                .media_open_range(workspace_id, payload.source, None, true),
+        )
+        .await
+        {
+            Ok(open) => open,
+            Err(err) => {
+                write_media_error(stream, &err).await?;
+                return Ok(false);
+            }
+        };
+        if !is_allowed_media_mime(&opened.meta().mime_type) {
+            reject(stream, 415, "Unsupported Media Type").await?;
+            return Ok(false);
+        }
+        return stream_opened_media(
+            stream,
+            opened,
+            None,
+            head.origin.as_deref(),
+            wants_keep_alive,
+            ctx.api.as_ref(),
+            &mut principal_revocations,
+            &mut legacy_rotation,
+            revoked_principal.as_ref(),
+            cloud_session.as_ref(),
+            conn_closed,
+        )
+        .await;
+    }
+
     let inspect_meta = match intent_core::with_caller(
         caller.clone(),
         ctx.api
@@ -665,10 +743,28 @@ where
         _ => None,
     };
 
-    let opened = match intent_core::with_caller(
-        caller,
-        ctx.api
-            .media_open_range(workspace_id, payload.source, effective_range, !is_head),
+    // Answer `HEAD` directly from `inspect_meta` without a redundant second open.
+    if is_head {
+        write_media_headers(
+            stream,
+            &inspect_meta,
+            effective_range,
+            head.origin.as_deref(),
+            wants_keep_alive,
+        )
+        .await?;
+        stream.flush().await?;
+        return Ok(wants_keep_alive);
+    }
+
+    let mut opened = match intent_core::with_caller(
+        caller.clone(),
+        ctx.api.media_open_range(
+            workspace_id.clone(),
+            payload.source.clone(),
+            effective_range,
+            true,
+        ),
     )
     .await
     {
@@ -679,16 +775,58 @@ where
         }
     };
 
+    // Guard against concurrent mutation between inspect and open so we never emit
+    // inconsistent `Content-Range` / `If-Range` headers.
+    let final_range = if let Some(r) = effective_range {
+        let actual_meta = opened.meta();
+        if actual_meta.size == inspect_meta.size && actual_meta.etag == inspect_meta.etag {
+            Some(r)
+        } else if !if_range_matches(head.if_range.as_deref(), &actual_meta.etag) {
+            opened = match intent_core::with_caller(
+                caller,
+                ctx.api
+                    .media_open_range(workspace_id, payload.source, None, true),
+            )
+            .await
+            {
+                Ok(open) => open,
+                Err(err) => {
+                    write_media_error(stream, &err).await?;
+                    return Ok(false);
+                }
+            };
+            None
+        } else if r.end_inclusive < actual_meta.size {
+            Some(r)
+        } else {
+            let extra = format!(
+                "Accept-Ranges: bytes\r\nContent-Range: bytes */{}\r\n",
+                actual_meta.size
+            );
+            reject_with_headers(stream, 416, "Range Not Satisfiable", &extra).await?;
+            return Ok(false);
+        }
+    } else {
+        None
+    };
+
+    if !is_allowed_media_mime(&opened.meta().mime_type) {
+        reject(stream, 415, "Unsupported Media Type").await?;
+        return Ok(false);
+    }
+
     stream_opened_media(
         stream,
         opened,
-        effective_range,
-        is_head,
+        final_range,
         head.origin.as_deref(),
         wants_keep_alive,
+        ctx.api.as_ref(),
         &mut principal_revocations,
         &mut legacy_rotation,
         revoked_principal.as_ref(),
+        cloud_session.as_ref(),
+        conn_closed,
     )
     .await
 }
@@ -872,22 +1010,13 @@ fn inspect_executor_file(
     ))
 }
 
-#[expect(clippy::too_many_arguments)]
-async fn stream_opened_media<S>(
-    stream: &mut S,
-    opened: MediaOpen,
+async fn write_media_headers<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    meta: &MediaStreamMeta,
     effective_range: Option<MediaStreamRange>,
-    is_head: bool,
     origin: Option<&str>,
     wants_keep_alive: bool,
-    principal_revocations: &mut Option<broadcast::Receiver<intent_core::PrincipalRevocation>>,
-    legacy_rotation: &mut Option<LegacyRotation>,
-    revoked_principal: Option<&PrincipalId>,
-) -> std::io::Result<bool>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-{
-    let meta = opened.meta();
+) -> std::io::Result<(u64, u64)> {
     let (status_line, start, length) = match effective_range {
         Some(r) => ("HTTP/1.1 206 Partial Content", r.start, r.len()),
         None => ("HTTP/1.1 200 OK", 0, meta.size),
@@ -906,7 +1035,35 @@ where
     }
     header_block.push_str("\r\n");
     stream.write_all(header_block.as_bytes()).await?;
-    if is_head || length == 0 {
+    Ok((start, length))
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn stream_opened_media<S>(
+    stream: &mut S,
+    opened: MediaOpen,
+    effective_range: Option<MediaStreamRange>,
+    origin: Option<&str>,
+    wants_keep_alive: bool,
+    api: &dyn WorkspaceApi,
+    principal_revocations: &mut Option<broadcast::Receiver<intent_core::PrincipalRevocation>>,
+    legacy_rotation: &mut Option<LegacyRotation>,
+    revoked_principal: Option<&PrincipalId>,
+    cloud_session: Option<&CloudSession>,
+    conn_closed: &mut tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let meta = opened.meta();
+    let expected_len = effective_range.map_or(meta.size, MediaStreamRange::len);
+    if expected_len > 0 && matches!(opened, MediaOpen::Stream { stream: None, .. }) {
+        reject(stream, 500, "Internal Server Error").await?;
+        return Ok(false);
+    }
+    let (start, length) =
+        write_media_headers(stream, meta, effective_range, origin, wants_keep_alive).await?;
+    if length == 0 {
         stream.flush().await?;
         return Ok(wants_keep_alive);
     }
@@ -923,7 +1080,7 @@ where
                 let want = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
                 let n = tokio::select! {
                     biased;
-                    () = await_media_revocation(principal_revocations, legacy_rotation, revoked_principal) => {
+                    () = await_media_revocation(api, principal_revocations, legacy_rotation, revoked_principal, cloud_session, conn_closed) => {
                         return Ok(false);
                     }
                     res = file.read(&mut buf[..want]) => res?,
@@ -935,7 +1092,7 @@ where
                 remaining -= n as u64;
                 tokio::select! {
                     biased;
-                    () = await_media_revocation(principal_revocations, legacy_rotation, revoked_principal) => {
+                    () = await_media_revocation(api, principal_revocations, legacy_rotation, revoked_principal, cloud_session, conn_closed) => {
                         return Ok(false);
                     }
                     res = stream.write_all(&buf[..n]) => res?,
@@ -952,7 +1109,7 @@ where
             while remaining > 0 {
                 let next = tokio::select! {
                     biased;
-                    () = await_media_revocation(principal_revocations, legacy_rotation, revoked_principal) => {
+                    () = await_media_revocation(api, principal_revocations, legacy_rotation, revoked_principal, cloud_session, conn_closed) => {
                         return Ok(false);
                     }
                     item = rx.recv() => item,
@@ -965,7 +1122,7 @@ where
                 remaining -= take as u64;
                 tokio::select! {
                     biased;
-                    () = await_media_revocation(principal_revocations, legacy_rotation, revoked_principal) => {
+                    () = await_media_revocation(api, principal_revocations, legacy_rotation, revoked_principal, cloud_session, conn_closed) => {
                         return Ok(false);
                     }
                     res = stream.write_all(&chunk[..take]) => res?,
@@ -1020,12 +1177,29 @@ async fn write_media_error<W: AsyncWrite + Unpin>(
 }
 
 async fn await_media_revocation(
+    api: &dyn WorkspaceApi,
     principal_revocations: &mut Option<broadcast::Receiver<intent_core::PrincipalRevocation>>,
     legacy_rotation: &mut Option<LegacyRotation>,
     revoked_principal: Option<&PrincipalId>,
+    cloud_session: Option<&CloudSession>,
+    conn_closed: &mut tokio::sync::watch::Receiver<bool>,
 ) {
     tokio::select! {
+        () = wait_watch_true(conn_closed) => {}
         () = crate::auth::await_rotation(legacy_rotation) => {}
+        () = async {
+            let Some(session) = cloud_session else {
+                return std::future::pending::<()>().await;
+            };
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                if api.is_cloud_session_revoked(session) {
+                    return;
+                }
+            }
+        } => {}
         () = async {
             let (Some(rx), Some(target)) = (principal_revocations.as_mut(), revoked_principal) else {
                 return std::future::pending::<()>().await;

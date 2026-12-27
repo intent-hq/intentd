@@ -1756,6 +1756,7 @@ fn read_call(method: &str, seed: &ReadSeed) -> (ReadCaller, Value) {
         | "identity.getUser"
         | "sourceControl.authStatus"
         | "sourceControl.getUser" => json!({ "provider": "github" }),
+        "media.mintTicket" => json!({ "source": { "kind": "asset", "assetId": "missing.png" } }),
         "note.get" | "note.listVersions" | "note.lineAttribution.load" | "note.listTasks" => {
             json!({ "noteId": seed.note })
         }
@@ -1930,6 +1931,10 @@ const READ_ONLY_UNRUN: &[(&str, &str)] = &[
     ("linear.viewer", "needs a Linear connection"),
     ("mcp.oauth.get", "needs an MCP server"),
     ("mcp.servers.getStatus", "needs an MCP server"),
+    (
+        "media.mintTicket",
+        "needs a saved asset or a connected workspace home machine",
+    ),
     ("note.readAsset", "needs a saved asset"),
     ("note.readAssetChunk", "needs a saved asset"),
     (

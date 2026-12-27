@@ -2031,6 +2031,7 @@ impl WsInner {
                 is_cloud: cloud,
                 router_mtls: hop.as_ref().is_some_and(|h| h.router_mtls),
                 expected_tenant,
+                connections: self.connections.clone(),
             };
             return crate::media::serve_media_http(stream, head, ctx).await;
         }

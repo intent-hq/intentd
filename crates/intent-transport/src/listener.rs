@@ -853,7 +853,7 @@ where
                         let reverse_registry = reverse_registry.clone();
                         let limiter = limiter.clone();
                         let read_owners = read_listener.0.clone();
-                        let media_limiter = crate::media::MediaStreamLimiter::default();
+                        let media_limiter = media_limiter.clone();
                         tokio::spawn(async move {
                             if let Err(e) = dispatch_local_stream(stream, api, bus, control, server_pairing_info, reverse_registry, limiter, read_owners, media_limiter).await {
                                 tracing::debug!(error = %e, "named-pipe connection ended");
@@ -1257,5 +1257,263 @@ mod tests {
         .unwrap()
         .unwrap()
         .unwrap();
+    }
+
+    struct HoldingMediaApi {
+        key: [u8; 32],
+        held_streams:
+            std::sync::Mutex<Vec<tokio::sync::mpsc::Sender<intent_core::Result<Vec<u8>>>>>,
+    }
+
+    impl HoldingMediaApi {
+        fn new() -> Self {
+            Self {
+                key: [0x5Au8; 32],
+                held_streams: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn mint_uds_ticket(&self) -> String {
+            let payload = crate::media::MediaTicketPayload {
+                v: 1,
+                kid: "test".to_owned(),
+                jti: "jti-1".to_owned(),
+                tid: "default".to_owned(),
+                sub: "local".to_owned(),
+                cred: crate::media::MediaTicketCred::Uds,
+                wid: "ws-1".to_owned(),
+                source: intent_core::media::MediaSource::File {
+                    path: "clip.mp4".to_owned(),
+                    git_root_id: None,
+                },
+                exp: crate::media::default_ticket_exp(),
+            };
+            crate::media::sign_media_ticket(&self.key, &payload).unwrap()
+        }
+
+        fn finish_all_streams(&self) {
+            self.held_streams.lock().unwrap().clear();
+        }
+    }
+
+    impl intent_core::WorkspaceApi for HoldingMediaApi {
+        fn media_ticket_signing_key(&self) -> (String, [u8; 32]) {
+            ("test".to_owned(), self.key)
+        }
+
+        fn media_open_range(
+            &self,
+            _workspace_id: intent_core::WorkspaceId,
+            _source: intent_core::media::MediaSource,
+            _range: Option<intent_core::media::MediaStreamRange>,
+            include_body: bool,
+        ) -> intent_core::BoxFuture<'_, intent_core::Result<intent_core::media::MediaOpen>>
+        {
+            let meta = intent_core::media::MediaStreamMeta {
+                mime_type: "video/mp4".to_owned(),
+                size: 16,
+                etag: "\"v1\"".to_owned(),
+                immutable: false,
+                canonical_resource: "clip.mp4".to_owned(),
+            };
+            if !include_body {
+                return Box::pin(async move {
+                    Ok(intent_core::media::MediaOpen::Stream { meta, stream: None })
+                });
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel(2);
+            let _ = tx.try_send(Ok(b"head".to_vec()));
+            self.held_streams.lock().unwrap().push(tx);
+            Box::pin(async move {
+                Ok(intent_core::media::MediaOpen::Stream {
+                    meta,
+                    stream: Some(rx),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn local_media_streams_share_listener_limiter_across_connections() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        use super::{dispatch_local_stream, EventBus, WorkspaceApi};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = intent_store::Store::open(&dir.path().join("bus.db"))
+            .await
+            .unwrap();
+        let bus = EventBus::new(store);
+        let api = Arc::new(HoldingMediaApi::new());
+        let api_dyn: Arc<dyn WorkspaceApi> = api.clone();
+        let ticket = api.mint_uds_ticket();
+        let limiter = crate::media::MediaStreamLimiter::default();
+        let read_owners = crate::context::ReadListenerGuard::default();
+        let reverse_registry = Arc::new(crate::reverse::PrimaryReverseRegistry::new());
+        let request =
+            format!("GET /media/{ticket} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+
+        let mut active_clients = Vec::new();
+        let mut tasks = Vec::new();
+        for _ in 0..crate::media::MAX_MEDIA_STREAMS_PER_PRINCIPAL {
+            let (mut client, server) = tokio::io::duplex(4096);
+            tasks.push(tokio::spawn(dispatch_local_stream(
+                server,
+                api_dyn.clone(),
+                bus.clone(),
+                None,
+                None,
+                reverse_registry.clone(),
+                crate::rpc_limit::RpcLimiter::unlimited(),
+                read_owners.0.clone(),
+                limiter.clone(),
+            )));
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut head = vec![0u8; 512];
+            let n = tokio::time::timeout(
+                intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
+                client.read(&mut head),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let head_str = String::from_utf8_lossy(&head[..n]);
+            assert!(
+                head_str.starts_with("HTTP/1.1 200 OK"),
+                "expected 200 OK for active stream, got: {head_str}"
+            );
+            active_clients.push(client);
+        }
+
+        // Next concurrent connection shares the listener limiter and must be rejected with 429.
+        let (mut overflow_client, overflow_server) = tokio::io::duplex(4096);
+        let overflow_task = tokio::spawn(dispatch_local_stream(
+            overflow_server,
+            api_dyn.clone(),
+            bus.clone(),
+            None,
+            None,
+            reverse_registry.clone(),
+            crate::rpc_limit::RpcLimiter::unlimited(),
+            read_owners.0.clone(),
+            limiter.clone(),
+        ));
+        overflow_client.write_all(request.as_bytes()).await.unwrap();
+        let mut overflow_resp = Vec::new();
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
+            overflow_client.read_to_end(&mut overflow_resp),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let overflow_str = String::from_utf8_lossy(&overflow_resp);
+        assert!(
+            overflow_str.starts_with("HTTP/1.1 503 "),
+            "expected 503 Service Unavailable when per-principal limit is exhausted, got: {overflow_str}"
+        );
+        overflow_task.await.unwrap().unwrap();
+
+        api.finish_all_streams();
+        drop(active_clients);
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_named_pipe_media_streams_share_listener_limiter() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        use super::{pipe_name_for_socket_path, serve_uds_with_reverse, EventBus, WorkspaceApi};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = intent_store::Store::open(&dir.path().join("bus.db"))
+            .await
+            .unwrap();
+        let bus = EventBus::new(store);
+        let api = Arc::new(HoldingMediaApi::new());
+        let api_dyn: Arc<dyn WorkspaceApi> = api.clone();
+        let ticket = api.mint_uds_ticket();
+        let sock_path = dir.path().join("media-limiter.sock");
+        let pipe_name = pipe_name_for_socket_path(&sock_path).unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            serve_uds_with_reverse(
+                api_dyn,
+                bus,
+                &sock_path,
+                None,
+                None,
+                Arc::new(crate::reverse::PrimaryReverseRegistry::new()),
+                crate::rpc_limit::RpcLimiter::unlimited(),
+                async move {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await
+        });
+
+        let open_pipe = || async {
+            let deadline = tokio::time::Instant::now()
+                + intentd_test_support::test_timeout(std::time::Duration::from_secs(5));
+            loop {
+                match ClientOptions::new().open(&pipe_name) {
+                    Ok(c) => return c,
+                    Err(_) if tokio::time::Instant::now() < deadline => {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Err(e) => panic!("failed to open named pipe {pipe_name}: {e}"),
+                }
+            }
+        };
+
+        let request =
+            format!("GET /media/{ticket} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let mut active_clients = Vec::new();
+        for _ in 0..crate::media::MAX_MEDIA_STREAMS_PER_PRINCIPAL {
+            let mut client = open_pipe().await;
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut head = vec![0u8; 512];
+            let n = tokio::time::timeout(
+                intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
+                client.read(&mut head),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let head_str = String::from_utf8_lossy(&head[..n]);
+            assert!(
+                head_str.starts_with("HTTP/1.1 200 OK"),
+                "expected 200 OK on Windows named pipe, got: {head_str}"
+            );
+            active_clients.push(client);
+        }
+
+        let mut overflow = open_pipe().await;
+        overflow.write_all(request.as_bytes()).await.unwrap();
+        let mut overflow_resp = Vec::new();
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
+            overflow.read_to_end(&mut overflow_resp),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let overflow_str = String::from_utf8_lossy(&overflow_resp);
+        assert!(
+            overflow_str.starts_with("HTTP/1.1 503 "),
+            "expected 503 Service Unavailable across concurrent Windows named pipes, got: {overflow_str}"
+        );
+
+        api.finish_all_streams();
+        drop(active_clients);
+        let _ = stop_tx.send(());
+        let _ = server_task.await;
     }
 }

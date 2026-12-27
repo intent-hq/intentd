@@ -928,6 +928,17 @@ impl AttachmentBlobs for UnconfiguredCloudAttachmentBlobs {
     ) -> BoxFuture<'a, Result<Option<ImportedAttachmentBlob>>> {
         Box::pin(async { Err(unconfigured_err()) })
     }
+
+    fn open_media_stream<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _root: Option<&'a str>,
+        _record: &'a intent_store::AttachmentRecord,
+        _range: Option<intent_core::media::MediaStreamRange>,
+        _include_body: bool,
+    ) -> BoxFuture<'a, Result<intent_core::media::MediaOpen>> {
+        Box::pin(async { Err(unconfigured_err()) })
+    }
 }
 
 /// Fail-closed [`AssetBlobs`] installed for cloud tenants when object storage
@@ -993,6 +1004,16 @@ impl AssetBlobs for UnconfiguredCloudAssetBlobs {
         _workspace_id: &'a WorkspaceId,
     ) -> BoxFuture<'a, Result<Vec<AssetBlobSummary>>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn open_media_stream<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _asset_id: &'a str,
+        _range: Option<intent_core::media::MediaStreamRange>,
+        _include_body: bool,
+    ) -> BoxFuture<'a, Result<intent_core::media::MediaOpen>> {
+        Box::pin(async { Err(unconfigured_err()) })
     }
 }
 
@@ -1069,6 +1090,17 @@ impl AttachmentBlobs for UnconfiguredOrchestratorAttachmentBlobs {
     ) -> BoxFuture<'a, Result<Option<ImportedAttachmentBlob>>> {
         Box::pin(async { Err(unconfigured_orchestrator_err()) })
     }
+
+    fn open_media_stream<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _root: Option<&'a str>,
+        _record: &'a intent_store::AttachmentRecord,
+        _range: Option<intent_core::media::MediaStreamRange>,
+        _include_body: bool,
+    ) -> BoxFuture<'a, Result<intent_core::media::MediaOpen>> {
+        Box::pin(async { Err(unconfigured_orchestrator_err()) })
+    }
 }
 
 /// Fail-closed [`AssetBlobs`] installed for `TenantKind::SelfHosted` in
@@ -1132,6 +1164,16 @@ impl AssetBlobs for UnconfiguredOrchestratorAssetBlobs {
         _workspace_id: &'a WorkspaceId,
     ) -> BoxFuture<'a, Result<Vec<AssetBlobSummary>>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn open_media_stream<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _asset_id: &'a str,
+        _range: Option<intent_core::media::MediaStreamRange>,
+        _include_body: bool,
+    ) -> BoxFuture<'a, Result<intent_core::media::MediaOpen>> {
+        Box::pin(async { Err(unconfigured_orchestrator_err()) })
     }
 }
 
