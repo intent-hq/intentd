@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.563] - 2026-12-27
+
+### 🔧 Refactor
+
+- *(git)* Enforce validated RefName type across git, repo engine, and transfer import ([#4759](https://github.com/intent-hq/intentd/pull/4759))
+
+
 ## [0.11.562] - 2026-12-26
 
 ### 🚀 Features
