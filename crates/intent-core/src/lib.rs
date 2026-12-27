@@ -100,8 +100,8 @@ pub mod tenant_fence;
 pub mod tenant_kind;
 pub use tenant_kind::{
     orchestrator_head_execution_refusal_message, parse_orchestrator_allow_head_execution,
-    HeadExecutionPolicy, HostCatalogPolicy, HostIsolationPolicy, TenantKind, CLOUD_MANAGED_CODE,
-    ORCHESTRATOR_ALLOW_HEAD_EXECUTION_ENV, TUNNEL_ORCHESTRATOR_REFUSAL_BODY,
+    CatalogScope, HeadExecutionPolicy, HostCatalogPolicy, HostIsolationPolicy, TenantKind,
+    CLOUD_MANAGED_CODE, ORCHESTRATOR_ALLOW_HEAD_EXECUTION_ENV, TUNNEL_ORCHESTRATOR_REFUSAL_BODY,
 };
 pub mod test_isolation;
 pub mod text_field_page;

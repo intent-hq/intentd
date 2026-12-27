@@ -8,6 +8,8 @@
 //! cloud accounts design, §6.8). The kind is fixed when the tenant opens,
 //! before any of its work starts, and never changes while it is served.
 
+use std::path::{Path, PathBuf};
+
 /// The kind of a served tenant. [`TenantKind::SelfHosted`] by default, so
 /// the desktop daemon and self-hosted servers behave as before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -70,6 +72,74 @@ impl HostCatalogPolicy {
             Self::TenantIsolated
         } else {
             Self::HostLocal
+        }
+    }
+}
+
+/// Host-catalog isolation mode paired with the isolated bundled-skills root.
+///
+/// Combines [`HostCatalogPolicy`] and the per-tenant/per-server bundled-skills
+/// path into one required value so callers cannot pass
+/// [`HostCatalogPolicy::TenantIsolated`] while silently forgetting the tenant's
+/// bundled-skills directory.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CatalogScope {
+    /// Desktop / single-user daemon: reads and watches local `$HOME` plugins,
+    /// user skills, user specialists, and `$HOME/.intent/bundled-skills`.
+    HostLocal,
+    /// Multi-tenant or orchestrator server (`intentd-server` or
+    /// `intentd serve --orchestrator`): never reads, mutates, or watches the
+    /// server process's `$HOME`; resolves Intent's bundled skills under
+    /// `bundled_skills` (or a process-scoped isolated cache dir when `None`).
+    TenantIsolated {
+        /// Per-tenant or per-server bundled-skills directory (e.g.
+        /// `<tenant>/scratch/bundled-skills` or `<data_dir>/bundled-skills`),
+        /// or `None` to fall back to a process-scoped isolated cache dir.
+        bundled_skills: Option<PathBuf>,
+    },
+}
+
+impl CatalogScope {
+    /// Construct a [`Self::TenantIsolated`] scope with an explicit per-tenant
+    /// or per-server bundled-skills directory.
+    #[must_use]
+    pub const fn tenant_isolated(bundled_skills: Option<PathBuf>) -> Self {
+        Self::TenantIsolated { bundled_skills }
+    }
+
+    /// Construct a [`CatalogScope`] from a [`HostCatalogPolicy`] and an
+    /// optional isolated bundled-skills directory (ignored for
+    /// [`HostCatalogPolicy::HostLocal`]).
+    #[must_use]
+    pub fn from_policy(policy: HostCatalogPolicy, bundled_skills: Option<PathBuf>) -> Self {
+        match policy {
+            HostCatalogPolicy::HostLocal => Self::HostLocal,
+            HostCatalogPolicy::TenantIsolated => Self::TenantIsolated { bundled_skills },
+        }
+    }
+
+    /// Underlying [`HostCatalogPolicy`].
+    #[must_use]
+    pub const fn policy(&self) -> HostCatalogPolicy {
+        match self {
+            Self::HostLocal => HostCatalogPolicy::HostLocal,
+            Self::TenantIsolated { .. } => HostCatalogPolicy::TenantIsolated,
+        }
+    }
+
+    /// Whether server `$HOME` plugin/skill catalogs and host watchers are disabled.
+    #[must_use]
+    pub const fn is_isolated(&self) -> bool {
+        matches!(self, Self::TenantIsolated { .. })
+    }
+
+    /// Explicit bundled-skills root for isolated servers, or `None` for
+    /// [`Self::HostLocal`] or when using the process-scoped isolated fallback.
+    #[must_use]
+    pub fn bundled_skills(&self) -> Option<&Path> {
+        match self {
+            Self::HostLocal => None,
+            Self::TenantIsolated { bundled_skills } => bundled_skills.as_deref(),
         }
     }
 }
@@ -217,8 +287,11 @@ pub const CLOUD_MANAGED_CODE: &str = "cloud-managed";
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use super::{
-        parse_orchestrator_allow_head_execution, HostCatalogPolicy, HostIsolationPolicy, TenantKind,
+        parse_orchestrator_allow_head_execution, CatalogScope, HostCatalogPolicy,
+        HostIsolationPolicy, TenantKind,
     };
 
     #[test]
@@ -296,5 +369,38 @@ mod tests {
         );
         assert!(parse_orchestrator_allow_head_execution(Some("yes")).is_err());
         assert!(parse_orchestrator_allow_head_execution(Some("2")).is_err());
+    }
+
+    #[test]
+    fn catalog_scope_pairs_isolation_mode_with_bundled_skills_root() {
+        let local = CatalogScope::from_policy(
+            HostCatalogPolicy::HostLocal,
+            Some(PathBuf::from("/ignored/bundled-skills")),
+        );
+        assert_eq!(local, CatalogScope::HostLocal);
+        assert_eq!(local.policy(), HostCatalogPolicy::HostLocal);
+        assert!(!local.is_isolated());
+        assert_eq!(local.bundled_skills(), None);
+
+        let root = PathBuf::from("/tenant/scratch/bundled-skills");
+        let isolated =
+            CatalogScope::from_policy(HostCatalogPolicy::TenantIsolated, Some(root.clone()));
+        assert_eq!(
+            isolated,
+            CatalogScope::TenantIsolated {
+                bundled_skills: Some(root.clone())
+            }
+        );
+        assert_eq!(isolated.policy(), HostCatalogPolicy::TenantIsolated);
+        assert!(isolated.is_isolated());
+        assert_eq!(isolated.bundled_skills(), Some(Path::new(&root)));
+
+        let isolated_fallback = CatalogScope::tenant_isolated(None);
+        assert_eq!(
+            isolated_fallback.policy(),
+            HostCatalogPolicy::TenantIsolated
+        );
+        assert!(isolated_fallback.is_isolated());
+        assert_eq!(isolated_fallback.bundled_skills(), None);
     }
 }

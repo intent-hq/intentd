@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use intent_core::{
-    events::SPECIALISTS_CHANGED, now_iso, ActorType, EventActor, HostCatalogPolicy,
+    events::SPECIALISTS_CHANGED, now_iso, ActorType, CatalogScope, EventActor,
     UserSpecialistsSnapshot, WorkspaceId,
 };
 use intent_store::NewEvent;
@@ -76,10 +76,9 @@ impl SpecialistsWatcher {
         workspaces: Vec<(WorkspaceId, PathBuf)>,
         user_dir: Option<PathBuf>,
         user_store: Option<Arc<dyn UserSpecialistsSnapshot>>,
-        host_catalog: HostCatalogPolicy,
-        bundled_skills: Option<PathBuf>,
+        catalog: CatalogScope,
     ) -> Self {
-        let resolved_dir = if user_store.is_some() || host_catalog.is_isolated() {
+        let resolved_dir = if user_store.is_some() || catalog.is_isolated() {
             None
         } else {
             user_dir.or_else(default_user_dir)
@@ -91,8 +90,7 @@ impl SpecialistsWatcher {
             SpecialistWatchConfig {
                 user_dir: resolved_dir,
                 user_store,
-                host_catalog,
-                bundled_skills,
+                catalog,
             },
         )
     }
@@ -113,8 +111,7 @@ impl SpecialistsWatcher {
             SpecialistWatchConfig {
                 user_dir,
                 user_store: None,
-                host_catalog: HostCatalogPolicy::HostLocal,
-                bundled_skills: None,
+                catalog: CatalogScope::HostLocal,
             },
         )
     }
@@ -130,7 +127,7 @@ impl SpecialistsWatcher {
         // Start the user-tier filesystem watcher only when backed by a local
         // directory (a row-backed store notifies the debounce loop directly).
         let mut user_watchers = Vec::new();
-        if config.user_store.is_none() && !config.host_catalog.is_isolated() {
+        if config.user_store.is_none() && !config.catalog.is_isolated() {
             if let Some(root) = &config.user_dir {
                 user_watchers.push(watch_directory(hub, root.clone(), None, raw_tx.clone()));
             }
@@ -325,8 +322,7 @@ fn project_dir(workspace_path: &Path) -> PathBuf {
 struct SpecialistWatchConfig {
     user_dir: Option<PathBuf>,
     user_store: Option<Arc<dyn UserSpecialistsSnapshot>>,
-    host_catalog: HostCatalogPolicy,
-    bundled_skills: Option<PathBuf>,
+    catalog: CatalogScope,
 }
 
 /// Fingerprint the resolved specialist set for a workspace: a hash of the
@@ -340,13 +336,10 @@ async fn specialists_fingerprint(config: &SpecialistWatchConfig, workspace_path:
     let workspace_path = workspace_path.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let svc = match config.user_store {
-            Some(store) => SpecialistsService::new(None, None)
-                .with_user_snapshot(store)
-                .with_host_catalog(config.host_catalog)
-                .with_bundled_skills(config.bundled_skills),
-            None => SpecialistsService::new(config.user_dir, None)
-                .with_host_catalog(config.host_catalog)
-                .with_bundled_skills(config.bundled_skills),
+            Some(store) => {
+                SpecialistsService::new(None, None, config.catalog).with_user_snapshot(store)
+            }
+            None => SpecialistsService::new(config.user_dir, None, config.catalog),
         };
         let list = svc
             .list(Some(&workspace_path))
@@ -370,21 +363,16 @@ async fn user_fingerprint(config: &SpecialistWatchConfig) -> u64 {
     tokio::task::spawn_blocking(move || {
         let (svc, claude) = if let Some(store) = config.user_store {
             (
-                SpecialistsService::new(None, None)
-                    .with_user_snapshot(store)
-                    .with_host_catalog(config.host_catalog)
-                    .with_bundled_skills(config.bundled_skills),
+                SpecialistsService::new(None, None, config.catalog).with_user_snapshot(store),
                 None,
             )
         } else {
-            let claude = (!config.host_catalog.is_isolated())
+            let claude = (!config.catalog.is_isolated())
                 .then(|| claude_agents::user_root(config.user_dir.as_deref()))
                 .flatten()
                 .map(|root| claude_agents::collect(&root, "user").definitions);
             (
-                SpecialistsService::new(config.user_dir, None)
-                    .with_host_catalog(config.host_catalog)
-                    .with_bundled_skills(config.bundled_skills),
+                SpecialistsService::new(config.user_dir, None, config.catalog),
                 claude,
             )
         };
@@ -457,7 +445,7 @@ async fn debounce_loop(
     let mut linked = ScopedLinkedWatches::new(hub, move |scope| {
         let _ = raw_tx.send(SpecialistsMsg::Change(scope));
     });
-    if config.user_store.is_none() && !config.host_catalog.is_isolated() {
+    if config.user_store.is_none() && !config.catalog.is_isolated() {
         refresh_claude_user_watches(config.user_dir.as_deref(), &mut linked).await;
     }
     let mut user_deadline: Option<tokio::time::Instant> = None;
@@ -575,7 +563,7 @@ async fn close_user_window(
     workspace_paths: &HashMap<WorkspaceId, PathBuf>,
     pending: &mut HashMap<WorkspaceId, tokio::time::Instant>,
 ) {
-    if config.user_store.is_none() && !config.host_catalog.is_isolated() {
+    if config.user_store.is_none() && !config.catalog.is_isolated() {
         refresh_claude_user_watches(config.user_dir.as_deref(), linked).await;
     }
     let fingerprint = user_fingerprint(config).await;
@@ -1173,8 +1161,7 @@ mod tests {
         let config = SpecialistWatchConfig {
             user_dir: Some(user_dir),
             user_store: None,
-            host_catalog: HostCatalogPolicy::HostLocal,
-            bundled_skills: None,
+            catalog: CatalogScope::HostLocal,
         };
         let before = user_fingerprint(&config).await;
 
@@ -1400,8 +1387,7 @@ mod tests {
             vec![(ws_id.clone(), ws.path.clone())],
             None,
             Some(snapshot),
-            HostCatalogPolicy::TenantIsolated,
-            None,
+            CatalogScope::tenant_isolated(None),
         );
         assert!(
             watcher._user_watchers.is_empty(),

@@ -1678,40 +1678,64 @@ pub(crate) struct SpecialistsService {
     /// [`Self::with_embedded`] keeps it that way (session pins never restore
     /// the shipped bundle behind a startup-pinned replacement).
     base_replaced: bool,
-    /// Under [`HostCatalogPolicy::TenantIsolated`] (cloud tenants and
-    /// self-hosted orchestrators), no skill is read from the daemon process's
-    /// `$HOME` user tiers or plugin folder ([`crate::skills::for_catalog`]), so
-    /// such a skill a specialist requires is missing.
-    host_catalog: intent_core::HostCatalogPolicy,
-    /// Explicit bundled-skills path for isolated servers, if configured.
-    bundled_skills: Option<PathBuf>,
+    /// Under [`CatalogScope::TenantIsolated`] (cloud tenants and self-hosted
+    /// orchestrators), no skill is read from the daemon process's `$HOME` user
+    /// tiers or plugin folder ([`crate::skills::for_catalog`]), so such a skill
+    /// a specialist requires is missing, and bundled skills resolve from the
+    /// scope's isolated root.
+    catalog: intent_core::CatalogScope,
+}
+
+/// Resolve the directory-backed user tier for `catalog`.
+///
+/// Under [`intent_core::CatalogScope::TenantIsolated`], directory-backed user
+/// tiers are suppressed so an isolated tenant never reads or writes the daemon
+/// host's `~/.intent/specialists` or `~/.claude/agents`
+/// (`$CLAUDE_CONFIG_DIR/agents`). Row-backed `UserTier::Store` and
+/// `UserTier::Snapshot` tiers are attached afterwards via
+/// [`SpecialistsService::with_user_store`] /
+/// [`SpecialistsService::with_user_snapshot`].
+fn user_tier_for_catalog(
+    user_dir: Option<PathBuf>,
+    catalog: &intent_core::CatalogScope,
+) -> UserTier {
+    if catalog.is_isolated() {
+        UserTier::Dir(None)
+    } else {
+        UserTier::Dir(user_dir.or_else(default_user_dir))
+    }
 }
 
 impl SpecialistsService {
     /// Build the service, resolving any unset directory from the environment
-    /// (`~/.intent/specialists/` for user, [`BUNDLED_DIR_ENV`]/exe-relative for
-    /// bundled). When no bundled root is injected and [`REPLACEMENT_DIR_ENV`]
-    /// is set to a non-empty path the base tier is wholesale-replaced instead
+    /// (`~/.intent/specialists/` for user when `catalog` is `HostLocal`,
+    /// [`BUNDLED_DIR_ENV`]/exe-relative for bundled). When no bundled root is
+    /// injected and [`REPLACEMENT_DIR_ENV`] is set to a non-empty path the
+    /// base tier is wholesale-replaced instead
     /// ([`Self::with_base_replacement`]) — an explicitly injected
     /// `bundled_dir` wins over the env var (matching [`BUNDLED_DIR_ENV`],
     /// consulted only inside `default_bundled_dir`), so tests that inject
     /// explicit roots stay hermetic even when the var is exported.
-    pub(crate) fn new(user_dir: Option<PathBuf>, bundled_dir: Option<PathBuf>) -> Self {
+    pub(crate) fn new(
+        user_dir: Option<PathBuf>,
+        bundled_dir: Option<PathBuf>,
+        catalog: intent_core::CatalogScope,
+    ) -> Self {
         if bundled_dir.is_none() {
             if let Some(dir) = non_empty_path(std::env::var_os(REPLACEMENT_DIR_ENV)) {
-                return Self::with_base_replacement(user_dir, dir);
+                return Self::with_base_replacement(user_dir, dir, catalog);
             }
         }
+        let user_tier = user_tier_for_catalog(user_dir, &catalog);
         Self {
-            user_tier: UserTier::Dir(user_dir.or_else(default_user_dir)),
+            user_tier,
             bundled_dir: bundled_dir.or_else(default_bundled_dir),
             // The current harness version's bundle (the file tiers above it are
             // user-owned and unversioned). Session-scoped resolution swaps in the
             // session's pinned bundle via [`Self::with_embedded`] (H2).
             embedded: crate::harness::latest_entry().doctrine.specialists,
             base_replaced: false,
-            host_catalog: intent_core::HostCatalogPolicy::HostLocal,
-            bundled_skills: None,
+            catalog,
         }
     }
 
@@ -1723,14 +1747,18 @@ impl SpecialistsService {
     /// The user/project tiers fold on top unchanged. Split out of
     /// [`Self::new`] so tests cover replacement hermetically, without
     /// mutating process-global env.
-    pub(crate) fn with_base_replacement(user_dir: Option<PathBuf>, dir: PathBuf) -> Self {
+    pub(crate) fn with_base_replacement(
+        user_dir: Option<PathBuf>,
+        dir: PathBuf,
+        catalog: intent_core::CatalogScope,
+    ) -> Self {
+        let user_tier = user_tier_for_catalog(user_dir, &catalog);
         Self {
-            user_tier: UserTier::Dir(user_dir.or_else(default_user_dir)),
+            user_tier,
             bundled_dir: Some(dir),
             embedded: EMPTY_BUNDLE,
             base_replaced: true,
-            host_catalog: intent_core::HostCatalogPolicy::HostLocal,
-            bundled_skills: None,
+            catalog,
         }
     }
 
@@ -1747,32 +1775,6 @@ impl SpecialistsService {
     #[must_use]
     pub(crate) fn with_user_snapshot(mut self, snapshot: Arc<dyn UserSpecialistsSnapshot>) -> Self {
         self.user_tier = UserTier::Snapshot(snapshot);
-        self
-    }
-
-    /// Set the host-catalog isolation policy (default [`HostCatalogPolicy::HostLocal`]).
-    ///
-    /// Under [`HostCatalogPolicy::TenantIsolated`], any directory-backed user tier
-    /// (`UserTier::Dir(_)`) is suppressed so an isolated tenant never reads or
-    /// writes the daemon host's `~/.intent/specialists` or `~/.claude/agents`
-    /// (`$CLAUDE_CONFIG_DIR/agents`). Row-backed `UserTier::Store` and
-    /// `UserTier::Snapshot` tiers are preserved.
-    #[must_use]
-    pub(crate) fn with_host_catalog(
-        mut self,
-        host_catalog: intent_core::HostCatalogPolicy,
-    ) -> Self {
-        self.host_catalog = host_catalog;
-        if host_catalog.is_isolated() && matches!(self.user_tier, UserTier::Dir(_)) {
-            self.user_tier = UserTier::Dir(None);
-        }
-        self
-    }
-
-    /// Set an explicit bundled-skills path for isolated servers.
-    #[must_use]
-    pub(crate) fn with_bundled_skills(mut self, bundled_skills: Option<PathBuf>) -> Self {
-        self.bundled_skills = bundled_skills;
         self
     }
 
@@ -2271,7 +2273,7 @@ impl SpecialistsService {
         &self,
         workspace_path: Option<&Path>,
     ) -> claude_agents::Catalog {
-        let mut catalog = if self.host_catalog.is_isolated() {
+        let mut catalog = if self.catalog.is_isolated() {
             claude_agents::Catalog::default()
         } else {
             self.user_tier
@@ -2309,15 +2311,11 @@ impl SpecialistsService {
             return;
         }
         let home = self.user_tier.home_for_skills();
-        let available = crate::skills::discover_skills_sync_for_catalog(
-            workspace_path,
-            home,
-            self.host_catalog,
-            self.bundled_skills.as_deref(),
-        )
-        .into_iter()
-        .map(|skill| skill.name)
-        .collect::<std::collections::BTreeSet<_>>();
+        let available =
+            crate::skills::discover_skills_sync_for_catalog(workspace_path, home, &self.catalog)
+                .into_iter()
+                .map(|skill| skill.name)
+                .collect::<std::collections::BTreeSet<_>>();
         for definition in definitions.values_mut() {
             if let Some(required) = definition.get("requiredSkills").and_then(Value::as_array) {
                 let missing = required
@@ -3001,19 +2999,18 @@ mod tests {
         )
         .unwrap();
         let user_dir = home.path().join(".intent/specialists");
-        let missing = |policy: intent_core::HostCatalogPolicy| {
+        let missing = |catalog: intent_core::CatalogScope| {
             let mut definitions = std::collections::BTreeMap::from([(
                 "reviewer".to_string(),
                 json!({ "requiredSkills": ["acme:review"] }),
             )]);
-            SpecialistsService::new(Some(user_dir.clone()), Some(user_dir.clone()))
-                .with_host_catalog(policy)
+            SpecialistsService::new(Some(user_dir.clone()), Some(user_dir.clone()), catalog)
                 .annotate_missing_skills(&mut definitions, None);
             definitions["reviewer"].get("missingSkills").cloned()
         };
-        assert_eq!(missing(intent_core::HostCatalogPolicy::HostLocal), None);
+        assert_eq!(missing(intent_core::CatalogScope::HostLocal), None);
         assert_eq!(
-            missing(intent_core::HostCatalogPolicy::TenantIsolated),
+            missing(intent_core::CatalogScope::tenant_isolated(None)),
             Some(json!(["acme:review"]))
         );
     }
@@ -3048,18 +3045,22 @@ mod tests {
         };
 
         // Control: HostLocal sees both host ~/.intent/specialists and ~/.claude/agents.
-        let local_svc =
-            SpecialistsService::new(Some(user_dir.clone()), Some(empty_bundled.clone()))
-                .with_host_catalog(intent_core::HostCatalogPolicy::HostLocal);
+        let local_svc = SpecialistsService::new(
+            Some(user_dir.clone()),
+            Some(empty_bundled.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let local_ids = ids_of(&local_svc);
         assert!(local_ids.iter().any(|id| id == "host-only-spec"));
         assert!(local_ids.iter().any(|id| id == "host-claude-agent"));
 
         // TenantIsolated with user_store == None suppresses both directory tiers
         // and refuses user-scope writes without touching host disk.
-        let isolated_dir_svc =
-            SpecialistsService::new(Some(user_dir.clone()), Some(empty_bundled.clone()))
-                .with_host_catalog(intent_core::HostCatalogPolicy::TenantIsolated);
+        let isolated_dir_svc = SpecialistsService::new(
+            Some(user_dir.clone()),
+            Some(empty_bundled.clone()),
+            intent_core::CatalogScope::tenant_isolated(None),
+        );
         let isolated_ids = ids_of(&isolated_dir_svc);
         assert!(
             !isolated_ids.iter().any(|id| id == "host-only-spec"),
@@ -3091,19 +3092,24 @@ mod tests {
                 "---\nname: Tenant Spec\ndescription: Row-backed\n---\n\nTenant prompt",
             )
             .unwrap();
-        let store_svc =
-            SpecialistsService::new(Some(user_dir.clone()), Some(empty_bundled.clone()))
-                .with_user_store(Arc::clone(&store))
-                .with_host_catalog(intent_core::HostCatalogPolicy::TenantIsolated);
+        let store_svc = SpecialistsService::new(
+            Some(user_dir.clone()),
+            Some(empty_bundled.clone()),
+            intent_core::CatalogScope::tenant_isolated(None),
+        )
+        .with_user_store(Arc::clone(&store));
         let store_ids = ids_of(&store_svc);
         assert!(store_ids.iter().any(|id| id == "tenant-row-spec"));
         assert!(!store_ids.iter().any(|id| id == "host-only-spec"));
         assert!(!store_ids.iter().any(|id| id == "host-claude-agent"));
 
         let snap: Arc<dyn UserSpecialistsSnapshot> = store;
-        let snap_svc = SpecialistsService::new(Some(user_dir), Some(empty_bundled))
-            .with_user_snapshot(snap)
-            .with_host_catalog(intent_core::HostCatalogPolicy::TenantIsolated);
+        let snap_svc = SpecialistsService::new(
+            Some(user_dir),
+            Some(empty_bundled),
+            intent_core::CatalogScope::tenant_isolated(None),
+        )
+        .with_user_snapshot(snap);
         let snap_ids = ids_of(&snap_svc);
         assert!(snap_ids.iter().any(|id| id == "tenant-row-spec"));
         assert!(!snap_ids.iter().any(|id| id == "host-only-spec"));
@@ -3136,7 +3142,11 @@ mod tests {
     }
 
     fn service_over(dir: &TempSpecialistsDir) -> SpecialistsService {
-        SpecialistsService::new(Some(dir.path.clone()), Some(dir.path.clone()))
+        SpecialistsService::new(
+            Some(dir.path.clone()),
+            Some(dir.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        )
     }
 
     /// The default floor is the current harness version's bundle, never a
@@ -3512,6 +3522,7 @@ mod tests {
         let svc = SpecialistsService::with_base_replacement(
             Some(user.path.clone()),
             replacement.path.clone(),
+            intent_core::CatalogScope::HostLocal,
         );
         let listed = svc.list(None).unwrap();
         let ids: Vec<&str> = listed["specialists"]
@@ -3544,6 +3555,7 @@ mod tests {
         let svc = SpecialistsService::with_base_replacement(
             Some(user.path.clone()),
             replacement.path.clone(),
+            intent_core::CatalogScope::HostLocal,
         );
         let def = svc.resolve("developer", None).expect("resolves");
         assert_eq!(def["name"], "Replaced Developer");
@@ -3573,6 +3585,7 @@ mod tests {
         let svc = SpecialistsService::with_base_replacement(
             Some(user.path.clone()),
             replacement.path.clone(),
+            intent_core::CatalogScope::HostLocal,
         );
         let def = svc.resolve("custom", None).expect("resolves");
         assert_eq!(def["name"], "User Custom");
@@ -3602,7 +3615,11 @@ mod tests {
         );
         let missing =
             std::env::temp_dir().join(format!("intentd-missing-{}", uuid::Uuid::new_v4()));
-        let svc = SpecialistsService::with_base_replacement(Some(user.path.clone()), missing);
+        let svc = SpecialistsService::with_base_replacement(
+            Some(user.path.clone()),
+            missing,
+            intent_core::CatalogScope::HostLocal,
+        );
         let listed = svc.list(None).unwrap();
         let ids: Vec<&str> = listed["specialists"]
             .as_array()
@@ -3634,6 +3651,7 @@ mod tests {
         let svc = SpecialistsService::with_base_replacement(
             Some(user.path.clone()),
             replacement.path.clone(),
+            intent_core::CatalogScope::HostLocal,
         )
         .with_embedded(PINNED);
         assert!(matches!(
@@ -3653,7 +3671,11 @@ mod tests {
         std::fs::write(real.join("keep.md"), "---\nname: \"Keep\"\n---\n\nreal").unwrap();
         let sandbox = tempfile::tempdir().unwrap();
         let relocated = non_empty_path(Some(sandbox.path().join("specialists").into_os_string()));
-        let svc = SpecialistsService::new(relocated, Some(sandbox.path().join("bundled")));
+        let svc = SpecialistsService::new(
+            relocated,
+            Some(sandbox.path().join("bundled")),
+            intent_core::CatalogScope::HostLocal,
+        );
         let spec = json!({"name": "Probe", "description": "d", "prompt": "body"});
         let created = svc.create("probe", &spec, Some("user"), None).unwrap();
         assert!(
@@ -3720,6 +3742,7 @@ mod tests {
         let svc = SpecialistsService::new(
             Some(dir.path().to_path_buf()),
             Some(dir.path().join("bundle")),
+            intent_core::CatalogScope::HostLocal,
         );
         for id in ["developer", "pr-reviewer"] {
             let original = svc.resolve_prompt_injection(id, None).unwrap();
@@ -3747,6 +3770,7 @@ mod tests {
         let old = SpecialistsService::new(
             Some(dir.path().join("empty")),
             Some(dir.path().join("bundle")),
+            intent_core::CatalogScope::HostLocal,
         )
         .with_embedded(EMBEDDED_BUNDLED_V3_1);
         assert_eq!(
@@ -3970,7 +3994,11 @@ mod tests {
             "developer",
             "---\nname: \"Patched Developer\"\ndescription: \"d\"\n---\n\nPatched body",
         );
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let got = svc.get("developer", None).unwrap();
         assert_eq!(got["specialist"]["source"], "bundled");
         assert_eq!(got["specialist"]["name"], "Patched Developer");
@@ -3988,7 +4016,11 @@ mod tests {
             "chief-of-staff",
             "---\nname: \"Chief of Staff\"\ndescription: \"User override\"\n---\n\nYou orchestrate.",
         );
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let got = svc.get("chief-of-staff", None).unwrap();
         assert_eq!(got["specialist"]["source"], "user");
         assert_eq!(
@@ -4014,7 +4046,11 @@ mod tests {
             "chief-of-staff",
             "---\nname: \"Chief of Staff\"\ndescription: \"User override\"\nhidden: false\n---\n\nYou orchestrate.",
         );
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let got = svc.get("chief-of-staff", None).unwrap();
         assert!(
             got["specialist"].get("hidden").is_none(),
@@ -4047,7 +4083,11 @@ mod tests {
             "---\nname: \"Ghost\"\ndescription: \"proj\"\n---\n\nbody",
         )
         .unwrap();
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let got = svc.get("ghost", Some(&work.path)).unwrap();
         assert_eq!(got["specialist"]["source"], "project");
         assert_eq!(
@@ -4091,7 +4131,11 @@ mod tests {
             "chief-of-staff",
             "---\nname: \"Chief of Staff\"\ndescription: \"Patched bundled\"\n---\n\nPatched body",
         );
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let got = svc.get("chief-of-staff", None).unwrap();
         assert_eq!(got["specialist"]["source"], "bundled");
         assert_eq!(got["specialist"]["description"], "Patched bundled");
@@ -4125,7 +4169,11 @@ mod tests {
             "developer",
             "---\nname: \"Developer\"\ndescription: \"d\"\nhidden: on\n---\n\nbody",
         );
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let got = svc.get("chief-of-staff", None).unwrap();
         assert_eq!(
             got["specialist"]["hidden"], true,
@@ -4145,7 +4193,11 @@ mod tests {
         // explicit false is the opt-out (PROTOCOL §5.11).
         let user = TempSpecialistsDir::new();
         let bundled = TempSpecialistsDir::new();
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let spec = json!({ "name": "Chief of Staff", "description": "d", "prompt": "body" });
         let created = svc
             .create("chief-of-staff", &spec, Some("user"), None)
@@ -4193,7 +4245,11 @@ mod tests {
             "zeta",
             "---\nname: \"Zeta\"\ndescription: \"user override\"\n---\n\nuser body",
         );
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let got = svc.get("zeta", None).unwrap();
         let def = &got["specialist"];
         assert_eq!(def["source"], "user");
@@ -4235,7 +4291,11 @@ mod tests {
             "ralph",
             "---\nname: \"Custom Ralph\"\ndescription: \"d\"\n---\n\nCustom body",
         );
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         assert_eq!(
             svc.resolve_agent_type("ralph", None).as_deref(),
             Some("ralph-loop"),
@@ -4262,7 +4322,11 @@ mod tests {
         // echoed, and is never written to the file.
         let user = TempSpecialistsDir::new();
         let bundled = TempSpecialistsDir::new();
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let created = svc
             .create(
                 "tiered",
@@ -4305,7 +4369,11 @@ mod tests {
             "legacy",
             "---\nname: \"Legacy\"\ndescription: \"d\"\nmodel: \"opus4.5\"\nmodelTier: \"smart\"\n---\n\nbody",
         );
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let got = svc.get("legacy", None).unwrap();
         assert!(got["specialist"].get("modelTier").is_none());
         assert_eq!(got["specialist"]["model"], "opus4.5");
@@ -4344,7 +4412,11 @@ mod tests {
             "zeta",
             "---\nname: \"Zeta\"\ndescription: \"user\"\nmodel: \"haiku\"\n---\n\nbody",
         );
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let got = svc.get("zeta", None).unwrap();
         assert_eq!(got["specialist"]["model"], "haiku", "explicit value wins");
         assert_eq!(
@@ -4368,7 +4440,11 @@ mod tests {
             "zeta",
             "---\nname: \"Zeta\"\ndescription: \"user\"\nmodel: \"\"\n---\n\nbody",
         );
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let got = svc.get("zeta", None).unwrap();
         assert!(
             got["specialist"].get("model").is_none(),
@@ -4395,7 +4471,11 @@ mod tests {
             "zeta",
             "---\nname: \"Zeta\"\ndescription: \"user\"\n---\n\nUser first line.",
         );
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let got = svc.get("zeta", None).unwrap();
         assert!(
             got["specialist"].get("roleReminder").is_none(),
@@ -4418,7 +4498,11 @@ mod tests {
             "zeta",
             "---\nname: \"Zeta\"\ndescription: \"d\"\nmodel: \"opus4.5\"\nagentType: \"zeta-type\"\n---\n\nbody",
         );
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let spec = json!({ "name": "Zeta", "description": "user", "prompt": "body" });
         let created = svc.create("zeta", &spec, Some("user"), None).unwrap();
         assert_eq!(
@@ -4647,7 +4731,11 @@ mod tests {
             "zeta",
             "---\nname: \"Zeta\"\ndescription: \"user\"\n---\n\nbody",
         );
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let got = svc.get("zeta", None).unwrap();
         assert_eq!(
             got["specialist"]["modelOptions"],
@@ -4702,7 +4790,11 @@ mod tests {
             "zeta",
             "---\nname: \"Zeta\"\ndescription: \"d\"\nmodelOptions: [{\"model\":\"opus4.5\",\"hint\":\"smart\"}]\n---\n\nbody",
         );
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let spec = json!({ "name": "Zeta", "description": "user", "prompt": "body" });
         let created = svc.create("zeta", &spec, Some("user"), None).unwrap();
         assert_eq!(
@@ -4740,7 +4832,11 @@ mod tests {
         // and edit, before anything is written.
         let user = TempSpecialistsDir::new();
         let bundled = TempSpecialistsDir::new();
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let invalid_specs = [
             json!({ "name": "Z", "description": "d", "modelOptions": "not-an-array" }),
             json!({ "name": "Z", "description": "d", "modelOptions": ["scalar"] }),
@@ -4807,7 +4903,11 @@ mod tests {
         // bare ids stay accepted.
         let user = TempSpecialistsDir::new();
         let bundled = TempSpecialistsDir::new();
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let compound_scalar = json!({
             "name": "Z", "description": "d", "model": "opencode:kimi-k3", "prompt": "body"
         });
@@ -4915,7 +5015,11 @@ mod tests {
              {\"provider\":\"auggie\",\"model\":\"kimi-k3\",\"hint\":\"\",\"reasoningEffort\":\"high\"},\
              {\"model\":\"opus4.5\",\"hint\":\"\",\"reasoningEffort\":\"medium\"}]\n---\n\nbody",
         );
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         assert_eq!(
             svc.resolve_model_option_effort("chooser", None, Some("opencode"), "kimi-k3"),
             Some("low".to_string())
@@ -4989,7 +5093,11 @@ mod tests {
             "zeta",
             "---\nname: \"Zeta\"\ndescription: \"user\"\n---\n\nbody",
         );
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let got = svc.get("zeta", None).unwrap();
         assert_eq!(
             got["specialist"]["role"], "internal",
@@ -5027,7 +5135,11 @@ mod tests {
             "zeta",
             "---\nname: \"Zeta\"\ndescription: \"user\"\n---\n\nbody",
         );
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let got = svc.get("zeta", None).unwrap();
         assert_eq!(
             got["specialist"]["teamAgents"],
@@ -5087,7 +5199,11 @@ mod tests {
             "zeta",
             "---\nname: \"Zeta\"\ndescription: \"user\"\nrole: \"mystery\"\n---\n\nbody",
         );
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let got = svc.get("zeta", None).unwrap();
         assert_eq!(
             got["specialist"]["role"], "internal",
@@ -5117,7 +5233,11 @@ mod tests {
         // edit; the valid enum values (and explicit clears) are accepted.
         let user = TempSpecialistsDir::new();
         let bundled = TempSpecialistsDir::new();
-        let svc = SpecialistsService::new(Some(user.path.clone()), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user.path.clone()),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
         let invalid_specs = [
             json!({ "name": "Z", "description": "d", "role": "manager" }),
             json!({ "name": "Z", "description": "d", "role": 42 }),
@@ -5237,7 +5357,11 @@ mod tests {
         )
         .unwrap();
 
-        let svc = SpecialistsService::new(Some(user_intent), Some(bundled.path.clone()));
+        let svc = SpecialistsService::new(
+            Some(user_intent),
+            Some(bundled.path.clone()),
+            intent_core::CatalogScope::HostLocal,
+        );
 
         // No workspace path or empty workspace yields empty list and no diagnostics.
         assert_eq!(

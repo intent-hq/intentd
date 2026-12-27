@@ -582,7 +582,11 @@ fn frozen_sessions_keep_the_original_builders() {
     assert_eq!(
         (context.skills_block)(&crate::harness::SkillsBlockInputs {
             skills: &skills,
-            environment: &crate::skill_catalog::SkillEnvironment::new("codex", None),
+            environment: &crate::skill_catalog::SkillEnvironment::new(
+                "codex",
+                None,
+                intent_core::CatalogScope::HostLocal,
+            ),
         }),
         crate::skills::build_skills_catalog(&skills)
     );

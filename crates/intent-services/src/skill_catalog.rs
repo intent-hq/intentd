@@ -4,7 +4,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
 
 use crate::skills::SkillMetadata;
 
@@ -27,26 +26,36 @@ pub(crate) enum McpServerState {
 }
 
 /// What decides which skills an agent can use.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct SkillEnvironment {
     /// The environments the agent runs in: Intent and its provider.
     names: Vec<String>,
     /// The MCP servers Intent knows, keyed by their `mcp__<name>__` tool
     /// prefix. `None` when unknown: no skill is hidden for its MCP servers.
     mcp_servers: Option<BTreeMap<String, McpServerState>>,
-    /// Host-catalog isolation policy: under [`HostCatalogPolicy::TenantIsolated`]
-    /// (cloud tenants and self-hosted orchestrators), agents list no skill from
-    /// the daemon process's `$HOME` user tiers or plugin folder
-    /// ([`crate::skills::for_catalog`]).
-    host_catalog: intent_core::HostCatalogPolicy,
-    /// Explicit bundled-skills path for isolated servers, if configured.
-    bundled_skills: Option<PathBuf>,
+    /// Host-catalog isolation scope paired with the isolated bundled-skills
+    /// root: under [`intent_core::CatalogScope::TenantIsolated`] (cloud tenants
+    /// and self-hosted orchestrators), agents list no skill from the daemon
+    /// process's `$HOME` user tiers or plugin folder ([`crate::skills::for_catalog`]).
+    catalog: intent_core::CatalogScope,
+}
+
+#[cfg(test)]
+impl Default for SkillEnvironment {
+    fn default() -> Self {
+        Self {
+            names: Vec::new(),
+            mcp_servers: None,
+            catalog: intent_core::CatalogScope::HostLocal,
+        }
+    }
 }
 
 impl SkillEnvironment {
     pub(crate) fn new(
         provider_id: &str,
         mcp_servers: Option<BTreeMap<String, McpServerState>>,
+        catalog: intent_core::CatalogScope,
     ) -> Self {
         let mut names = vec!["Intent".to_string()];
         if let Some(provider) = intent_providers::config::find_provider_or_legacy_alias(provider_id)
@@ -64,36 +73,13 @@ impl SkillEnvironment {
         Self {
             names,
             mcp_servers,
-            host_catalog: intent_core::HostCatalogPolicy::HostLocal,
-            bundled_skills: None,
+            catalog,
         }
     }
 
-    /// Set the host-catalog isolation policy (default [`HostCatalogPolicy::HostLocal`]).
-    #[must_use]
-    pub(crate) fn with_host_catalog(
-        mut self,
-        host_catalog: intent_core::HostCatalogPolicy,
-    ) -> Self {
-        self.host_catalog = host_catalog;
-        self
-    }
-
-    /// Set an explicit bundled-skills path for isolated servers.
-    #[must_use]
-    pub(crate) fn with_bundled_skills(mut self, bundled_skills: Option<PathBuf>) -> Self {
-        self.bundled_skills = bundled_skills;
-        self
-    }
-
-    /// The host-catalog isolation policy for this agent's daemon/tenant.
-    pub(crate) fn host_catalog(&self) -> intent_core::HostCatalogPolicy {
-        self.host_catalog
-    }
-
-    /// Explicit bundled-skills path for isolated servers, when configured.
-    pub(crate) fn bundled_skills(&self) -> Option<&Path> {
-        self.bundled_skills.as_deref()
+    /// The host-catalog scope for this agent's daemon/tenant.
+    pub(crate) fn catalog(&self) -> &intent_core::CatalogScope {
+        &self.catalog
     }
 
     /// Marks servers the provider loads from its own config as enabled: the
@@ -597,7 +583,14 @@ mod tests {
             "",
         );
         let skills = discover(home.path());
-        let claude = build(&skills, &SkillEnvironment::new("claude-code", servers(&[])));
+        let claude = build(
+            &skills,
+            &SkillEnvironment::new(
+                "claude-code",
+                servers(&[]),
+                intent_core::CatalogScope::HostLocal,
+            ),
+        );
         assert_eq!(
             hidden_names(&claude),
             [("desktop-only", HiddenSkillReason::Compatibility)]
@@ -608,7 +601,10 @@ mod tests {
             claude.text
         );
         assert!(claude.text.contains("- needs-python: "), "{}", claude.text);
-        let codex = build(&skills, &SkillEnvironment::new("codex", servers(&[])));
+        let codex = build(
+            &skills,
+            &SkillEnvironment::new("codex", servers(&[]), intent_core::CatalogScope::HostLocal),
+        );
         assert_eq!(
             hidden_names(&codex),
             [
@@ -635,6 +631,7 @@ mod tests {
             &SkillEnvironment::new(
                 "claude-code",
                 servers(&[("github", McpServerState::Enabled)]),
+                intent_core::CatalogScope::HostLocal,
             ),
         );
         assert_eq!(
@@ -678,6 +675,7 @@ mod tests {
                     ("memory", McpServerState::Enabled),
                     ("claude-in-chrome", McpServerState::Enabled),
                 ]),
+                intent_core::CatalogScope::HostLocal,
             ),
         );
         assert_eq!(block.hidden, []);
@@ -702,7 +700,11 @@ mod tests {
         let skills = discover(home.path());
         let block = build(
             &skills,
-            &SkillEnvironment::new("codex", servers(&[("memory", McpServerState::Disabled)])),
+            &SkillEnvironment::new(
+                "codex",
+                servers(&[("memory", McpServerState::Disabled)]),
+                intent_core::CatalogScope::HostLocal,
+            ),
         );
         assert_eq!(
             hidden_names(&block),
@@ -717,6 +719,7 @@ mod tests {
             &SkillEnvironment::new(
                 "codex",
                 servers(&[("memory", McpServerState::UserServersOff)]),
+                intent_core::CatalogScope::HostLocal,
             ),
         );
         assert_eq!(
@@ -736,8 +739,12 @@ mod tests {
         );
         let skills = discover(home.path());
         for environment in [
-            SkillEnvironment::new("claude-code", servers(&[])),
-            SkillEnvironment::new("codex", None),
+            SkillEnvironment::new(
+                "claude-code",
+                servers(&[]),
+                intent_core::CatalogScope::HostLocal,
+            ),
+            SkillEnvironment::new("codex", None, intent_core::CatalogScope::HostLocal),
         ] {
             let block = build(&skills, &environment);
             assert_eq!(block.hidden, []);
@@ -760,7 +767,7 @@ mod tests {
         );
         let block = build(
             &discover(home.path()),
-            &SkillEnvironment::new("codex", None),
+            &SkillEnvironment::new("codex", None, intent_core::CatalogScope::HostLocal),
         );
         assert_eq!(block.hidden, []);
     }
@@ -814,6 +821,7 @@ mod tests {
         let mut environment = SkillEnvironment::new(
             "claude-code",
             servers(&[("github", McpServerState::Disabled)]),
+            intent_core::CatalogScope::HostLocal,
         );
         environment.add_provider_servers(["linear".to_string(), "github".to_string()]);
         let block = build(&discover(home.path()), &environment);
@@ -886,7 +894,10 @@ mod tests {
             .map(|i| skill(&format!("user-{i}"), &format!("user-{i}"), "user"))
             .collect();
         skills.push(skill("odd", "other-dir", "project"));
-        let block = build(&skills, &SkillEnvironment::new("codex", None));
+        let block = build(
+            &skills,
+            &SkillEnvironment::new("codex", None, intent_core::CatalogScope::HostLocal),
+        );
         let text = &block.text;
         assert!(
             text.chars().count() <= BLOCK_BUDGET,
@@ -922,7 +933,14 @@ mod tests {
             Some(home.into()),
         );
         let old = crate::skills::build_skills_catalog(&skills);
-        let block = build(&skills, &SkillEnvironment::new("claude-code", servers(&[])));
+        let block = build(
+            &skills,
+            &SkillEnvironment::new(
+                "claude-code",
+                servers(&[]),
+                intent_core::CatalogScope::HostLocal,
+            ),
+        );
         println!("{}\n", block.text);
         println!("{:#?}", block.hidden);
         println!(

@@ -426,6 +426,7 @@ async fn measure(
     let environment = crate::skill_catalog::SkillEnvironment::new(
         provider.id,
         Some(std::collections::BTreeMap::new()),
+        intent_core::CatalogScope::HostLocal,
     );
     let skills = (entry.context.skills_block)(&crate::harness::SkillsBlockInputs {
         skills: &fixture.skills,
