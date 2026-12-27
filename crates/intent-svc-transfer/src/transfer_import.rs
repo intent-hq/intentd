@@ -1001,7 +1001,7 @@ impl TransferImportExt for Services {
                 ));
             }
             let repo_meta = derive_import_repo_identity(workspace_id, &ws, &refs);
-            let tracking_refs: Vec<(String, String)> = refs
+            let tracking_refs: Vec<(intent_git::RefName, String)> = refs
                 .remotes
                 .iter()
                 .find(|r| r.name == "origin")
@@ -1009,15 +1009,41 @@ impl TransferImportExt for Services {
                     r.tracking_refs
                         .iter()
                         .filter(|t| t.ref_name.starts_with("refs/remotes/origin/"))
-                        .map(|t| (t.ref_name.clone(), t.sha.clone()))
-                        .collect()
+                        .map(|t| {
+                            let ref_name = intent_git::RefName::parse_under(
+                                &t.ref_name,
+                                "refs/remotes/origin/",
+                            )
+                            .map_err(|e| {
+                                Error::InvalidParams(format!(
+                                    "invalid tracking ref {:?}: {e}",
+                                    t.ref_name
+                                ))
+                            })?;
+                            Ok((ref_name, t.sha.clone()))
+                        })
+                        .collect::<Result<Vec<_>>>()
                 })
+                .transpose()?
                 .unwrap_or_default();
+            let workspace_branch =
+                intent_git::RefName::branch(&refs.workspace_branch).map_err(|e| {
+                    Error::InvalidParams(format!(
+                        "invalid workspace branch {:?}: {e}",
+                        refs.workspace_branch
+                    ))
+                })?;
             let base_ref = refs
                 .base_ref
                 .as_deref()
                 .and_then(canonical_base_branch)
-                .or_else(|| ws.base_ref.as_deref().and_then(canonical_base_branch));
+                .or_else(|| ws.base_ref.as_deref().and_then(canonical_base_branch))
+                .map(|branch| {
+                    intent_git::RefName::branch(&branch).map_err(|e| {
+                        Error::InvalidParams(format!("invalid base ref {branch:?}: {e}"))
+                    })
+                })
+                .transpose()?;
             let import_req = CloudImportBundleRequest {
                 provider: repo_meta.provider,
                 host: repo_meta.host,
@@ -1027,7 +1053,7 @@ impl TransferImportExt for Services {
                 remote_url: repo_meta.remote_url,
                 default_branch: base_ref.clone(),
                 workspace_id: workspace_id.0.clone(),
-                workspace_branch: refs.workspace_branch.clone(),
+                workspace_branch,
                 workspace_head_sha: refs.workspace_head_sha.clone(),
                 workspace_wip_commit_sha: refs.workspace_wip_commit_sha.clone(),
                 base_ref: base_ref.clone(),
@@ -1072,7 +1098,10 @@ impl TransferImportExt for Services {
                         }
                     }
                     if missing_str(map, "base_ref") {
-                        if let Some(branch) = base_ref.as_ref().or(imported.default_branch.as_ref())
+                        if let Some(branch) = base_ref
+                            .as_ref()
+                            .and_then(intent_git::RefName::branch_name)
+                            .or(imported.default_branch.as_deref())
                         {
                             map.insert("base_ref".to_string(), serde_json::json!(branch));
                         }

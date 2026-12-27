@@ -2412,8 +2412,7 @@ async fn acquire(r: Arc<Request>, q: Prepare) -> Result<Value> {
         .clone()
         .unwrap_or_else(|| source_branch.clone());
     if (plan.contains(&Stage::CreatePr) || q.review.companion.is_some())
-        && (target_branch == source_branch
-            || !git2::Reference::is_valid_name(&format!("refs/heads/{target_branch}")))
+        && (target_branch == source_branch || intent_git::RefName::branch(&target_branch).is_err())
     {
         return Err(invalid());
     }

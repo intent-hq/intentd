@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use intent_git::egress_proxy::{validate_https_url_with_dns, EgressPolicy, EgressProxy};
 use intent_git::node_git::ReceiveRefPolicy;
+use intent_git::RefName;
 use intent_object_store::packs::put_pack;
 use intent_object_store::{PutBody, TenantId, TenantStore};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
@@ -150,14 +151,14 @@ pub struct ImportBundleRequest {
     pub name: String,
     pub hub_key: String,
     pub remote_url: String,
-    pub default_branch: Option<String>,
+    pub default_branch: Option<RefName>,
     pub workspace_id: String,
-    pub workspace_branch: String,
+    pub workspace_branch: RefName,
     pub workspace_head_sha: String,
     pub workspace_wip_commit_sha: Option<String>,
-    pub base_ref: Option<String>,
+    pub base_ref: Option<RefName>,
     pub base_sha: Option<String>,
-    pub tracking_refs: Vec<(String, String)>,
+    pub tracking_refs: Vec<(RefName, String)>,
     pub tenant_lease_epoch: i64,
     pub max_pack_bytes: u64,
 }
@@ -237,8 +238,8 @@ pub enum ExpectedRemoteHead {
 pub struct PushToForgeRequest {
     pub repo_id: String,
     pub remote_url: String,
-    /// Target branch name on the forge (without `refs/heads/`).
-    pub branch: String,
+    /// Target branch on the forge (`refs/heads/<branch>`).
+    pub branch: RefName,
     /// Source ref name in `RefStore` (e.g. `refs/intent/ws/w1/home/head`) or a raw commit OID.
     pub from_ref_or_commit: String,
     pub expected_remote_head: ExpectedRemoteHead,
@@ -261,30 +262,6 @@ type FetchSlot = Arc<tokio::sync::Mutex<FetchCoalesceState>>;
 
 fn is_valid_sha1_hex(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn is_safe_git_ref_suffix(s: &str) -> bool {
-    if s.is_empty()
-        || s == "@"
-        || s.starts_with('-')
-        || s.starts_with('/')
-        || s.ends_with('/')
-        || s.contains("//")
-        || s.contains("..")
-        || s.contains("@{")
-        || s.bytes().any(|b| {
-            b.is_ascii_control()
-                || matches!(b, b' ' | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
-        })
-    {
-        return false;
-    }
-    s.split('/').all(|seg| {
-        !seg.is_empty()
-            && !seg.starts_with('.')
-            && !seg.ends_with('.')
-            && !seg.to_ascii_lowercase().ends_with(".lock")
-    })
 }
 
 fn remote_url_has_userinfo(url: &str) -> bool {
@@ -317,16 +294,18 @@ fn validate_import_bundle_request(
             ));
         }
     }
-    if req.workspace_id.contains('/') || !is_safe_git_ref_suffix(&req.workspace_id) {
+    if req.workspace_id.contains('/')
+        || RefName::under("refs/intent/ws/", &req.workspace_id).is_err()
+    {
         return Err(EngineError::InvalidInput(format!(
             "invalid workspace_id for bundle import: {:?}",
             req.workspace_id
         )));
     }
-    if !is_safe_git_ref_suffix(&req.workspace_branch) {
+    if req.workspace_branch.branch_name().is_none() {
         return Err(EngineError::InvalidInput(format!(
-            "invalid workspace_branch for bundle import: {:?}",
-            req.workspace_branch
+            "workspace_branch must be under refs/heads/: {:?}",
+            req.workspace_branch.as_str()
         )));
     }
     if !is_valid_sha1_hex(&req.workspace_head_sha) {
@@ -342,10 +321,11 @@ fn validate_import_bundle_request(
             )));
         }
     }
-    if let Some(base_ref) = req.base_ref.as_deref() {
-        if !is_safe_git_ref_suffix(base_ref) {
+    if let Some(base_ref) = &req.base_ref {
+        if base_ref.branch_name().is_none() {
             return Err(EngineError::InvalidInput(format!(
-                "invalid base_ref for bundle import: {base_ref:?}"
+                "base_ref must be under refs/heads/: {:?}",
+                base_ref.as_str()
             )));
         }
     }
@@ -356,22 +336,23 @@ fn validate_import_bundle_request(
             )));
         }
     }
-    if let Some(default_branch) = req.default_branch.as_deref() {
-        if !default_branch.is_empty() && !is_safe_git_ref_suffix(default_branch) {
+    if let Some(default_branch) = &req.default_branch {
+        if default_branch.branch_name().is_none() {
             return Err(EngineError::InvalidInput(format!(
-                "invalid default_branch for bundle import: {default_branch:?}"
+                "default_branch must be under refs/heads/: {:?}",
+                default_branch.as_str()
             )));
         }
     }
     for (ref_name, sha) in &req.tracking_refs {
-        let Some(suffix) = ref_name.strip_prefix("refs/remotes/origin/") else {
+        if ref_name
+            .strip_prefix("refs/remotes/origin/")
+            .is_none_or(|suffix| suffix.is_empty() || suffix.starts_with('-'))
+            || !is_valid_sha1_hex(sha)
+        {
             return Err(EngineError::InvalidInput(format!(
-                "tracking ref must be under refs/remotes/origin/: {ref_name:?}"
-            )));
-        };
-        if !is_safe_git_ref_suffix(suffix) || !is_valid_sha1_hex(sha) {
-            return Err(EngineError::InvalidInput(format!(
-                "invalid tracking ref entry: {ref_name:?} -> {sha:?}"
+                "invalid tracking ref entry: {:?} -> {sha:?}",
+                ref_name.as_str()
             )));
         }
     }
@@ -521,29 +502,6 @@ fn validate_fetch_refspec(spec: &str) -> Result<()> {
     if !is_allowed_fetch_ref(dst) {
         return Err(EngineError::InvalidInput(format!(
             "fetch refspec destination must be under refs/remotes/origin/ or refs/tags/: {spec:?}"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_branch_name(branch: &str) -> Result<()> {
-    if branch.is_empty()
-        || branch.starts_with('-')
-        || branch.starts_with('/')
-        || branch.ends_with('/')
-        || branch.starts_with('.')
-        || branch.ends_with('.')
-        || branch.contains("..")
-        || branch.contains("@{")
-        || branch.contains("//")
-        || branch.chars().any(|c| {
-            c.is_control()
-                || c.is_whitespace()
-                || matches!(c, ':' | '~' | '^' | '?' | '*' | '[' | '\\')
-        })
-    {
-        return Err(EngineError::InvalidInput(format!(
-            "invalid branch name: {branch:?}"
         )));
     }
     Ok(())
@@ -799,7 +757,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         let tracking_refs: Vec<(String, String)> = req
             .tracking_refs
             .iter()
-            .map(|(name, sha)| (name.clone(), sha.to_ascii_lowercase()))
+            .map(|(name, sha)| (name.as_str().to_owned(), sha.to_ascii_lowercase()))
             .collect();
 
         // Index the bundle packfile and verify every referenced commit 100% in-process.
@@ -865,13 +823,19 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             ));
         }
 
+        let workspace_branch = req.workspace_branch.branch_name().ok_or_else(|| {
+            EngineError::InvalidInput(format!(
+                "workspace_branch must be under refs/heads/: {:?}",
+                req.workspace_branch.as_str()
+            ))
+        })?;
         // Shared branch & tracking refs plus guaranteed non-dangling default_branch.
         let (default_branch, shared_refs) = resolve_import_shared_refs_and_default_branch(
-            &req.workspace_branch,
+            workspace_branch,
             &resolved_head_sha,
-            req.base_ref.as_deref(),
+            req.base_ref.as_ref().and_then(RefName::branch_name),
             base_sha.as_deref(),
-            req.default_branch.as_deref(),
+            req.default_branch.as_ref().and_then(RefName::branch_name),
             tracking_refs,
         );
 
@@ -1543,7 +1507,16 @@ impl<R: RefStore + 'static> RepoEngine<R> {
         let egress_proxy = self
             .prepare_egress(tenant.tenant(), &req.remote_url)
             .await?;
-        validate_branch_name(&req.branch)?;
+        let short_branch = req
+            .branch
+            .branch_name()
+            .ok_or_else(|| {
+                EngineError::InvalidInput(format!(
+                    "target ref must be under refs/heads/: {:?}",
+                    req.branch.as_str()
+                ))
+            })?
+            .to_owned();
         if let ExpectedRemoteHead::Exact(expected) = &req.expected_remote_head {
             if !is_hex_oid(expected) {
                 return Err(EngineError::InvalidInput(format!(
@@ -1594,7 +1567,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
             .await?;
         let scratch = ScratchRepo::with_cache(&self.empty_hooks_dir, lease).await?;
 
-        let target_ref = format!("refs/heads/{}", req.branch);
+        let target_ref = req.branch.as_str();
         let mut cmd = forge_git(
             &self.empty_hooks_dir,
             self.config.allow_file_protocol_for_tests,
@@ -1628,7 +1601,7 @@ impl<R: RefStore + 'static> RepoEngine<R> {
 
         Ok(PushToForgeResult {
             commit_oid,
-            branch: req.branch,
+            branch: short_branch,
         })
     }
 
@@ -1920,13 +1893,16 @@ mod import_bundle_validation_tests {
             hub_key: "github.com/acme/widget".into(),
             remote_url: "https://github.com/acme/widget.git".into(),
             workspace_id: "ws-123".into(),
-            workspace_branch: "feat/demo".into(),
+            workspace_branch: RefName::branch("feat/demo").unwrap(),
             workspace_head_sha: "a".repeat(40),
             workspace_wip_commit_sha: None,
-            base_ref: Some("main".into()),
+            base_ref: Some(RefName::branch("main").unwrap()),
             base_sha: Some("b".repeat(40)),
-            default_branch: Some("main".into()),
-            tracking_refs: vec![("refs/remotes/origin/main".into(), "b".repeat(40))],
+            default_branch: Some(RefName::branch("main").unwrap()),
+            tracking_refs: vec![(
+                RefName::parse_under("refs/remotes/origin/main", "refs/remotes/origin/").unwrap(),
+                "b".repeat(40),
+            )],
             tenant_lease_epoch: 1,
             max_pack_bytes: 1024 * 1024,
         }
@@ -1935,7 +1911,7 @@ mod import_bundle_validation_tests {
     #[test]
     fn git_ref_suffix_validation_matches_check_ref_format_rules() {
         for good in ["main", "feat/demo", "release/v1.2.3", "ws_1-a.b", "a/b/c"] {
-            assert!(is_safe_git_ref_suffix(good), "should accept {good:?}");
+            assert!(RefName::branch(good).is_ok(), "should accept {good:?}");
         }
         for bad in [
             "",
@@ -1965,7 +1941,7 @@ mod import_bundle_validation_tests {
             "a\x00b",
             "a\x7fb",
         ] {
-            assert!(!is_safe_git_ref_suffix(bad), "should reject {bad:?}");
+            assert!(RefName::branch(bad).is_err(), "should reject {bad:?}");
         }
     }
 
@@ -1997,6 +1973,19 @@ mod import_bundle_validation_tests {
         let mut file_req = valid_req();
         file_req.remote_url = "file:///tmp/repo".into();
         validate_import_bundle_request(&file_req, true).unwrap();
+
+        let mut non_branch_req = valid_req();
+        non_branch_req.workspace_branch = RefName::parse("refs/tags/v1").unwrap();
+        assert!(validate_import_bundle_request(&non_branch_req, false).is_err());
+
+        assert!(RefName::parse("refs/remotes/origin/-flag").is_err());
+        assert!(RefName::parse_under("refs/remotes/origin/-flag", "refs/remotes/origin/").is_err());
+        let mut wrong_remote_req = valid_req();
+        wrong_remote_req.tracking_refs = vec![(
+            RefName::parse("refs/remotes/other/main").unwrap(),
+            "b".repeat(40),
+        )];
+        assert!(validate_import_bundle_request(&wrong_remote_req, false).is_err());
 
         for bad_ws in [
             "", "a/b", "@", "-ws", ".ws", "ws.", "ws.lock", "ws..1", "ws@{1}", "ws~1", "ws:1",

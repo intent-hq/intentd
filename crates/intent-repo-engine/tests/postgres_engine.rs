@@ -17,7 +17,7 @@ use intent_git::node_git::AgentRemote;
 use intent_object_store::{FsObjectStore, TenantId, TenantStore};
 use intent_repo_engine::{
     EngineConfig, EngineError, EnsureRequest, ExpectedRemoteHead, FetchRequest, PostgresRefStore,
-    PushToForgeRequest, ReceivePackRequest, RefStore as _, RepoEngine, UploadPackRequest,
+    PushToForgeRequest, ReceivePackRequest, RefName, RefStore as _, RepoEngine, UploadPackRequest,
 };
 use intent_store::postgres::{
     connect_with, migrate, PoolSettings, PostgresOptions, RepositoryStore, TenantId as PgTenantId,
@@ -213,7 +213,7 @@ async fn repo_engine_round_trip_against_real_postgres() {
             PushToForgeRequest {
                 repo_id: ensured.repo_id.clone(),
                 remote_url: remote_url.clone(),
-                branch: "main".into(),
+                branch: RefName::branch("main").unwrap(),
                 from_ref_or_commit: head_ref.clone(),
                 expected_remote_head: ExpectedRemoteHead::Exact(initial_sha),
             },

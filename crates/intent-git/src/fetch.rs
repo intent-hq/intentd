@@ -68,12 +68,14 @@ pub fn workspace_base_refresh_branch(
     };
     let prefix = format!("refs/remotes/{remote}/");
     let branch = base.strip_prefix(&prefix).unwrap_or(base);
-    let tracking_ref = format!("{prefix}{branch}");
-    if branch == "HEAD" || !git2::Reference::is_valid_name(&tracking_ref) {
+    if branch == "HEAD" {
         return Ok(None);
     }
+    let Ok(tracking_ref) = crate::RefName::under(&prefix, branch) else {
+        return Ok(None);
+    };
     let repo = git2::Repository::open(path).map_err(crate::map_git_err)?;
-    let found = match repo.find_reference(&tracking_ref) {
+    let found = match repo.find_reference(tracking_ref.as_str()) {
         // A symbolic tracking ref (`refs/remotes/<remote>/HEAD`) names no
         // remote branch to fetch.
         Ok(reference) => reference.kind() != Some(git2::ReferenceType::Symbolic),

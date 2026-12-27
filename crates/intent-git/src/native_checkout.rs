@@ -53,8 +53,7 @@ impl NativeCheckoutSelection {
     /// # Errors
     /// Requires a valid branch and full object ID from the selected provider result.
     pub fn new(branch: &str, commit_sha: &str) -> Result<Self> {
-        if branch.is_empty()
-            || !git2::Reference::is_valid_name(&format!("refs/heads/{branch}"))
+        if crate::RefName::branch(branch).is_err()
             || git2::Oid::from_str(commit_sha).is_err()
             || commit_sha.len() != 40
         {

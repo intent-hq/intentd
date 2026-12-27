@@ -11,7 +11,7 @@ use intent_git::node_git::AgentRemote;
 use intent_object_store::packs::{pack_key, PackKind};
 use intent_repo_engine::{
     EngineError, EnsureRequest, ExpectedRemoteHead, FetchRequest, PushToForgeRequest,
-    ReceivePackRequest, RefExpectation, RefStore as _, RefUpdate, UploadPackRequest,
+    ReceivePackRequest, RefExpectation, RefName, RefStore as _, RefUpdate, UploadPackRequest,
 };
 
 #[tokio::test]
@@ -355,7 +355,7 @@ async fn push_to_forge_enforces_expected_remote_head_and_preserves_commit_sha() 
             PushToForgeRequest {
                 repo_id: repo.repo_id.clone(),
                 remote_url: remote_url.clone(),
-                branch: "main".into(),
+                branch: RefName::branch("main").unwrap(),
                 from_ref_or_commit: home_head_ref.clone(),
                 expected_remote_head: ExpectedRemoteHead::Exact(wrong_expected),
             },
@@ -377,7 +377,7 @@ async fn push_to_forge_enforces_expected_remote_head_and_preserves_commit_sha() 
             PushToForgeRequest {
                 repo_id: repo.repo_id.clone(),
                 remote_url: remote_url.clone(),
-                branch: "main".into(),
+                branch: RefName::branch("main").unwrap(),
                 from_ref_or_commit: home_head_ref.clone(),
                 expected_remote_head: ExpectedRemoteHead::Exact(h.initial_sha.clone()),
             },
@@ -399,7 +399,7 @@ async fn push_to_forge_enforces_expected_remote_head_and_preserves_commit_sha() 
             PushToForgeRequest {
                 repo_id: repo.repo_id.clone(),
                 remote_url: remote_url.clone(),
-                branch: "feature/new-branch".into(),
+                branch: RefName::branch("feature/new-branch").unwrap(),
                 from_ref_or_commit: home_head_ref.clone(),
                 expected_remote_head: ExpectedRemoteHead::Absent,
             },
@@ -640,7 +640,7 @@ async fn fetch_and_push_reject_invalid_refspecs_branches_and_expected_oids() {
         .unwrap_err();
     assert!(matches!(err, EngineError::InvalidInput(_)), "got {err:?}");
 
-    // push_to_forge rejects empty ExpectedRemoteHead::Exact and colon in branch name.
+    // push_to_forge rejects empty ExpectedRemoteHead::Exact and non-branch / invalid branch names.
     let err = h
         .engine
         .push_to_forge(
@@ -648,7 +648,7 @@ async fn fetch_and_push_reject_invalid_refspecs_branches_and_expected_oids() {
             PushToForgeRequest {
                 repo_id: repo.repo_id.clone(),
                 remote_url: remote_url.clone(),
-                branch: "main".into(),
+                branch: RefName::branch("main").unwrap(),
                 from_ref_or_commit: h.initial_sha.clone(),
                 expected_remote_head: ExpectedRemoteHead::Exact(String::new()),
             },
@@ -658,6 +658,7 @@ async fn fetch_and_push_reject_invalid_refspecs_branches_and_expected_oids() {
         .unwrap_err();
     assert!(matches!(err, EngineError::InvalidInput(_)), "got {err:?}");
 
+    assert!(RefName::branch("bad:branch").is_err());
     let err = h
         .engine
         .push_to_forge(
@@ -665,7 +666,7 @@ async fn fetch_and_push_reject_invalid_refspecs_branches_and_expected_oids() {
             PushToForgeRequest {
                 repo_id: repo.repo_id.clone(),
                 remote_url,
-                branch: "bad:branch".into(),
+                branch: RefName::parse("refs/tags/v1").unwrap(),
                 from_ref_or_commit: h.initial_sha.clone(),
                 expected_remote_head: ExpectedRemoteHead::Any,
             },

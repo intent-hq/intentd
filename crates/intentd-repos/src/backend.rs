@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use intent_object_store::{ObjectStore, TenantId, TenantStore};
 use intent_repo_engine::{
     EngineError, EnsureRequest, ExpectedRemoteHead, FetchRequest, ImportBundleRequest,
-    PushToForgeRequest, QuotaKind, ReceivePackRequest, RefExpectation, RefStore, RefUpdate,
-    RefUpdateOutcome, RepoEngine, UploadPackRequest,
+    PushToForgeRequest, QuotaKind, ReceivePackRequest, RefExpectation, RefName, RefStore,
+    RefUpdate, RefUpdateOutcome, RepoEngine, UploadPackRequest,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -176,6 +176,35 @@ impl<R: RefStore + 'static> ReposBackend for EngineBackend<R> {
         bundle_path: &Path,
     ) -> Result<ImportBundleApiResponse, ApiError> {
         let store = self.tenant_store(tenant);
+        let default_branch = req
+            .default_branch
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|b| {
+                RefName::branch(b)
+                    .map_err(|e| ApiError::InvalidInput(format!("invalid default_branch: {e}")))
+            })
+            .transpose()?;
+        let workspace_branch = RefName::branch(&req.workspace_branch)
+            .map_err(|e| ApiError::InvalidInput(format!("invalid workspace_branch: {e}")))?;
+        let base_ref = req
+            .base_ref
+            .as_deref()
+            .map(|b| {
+                RefName::branch(b)
+                    .map_err(|e| ApiError::InvalidInput(format!("invalid base_ref: {e}")))
+            })
+            .transpose()?;
+        let tracking_refs = req
+            .tracking_refs
+            .into_iter()
+            .map(|r| {
+                let name = RefName::parse_under(&r.name, "refs/remotes/origin/").map_err(|e| {
+                    ApiError::InvalidInput(format!("invalid tracking ref {:?}: {e}", r.name))
+                })?;
+                Ok((name, r.target))
+            })
+            .collect::<Result<Vec<_>, ApiError>>()?;
         let engine_req = ImportBundleRequest {
             provider: req.provider,
             host: req.host,
@@ -183,18 +212,14 @@ impl<R: RefStore + 'static> ReposBackend for EngineBackend<R> {
             name: req.name,
             hub_key: req.hub_key,
             remote_url: req.remote_url,
-            default_branch: req.default_branch,
+            default_branch,
             workspace_id: req.workspace_id,
-            workspace_branch: req.workspace_branch,
+            workspace_branch,
             workspace_head_sha: req.workspace_head_sha,
             workspace_wip_commit_sha: req.workspace_wip_commit_sha,
-            base_ref: req.base_ref,
+            base_ref,
             base_sha: req.base_sha,
-            tracking_refs: req
-                .tracking_refs
-                .into_iter()
-                .map(|r| (r.name, r.target))
-                .collect(),
+            tracking_refs,
             tenant_lease_epoch: req.tenant_lease_epoch,
             max_pack_bytes: self.limits.max_repo_bytes,
         };
@@ -386,10 +411,12 @@ impl<R: RefStore + 'static> ReposBackend for EngineBackend<R> {
             .ok_or_else(|| ApiError::NotFound(format!("repository {repo_id} not found")))?;
         let store = self.tenant_store(tenant);
         let token = req.token.map(crate::api::SecretToken::into_zeroizing);
+        let branch = RefName::branch(&req.branch)
+            .map_err(|e| ApiError::InvalidInput(format!("invalid branch name: {e}")))?;
         let engine_req = PushToForgeRequest {
             repo_id: repo_id.to_owned(),
             remote_url: repo.remote_url,
-            branch: req.branch,
+            branch,
             from_ref_or_commit: req.from_ref_or_commit,
             expected_remote_head: match req.expected_remote_head {
                 ExpectedRemoteHeadDto::Absent => ExpectedRemoteHead::Absent,
