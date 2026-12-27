@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.564] - 2026-12-27
+
+### 🐛 Bug Fixes
+
+- *(skills)* Isolate bundled-skills root per tenant and off $HOME under TenantIsolated ([#4761](https://github.com/intent-hq/intentd/pull/4761))
+
+
 ## [0.11.563] - 2026-12-27
 
 ### 🔧 Refactor
