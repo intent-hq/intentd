@@ -570,6 +570,7 @@ pub fn tenant_scratch_dir(tenant_dir: &Path) -> PathBuf {
 /// When the existing scratch directory cannot be removed or recreated.
 pub fn reset_tenant_scratch(tenant_dir: &Path) -> std::io::Result<PathBuf> {
     let scratch = tenant_scratch_dir(tenant_dir);
+    intent_services::skills::evict_bundled_root(&scratch.join("bundled-skills"));
     match std::fs::remove_dir_all(&scratch) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}

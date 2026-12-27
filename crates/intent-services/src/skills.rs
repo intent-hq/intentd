@@ -605,25 +605,42 @@ async fn load_skills_payload_with_home(
         )
         .await;
 
-        let invalidated = {
-            let mut cache = DISCOVERY_CACHE.lock().unwrap();
-            let dirty = cache.get(&cache_key).is_some_and(|entry| entry.dirty);
-            cache.insert(
-                cache_key.clone(),
-                CacheEntry {
-                    payload: result.clone(),
-                    dirty,
-                    load_promise: None,
-                },
-            );
-            dirty
-        };
+        let invalidated = commit_scan_result(&cache_key, &load_lock, &result);
         drop(guard);
         if invalidated {
             continue;
         }
 
         return result;
+    }
+}
+
+/// Commit a completed scan into `DISCOVERY_CACHE` only if the entry still
+/// carries this scan's `load_lock`. If `evict_bundled_root` removed the entry
+/// (or a reopened tenant replaced it with a newer scan) while the scan was in
+/// flight, leave the cache untouched so evicted tenant entries are never
+/// resurrected.
+fn commit_scan_result(
+    cache_key: &DiscoveryCacheKey,
+    load_lock: &Arc<tokio::sync::Mutex<()>>,
+    result: &CachePayload,
+) -> bool {
+    let mut cache = DISCOVERY_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match cache.get_mut(cache_key) {
+        Some(entry)
+            if entry
+                .load_promise
+                .as_ref()
+                .is_some_and(|lock| Arc::ptr_eq(lock, load_lock)) =>
+        {
+            let dirty = entry.dirty;
+            entry.payload = result.clone();
+            entry.load_promise = None;
+            dirty
+        }
+        _ => false,
     }
 }
 
@@ -2576,5 +2593,91 @@ mod tests {
             !explicit_ignored.exists(),
             "HostLocal must not use the isolated bundled root override"
         );
+    }
+
+    #[test]
+    fn commit_scan_result_does_not_resurrect_evicted_or_replaced_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("evict-race/bundled-skills");
+        let cache_key: DiscoveryCacheKey = (
+            format!("__race_test_{}__", uuid::Uuid::new_v4().simple()),
+            intent_core::HostCatalogPolicy::TenantIsolated,
+            Some(root.clone()),
+        );
+        let empty_payload = CachePayload {
+            intent_apps: false,
+            skills: Vec::new(),
+            fingerprints: Vec::new(),
+            watch_directories: Vec::new(),
+            project_watch_directories: Vec::new(),
+        };
+
+        // Case 1: entry evicted mid-scan -> commit must not re-insert it.
+        let lock_a = Arc::new(tokio::sync::Mutex::new(()));
+        {
+            let mut cache = DISCOVERY_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.insert(
+                cache_key.clone(),
+                CacheEntry {
+                    payload: empty_payload.clone(),
+                    dirty: false,
+                    load_promise: Some(Arc::clone(&lock_a)),
+                },
+            );
+        }
+        evict_bundled_root(&root);
+        assert!(!commit_scan_result(&cache_key, &lock_a, &empty_payload));
+        assert!(
+            !DISCOVERY_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&cache_key),
+            "evicted entry must not be resurrected by an in-flight scan"
+        );
+
+        // Case 2: entry replaced by a newer scan -> stale scan must not clear
+        // the newer scan's load_promise.
+        let lock_b = Arc::new(tokio::sync::Mutex::new(()));
+        {
+            let mut cache = DISCOVERY_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.insert(
+                cache_key.clone(),
+                CacheEntry {
+                    payload: empty_payload.clone(),
+                    dirty: true,
+                    load_promise: Some(Arc::clone(&lock_b)),
+                },
+            );
+        }
+        assert!(!commit_scan_result(&cache_key, &lock_a, &empty_payload));
+        {
+            let cache = DISCOVERY_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = cache.get(&cache_key).expect("newer entry still present");
+            assert!(
+                entry
+                    .load_promise
+                    .as_ref()
+                    .is_some_and(|lock| Arc::ptr_eq(lock, &lock_b)),
+                "stale scan must not clear newer scan's load_promise"
+            );
+        }
+
+        // Case 3: matching load_lock commits payload, clears load_promise, and
+        // reports the dirty flag.
+        assert!(commit_scan_result(&cache_key, &lock_b, &empty_payload));
+        {
+            let cache = DISCOVERY_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = cache.get(&cache_key).expect("entry committed");
+            assert!(entry.load_promise.is_none());
+        }
+        evict_bundled_root(&root);
     }
 }

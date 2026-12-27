@@ -278,7 +278,7 @@ impl WatcherRegistry {
             bus.clone(),
             initial.clone(),
             host_catalog,
-            bundled_skills,
+            bundled_skills.clone(),
         );
         tracing::info!("skills watcher started");
         let specialists = SpecialistsWatcher::start(
@@ -288,6 +288,7 @@ impl WatcherRegistry {
             services.specialists_user_dir(),
             services.specialists_user_store(),
             host_catalog,
+            bundled_skills,
         );
         tracing::info!("specialists watcher started");
 

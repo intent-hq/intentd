@@ -1872,6 +1872,9 @@ impl ServedReplica {
                     "replica store-writer shutdown aborted stuck steps"
                 );
             }
+            if let Some(bundled_root) = services.bundled_skills_root() {
+                intent_services::skills::evict_bundled_root(&bundled_root);
+            }
             tracing::info!(tenant, closed, "stopped serving the tenant as a replica");
         }
     }
