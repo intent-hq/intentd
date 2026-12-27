@@ -2,12 +2,11 @@
 //! (A3d design §8).
 
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use intent_repo_engine::ValidatedRemoteUrl;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use url::Url;
 
 use crate::error::ApiError;
 
@@ -96,7 +95,10 @@ pub fn check_repo_size(reported_size_bytes: u64, limit_bytes: u64) -> Result<(),
 ///
 /// # Errors
 /// Returns [`ApiError::CloudManaged`] on any policy violation.
-pub fn validate_clone_url(raw: &str, allowed_hosts: &[String]) -> Result<(), ApiError> {
+pub fn validate_clone_url(
+    raw: &str,
+    allowed_hosts: &[String],
+) -> Result<ValidatedRemoteUrl, ApiError> {
     validate_clone_url_with_policy(
         raw,
         allowed_hosts,
@@ -113,58 +115,7 @@ pub fn validate_clone_url_with_policy(
     raw: &str,
     allowed_hosts: &[String],
     policy: &intent_git::egress_proxy::EgressPolicy,
-) -> Result<(), ApiError> {
-    let url =
-        Url::parse(raw).map_err(|e| ApiError::CloudManaged(format!("invalid clone URL: {e}")))?;
-    if url.scheme() != "https" {
-        return Err(ApiError::CloudManaged(format!(
-            "clone URL scheme '{}' is not allowed; only https is permitted",
-            url.scheme()
-        )));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(ApiError::CloudManaged(
-            "clone URL must not embed credentials".into(),
-        ));
-    }
-    let host = url
-        .host_str()
-        .ok_or_else(|| ApiError::CloudManaged("clone URL has no host".into()))?;
-    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
-    let host_unbracketed = host_lower.trim_start_matches('[').trim_end_matches(']');
-    let port = url.port_or_known_default().unwrap_or(443);
-    let allowlist = policy.allowlist();
-    let explicitly_allowlisted = allowlist.is_some_and(|a| {
-        a.allows_host_port(host_unbracketed, Some(port))
-            || host_unbracketed
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| a.allows_ip_port(ip, Some(port)))
-    });
-    if url.port().is_some_and(|p| p != 443) && !explicitly_allowlisted {
-        return Err(ApiError::CloudManaged(
-            "non-standard port is not allowed in clone URL".into(),
-        ));
-    }
-    if (host_lower == "localhost" || host_lower.ends_with(".localhost"))
-        && !allowlist.is_some_and(|a| a.allows_host_port(&host_lower, Some(port)))
-    {
-        return Err(ApiError::CloudManaged(
-            "loopback host is not allowed".into(),
-        ));
-    }
-    if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
-        if let Err(reason) = policy.check_ip_port(Some(host_unbracketed), ip, Some(port)) {
-            return Err(ApiError::CloudManaged(reason.to_string()));
-        }
-    }
-    if !explicitly_allowlisted
-        && !allowed_hosts
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(&host_lower))
-    {
-        return Err(ApiError::CloudManaged(format!(
-            "clone host '{host_lower}' is not permitted"
-        )));
-    }
-    Ok(())
+) -> Result<ValidatedRemoteUrl, ApiError> {
+    ValidatedRemoteUrl::parse(raw, allowed_hosts, policy)
+        .map_err(|e| ApiError::CloudManaged(e.to_string()))
 }
