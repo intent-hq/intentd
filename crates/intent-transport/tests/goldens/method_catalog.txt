@@ -336,6 +336,7 @@ router mcp.servers.restart
 router mcp.servers.toggle
 router mcp.servers.update
 router mcp.testConnection
+router media.mintTicket
 router metrics.getAgentStats
 router models.list
 router note.add

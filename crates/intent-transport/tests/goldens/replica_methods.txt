@@ -317,6 +317,7 @@ mcp.servers.restart forward
 mcp.servers.toggle forward
 mcp.servers.update forward
 mcp.testConnection forward
+media.mintTicket forward
 metrics.getAgentStats forward
 models.list forward
 note.add local

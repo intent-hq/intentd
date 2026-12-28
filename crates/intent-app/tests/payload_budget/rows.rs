@@ -1490,6 +1490,18 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
             ],
         ),
         fixed(
+            "media.mintTicket",
+            "One signed media ticket and fixed metadata fields.",
+            vec![v(
+                "asset",
+                json!({
+                    "workspaceId": ws,
+                    "source": { "kind": "asset", "assetId": s.mid_asset }
+                }),
+                Fixed("/ticket"),
+            )],
+        ),
+        fixed(
             "metrics.getAgentStats",
             "Three counters.",
             vec![v("default", json!({ "agentId": agent }), Fixed("/additions"))],

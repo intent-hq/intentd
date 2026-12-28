@@ -321,6 +321,7 @@ mcp.servers.restart served
 mcp.servers.toggle served
 mcp.servers.update served
 mcp.testConnection served
+media.mintTicket served
 metrics.getAgentStats served
 models.list served
 note.add served

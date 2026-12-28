@@ -43,6 +43,10 @@ pub struct ParsedUpgradeHead {
     pub router_protocol: Option<String>,
     pub peer_protocol: Option<String>,
     pub peer_instance: Option<String>,
+    pub range: Option<String>,
+    pub if_range: Option<String>,
+    pub if_none_match: Option<String>,
+    pub connection: Option<String>,
 }
 
 /// Read an HTTP request head up to and including the terminating `\r\n\r\n`,
@@ -106,6 +110,10 @@ pub fn parse_upgrade_head(head: &[u8]) -> Option<ParsedUpgradeHead> {
     let mut router_protocol = None;
     let mut peer_protocol = None;
     let mut peer_instance = None;
+    let mut range = None;
+    let mut if_range = None;
+    let mut if_none_match = None;
+    let mut connection = None;
 
     for h in req.headers.iter() {
         if h.name
@@ -148,6 +156,14 @@ pub fn parse_upgrade_head(head: &[u8]) -> Option<ParsedUpgradeHead> {
             peer_protocol = header_str(h.value);
         } else if h.name.eq_ignore_ascii_case(HEADER_PEER_INSTANCE) {
             peer_instance = header_str(h.value);
+        } else if h.name.eq_ignore_ascii_case("range") {
+            range = header_str(h.value);
+        } else if h.name.eq_ignore_ascii_case("if-range") {
+            if_range = header_str(h.value);
+        } else if h.name.eq_ignore_ascii_case("if-none-match") {
+            if_none_match = header_str(h.value);
+        } else if h.name.eq_ignore_ascii_case("connection") {
+            connection = header_str(h.value);
         }
     }
 
@@ -168,6 +184,10 @@ pub fn parse_upgrade_head(head: &[u8]) -> Option<ParsedUpgradeHead> {
         router_protocol,
         peer_protocol,
         peer_instance,
+        range,
+        if_range,
+        if_none_match,
+        connection,
     })
 }
 

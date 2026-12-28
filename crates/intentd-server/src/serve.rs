@@ -607,7 +607,8 @@ async fn try_serve_tenant_with(
     let bus = or_give_back!(crate::tenant_bus(&store, tenant).await);
     let reverse = Arc::new(PrimaryReverseRegistry::new());
     let secrets = Arc::new(or_give_back!(crate::secrets::TenantSecrets::new(
-        &store, keyring
+        &store,
+        keyring.clone()
     )));
     let settings = Arc::new(or_give_back!(crate::settings::TenantSettings::new(&store)
         .and_then(|settings| SettingsRegistry::load_from_store(Arc::new(settings)))));
@@ -639,6 +640,9 @@ async fn try_serve_tenant_with(
         repos_transport,
         object_storage,
     ));
+    let (media_kid, media_keys) =
+        keyring.derive_all_hmac_keys(intent_core::media::MEDIA_TICKET_KEY_DOMAIN, tenant);
+    services.install_media_ticket_authority(tenant.to_owned(), media_kid, media_keys);
     // Only the owner mints terminals.
     or_give_back!(lease_tenant_pty_ids(&services).await);
     let settings_follower = follow_settings(&services, &fence);
@@ -1329,7 +1333,7 @@ pub async fn serve_replica_with_kind_and_repos_transport(
     })?;
     let bus = crate::tenant_bus(&store, tenant).await?;
     let reverse = Arc::new(PrimaryReverseRegistry::new());
-    let secrets = Arc::new(crate::secrets::TenantSecrets::new(&store, keyring)?);
+    let secrets = Arc::new(crate::secrets::TenantSecrets::new(&store, keyring.clone())?);
     let settings = Arc::new(SettingsRegistry::load_from_store(Arc::new(
         crate::settings::TenantSettings::new(&store)?,
     ))?);
@@ -1362,6 +1366,9 @@ pub async fn serve_replica_with_kind_and_repos_transport(
         repos_transport.clone(),
         object_storage.clone(),
     )?;
+    let (media_kid, media_keys) =
+        keyring.derive_all_hmac_keys(intent_core::media::MEDIA_TICKET_KEY_DOMAIN, tenant);
+    services.install_media_ticket_authority(tenant.to_owned(), media_kid, media_keys);
     let settings_follower = SettingsFollowerSlot(Arc::new(tokio::sync::Mutex::new(Some(
         StoreSettingsFollower::start(services.clone(), settings_poll_interval(bus.is_networked())),
     ))));

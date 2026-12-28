@@ -316,6 +316,7 @@ mcp.servers.restart guest=refused member=refused chat=none
 mcp.servers.toggle guest=refused member=allowed chat=none
 mcp.servers.update guest=refused member=refused chat=none
 mcp.testConnection guest=refused member=refused chat=none
+media.mintTicket guest=allowed member=allowed chat=none
 metrics.getAgentStats guest=allowed member=allowed chat=none
 models.list guest=allowed member=allowed chat=none
 note.add guest=allowed member=allowed chat=none

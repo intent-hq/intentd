@@ -653,6 +653,8 @@ pub(crate) struct WsInner {
     /// ([`MAX_INVITE_CONNECTIONS`]); a permit is acquired before the `101`
     /// and travels with the connection task.
     pub invite_permits: Arc<Semaphore>,
+    /// Bounded concurrency limiter for binary HTTP `/media/<ticket>` streams.
+    pub media_limiter: crate::media::MediaStreamLimiter,
     /// Admission permits for `/node/claim` connections
     /// ([`MAX_INVITE_CONNECTIONS`]), held from before the `101` to the close.
     pub claim_permits: Arc<Semaphore>,
@@ -889,6 +891,7 @@ impl WsApiServer {
             heartbeat_gate: options.heartbeat_gate,
             recovery_bulk_gate: options.recovery_bulk_gate,
             invite_permits: Arc::new(Semaphore::new(MAX_INVITE_CONNECTIONS)),
+            media_limiter: crate::media::MediaStreamLimiter::default(),
             claim_permits: Arc::new(Semaphore::new(MAX_INVITE_CONNECTIONS)),
             redeem_throttle: crate::invite::new_redeem_throttle(),
             guests: GuestRegistry::new(options.guest_limits),
@@ -943,6 +946,7 @@ impl WsApiServer {
             heartbeat_gate: options.heartbeat_gate,
             recovery_bulk_gate: options.recovery_bulk_gate,
             invite_permits: Arc::new(Semaphore::new(MAX_INVITE_CONNECTIONS)),
+            media_limiter: crate::media::MediaStreamLimiter::default(),
             claim_permits: Arc::new(Semaphore::new(MAX_INVITE_CONNECTIONS)),
             redeem_throttle: crate::invite::new_redeem_throttle(),
             guests: GuestRegistry::new(options.guest_limits),
@@ -991,6 +995,7 @@ impl WsApiServer {
             heartbeat_gate: options.heartbeat_gate,
             recovery_bulk_gate: options.recovery_bulk_gate,
             invite_permits: Arc::new(Semaphore::new(MAX_INVITE_CONNECTIONS)),
+            media_limiter: crate::media::MediaStreamLimiter::default(),
             claim_permits: Arc::new(Semaphore::new(MAX_INVITE_CONNECTIONS)),
             redeem_throttle: crate::invite::new_redeem_throttle(),
             guests: GuestRegistry::new(options.guest_limits),
@@ -1945,16 +1950,7 @@ impl WsInner {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let method = head.method.as_str();
-        let target = head.target.as_str();
-        let path = head.path.as_str();
-        let origin = head.origin;
-        let has_origin = head.has_origin;
-        let authorization = head.authorization;
-        let ws_key = head.ws_key;
-        let binding_headers = head.binding_headers;
-        let ws_extensions = head.ws_extensions;
-        if method.eq_ignore_ascii_case("GET") && path == "/health" {
+        if head.method.eq_ignore_ascii_case("GET") && head.path == "/health" {
             return self.write_health(&mut stream).await;
         }
         // Readiness is read once per upgrade: the node-mode decision and the
@@ -1981,27 +1977,70 @@ impl WsInner {
         // preview tunnel belong to the orchestration node mode turns off. One
         // gate ahead of every route. A not-yet-ready upgrade goes to the
         // bootstrap seat, which serves only `/ws` with the startup status.
-        if node_mode && !crate::catalog::node_mode_serves_path(path) {
+        if node_mode && !crate::catalog::node_mode_serves_path(head.path.as_str()) {
             return reject(&mut stream, 403, "Forbidden").await;
         }
-        if path == intent_core::node_invite::CLAIM_PATH {
-            return self.claim_upgrade(stream, has_origin, ws_key).await;
+        if head.path == intent_core::node_invite::CLAIM_PATH {
+            return self
+                .claim_upgrade(stream, head.has_origin, head.ws_key)
+                .await;
         }
-        if path == crate::node_link::LINK_PATH || path == crate::node_link::GIT_PATH {
+        if head.path == crate::node_link::MEDIA_PATH {
+            return self.executor_media(stream, head, epoch).await;
+        }
+        if head.path == crate::node_link::LINK_PATH || head.path == crate::node_link::GIT_PATH {
             return self
                 .executor_upgrade(
                     stream,
                     executor::ExecutorRequest {
-                        path,
-                        authorization: authorization.as_deref(),
-                        has_origin,
-                        key: ws_key,
-                        headers: &binding_headers,
+                        path: head.path.as_str(),
+                        authorization: head.authorization.as_deref(),
+                        has_origin: head.has_origin,
+                        key: head.ws_key,
+                        headers: &head.binding_headers,
                         epoch,
                     },
                 )
                 .await;
         }
+        if head.path.starts_with(crate::media::MEDIA_PATH_PREFIX) {
+            if !self.enabled {
+                return reject(&mut stream, 403, "Forbidden").await;
+            }
+            if !ready {
+                return startup::unavailable(&mut stream).await;
+            }
+            if self
+                .connections
+                .as_ref()
+                .is_some_and(ConnectionHook::is_closed)
+            {
+                return reject(&mut stream, 503, "Service Unavailable").await;
+            }
+            let expected_tenant = hop
+                .as_ref()
+                .map(|h| h.tenant.clone())
+                .or_else(|| Some(self.api.media_tenant_id()));
+            let ctx = crate::media::MediaServeContext {
+                api: self.api.clone(),
+                limiter: self.media_limiter.clone(),
+                origin_policy: self.origin_policy.clone(),
+                token_store: self.token_store.clone(),
+                auth_enabled: self.auth_enabled,
+                is_uds: false,
+                is_cloud: cloud,
+                router_mtls: hop.as_ref().is_some_and(|h| h.router_mtls),
+                expected_tenant,
+                connections: self.connections.clone(),
+            };
+            return crate::media::serve_media_http(stream, head, ctx).await;
+        }
+        let target = head.target.as_str();
+        let path = head.path.as_str();
+        let origin = head.origin;
+        let authorization = head.authorization;
+        let ws_key = head.ws_key;
+        let ws_extensions = head.ws_extensions;
         if path != "/ws" && path != "/tunnel" && path != INVITE_PATH {
             return reject(&mut stream, 404, "Not Found").await;
         }

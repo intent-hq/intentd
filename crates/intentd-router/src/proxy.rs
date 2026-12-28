@@ -24,7 +24,7 @@ use intent_transport::{
     build_internal_client_tls_config, MAX_INBOUND_MESSAGE_BYTES, MAX_OUTBOUND_MESSAGE_BYTES,
     ROUTER_PROTOCOL_VERSION,
 };
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -355,6 +355,7 @@ enum InternalConnector {
 
 struct RouterState {
     pool: PgPool,
+    keyring: Arc<SecretKeyring>,
     config: RouterConfig,
     certs: Arc<TenantCertManager>,
     holders: Arc<HolderResolver>,
@@ -555,7 +556,7 @@ impl Router {
 
         let certs = Arc::new(TenantCertManager::new(
             pool.clone(),
-            keyring,
+            keyring.clone(),
             config.public_domain.clone(),
             config.public_hosts.clone(),
             config.default_tenant.clone(),
@@ -578,6 +579,7 @@ impl Router {
         tracing::info!(mode = config.mode.as_str(), "router upgrade policy");
         let state = Arc::new(RouterState {
             pool,
+            keyring,
             config,
             certs,
             holders,
@@ -1038,6 +1040,13 @@ where
     }
     if head.method.eq_ignore_ascii_case("GET") && head.path == "/ready" {
         return write_ready(&mut stream, &state).await;
+    }
+
+    if head
+        .path
+        .starts_with(intent_transport::media::MEDIA_PATH_PREFIX)
+    {
+        return handle_media_http(stream, peer_ip, sni, head, state, shutdown_rx).await;
     }
 
     if !ALLOWED_WS_PATHS.contains(&head.path.as_str()) {
@@ -1919,6 +1928,415 @@ fn ws_proxy_config() -> WebSocketConfig {
     WebSocketConfig::default()
         .max_message_size(Some(max_bytes))
         .max_frame_size(Some(max_bytes))
+}
+
+const MAX_UPSTREAM_RESPONSE_HEAD_BYTES: usize = 16 * 1024;
+const MEDIA_PROXY_CHUNK_BYTES: usize = 64 * 1024;
+
+enum UpstreamMediaDial {
+    Connected {
+        stream: Pin<BoxedStream>,
+        head_bytes: Vec<u8>,
+        body_prefix: Vec<u8>,
+    },
+    Misdirected,
+    IncompatibleProtocol,
+    ConnectFailed,
+}
+
+async fn handle_media_http<S>(
+    mut stream: S,
+    peer_ip: IpAddr,
+    sni: Option<String>,
+    head: ParsedUpgradeHead,
+    state: Arc<RouterState>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let is_get = head.method.eq_ignore_ascii_case("GET");
+    let is_head = head.method.eq_ignore_ascii_case("HEAD");
+    if !is_get && !is_head {
+        return reject_with_headers(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            "Allow: GET, HEAD\r\n",
+        )
+        .await;
+    }
+
+    if state.draining.load(Ordering::Relaxed) {
+        return reject_retry_after(&mut stream, 503, "Service Unavailable", 1).await;
+    }
+
+    let host_class = state.cloud.as_ref().map_or(CloudHost::NotCloud, |cloud| {
+        cloud.classify(
+            sni.as_deref(),
+            head.host.as_deref(),
+            !state.config.insecure_public,
+        )
+    });
+    let mut cloud_identity: Option<CloudIdentity> = None;
+    let tenant = match host_class {
+        CloudHost::Tenant(tenant) => {
+            let Some(cloud) = &state.cloud else {
+                return reject(&mut stream, 401, "Unauthorized").await;
+            };
+            if !cloud.revocations().is_caught_up() {
+                return reject_retry_after(&mut stream, 503, "Service Unavailable", 5).await;
+            }
+            let Some(raw_ticket) = intent_transport::media::extract_media_ticket(&head.path) else {
+                return reject(&mut stream, 401, "Unauthorized").await;
+            };
+            let now = intent_transport::media::now_unix_secs();
+            let Ok(payload) = intent_transport::media::verify_media_ticket(
+                raw_ticket,
+                now,
+                Some(&tenant),
+                |tid, kid| {
+                    state.keyring.derive_hmac_key_for(
+                        kid,
+                        intent_core::media::MEDIA_TICKET_KEY_DOMAIN,
+                        tid,
+                    )
+                },
+            ) else {
+                return reject(&mut stream, 401, "Unauthorized").await;
+            };
+            let intent_transport::media::MediaTicketCred::Cloud { session } = payload.cred else {
+                return reject(&mut stream, 401, "Unauthorized").await;
+            };
+            let identity = CloudIdentity {
+                sub: session.user,
+                tid: session.tenant,
+                sid: session.sid,
+                iat: session.iat,
+                jti: payload.jti,
+            };
+            if cloud.is_revoked(&identity) {
+                return reject(&mut stream, 401, "Unauthorized").await;
+            }
+            cloud_identity = Some(identity);
+            tenant
+        }
+        CloudHost::Invalid => return reject(&mut stream, 404, "Not Found").await,
+        CloudHost::Misdirected => return reject(&mut stream, 421, "Misdirected Request").await,
+        CloudHost::NotCloud => match select_public_tenant_with_bare(
+            sni.as_deref(),
+            head.host.as_deref(),
+            state.config.public_domain.as_deref(),
+            &state.config.public_hosts,
+            state.config.default_tenant.as_deref(),
+        ) {
+            Ok(t) => t,
+            Err(err) => {
+                let (code, reason) = err.http_status();
+                return reject(&mut stream, code, reason).await;
+            }
+        },
+    };
+
+    let want = if cloud_identity.is_some() {
+        TenantClass::Cloud
+    } else {
+        TenantClass::SelfHosted
+    };
+    match state.tenant_class(&tenant).await {
+        Ok(Some(class)) if class == want => {}
+        Ok(_) => return reject(&mut stream, 404, "Not Found").await,
+        Err(err) => {
+            tracing::warn!(tenant, %err, "tenant existence check failed for media request");
+            return reject_retry_after(&mut stream, 503, "Service Unavailable", 2).await;
+        }
+    }
+
+    let target = match state.holders.lookup(&tenant).await {
+        HolderLookup::Live(target) => target,
+        HolderLookup::NoHolder | HolderLookup::IncompatibleProtocol { .. } => {
+            return reject_retry_after(&mut stream, 503, "Service Unavailable", 1).await;
+        }
+        HolderLookup::StoreUnavailable(err) => {
+            tracing::warn!(tenant, %err, "holder lookup failed for media request");
+            return reject_retry_after(&mut stream, 503, "Service Unavailable", 2).await;
+        }
+    };
+
+    let (mut upstream, head_bytes, body_prefix, bound_holder) =
+        match dial_upstream_media(&state, &target, &tenant, peer_ip, &head, is_head).await {
+            UpstreamMediaDial::Connected {
+                stream,
+                head_bytes,
+                body_prefix,
+            } => (stream, head_bytes, body_prefix, target),
+            UpstreamMediaDial::Misdirected => {
+                state.holders.invalidate(&tenant);
+                match state.holders.lookup_fresh(&tenant).await {
+                    HolderLookup::Live(new_target)
+                        if new_target.instance_id != target.instance_id
+                            || new_target.internal_addr != target.internal_addr =>
+                    {
+                        match dial_upstream_media(
+                            &state,
+                            &new_target,
+                            &tenant,
+                            peer_ip,
+                            &head,
+                            is_head,
+                        )
+                        .await
+                        {
+                            UpstreamMediaDial::Connected {
+                                stream,
+                                head_bytes,
+                                body_prefix,
+                            } => (stream, head_bytes, body_prefix, new_target),
+                            UpstreamMediaDial::Misdirected
+                            | UpstreamMediaDial::IncompatibleProtocol
+                            | UpstreamMediaDial::ConnectFailed => {
+                                state.holders.invalidate(&tenant);
+                                return reject_retry_after(
+                                    &mut stream,
+                                    503,
+                                    "Service Unavailable",
+                                    1,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    _ => {
+                        return reject_retry_after(&mut stream, 503, "Service Unavailable", 1)
+                            .await;
+                    }
+                }
+            }
+            UpstreamMediaDial::IncompatibleProtocol | UpstreamMediaDial::ConnectFailed => {
+                state.holders.invalidate(&tenant);
+                return reject_retry_after(&mut stream, 503, "Service Unavailable", 1).await;
+            }
+        };
+
+    let (conn_id, mut close_rx) = state.active.register(
+        &tenant,
+        bound_holder.instance_id.clone(),
+        bound_holder.internal_addr.clone(),
+        true,
+        cloud_identity.clone(),
+    );
+    let _guard = ActiveConnGuard {
+        registry: state.active.clone(),
+        tenant: tenant.clone(),
+        id: conn_id,
+    };
+
+    if let (Some(cloud), Some(identity)) = (&state.cloud, &cloud_identity) {
+        if cloud.is_revoked(identity) {
+            return reject(&mut stream, 401, "Unauthorized").await;
+        }
+    }
+    if state.draining.load(Ordering::Relaxed) {
+        return reject_retry_after(&mut stream, 503, "Service Unavailable", 1).await;
+    }
+
+    let rewritten_head = rewrite_response_connection_close(&head_bytes);
+    stream.write_all(&rewritten_head).await?;
+    if !is_head && !body_prefix.is_empty() {
+        stream.write_all(&body_prefix).await?;
+    }
+    stream.flush().await?;
+    if is_head {
+        let _ = stream.shutdown().await;
+        return Ok(());
+    }
+
+    let mut buf = vec![0u8; MEDIA_PROXY_CHUNK_BYTES];
+    loop {
+        let read_res = tokio::select! {
+            biased;
+            _ = &mut close_rx => {
+                let _ = stream.shutdown().await;
+                return Ok(());
+            }
+            () = wait_shutdown(&mut shutdown_rx) => {
+                let _ = stream.shutdown().await;
+                return Ok(());
+            }
+            res = upstream.read(&mut buf) => res,
+        };
+        match read_res {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let write_res = tokio::select! {
+                    biased;
+                    _ = &mut close_rx => {
+                        let _ = stream.shutdown().await;
+                        return Ok(());
+                    }
+                    () = wait_shutdown(&mut shutdown_rx) => {
+                        let _ = stream.shutdown().await;
+                        return Ok(());
+                    }
+                    res = stream.write_all(&buf[..n]) => res,
+                };
+                if write_res.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+async fn dial_upstream_media(
+    state: &RouterState,
+    target: &HolderTarget,
+    tenant: &str,
+    peer_ip: IpAddr,
+    head: &ParsedUpgradeHead,
+    is_head: bool,
+) -> UpstreamMediaDial {
+    let dial_fut = async {
+        if matches!(state.internal, InternalConnector::Insecure)
+            && !is_loopback_target(&target.internal_addr)
+        {
+            return UpstreamMediaDial::ConnectFailed;
+        }
+        let Ok(tcp) = TcpStream::connect(&target.internal_addr).await else {
+            return UpstreamMediaDial::ConnectFailed;
+        };
+        let _ = tcp.set_nodelay(true);
+        let mut upstream: Pin<BoxedStream> = match &state.internal {
+            InternalConnector::Mtls {
+                connector,
+                server_name,
+            } => {
+                let host = server_name
+                    .as_deref()
+                    .unwrap_or_else(|| strip_host_port(&target.internal_addr));
+                let Ok(sni) = parse_server_name(host) else {
+                    return UpstreamMediaDial::ConnectFailed;
+                };
+                match connector.connect(sni, tcp).await {
+                    Ok(tls) => Pin::new(Box::new(tls)),
+                    Err(_) => return UpstreamMediaDial::ConnectFailed,
+                }
+            }
+            InternalConnector::Insecure => Pin::new(Box::new(tcp)),
+        };
+
+        let method = if is_head { "HEAD" } else { "GET" };
+        let host = head
+            .host
+            .as_deref()
+            .unwrap_or(target.internal_addr.as_str());
+        let mut req = format!(
+            "{method} {} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{HEADER_INTENT_TENANT}: {tenant}\r\n{HEADER_FORWARDED_FOR}: {peer_ip}\r\n{HEADER_ROUTER_PROTOCOL}: {}\r\n",
+            head.path,
+            state.holders.expected_protocol(),
+        );
+        if let Some(range) = &head.range {
+            req.push_str("Range: ");
+            req.push_str(range);
+            req.push_str("\r\n");
+        }
+        if let Some(if_range) = &head.if_range {
+            req.push_str("If-Range: ");
+            req.push_str(if_range);
+            req.push_str("\r\n");
+        }
+        if let Some(if_none_match) = &head.if_none_match {
+            req.push_str("If-None-Match: ");
+            req.push_str(if_none_match);
+            req.push_str("\r\n");
+        }
+        if let Some(origin) = &head.origin {
+            req.push_str("Origin: ");
+            req.push_str(origin);
+            req.push_str("\r\n");
+        }
+        req.push_str("\r\n");
+
+        if upstream.write_all(req.as_bytes()).await.is_err() || upstream.flush().await.is_err() {
+            return UpstreamMediaDial::ConnectFailed;
+        }
+
+        let mut buf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            match upstream.read(&mut tmp).await {
+                Ok(0) | Err(_) => return UpstreamMediaDial::ConnectFailed,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    if buf.len() > MAX_UPSTREAM_RESPONSE_HEAD_BYTES {
+                        return UpstreamMediaDial::ConnectFailed;
+                    }
+                }
+            }
+        };
+        let body_prefix = buf.split_off(header_end);
+        let head_bytes = buf;
+        let status = parse_http_status_code(&head_bytes);
+        match status {
+            Some(421) => UpstreamMediaDial::Misdirected,
+            Some(426) => UpstreamMediaDial::IncompatibleProtocol,
+            Some(_) => UpstreamMediaDial::Connected {
+                stream: upstream,
+                head_bytes,
+                body_prefix,
+            },
+            None => UpstreamMediaDial::ConnectFailed,
+        }
+    };
+
+    tokio::time::timeout(UPSTREAM_DIAL_TIMEOUT, dial_fut)
+        .await
+        .unwrap_or(UpstreamMediaDial::ConnectFailed)
+}
+
+fn parse_http_status_code(head: &[u8]) -> Option<u16> {
+    let first_line_end = head.windows(2).position(|w| w == b"\r\n")?;
+    let line = std::str::from_utf8(&head[..first_line_end]).ok()?;
+    let mut parts = line.split_whitespace();
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/1.") {
+        return None;
+    }
+    parts.next()?.parse::<u16>().ok()
+}
+
+fn rewrite_response_connection_close(head: &[u8]) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(head) else {
+        return head.to_vec();
+    };
+    let mut lines = text.split("\r\n");
+    let Some(status_line) = lines.next() else {
+        return head.to_vec();
+    };
+    let mut out = String::with_capacity(head.len() + 24);
+    out.push_str(status_line);
+    out.push_str("\r\n");
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if line
+            .split_once(':')
+            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("connection"))
+        {
+            continue;
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    out.into_bytes()
 }
 
 async fn write_health<W: AsyncWrite + Unpin>(

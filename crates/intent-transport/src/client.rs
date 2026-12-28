@@ -184,6 +184,9 @@ pub(crate) fn server_json(
     // `specialist.list` `projectOnly: true` (§5.11): project-tier specialists
     // and project import diagnostics only for a workspace.
     capabilities["specialistProjectOnly"] = json!(1);
+    // Binary HTTP `Range` media streaming (§1.5, §5.9): `media.mintTicket`
+    // and `GET`/`HEAD /media/<ticket>` on WSS and UDS.
+    capabilities["mediaStream"] = json!(1);
     let mut server = json!({
         "locality": if is_local { "local" } else { "remote" },
         "hasDisplay": has_display,

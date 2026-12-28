@@ -1101,7 +1101,7 @@ impl Services {
     /// reads scoped to a secondary `gitRootId` are never short-circuited, and
     /// attached homes (`node_id.is_some()`) require verified reconciliation
     /// with the runner before preferring the local mirror.
-    async fn orchestrator_holds_attachment_for_call(
+    pub(crate) async fn orchestrator_holds_attachment_for_call(
         &self,
         workspace_id: &WorkspaceId,
         home: &WorkspaceHome,
@@ -1177,7 +1177,7 @@ impl Services {
     ///
     /// `InvalidParams` for an unknown or foreign id, or
     /// `home-root-outside-checkout` for a root the home does not have.
-    async fn home_root_path(
+    pub(crate) async fn home_root_path(
         &self,
         workspace: &intent_core::Workspace,
         worktree: &Path,

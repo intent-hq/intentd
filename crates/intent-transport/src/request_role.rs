@@ -332,6 +332,7 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("mcp.servers.toggle", OwnerOnly),
     ("mcp.servers.update", OwnerOnly),
     ("mcp.testConnection", OwnerOnly),
+    ("media.mintTicket", ReadOnly),
     ("metrics.getAgentStats", ReadOnly),
     ("models.list", OwnerOnly),
     ("note.add", RequestSafe),

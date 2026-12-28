@@ -928,6 +928,17 @@ impl AttachmentBlobs for UnconfiguredCloudAttachmentBlobs {
     ) -> BoxFuture<'a, Result<Option<ImportedAttachmentBlob>>> {
         Box::pin(async { Err(unconfigured_err()) })
     }
+
+    fn open_media_stream<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _root: Option<&'a str>,
+        _record: &'a intent_store::AttachmentRecord,
+        _range: Option<intent_core::media::MediaStreamRange>,
+        _include_body: bool,
+    ) -> BoxFuture<'a, Result<intent_core::media::MediaOpen>> {
+        Box::pin(async { Err(unconfigured_err()) })
+    }
 }
 
 /// Fail-closed [`AssetBlobs`] installed for cloud tenants when object storage
@@ -993,6 +1004,16 @@ impl AssetBlobs for UnconfiguredCloudAssetBlobs {
         _workspace_id: &'a WorkspaceId,
     ) -> BoxFuture<'a, Result<Vec<AssetBlobSummary>>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn open_media_stream<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _asset_id: &'a str,
+        _range: Option<intent_core::media::MediaStreamRange>,
+        _include_body: bool,
+    ) -> BoxFuture<'a, Result<intent_core::media::MediaOpen>> {
+        Box::pin(async { Err(unconfigured_err()) })
     }
 }
 
@@ -1069,6 +1090,17 @@ impl AttachmentBlobs for UnconfiguredOrchestratorAttachmentBlobs {
     ) -> BoxFuture<'a, Result<Option<ImportedAttachmentBlob>>> {
         Box::pin(async { Err(unconfigured_orchestrator_err()) })
     }
+
+    fn open_media_stream<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _root: Option<&'a str>,
+        _record: &'a intent_store::AttachmentRecord,
+        _range: Option<intent_core::media::MediaStreamRange>,
+        _include_body: bool,
+    ) -> BoxFuture<'a, Result<intent_core::media::MediaOpen>> {
+        Box::pin(async { Err(unconfigured_orchestrator_err()) })
+    }
 }
 
 /// Fail-closed [`AssetBlobs`] installed for `TenantKind::SelfHosted` in
@@ -1132,6 +1164,16 @@ impl AssetBlobs for UnconfiguredOrchestratorAssetBlobs {
         _workspace_id: &'a WorkspaceId,
     ) -> BoxFuture<'a, Result<Vec<AssetBlobSummary>>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn open_media_stream<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _asset_id: &'a str,
+        _range: Option<intent_core::media::MediaStreamRange>,
+        _include_body: bool,
+    ) -> BoxFuture<'a, Result<intent_core::media::MediaOpen>> {
+        Box::pin(async { Err(unconfigured_orchestrator_err()) })
     }
 }
 
@@ -1581,6 +1623,128 @@ impl AttachmentBlobs for ObjectAttachmentBlobs {
         })
     }
 
+    fn open_media_stream<'a>(
+        &'a self,
+        _workspace_id: &'a WorkspaceId,
+        _root: Option<&'a str>,
+        record: &'a intent_store::AttachmentRecord,
+        range: Option<intent_core::media::MediaStreamRange>,
+        include_body: bool,
+    ) -> BoxFuture<'a, Result<intent_core::media::MediaOpen>> {
+        let record = record.clone();
+        Box::pin(async move {
+            use futures_util::StreamExt as _;
+            use intent_core::media::{
+                has_active_content_signature, is_allowed_media_mime, media_mime_from_extension,
+                MediaOpen, MediaStreamMeta, MAX_MEDIA_STREAM_BYTES, UNSUPPORTED_MEDIA_TYPE_CODE,
+            };
+
+            let mime_type = record
+                .mime_type
+                .as_deref()
+                .filter(|m| !m.trim().is_empty())
+                .map(str::to_owned)
+                .or_else(|| media_mime_from_extension(&record.stored_path).map(str::to_owned))
+                .ok_or_else(|| {
+                    Error::InvalidParams(format!(
+                        "{UNSUPPORTED_MEDIA_TYPE_CODE}: unsupported attachment MIME type for {}",
+                        record.stored_path
+                    ))
+                })?;
+            if !is_allowed_media_mime(&mime_type) {
+                return Err(Error::InvalidParams(format!(
+                    "{UNSUPPORTED_MEDIA_TYPE_CODE}: unsupported attachment MIME type {mime_type}"
+                )));
+            }
+            let total_size = u64::try_from(record.size).unwrap_or(0);
+            if total_size > MAX_MEDIA_STREAM_BYTES {
+                return Err(Error::InvalidParams(format!(
+                    "attachment exceeds {MAX_MEDIA_STREAM_BYTES} byte streaming limit"
+                )));
+            }
+            let key_str = record.object_key.as_deref().ok_or_else(|| {
+                Error::Internal(format!(
+                    "attachment missing object key: {}",
+                    record.stored_path
+                ))
+            })?;
+            let key = parse_attachment_object_key(&self.tenant_store, key_str)
+                .ok_or_else(|| Error::Internal("invalid attachment object key".to_owned()))?
+                .map_err(|e| Error::Internal(format!("attachment object key: {e}")))?;
+
+            if total_size > 0 {
+                let probe_end = total_size.min(64) - 1;
+                let probe_range = ByteRange::new(0, probe_end)
+                    .map_err(|e| Error::Internal(format!("invalid probe byte range: {e}")))?;
+                let prefix = self
+                    .tenant_store
+                    .get_range(&key, probe_range)
+                    .await
+                    .map_err(|e| map_store_error(&self.backend, e, "probe attachment header"))?
+                    .collect_bytes()
+                    .await
+                    .map_err(|e| map_store_error(&self.backend, e, "read attachment header"))?;
+                if has_active_content_signature(&prefix) {
+                    return Err(Error::InvalidParams(format!(
+                        "{UNSUPPORTED_MEDIA_TYPE_CODE}: active content signature rejected"
+                    )));
+                }
+            }
+
+            let etag = record.sha256.as_deref().map_or_else(
+                || format!("\"att-{}-{total_size:x}\"", record.id),
+                |sha| format!("\"{sha}\""),
+            );
+            let meta = MediaStreamMeta {
+                mime_type,
+                size: total_size,
+                etag,
+                immutable: false,
+                canonical_resource: record.stored_path.clone(),
+            };
+            if !include_body || total_size == 0 {
+                return Ok(MediaOpen::Stream { meta, stream: None });
+            }
+            let (range_start, range_end) = match range {
+                Some(r) => (r.start, r.end_inclusive.min(total_size - 1)),
+                None => (0, total_size - 1),
+            };
+            let byte_range = ByteRange::new(range_start, range_end)
+                .map_err(|e| Error::InvalidParams(format!("range not satisfiable: {e}")))?;
+            let resp = self
+                .tenant_store
+                .get_range(&key, byte_range)
+                .await
+                .map_err(|e| map_store_error(&self.backend, e, "stream attachment range"))?;
+            self.backend.set_healthy(true);
+            let mut s3_stream = resp.body;
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let backend = self.backend.clone();
+            // caller-binding: allow — streams bytes for an already-authorized media request
+            tokio::spawn(async move {
+                while let Some(item) = s3_stream.next().await {
+                    match item {
+                        Ok(bytes) => {
+                            if tx.send(Ok(bytes.to_vec())).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx
+                                .send(Err(map_store_error(&backend, e, "stream attachment body")))
+                                .await;
+                            return;
+                        }
+                    }
+                }
+            });
+            Ok(MediaOpen::Stream {
+                meta,
+                stream: Some(rx),
+            })
+        })
+    }
+
     fn rollback_imported<'a>(&'a self, object_key: &'a str, size: u64) -> BoxFuture<'a, ()> {
         let key_str = object_key.to_owned();
         Box::pin(async move {
@@ -1889,6 +2053,114 @@ impl AssetBlobs for ObjectAssetBlobs {
                     size_bytes: u64::try_from(r.size).unwrap_or(0),
                 })
                 .collect())
+        })
+    }
+
+    fn open_media_stream<'a>(
+        &'a self,
+        workspace_id: &'a WorkspaceId,
+        asset_id: &'a str,
+        range: Option<intent_core::media::MediaStreamRange>,
+        include_body: bool,
+    ) -> BoxFuture<'a, Result<intent_core::media::MediaOpen>> {
+        let ws = workspace_id.clone();
+        let asset_id = asset_id.to_owned();
+        Box::pin(async move {
+            use futures_util::StreamExt as _;
+            use intent_core::media::{
+                asset_etag, has_active_content_signature, is_allowed_media_mime, MediaOpen,
+                MediaStreamMeta, MAX_MEDIA_STREAM_BYTES, UNSUPPORTED_MEDIA_TYPE_CODE,
+            };
+
+            let record = self
+                .object_store
+                .get_note_asset(&ws, &asset_id)
+                .await?
+                .ok_or_else(|| Error::Internal(format!("Failed to read asset: {asset_id}")))?;
+            if !is_allowed_media_mime(&record.mime_type) {
+                return Err(Error::InvalidParams(format!(
+                    "{UNSUPPORTED_MEDIA_TYPE_CODE}: unsupported asset MIME type {}",
+                    record.mime_type
+                )));
+            }
+            let total_size = u64::try_from(record.size).unwrap_or(0);
+            if total_size > MAX_MEDIA_STREAM_BYTES {
+                return Err(Error::InvalidParams(format!(
+                    "asset exceeds {MAX_MEDIA_STREAM_BYTES} byte streaming limit"
+                )));
+            }
+            let key = self
+                .tenant_store
+                .key(ObjectKind::NoteAssets, &[&ws.0, &record.asset_id])
+                .map_err(|e| Error::Internal(format!("asset object key: {e}")))?;
+
+            // Magic-byte active-content guard on leading bytes.
+            if total_size > 0 {
+                let probe_end = total_size.min(64) - 1;
+                let probe_range = ByteRange::new(0, probe_end)
+                    .map_err(|e| Error::Internal(format!("invalid probe byte range: {e}")))?;
+                let prefix = self
+                    .tenant_store
+                    .get_range(&key, probe_range)
+                    .await
+                    .map_err(|e| map_store_error(&self.backend, e, "probe note asset header"))?
+                    .collect_bytes()
+                    .await
+                    .map_err(|e| map_store_error(&self.backend, e, "read note asset header"))?;
+                if has_active_content_signature(&prefix) {
+                    return Err(Error::InvalidParams(format!(
+                        "{UNSUPPORTED_MEDIA_TYPE_CODE}: active content signature rejected"
+                    )));
+                }
+            }
+
+            let meta = MediaStreamMeta {
+                mime_type: record.mime_type.clone(),
+                size: total_size,
+                etag: asset_etag(&record.asset_id, total_size),
+                immutable: true,
+                canonical_resource: record.asset_id.clone(),
+            };
+            if !include_body || total_size == 0 {
+                return Ok(MediaOpen::Stream { meta, stream: None });
+            }
+            let (range_start, range_end) = match range {
+                Some(r) => (r.start, r.end_inclusive.min(total_size - 1)),
+                None => (0, total_size - 1),
+            };
+            let byte_range = ByteRange::new(range_start, range_end)
+                .map_err(|e| Error::InvalidParams(format!("range not satisfiable: {e}")))?;
+            let resp = self
+                .tenant_store
+                .get_range(&key, byte_range)
+                .await
+                .map_err(|e| map_store_error(&self.backend, e, "stream note asset range"))?;
+            self.backend.set_healthy(true);
+            let mut s3_stream = resp.body;
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let backend = self.backend.clone();
+            // caller-binding: allow — streams bytes for an already-authorized media request
+            tokio::spawn(async move {
+                while let Some(item) = s3_stream.next().await {
+                    match item {
+                        Ok(bytes) => {
+                            if tx.send(Ok(bytes.to_vec())).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx
+                                .send(Err(map_store_error(&backend, e, "stream note asset body")))
+                                .await;
+                            return;
+                        }
+                    }
+                }
+            });
+            Ok(MediaOpen::Stream {
+                meta,
+                stream: Some(rx),
+            })
         })
     }
 

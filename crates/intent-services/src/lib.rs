@@ -102,6 +102,7 @@ pub mod host_resources;
 mod import_placement;
 mod link_traffic_ops;
 pub mod lock_order;
+pub mod media_ops;
 mod workspace_lineage;
 pub use lock_order::{OrderedGate, OrderedGuard, RetirementGate, RetirementGuard};
 mod checkout_ownership;
@@ -1627,6 +1628,9 @@ pub struct Services {
     /// (`principal.revokeSelf`), consumed by the transport to close their
     /// connections (multiplayer w4).
     principal_revocations: ProcessLocal<invite_ops::PrincipalRevocations>,
+    /// HMAC signing/verification authority for `/media/<ticket>` tokens
+    /// (PROTOCOL §1.5, §2.8).
+    media_ticket_authority: media_ops::MediaTicketAuthority,
     /// Push relay key, link bookkeeping and publisher wake-up.
     push_relay: ProcessLocal<Arc<push_relay::PushRelay>>,
     /// Live feed of executor credentials just revoked, consumed by the
@@ -2626,6 +2630,7 @@ impl Services {
                 "principal_revocations",
                 tokio::sync::broadcast::channel(invite_ops::REVOCATION_CHANNEL_CAPACITY).0,
             ),
+            media_ticket_authority: media_ops::MediaTicketAuthority::ephemeral(),
             push_relay: ProcessLocal::new("push_relay", Arc::default()),
             executor_revocations: ProcessLocal::new(
                 "executor_revocations",
@@ -22411,6 +22416,8 @@ impl WorkspaceApi for Services {
             caps.insert("agentHandOff".into(), serde_json::json!(1));
             // `specialist.list` `projectOnly: true` (§5.11).
             caps.insert("specialistProjectOnly".into(), serde_json::json!(1));
+            // Binary HTTP `Range` media streaming (§1.5, §5.9).
+            caps.insert("mediaStream".into(), serde_json::json!(1));
             Ok(serde_json::Value::Object(caps))
         })
     }
@@ -23944,6 +23951,45 @@ impl WorkspaceApi for Services {
                 .await
                 .map_err(|e| Error::Internal(format!("file.readChunk task failed: {e}")))?
         })
+    }
+
+    fn media_ticket_signing_key(&self) -> (String, [u8; 32]) {
+        self.media_ticket_authority.signing_key()
+    }
+
+    fn media_ticket_verify_key(&self, key_id: &str) -> Option<[u8; 32]> {
+        self.media_ticket_authority.verify_key(key_id)
+    }
+
+    fn media_tenant_id(&self) -> String {
+        self.media_ticket_authority.tenant_id()
+    }
+
+    fn media_inspect(
+        &self,
+        workspace_id: WorkspaceId,
+        source: intent_core::media::MediaSource,
+    ) -> BoxFuture<'_, Result<intent_core::media::MediaStreamMeta>> {
+        Box::pin(async move { self.media_inspect_source(&workspace_id, &source).await })
+    }
+
+    fn media_open_range(
+        &self,
+        workspace_id: WorkspaceId,
+        source: intent_core::media::MediaSource,
+        range: Option<intent_core::media::MediaStreamRange>,
+        include_body: bool,
+    ) -> BoxFuture<'_, Result<intent_core::media::MediaOpen>> {
+        Box::pin(async move {
+            self.media_open_source(&workspace_id, &source, range, include_body)
+                .await
+        })
+    }
+
+    fn is_cloud_session_revoked(&self, session: &intent_core::cloud_session::CloudSession) -> bool {
+        self.cloud_authority
+            .as_ref()
+            .is_some_and(|cloud| cloud.authority.is_revoked(session))
     }
 
     fn file_write(

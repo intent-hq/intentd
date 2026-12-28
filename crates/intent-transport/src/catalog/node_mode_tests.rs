@@ -190,6 +190,7 @@ fn node_mode_http_paths_keep_rpc_health_and_executor_link() {
         "/ws",
         crate::node_link::LINK_PATH,
         crate::node_link::GIT_PATH,
+        crate::node_link::MEDIA_PATH,
         intent_core::node_invite::CLAIM_PATH,
     ] {
         assert!(node_mode_serves_path(path), "{path} must be served");

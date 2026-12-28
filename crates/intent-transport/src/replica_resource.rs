@@ -443,6 +443,7 @@ pub const REPLICA_RESOURCE_CLASSES: &[(&str, ResourceClass)] = &[
     ("mcp.servers.toggle", TENANT),
     ("mcp.servers.update", TENANT),
     ("mcp.testConnection", TENANT),
+    ("media.mintTicket", ML_WS),
     ("metrics.getAgentStats", AG_UNSCOPED),
     ("models.list", TENANT),
     ("note.readAsset", TENANT),

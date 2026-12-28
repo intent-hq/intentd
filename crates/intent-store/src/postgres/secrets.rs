@@ -193,6 +193,60 @@ impl SecretKeyring {
         &self.active
     }
 
+    /// Derive a domain- and tenant-scoped 32-byte HMAC signing key from key
+    /// `key_id` without exposing raw keyring material. Used by `intentd-server`
+    /// and `intentd-router` to sign and edge-verify `/media/<ticket>` tokens.
+    #[must_use]
+    pub fn derive_hmac_key_for(
+        &self,
+        key_id: &str,
+        domain: &str,
+        tenant: &str,
+    ) -> Option<[u8; 32]> {
+        use sha2::{Digest as _, Sha256};
+
+        let key = self.keys.get(key_id)?;
+        let mut hasher = Sha256::new();
+        hasher.update(domain.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(tenant.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(key.as_slice());
+        Some(hasher.finalize().into())
+    }
+
+    /// Derive a domain- and tenant-scoped 32-byte HMAC signing key from the
+    /// active keyring entry, returning `(active_key_id, key)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the keyring's active key id is missing from its key map
+    /// (prevented by construction).
+    #[must_use]
+    pub fn derive_active_hmac_key(&self, domain: &str, tenant: &str) -> (String, [u8; 32]) {
+        let key = self
+            .derive_hmac_key_for(&self.active, domain, tenant)
+            .expect("active key id is guaranteed present in SecretKeyring");
+        (self.active.clone(), key)
+    }
+
+    /// Derive domain- and tenant-scoped 32-byte HMAC keys for every key id in
+    /// the keyring, returning `(active_key_id, keys_by_id)`.
+    #[must_use]
+    pub fn derive_all_hmac_keys(
+        &self,
+        domain: &str,
+        tenant: &str,
+    ) -> (String, std::collections::HashMap<String, [u8; 32]>) {
+        let mut out = std::collections::HashMap::with_capacity(self.keys.len());
+        for kid in self.keys.keys() {
+            if let Some(derived) = self.derive_hmac_key_for(kid, domain, tenant) {
+                out.insert(kid.clone(), derived);
+            }
+        }
+        (self.active.clone(), out)
+    }
+
     fn cipher(&self, key_id: &str) -> Option<XChaCha20Poly1305> {
         self.keys.get(key_id).map(|key| {
             let key: &[u8; SECRET_KEY_LEN] = key;

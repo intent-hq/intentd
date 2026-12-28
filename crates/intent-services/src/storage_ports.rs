@@ -307,6 +307,25 @@ pub trait AttachmentBlobs: Send + Sync + 'static {
         range: Option<(u64, u64)>,
     ) -> BoxFuture<'a, Result<AttachmentBlobBytes>>;
 
+    /// Open a stored attachment for binary HTTP `Range` streaming (PROTOCOL §1.5).
+    /// Local storage returns [`intent_core::media::MediaOpen::LocalFile`]; cloud
+    /// object storage streams S3 `get_range` chunks without buffering the object.
+    fn open_media_stream<'a>(
+        &'a self,
+        workspace_id: &'a WorkspaceId,
+        root: Option<&'a str>,
+        record: &'a intent_store::AttachmentRecord,
+        range: Option<intent_core::media::MediaStreamRange>,
+        include_body: bool,
+    ) -> BoxFuture<'a, Result<intent_core::media::MediaOpen>> {
+        let _ = (workspace_id, root, record, range, include_body);
+        Box::pin(async {
+            Err(Error::Internal(
+                "AttachmentBlobs::open_media_stream not implemented".to_string(),
+            ))
+        })
+    }
+
     /// Upload a staged imported attachment file to object storage.
     /// Local storage returns `Ok(None)` so the caller keeps local-disk
     /// materialization; cloud storage uploads via `put_file` and returns
@@ -634,6 +653,24 @@ pub trait AssetBlobs: Send + Sync + 'static {
         length: u64,
     ) -> BoxFuture<'a, Result<AssetBlobChunk>>;
 
+    /// Open a saved note asset for binary HTTP `Range` streaming (PROTOCOL §1.5).
+    /// Local storage returns [`intent_core::media::MediaOpen::LocalFile`]; cloud
+    /// object storage streams S3 `get_range` chunks directly.
+    fn open_media_stream<'a>(
+        &'a self,
+        workspace_id: &'a WorkspaceId,
+        asset_id: &'a str,
+        range: Option<intent_core::media::MediaStreamRange>,
+        include_body: bool,
+    ) -> BoxFuture<'a, Result<intent_core::media::MediaOpen>> {
+        let _ = (workspace_id, asset_id, range, include_body);
+        Box::pin(async {
+            Err(Error::Internal(
+                "AssetBlobs::open_media_stream not implemented".to_string(),
+            ))
+        })
+    }
+
     /// List all stored assets in `workspace_id` sorted bytewise by `asset_id`
     /// (used by workspace transfer export manifests).
     ///
@@ -830,6 +867,78 @@ impl AssetBlobs for LocalAssetBlobs {
             })
             .await
             .map_err(|e| Error::Internal(format!("note.readAssetChunk task failed: {e}")))?
+        })
+    }
+
+    fn open_media_stream<'a>(
+        &'a self,
+        workspace_id: &'a WorkspaceId,
+        asset_id: &'a str,
+        _range: Option<intent_core::media::MediaStreamRange>,
+        _include_body: bool,
+    ) -> BoxFuture<'a, Result<intent_core::media::MediaOpen>> {
+        let root = self.root.clone();
+        let ws_id = workspace_id.0.clone();
+        let asset_id = asset_id.to_owned();
+        Box::pin(async move {
+            let root =
+                root.ok_or_else(|| Error::Internal("asset storage is not configured".to_string()))?;
+            tokio::task::spawn_blocking(move || -> Result<intent_core::media::MediaOpen> {
+                use intent_core::media::{
+                    asset_etag, has_active_content_signature, is_allowed_media_mime, MediaOpen,
+                    MediaStreamMeta, MAX_MEDIA_STREAM_BYTES, UNSUPPORTED_MEDIA_TYPE_CODE,
+                };
+                use std::io::Read as _;
+
+                let path = crate::note_ops::resolve_asset_path(&root, &ws_id, &asset_id)?;
+                let meta_file = crate::note_ops::read_asset_metadata(&path, &asset_id);
+                let mime_type = meta_file
+                    .mime_type
+                    .unwrap_or_else(|| crate::note_ops::mime_from_extension(&asset_id));
+                if !is_allowed_media_mime(&mime_type) {
+                    return Err(Error::InvalidParams(format!(
+                        "{UNSUPPORTED_MEDIA_TYPE_CODE}: unsupported asset MIME type {mime_type}"
+                    )));
+                }
+                let md = std::fs::metadata(&path)
+                    .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+                if !md.is_file() {
+                    return Err(Error::InvalidParams(format!(
+                        "asset is not a regular file: {asset_id}"
+                    )));
+                }
+                let size = md.len();
+                if size > MAX_MEDIA_STREAM_BYTES {
+                    return Err(Error::InvalidParams(format!(
+                        "asset exceeds {MAX_MEDIA_STREAM_BYTES} byte streaming limit"
+                    )));
+                }
+                if size > 0 {
+                    let mut f = std::fs::File::open(&path)
+                        .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+                    let mut prefix = [0u8; 64];
+                    let n = f
+                        .read(&mut prefix)
+                        .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+                    if has_active_content_signature(&prefix[..n]) {
+                        return Err(Error::InvalidParams(format!(
+                            "{UNSUPPORTED_MEDIA_TYPE_CODE}: active content signature rejected"
+                        )));
+                    }
+                }
+                Ok(MediaOpen::LocalFile {
+                    path,
+                    meta: MediaStreamMeta {
+                        mime_type,
+                        size,
+                        etag: asset_etag(&asset_id, size),
+                        immutable: true,
+                        canonical_resource: asset_id,
+                    },
+                })
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("media asset inspect task failed: {e}")))?
         })
     }
 

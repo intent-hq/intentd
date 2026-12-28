@@ -290,6 +290,7 @@ mcp.servers.restart deadline=60s on-client-gone=finish
 mcp.servers.toggle deadline=60s on-client-gone=finish
 mcp.servers.update deadline=60s on-client-gone=finish
 mcp.testConnection deadline=60s on-client-gone=finish
+media.mintTicket deadline=60s on-client-gone=drop
 metrics.getAgentStats deadline=60s on-client-gone=drop
 models.list deadline=60s on-client-gone=finish
 note.readAsset deadline=60s on-client-gone=drop

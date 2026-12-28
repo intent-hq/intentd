@@ -9952,6 +9952,64 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// HMAC-SHA256 signing key (key id + 32 bytes) for `/media/<ticket>` tokens
+    /// (PROTOCOL §1.5, §2.8). Standalone daemons use a process-ephemeral CSPRNG
+    /// key; multi-tenant servers derive it from the shared `SecretKeyring`.
+    fn media_ticket_signing_key(&self) -> (String, [u8; 32]) {
+        ("ephemeral".to_owned(), [0u8; 32])
+    }
+
+    /// Look up a media ticket verification key by `key_id` (supports keyring
+    /// rotation alongside the active signing key).
+    fn media_ticket_verify_key(&self, key_id: &str) -> Option<[u8; 32]> {
+        let (active_id, key) = self.media_ticket_signing_key();
+        (active_id == key_id).then_some(key)
+    }
+
+    /// Tenant identifier bound into media streaming tickets.
+    fn media_tenant_id(&self) -> String {
+        "default".to_owned()
+    }
+
+    /// Validate caller access, containment, MIME allowlist, magic bytes, and
+    /// size cap for `media.mintTicket` / `HEAD /media/<ticket>` (PROTOCOL §1.5, §5.9).
+    fn media_inspect(
+        &self,
+        workspace_id: WorkspaceId,
+        source: crate::media::MediaSource,
+    ) -> BoxFuture<'_, Result<crate::media::MediaStreamMeta>> {
+        let _ = (workspace_id, source);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::media_inspect not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// Open a validated workspace file or note asset for raw binary HTTP
+    /// `Range` streaming (PROTOCOL §1.5). `range = None` opens a `HEAD` / full
+    /// read (`include_body = false` for `HEAD` skips starting remote streams).
+    fn media_open_range(
+        &self,
+        workspace_id: WorkspaceId,
+        source: crate::media::MediaSource,
+        range: Option<crate::media::MediaStreamRange>,
+        include_body: bool,
+    ) -> BoxFuture<'_, Result<crate::media::MediaOpen>> {
+        let _ = (workspace_id, source, range, include_body);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::media_open_range not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// Whether a cloud session carried by a media ticket has been revoked.
+    fn is_cloud_session_revoked(&self, session: &crate::cloud_session::CloudSession) -> bool {
+        let _ = session;
+        false
+    }
+
     /// `file.write`: create/overwrite a file (parent dirs created); returns
     /// `{ ok: true, path, size }` where `size` is the content byte/char length
     /// (PROTOCOL §5.10).

@@ -311,6 +311,7 @@ mutating mcp.servers.restart
 mutating mcp.servers.toggle
 mutating mcp.servers.update
 mutating mcp.testConnection
+forbidden-to-agent media.mintTicket
 read metrics.getAgentStats
 read models.list
 mutating note.add

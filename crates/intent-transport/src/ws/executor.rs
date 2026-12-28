@@ -9,10 +9,12 @@
 //! or `/invite`. Insecure dev mode skips TLS, never the executor token.
 
 use super::{
-    derive_accept_key, reject, Arc, AsyncRead, AsyncWrite, AsyncWriteExt, Role, WebSocketStream,
-    WsInner,
+    derive_accept_key, reject, Arc, AsyncRead, AsyncWrite, AsyncWriteExt, ParsedUpgradeHead, Role,
+    WebSocketStream, WsInner,
 };
-use crate::node_link::{ExecutorRoute, GIT_PATH};
+use crate::node_link::{
+    ExecutorRoute, GIT_PATH, HEADER_HOME_ID, HEADER_MEDIA_GIT_ROOT, HEADER_MEDIA_PATH,
+};
 
 /// The parts of a `/node/*` upgrade request the gate reads.
 pub(super) struct ExecutorRequest<'a> {
@@ -105,5 +107,83 @@ impl WsInner {
         .await;
         tokio::spawn(links.serve(api, credential, route, ws, revocations, epoch));
         Ok(())
+    }
+
+    /// Serve `GET`/`HEAD /node/media` for an authenticated backend daemon
+    /// streaming a file from one of its leased workspace homes (PROTOCOL §1.5, §2.6).
+    pub(super) async fn executor_media<S>(
+        self: Arc<Self>,
+        mut stream: S,
+        head: ParsedUpgradeHead,
+        epoch: u64,
+    ) -> std::io::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let Some(links) = self.executor_links.clone().filter(|links| links.ready()) else {
+            return reject(&mut stream, 404, "Not Found").await;
+        };
+        if !self.enabled || head.has_origin {
+            return reject(&mut stream, 403, "Forbidden").await;
+        }
+        let Some(services) = self.dispatch.ready() else {
+            return super::startup::unavailable(&mut stream).await;
+        };
+        let api = services.api.clone();
+        let revocations = api.subscribe_executor_revocations();
+        let Some(token) = crate::auth::extract_bearer_token(head.authorization.as_deref()) else {
+            return reject(&mut stream, 401, "Unauthorized").await;
+        };
+        let credential = match api
+            .resolve_executor_credential(crate::auth::hash_token(&token))
+            .await
+        {
+            Ok(Some(credential)) if credential.is_active() => credential,
+            Ok(_) => return reject(&mut stream, 401, "Unauthorized").await,
+            Err(e) => {
+                tracing::warn!(error = %e, "executor credential lookup failed; rejecting /node/media");
+                return reject(&mut stream, 401, "Unauthorized").await;
+            }
+        };
+        if links.epoch() != epoch {
+            return super::startup::unavailable(&mut stream).await;
+        }
+        let header = |name: &str| {
+            head.binding_headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
+        let Some(home_id) = header(HEADER_HOME_ID).filter(|v| !v.is_empty()) else {
+            return reject(&mut stream, 400, "Bad Request").await;
+        };
+        let Some(raw_path) = header(HEADER_MEDIA_PATH).filter(|v| !v.is_empty()) else {
+            return reject(&mut stream, 400, "Bad Request").await;
+        };
+        let Some(rel_path) = crate::media::percent_decode_header(raw_path) else {
+            return reject(&mut stream, 400, "Bad Request").await;
+        };
+        let git_root_rel = match header(HEADER_MEDIA_GIT_ROOT).filter(|v| !v.is_empty()) {
+            Some(raw) => match crate::media::percent_decode_header(raw) {
+                Some(decoded) => Some(decoded),
+                None => return reject(&mut stream, 400, "Bad Request").await,
+            },
+            None => None,
+        };
+        let Some(root) = links
+            .resolve_home_media_root(&credential, home_id, git_root_rel.as_deref())
+            .await
+        else {
+            return reject(&mut stream, 404, "Not Found").await;
+        };
+        crate::media::serve_node_media_http(
+            stream,
+            &head,
+            &root,
+            &rel_path,
+            revocations,
+            credential.id,
+        )
+        .await
     }
 }

@@ -208,7 +208,7 @@ pub(super) struct Homes {
     pub(super) open: HashMap<HomeId, Arc<Home>>,
     /// The bound hello's `leaseHomes`, plus each home a `homeOpen` opened
     /// since: a home frame for any other `homeId` is refused.
-    lease: HashSet<HomeId>,
+    pub(super) lease: HashSet<HomeId>,
 }
 
 /// One open home checkout.

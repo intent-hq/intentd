@@ -162,6 +162,10 @@ pub trait MachineAgents: Send + Sync {
 /// The machine's homes, and the terminals and scripts that run in them.
 pub trait MachineHomes: Send + Sync {
     fn home_call(&self, frame: HomeCall, wait: Duration) -> BoxFuture<'_, Result<HomeCallReply>>;
+    /// The currently connected pinned endpoint for binary `/node/media` calls.
+    fn active_media_endpoint(&self) -> Option<intent_node_link::NodeEndpoint> {
+        None
+    }
     fn home_request(
         &self,
         request_id: LinkId,
@@ -430,6 +434,9 @@ impl MachineAgents for RemoteNode {
 impl MachineHomes for RemoteNode {
     fn home_call(&self, frame: HomeCall, wait: Duration) -> BoxFuture<'_, Result<HomeCallReply>> {
         Box::pin(RemoteNode::home_call(self, frame, wait))
+    }
+    fn active_media_endpoint(&self) -> Option<intent_node_link::NodeEndpoint> {
+        RemoteNode::active_endpoint(self)
     }
     fn home_request(
         &self,

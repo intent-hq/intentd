@@ -308,6 +308,7 @@ mcp.servers.restart
 mcp.servers.toggle
 mcp.servers.update
 mcp.testConnection
+media.mintTicket
 metrics.getAgentStats
 note.add
 note.create

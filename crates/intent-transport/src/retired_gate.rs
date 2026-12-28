@@ -379,6 +379,7 @@ pub(crate) const RETIRED_UNGATED_METHODS: &[&str] = &[
     "mcp.servers.toggle",
     "mcp.servers.update",
     "mcp.testConnection",
+    "media.mintTicket",
     "metrics.getAgentStats",
     "models.list",
     "note.get",
