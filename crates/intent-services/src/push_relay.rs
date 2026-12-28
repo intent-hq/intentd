@@ -17,9 +17,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use intent_core::events::{
-    AGENT_DELETED, AGENT_IDLE, AGENT_RENAMED, AGENT_STARTED, AGENT_STATUS_CHANGED,
-    PRESENCE_CHANGED, SETTINGS_CHANGED, WORKSPACE_ACTIVITY_CHANGED, WORKSPACE_ATTENTION_CHANGED,
-    WORKSPACE_CREATED, WORKSPACE_DELETED, WORKSPACE_DISPLAY_STATUS_CHANGED, WORKSPACE_UPDATED,
+    AGENT_ATTENTION_REQUESTED, AGENT_DELETED, AGENT_IDLE, AGENT_RENAMED, AGENT_STARTED,
+    AGENT_STATUS_CHANGED, AGENT_UPDATED, PRESENCE_CHANGED, SETTINGS_CHANGED,
+    WORKSPACE_ACTIVITY_CHANGED, WORKSPACE_ATTENTION_CHANGED, WORKSPACE_CREATED, WORKSPACE_DELETED,
+    WORKSPACE_DISPLAY_STATUS_CHANGED, WORKSPACE_UPDATED,
 };
 use intent_core::{
     AgentId, Caller, Error, HostRole, PrincipalId, Result, WorkspaceActivity, WorkspaceApi as _,
@@ -33,7 +34,10 @@ use crate::presence::Desk;
 use crate::{EventBus, Services, SubscriptionFilter};
 use client::{LinkCounts, RelayClient, RelayError};
 use proof::DaemonKey;
-use state::{DesktopActivity, Facts, IdleAgent, Notice, Pending, Settled, WorkspaceState};
+use state::{
+    AttentionTrigger, DesktopActivity, IdleAgent, Notice, NoticeKind, Pending, PendingEvents,
+    RecentAttention, Settled, WorkspaceState,
+};
 
 const KEY_ACCOUNT: &str = "push.relay.daemonKey";
 const STATE_ACCOUNT: &str = "push.relay.state";
@@ -58,11 +62,13 @@ const EVENT_TYPES: &[&str] = &[
     WORKSPACE_ACTIVITY_CHANGED,
     WORKSPACE_ATTENTION_CHANGED,
     WORKSPACE_DISPLAY_STATUS_CHANGED,
+    AGENT_ATTENTION_REQUESTED,
     AGENT_IDLE,
     AGENT_STARTED,
     AGENT_STATUS_CHANGED,
     AGENT_RENAMED,
     AGENT_DELETED,
+    AGENT_UPDATED,
     SETTINGS_CHANGED,
     PRESENCE_CHANGED,
 ];
@@ -1067,7 +1073,7 @@ impl Services {
                 }
                 continue;
             }
-            for (workspace, idle) in publisher.pending.take_due(Instant::now()) {
+            for (workspace, events) in publisher.pending.take_due(Instant::now()) {
                 if !self.push_relay_enabled() {
                     return self
                         .stop_push_publisher_disabled(&mut publisher, fence)
@@ -1076,7 +1082,7 @@ impl Services {
                 match self
                     .under_push_lease(
                         fence,
-                        self.push_publish_one(&mut publisher, &workspace, &idle),
+                        self.push_publish_one(&mut publisher, &workspace, &events),
                     )
                     .await
                 {
@@ -1114,7 +1120,6 @@ impl Services {
         rows.truncate(MAX_WORKSPACES);
         let now = intent_core::now_iso();
         let mut states = BTreeMap::new();
-        let mut facts = HashMap::new();
         for ws in &rows {
             let agents = if ws.activity == WorkspaceActivity::AgentRunning {
                 self.agent_list(ws.id.clone()).await.unwrap_or_default()
@@ -1123,20 +1128,25 @@ impl Services {
             };
             let mut state = state::build_state(ws, &agents, &now);
             state.desktop_active = publisher.desktop.active();
-            state.running = publisher.settled.running(
-                &ws.id,
-                state.running,
-                self.agent_turn_in_flight(&ws.id),
-                false,
-            );
+            let turn_in_flight = state.running && self.agent_turn_in_flight(&ws.id);
+            let was_running = publisher.sent.get(&ws.id).is_some_and(|s| s.running);
+            let run = if turn_in_flight {
+                state::WorkspaceRun::InFlight
+            } else if state.running {
+                state::WorkspaceRun::Grace {
+                    was_running,
+                    noticed: false,
+                }
+            } else {
+                state::WorkspaceRun::Idle
+            };
+            state.running = publisher.settled.running(&ws.id, run);
             states.insert(ws.id.0.clone(), state);
-            facts.insert(ws.id.clone(), Facts::of(ws));
         }
         let counts = self
             .push_call(&client, &key, || client.put_all(&key, &states))
             .await?;
         self.push_note_link_counts(counts);
-        publisher.facts = facts;
         publisher.sent = states
             .into_iter()
             .map(|(id, s)| (WorkspaceId::from(id.as_str()), s))
@@ -1149,7 +1159,7 @@ impl Services {
         &self,
         publisher: &mut Publisher,
         workspace: &WorkspaceId,
-        idle: &[IdleAgent],
+        events: &PendingEvents,
     ) -> std::result::Result<(), RelayError> {
         let key = self
             .push_key()
@@ -1159,7 +1169,6 @@ impl Services {
         let ws = match self.get_workspace(workspace.clone()).await {
             Ok(ws) if state::is_published(&ws) => ws,
             Ok(_) | Err(Error::NotFound(_)) => {
-                publisher.facts.remove(workspace);
                 if publisher.sent.remove(workspace).is_some() {
                     let counts = self
                         .push_call(&client, &key, || {
@@ -1172,20 +1181,33 @@ impl Services {
             }
             Err(e) => return Err(RelayError::Network(e.to_string())),
         };
-        let agents = self.agent_list(workspace.clone()).await.unwrap_or_default();
+        let agents = self.agent_list(workspace.clone()).await.ok();
         let now = intent_core::now_iso();
-        let mut next = state::build_state(&ws, &agents, &now);
+        let mut next = state::build_state(&ws, agents.as_deref().unwrap_or_default(), &now);
         next.desktop_active = publisher.desktop.active();
-        let facts = Facts::of(&ws);
-        let transition =
-            state::transition_notice(publisher.facts.insert(workspace.clone(), facts), facts);
-        let notice = state::choose_notice(transition, idle, &agents);
-        next.running = publisher.settled.running(
-            workspace,
-            next.running,
-            self.agent_turn_in_flight(workspace),
-            notice.is_some(),
-        );
+        let now_instant = Instant::now();
+        let suppressed_idle = publisher.recent_attention.active_ids(now_instant);
+        let notice = agents
+            .as_deref()
+            .and_then(|rows| state::choose_notice(events, rows, &suppressed_idle));
+        if let Some((NoticeKind::NeedsAttention, ref who)) = notice {
+            publisher
+                .recent_attention
+                .record(who.id.clone(), now_instant);
+        }
+        let turn_in_flight = next.running && self.agent_turn_in_flight(workspace);
+        let was_running = publisher.sent.get(workspace).is_some_and(|s| s.running);
+        let run = if turn_in_flight {
+            state::WorkspaceRun::InFlight
+        } else if next.running {
+            state::WorkspaceRun::Grace {
+                was_running,
+                noticed: notice.is_some(),
+            }
+        } else {
+            state::WorkspaceRun::Idle
+        };
+        next.running = publisher.settled.running(workspace, run);
         if notice.is_none() && publisher.sent.get(workspace) == Some(&next) {
             return Ok(());
         }
@@ -1193,13 +1215,8 @@ impl Services {
         next.notice = notice.map(|(kind, agent)| Notice {
             id: uuid::Uuid::new_v4().to_string(),
             kind,
-            agent_id: agent
-                .as_ref()
-                .map(|a| a.id.0.clone())
-                .or_else(|| next.agent_id.clone()),
-            agent_name: agent
-                .and_then(|a| a.name)
-                .or_else(|| next.agent_name.clone()),
+            agent_id: Some(agent.id.0),
+            agent_name: agent.name,
             at: now,
         });
         let counts = self
@@ -1268,8 +1285,9 @@ struct Publisher {
     next_sync: Option<Instant>,
     backoff: Duration,
     pending: Pending,
-    /// Last observed notice inputs per workspace.
-    facts: HashMap<WorkspaceId, Facts>,
+    /// Agents that just emitted a question/blocker/discussion notice, so a
+    /// paired turn-end idle does not emit a duplicate `Done` notice.
+    recent_attention: RecentAttention,
     /// Last published state per workspace, without its notice.
     sent: HashMap<WorkspaceId, WorkspaceState>,
     settled: Settled,
@@ -1290,23 +1308,125 @@ impl Publisher {
     fn republish_running(&mut self, now: Instant) {
         for (workspace, state) in &self.sent {
             if state.running {
-                self.pending.note(workspace.clone(), now, None);
+                self.pending.note(workspace.clone(), now, None, None);
             }
         }
     }
 
     fn note(&mut self, event: &intent_core::Event, now: Instant) {
-        let idle = (event.event_type == AGENT_IDLE)
-            .then(|| event.data.get("agentId").and_then(Value::as_str))
-            .flatten()
-            .map(|id| IdleAgent {
-                id: AgentId::from(id),
-                name: event
-                    .data
-                    .get("agentName")
+        let data = &event.data;
+        if event.event_type == AGENT_UPDATED {
+            if data.get("dismissedQuestionsMessageId").is_none() {
+                if let (Some(id), Some(message_id)) = (
+                    data.get("agentId").and_then(Value::as_str),
+                    data.get("pendingQuestionsMessageId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty()),
+                ) {
+                    self.pending.note(
+                        event.workspace_id.clone(),
+                        now,
+                        None,
+                        Some(AttentionTrigger::Question {
+                            id: AgentId::from(id),
+                            message_id: message_id.to_string(),
+                        }),
+                    );
+                    return;
+                }
+            }
+            if data
+                .get("notificationsMuted")
+                .and_then(Value::as_bool)
+                .is_some()
+            {
+                self.pending
+                    .note(event.workspace_id.clone(), now, None, None);
+            }
+            return;
+        }
+        if event.event_type == AGENT_ATTENTION_REQUESTED {
+            let kind = data.get("kind").and_then(Value::as_str);
+            if !matches!(kind, Some("blocker" | "discussion")) {
+                return;
+            }
+            if data
+                .get("notificationsMuted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || data
+                    .get("isBackground")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                || data
+                    .get("parentAgentId")
                     .and_then(Value::as_str)
-                    .map(str::to_string),
-            });
-        self.pending.note(event.workspace_id.clone(), now, idle);
+                    .is_some_and(|s| !s.is_empty())
+            {
+                return;
+            }
+            if let Some(id) = data.get("agentId").and_then(Value::as_str) {
+                self.pending.note(
+                    event.workspace_id.clone(),
+                    now,
+                    None,
+                    Some(AttentionTrigger::Request {
+                        id: AgentId::from(id),
+                        name: data
+                            .get("agentName")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                    }),
+                );
+            }
+            return;
+        }
+        let idle = if event.event_type == AGENT_IDLE && !skip_idle_event_fast_path(data) {
+            data.get("agentId")
+                .and_then(Value::as_str)
+                .map(|id| IdleAgent {
+                    id: AgentId::from(id),
+                    name: data
+                        .get("agentName")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                })
+        } else {
+            None
+        };
+        self.pending
+            .note(event.workspace_id.clone(), now, idle, None);
     }
+}
+
+fn non_empty_array(data: &Value, key: &str) -> bool {
+    data.get(key)
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty())
+}
+
+fn skip_idle_event_fast_path(data: &Value) -> bool {
+    data.get("workspaceArchived")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || data
+            .get("isBackground")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || data
+            .get("notificationsMuted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || data
+            .get("parentAgentId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        || data
+            .get("isWaitingForOtherAgents")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || non_empty_array(data, "waitingForAgentIds")
+        || non_empty_array(data, "waitingOnHooks")
+        || non_empty_array(data, "waitingOnPrMonitors")
+        || non_empty_array(data, "waitingOnScriptMonitors")
 }
