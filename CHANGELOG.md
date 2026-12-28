@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.567] - 2026-12-28
+
+### 🚀 Features
+
+- *(media)* Implement native HTTP Range binary media streaming (mediaStream: 1) ([#4763](https://github.com/intent-hq/intentd/pull/4763))
+
+
 ## [0.11.566] - 2026-12-28
 
 ### 🐛 Bug Fixes
