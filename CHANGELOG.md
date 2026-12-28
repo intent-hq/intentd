@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.566] - 2026-12-28
+
+### 🐛 Bug Fixes
+
+- *(push_relay)* Restrict notices to unmuted top-level agents ([#4750](https://github.com/intent-hq/intentd/pull/4750))
+
+
 ## [0.11.565] - 2026-12-28
 
 ### 🚀 Features
