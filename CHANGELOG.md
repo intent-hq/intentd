@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.565] - 2026-12-28
+
+### 🚀 Features
+
+- *(pr-monitor)* Surface merge-queue status on overlapping PRs ([#4766](https://github.com/intent-hq/intentd/pull/4766))
+
+### 🔧 Refactor
+
+- *(skills)* Pair isolation policy and bundled-skills root in CatalogScope ([#4765](https://github.com/intent-hq/intentd/pull/4765))
+
+
 ## [0.11.564] - 2026-12-27
 
 ### 🐛 Bug Fixes
