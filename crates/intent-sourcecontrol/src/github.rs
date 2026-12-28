@@ -1323,15 +1323,20 @@ fn without_merge_queue_selections(query: &str) -> String {
         .replace(MERGE_QUEUE_TIMELINE_SELECTION, "")
 }
 
-/// One page of a repository's open PRs with their changed paths, for the
-/// overlapping-PR report: at most 100 PRs (most recently updated first) and
-/// 100 files each, 10,100 nodes and one point of the GraphQL quota.
+/// Merge-queue selection embedded in [`OPEN_PR_FILES_QUERY`], stripped on a
+/// single fallback retry for hosts whose schema predates merge queues.
+const OPEN_PR_FILES_MERGE_QUEUE_SELECTION: &str = " isInMergeQueue mergeQueueEntry { position }";
+
+/// One page of a repository's open PRs with their changed paths and merge-queue
+/// membership/position, for the overlapping-PR report: at most 100 PRs (most
+/// recently updated first) and 100 files each, 10,100 nodes and one point of
+/// the GraphQL quota.
 const OPEN_PR_FILES_QUERY: &str = r"
 query ListOpenPrFiles($owner: String!, $repo: String!) {
   repository(owner: $owner, name: $repo) {
     pullRequests(states:OPEN,first:100,orderBy:{field:UPDATED_AT,direction:DESC}) {
       totalCount
-      nodes { number title url baseRefName changedFiles files(first:100) { nodes { path } } }
+      nodes { number title url baseRefName changedFiles isInMergeQueue mergeQueueEntry { position } files(first:100) { nodes { path } } }
     }
   }
 }";
@@ -1362,6 +1367,15 @@ fn parse_open_pr_files(connection: &Value) -> Result<OpenPrFilesListing> {
             .filter_map(|f| f.get("path").and_then(Value::as_str).map(str::to_string))
             .collect();
         let changed = node.get("changedFiles").and_then(Value::as_u64);
+        let is_in_merge_queue = node.get("isInMergeQueue").and_then(Value::as_bool);
+        let merge_queue_position = if is_in_merge_queue == Some(true) {
+            node.pointer("/mergeQueueEntry/position")
+                .and_then(Value::as_u64)
+                .filter(|&p| p > 0)
+                .and_then(|p| u32::try_from(p).ok())
+        } else {
+            None
+        };
         prs.push(OpenPrFiles {
             number,
             title: text("title").unwrap_or_default(),
@@ -1369,6 +1383,8 @@ fn parse_open_pr_files(connection: &Value) -> Result<OpenPrFilesListing> {
             base_branch: text("baseRefName").ok_or_else(|| invalid("PR without a base"))?,
             files_complete: changed.is_some_and(|c| c <= files.len() as u64),
             files,
+            is_in_merge_queue,
+            merge_queue_position,
         });
     }
     Ok(OpenPrFilesListing {
@@ -2717,14 +2733,36 @@ impl SourceControl for GitHubSourceControl {
         repo: &RepoRef,
     ) -> Result<Option<std::sync::Arc<OpenPrFilesListing>>> {
         let listing = crate::open_pr_files_cache::read(self.cache_scope.clone(), repo, async {
+            let variables = json!({ "owner": repo.owner, "repo": repo.name });
             let payload = json!({
                 "query": OPEN_PR_FILES_QUERY,
-                "variables": { "owner": repo.owner, "repo": repo.name },
+                "variables": variables,
             });
-            let data = graphql_data(
-                self.graphql_accounted_as(&payload, crate::traffic::Operation::Discovery)
-                    .await?,
-            )?;
+            let data = match self
+                .graphql_accounted_as(&payload, crate::traffic::Operation::Discovery)
+                .await
+                .map_err(Error::from)
+                .and_then(graphql_data)
+            {
+                Ok(data) => data,
+                Err(err) if merge_queue_field_unsupported(&err) => {
+                    tracing::debug!(
+                        repo = %format!("{}/{}", repo.owner, repo.name),
+                        "open_pr_files: host schema lacks merge-queue fields, retrying without them"
+                    );
+                    let fallback = json!({
+                        "query": OPEN_PR_FILES_QUERY.replace(OPEN_PR_FILES_MERGE_QUEUE_SELECTION, ""),
+                        "variables": variables,
+                    });
+                    let resp = crate::traffic::with_attempt(
+                        crate::traffic::Attempt::Fallback,
+                        self.graphql_accounted_as(&fallback, crate::traffic::Operation::Discovery),
+                    )
+                    .await?;
+                    graphql_data(resp)?
+                }
+                Err(err) => return Err(err),
+            };
             let connection = data
                 .pointer("/repository/pullRequests")
                 .filter(|c| !c.is_null())

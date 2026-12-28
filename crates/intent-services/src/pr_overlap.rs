@@ -7,7 +7,7 @@
 
 use intent_sourcecontrol::{OpenPrFilesListing, RepoRef, SourceControl};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Overlapping PRs returned, most shared files first.
 pub(crate) const MAX_PRS: usize = 10;
@@ -25,15 +25,26 @@ pub(crate) struct OverlappingPr {
     pub shared_file_count: usize,
     /// The first [`MAX_FILES`] shared paths, sorted.
     pub files: Vec<String>,
+    /// Whether the host reports the PR queued in its merge queue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_in_merge_queue: Option<bool>,
+    /// 1-based place in the merge queue while queued.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_queue_position: Option<u32>,
 }
 
 /// One overlapping PR as the monitor persists it: enough to tell a newly
-/// overlapping PR apart, bounded by the listing's page size.
+/// overlapping PR apart and render its merge-queue status, bounded by the
+/// listing's page size.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OverlapMark {
     pub number: u64,
     pub shared_files: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_in_merge_queue: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_queue_position: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -48,9 +59,10 @@ pub(crate) struct Overlaps {
     /// Every overlapping PR, in report order.
     #[serde(skip)]
     pub marks: Vec<OverlapMark>,
-    /// PRs this read lists; at most one listing page.
+    /// PRs this read lists with their observed merge-queue state; at most one
+    /// listing page.
     #[serde(skip)]
-    pub listed: BTreeSet<u64>,
+    pub listed: BTreeMap<u64, (Option<bool>, Option<u32>)>,
     /// Listed PRs shown with every changed file, so their overlap state is
     /// known.
     #[serde(skip)]
@@ -61,6 +73,15 @@ pub(crate) struct Overlaps {
     /// This PR's own file list is complete.
     #[serde(skip)]
     pub own_complete: bool,
+}
+
+fn queue_state(pr: &intent_sourcecontrol::OpenPrFiles) -> (Option<bool>, Option<u32>) {
+    let position = if pr.is_in_merge_queue == Some(true) {
+        pr.merge_queue_position.filter(|&p| p > 0)
+    } else {
+        None
+    };
+    (pr.is_in_merge_queue, position)
 }
 
 fn cut_title(title: &str) -> String {
@@ -98,24 +119,34 @@ pub(crate) fn compute(listing: &OpenPrFilesListing, number: u64, base: &str) -> 
     found.sort_by(|(a, pa), (b, pb)| b.len().cmp(&a.len()).then(pa.number.cmp(&pb.number)));
     let marks = found
         .iter()
-        .map(|(shared, pr)| OverlapMark {
-            number: pr.number,
-            shared_files: shared.len(),
+        .map(|(shared, pr)| {
+            let (is_in_merge_queue, merge_queue_position) = queue_state(pr);
+            OverlapMark {
+                number: pr.number,
+                shared_files: shared.len(),
+                is_in_merge_queue,
+                merge_queue_position,
+            }
         })
         .collect();
     let prs = found
         .iter()
         .take(MAX_PRS)
-        .map(|(shared, pr)| OverlappingPr {
-            number: pr.number,
-            title: cut_title(&pr.title),
-            url: pr.url.clone(),
-            shared_file_count: shared.len(),
-            files: shared
-                .iter()
-                .take(MAX_FILES)
-                .map(|f| (*f).to_string())
-                .collect(),
+        .map(|(shared, pr)| {
+            let (is_in_merge_queue, merge_queue_position) = queue_state(pr);
+            OverlappingPr {
+                number: pr.number,
+                title: cut_title(&pr.title),
+                url: pr.url.clone(),
+                shared_file_count: shared.len(),
+                files: shared
+                    .iter()
+                    .take(MAX_FILES)
+                    .map(|f| (*f).to_string())
+                    .collect(),
+                is_in_merge_queue,
+                merge_queue_position,
+            }
         })
         .collect();
     Some(Overlaps {
@@ -123,7 +154,11 @@ pub(crate) fn compute(listing: &OpenPrFilesListing, number: u64, base: &str) -> 
         total: found.len(),
         complete,
         marks,
-        listed: listing.prs.iter().map(|pr| pr.number).collect(),
+        listed: listing
+            .prs
+            .iter()
+            .map(|pr| (pr.number, queue_state(pr)))
+            .collect(),
         settled: listing
             .prs
             .iter()
@@ -144,13 +179,20 @@ pub(crate) fn carry(previous: Option<&[OverlapMark]>, overlaps: &Overlaps) -> Ve
     for mark in previous.unwrap_or_default() {
         // Absence from a complete listing proves the PR closed, whatever
         // else the read could not see.
-        let unknown = if overlaps.listed.contains(&mark.number) {
+        let listed_queue = overlaps.listed.get(&mark.number).copied();
+        let unknown = if listed_queue.is_some() {
             !overlaps.own_complete || !overlaps.settled.contains(&mark.number)
         } else {
             !overlaps.listing_complete
         };
         if unknown && !marks.iter().any(|m| m.number == mark.number) {
-            marks.push(mark.clone());
+            let (is_in_merge_queue, merge_queue_position) = listed_queue.unwrap_or((None, None));
+            marks.push(OverlapMark {
+                number: mark.number,
+                shared_files: mark.shared_files,
+                is_in_merge_queue,
+                merge_queue_position,
+            });
         }
     }
     marks.sort_by(|a, b| {
@@ -187,6 +229,8 @@ mod tests {
             base_branch: base.into(),
             files: files.iter().map(|f| (*f).to_string()).collect(),
             files_complete: true,
+            is_in_merge_queue: None,
+            merge_queue_position: None,
         }
     }
 
@@ -199,10 +243,13 @@ mod tests {
 
     #[test]
     fn lists_open_prs_into_the_same_base_that_share_files() {
+        let mut queued = open(7, "main", &["b", "x"]);
+        queued.is_in_merge_queue = Some(true);
+        queued.merge_queue_position = Some(1);
         let read = compute(
             &listing(vec![
                 open(42, "main", &["a", "b", "c"]),
-                open(7, "main", &["b", "x"]),
+                queued,
                 open(8, "release", &["a"]),
                 open(9, "main", &["y"]),
             ]),
@@ -218,6 +265,8 @@ mod tests {
                 url: "https://github.com/o/r/pull/7".into(),
                 shared_file_count: 1,
                 files: vec!["b".into()],
+                is_in_merge_queue: Some(true),
+                merge_queue_position: Some(1),
             }]
         );
         assert_eq!((read.total, read.complete), (1, true));
@@ -225,9 +274,47 @@ mod tests {
             read.marks,
             [OverlapMark {
                 number: 7,
-                shared_files: 1
+                shared_files: 1,
+                is_in_merge_queue: Some(true),
+                merge_queue_position: Some(1),
             }]
         );
+    }
+
+    #[test]
+    fn merge_queue_fields_serialize_and_guard_position() {
+        let mut queued = open(7, "main", &["a"]);
+        queued.is_in_merge_queue = Some(true);
+        queued.merge_queue_position = Some(2);
+        let mut queued_no_pos = open(8, "main", &["a"]);
+        queued_no_pos.is_in_merge_queue = Some(true);
+        queued_no_pos.merge_queue_position = Some(0);
+        let mut unqueued = open(9, "main", &["a"]);
+        unqueued.is_in_merge_queue = Some(false);
+        unqueued.merge_queue_position = Some(1);
+        let unknown = open(10, "main", &["a"]);
+
+        let read = compute(
+            &listing(vec![
+                open(42, "main", &["a"]),
+                queued,
+                queued_no_pos,
+                unqueued,
+                unknown,
+            ]),
+            42,
+            "main",
+        )
+        .unwrap();
+        let json = serde_json::to_value(&read).unwrap();
+        assert_eq!(json["prs"][0]["isInMergeQueue"], true);
+        assert_eq!(json["prs"][0]["mergeQueuePosition"], 2);
+        assert_eq!(json["prs"][1]["isInMergeQueue"], true);
+        assert!(json["prs"][1].get("mergeQueuePosition").is_none());
+        assert_eq!(json["prs"][2]["isInMergeQueue"], false);
+        assert!(json["prs"][2].get("mergeQueuePosition").is_none());
+        assert!(json["prs"][3].get("isInMergeQueue").is_none());
+        assert!(json["prs"][3].get("mergeQueuePosition").is_none());
     }
 
     #[test]
@@ -253,7 +340,9 @@ mod tests {
             read.marks[12],
             OverlapMark {
                 number: 100,
-                shared_files: 1
+                shared_files: 1,
+                is_in_merge_queue: None,
+                merge_queue_position: None,
             }
         );
     }
@@ -287,6 +376,8 @@ mod tests {
         let mark = |number| OverlapMark {
             number,
             shared_files: 1,
+            is_in_merge_queue: Some(true),
+            merge_queue_position: Some(1),
         };
         let previous = [mark(7), mark(8), mark(9)];
         // #7 is past a cut page, #8 is listed in full without overlap, and
@@ -296,6 +387,8 @@ mod tests {
             open(8, "main", &["b"]),
             OpenPrFiles {
                 files_complete: false,
+                is_in_merge_queue: Some(true),
+                merge_queue_position: Some(3),
                 ..open(9, "main", &["c"])
             },
             open(10, "main", &["a"]),
@@ -303,7 +396,24 @@ mod tests {
         cut.complete = false;
         let read = compute(&cut, 42, "main").unwrap();
         let numbers = |marks: Vec<OverlapMark>| marks.iter().map(|m| m.number).collect::<Vec<_>>();
-        assert_eq!(numbers(carry(Some(&previous), &read)), [7, 9, 10]);
+        let carried = carry(Some(&previous), &read);
+        assert_eq!(numbers(carried.clone()), [7, 9, 10]);
+        // #7 fell off a cut page: its stale queue status is cleared.
+        assert_eq!(
+            (
+                carried[0].is_in_merge_queue,
+                carried[0].merge_queue_position
+            ),
+            (None, None)
+        );
+        // #9 is still listed (with cut files): its queue state refreshes.
+        assert_eq!(
+            (
+                carried[1].is_in_merge_queue,
+                carried[1].merge_queue_position
+            ),
+            (Some(true), Some(3))
+        );
 
         // A complete page proves #7 is no longer open.
         cut.complete = true;

@@ -16,6 +16,22 @@ fn open(number: u64, base: &str, files: &[&str]) -> OpenPrFiles {
         base_branch: base.into(),
         files: files.iter().map(|f| (*f).to_string()).collect(),
         files_complete: true,
+        is_in_merge_queue: None,
+        merge_queue_position: None,
+    }
+}
+
+fn open_with_queue(
+    number: u64,
+    base: &str,
+    files: &[&str],
+    in_queue: Option<bool>,
+    position: Option<u32>,
+) -> OpenPrFiles {
+    OpenPrFiles {
+        is_in_merge_queue: in_queue,
+        merge_queue_position: position,
+        ..open(number, base, files)
     }
 }
 
@@ -238,6 +254,53 @@ async fn snapshot_lists_overlapping_open_prs() {
         })
     );
 
+    // Queued (with and without position), unqueued, and unknown overlapping PRs.
+    forge.edit_quiet(|s| {
+        s.open_prs = Some(listing(vec![
+            open_with_queue(7, "main", &["src/a.rs", "src/b.rs"], Some(true), Some(1)),
+            open_with_queue(8, "main", &["src/b.rs"], Some(true), None),
+            open_with_queue(9, "main", &["src/b.rs"], Some(false), None),
+        ]));
+    });
+    let snap = svc
+        .pr_state(ws.clone(), 42, Some("o/r".into()))
+        .await
+        .expect("snapshot with queue state");
+    assert_eq!(
+        snap["overlappingPrs"],
+        json!({
+            "prs": [
+                {
+                    "number": 7,
+                    "title": "PR 7",
+                    "url": "https://github.com/o/r/pull/7",
+                    "sharedFileCount": 2,
+                    "files": ["src/a.rs", "src/b.rs"],
+                    "isInMergeQueue": true,
+                    "mergeQueuePosition": 1,
+                },
+                {
+                    "number": 8,
+                    "title": "PR 8",
+                    "url": "https://github.com/o/r/pull/8",
+                    "sharedFileCount": 1,
+                    "files": ["src/b.rs"],
+                    "isInMergeQueue": true,
+                },
+                {
+                    "number": 9,
+                    "title": "PR 9",
+                    "url": "https://github.com/o/r/pull/9",
+                    "sharedFileCount": 1,
+                    "files": ["src/b.rs"],
+                    "isInMergeQueue": false,
+                },
+            ],
+            "total": 3,
+            "complete": true,
+        })
+    );
+
     // No overlap: an empty, known answer.
     forge.edit_quiet(|s| s.open_prs = Some(listing(vec![open(9, "main", &["src/c.rs"])])));
     let snap = svc
@@ -262,4 +325,59 @@ async fn snapshot_lists_overlapping_open_prs() {
     });
     let snap = svc.pr_state(ws, 42, Some("o/r".into())).await.unwrap();
     assert!(snap.get("overlappingPrs").is_none(), "{snap}");
+}
+
+#[tokio::test]
+async fn queued_overlapping_prs_surface_in_wake_lines_and_checklist() {
+    let (_db, _root, svc, forge, ws, owner) = setup().await;
+    forge.edit_quiet(|s| s.open_prs = Some(listing(vec![])));
+    let id = register(&svc, &ws, &owner).await.monitor_id;
+
+    // Newly overlapping PRs: queued with position, queued without position, and unqueued.
+    forge.edit_quiet(|s| {
+        s.open_prs = Some(listing(vec![
+            open_with_queue(4759, "main", &["src/a.rs", "src/b.rs"], Some(true), Some(1)),
+            open_with_queue(4760, "main", &["src/a.rs"], Some(true), None),
+            open_with_queue(4761, "main", &["src/b.rs"], Some(false), None),
+        ]));
+    });
+    svc.poll_pr_monitors().await;
+    assert_eq!(
+        pending(&svc, &id).await,
+        vec![
+            "new overlapping open PR #4759 (in merge queue at position 1) also edits 2 files this PR edits — rebase onto it, coordinate, or wait before enqueueing".to_string(),
+            "new overlapping open PR #4760 (in merge queue) also edits 1 file this PR edits — rebase onto it, coordinate, or wait before enqueueing".to_string(),
+            line(4761, 1),
+        ]
+    );
+    assert!(flush(&svc, &ws, &id).await);
+    let text = owner_messages(&svc, &owner).await;
+    assert!(
+        text.contains(
+            "overlapping open PRs: #4759 (2 files, in merge queue at position 1), #4760 (1 file, in merge queue), #4761 (1 file)"
+        ),
+        "checklist did not render queue states: {text}"
+    );
+
+    // Queue movement on an existing overlap is silent on its own, while the
+    // checklist carries the refreshed queue state on the next real wake.
+    forge.edit_quiet(|s| {
+        s.open_prs = Some(listing(vec![
+            open_with_queue(4759, "main", &["src/a.rs", "src/b.rs"], Some(false), None),
+            open_with_queue(4761, "main", &["src/b.rs"], Some(true), Some(2)),
+        ]));
+    });
+    svc.poll_pr_monitors().await;
+    assert_eq!(pending(&svc, &id).await, Vec::<String>::new());
+
+    forge.edit(|s| s.approvals.push("reviewer".into()));
+    svc.poll_pr_monitors().await;
+    assert!(flush(&svc, &ws, &id).await);
+    let text = owner_messages(&svc, &owner).await;
+    assert!(
+        text.contains(
+            "overlapping open PRs: #4759 (2 files), #4761 (1 file, in merge queue at position 2)"
+        ),
+        "refreshed checklist missing updated queue state: {text}"
+    );
 }

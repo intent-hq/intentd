@@ -191,9 +191,17 @@ fn diff_overlapping_prs(old: &PrMonitorSnapshot, new: &PrMonitorSnapshot) -> Vec
         .iter()
         .take(shown)
         .map(|o| {
+            let queue = if o.is_in_merge_queue == Some(true) {
+                match o.merge_queue_position.filter(|&p| p > 0) {
+                    Some(pos) => format!(" (in merge queue at position {pos})"),
+                    None => " (in merge queue)".to_string(),
+                }
+            } else {
+                String::new()
+            };
             format!(
-                "new overlapping open PR #{} also edits {} file{} this PR edits — rebase onto \
-                 it, coordinate, or wait before enqueueing",
+                "new overlapping open PR #{}{queue} also edits {} file{} this PR edits — rebase \
+                 onto it, coordinate, or wait before enqueueing",
                 o.number,
                 o.shared_files,
                 if o.shared_files == 1 { "" } else { "s" }

@@ -55,6 +55,9 @@ pub struct State {
     /// The `repository.pullRequests` connection the open-PR files listing
     /// answers with; `null` answers with a GraphQL error.
     pub open_prs: Value,
+    /// When true, `ListOpenPrFiles` rejects queries selecting `isInMergeQueue`
+    /// like an older GHES schema, letting tests verify the single fallback retry.
+    pub reject_open_pr_merge_queue: bool,
 }
 
 impl State {
@@ -94,6 +97,7 @@ impl State {
             compare: json!({"behind_by": 1, "commits": []}),
             ancestry_page_change: None,
             open_prs: Value::Null,
+            reject_open_pr_merge_queue: false,
         }
     }
 
@@ -201,6 +205,12 @@ impl State {
                 );
             }
             if query.contains("ListOpenPrFiles") {
+                if self.reject_open_pr_merge_queue && query.contains("isInMergeQueue") {
+                    return (
+                        200,
+                        json!({"errors": [{"message": "Field 'isInMergeQueue' doesn't exist on type 'PullRequest'"}]}),
+                    );
+                }
                 if self.open_prs.is_null() {
                     return (
                         200,

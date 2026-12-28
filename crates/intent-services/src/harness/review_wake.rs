@@ -218,7 +218,15 @@ pub(crate) fn checklist(r: &Value, head: Option<&str>, ready: bool) -> String {
             .take(OVERLAPS_SHOWN)
             .map(|o| {
                 let n = o["sharedFiles"].as_i64().unwrap_or_default();
-                format!("#{} ({n} file{})", text(&o["number"]), plural(n))
+                let queue = if o["isInMergeQueue"].as_bool() == Some(true) {
+                    match o["mergeQueuePosition"].as_u64().filter(|&p| p > 0) {
+                        Some(pos) => format!(", in merge queue at position {pos}"),
+                        None => ", in merge queue".to_string(),
+                    }
+                } else {
+                    String::new()
+                };
+                format!("#{} ({n} file{}{queue})", text(&o["number"]), plural(n))
             })
             .collect();
         if overlaps.len() > OVERLAPS_SHOWN {

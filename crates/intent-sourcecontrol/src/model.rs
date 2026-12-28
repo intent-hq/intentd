@@ -609,6 +609,14 @@ pub struct OpenPrFiles {
     pub files: Vec<String>,
     /// False when the PR changes more files than were read.
     pub files_complete: bool,
+    /// Whether the host reports the PR queued in its merge queue (GitHub
+    /// GraphQL `isInMergeQueue`). `None` when the host does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_in_merge_queue: Option<bool>,
+    /// 1-based place in the merge queue (`mergeQueueEntry.position`) while
+    /// queued. `None` when not queued or not reported by the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_queue_position: Option<u32>,
 }
 
 /// One bounded page of a repository's open pull requests with their files.

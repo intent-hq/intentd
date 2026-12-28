@@ -9126,6 +9126,8 @@ mod tests {
                     .map(|number| crate::pr_overlap::OverlapMark {
                         number,
                         shared_files: 1,
+                        is_in_merge_queue: Some(!b),
+                        merge_queue_position: Some(pick(b, 1, 2)),
                     })
                     .collect(),
             ),
@@ -9668,6 +9670,14 @@ mod tests {
             "internal stall-wake bookkeeping",
         ),
         ("/latestReviewsCarried", "internal degraded-read marker"),
+        (
+            "/overlappingPrs/*/isInMergeQueue",
+            "rendered on new-overlap lines and checklist; queue changes on existing overlaps are silent",
+        ),
+        (
+            "/overlappingPrs/*/mergeQueuePosition",
+            "rendered on new-overlap lines and checklist; position movement is silent",
+        ),
     ];
 
     /// Fields whose ABSENCE is a real persisted state, "unknown" (a degraded
