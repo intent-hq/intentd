@@ -235,7 +235,11 @@ mod tests {
             origin: crate::skills::SkillOrigin::User,
         };
         let skills = [skill("pdf", None), skill("desktop", Some("Cowork only"))];
-        let environment = crate::skill_catalog::SkillEnvironment::new("codex", None);
+        let environment = crate::skill_catalog::SkillEnvironment::new(
+            "codex",
+            None,
+            intent_core::CatalogScope::HostLocal,
+        );
         let inputs = super::SkillsBlockInputs {
             skills: &skills,
             environment: &environment,

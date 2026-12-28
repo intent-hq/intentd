@@ -3892,6 +3892,7 @@ impl Services {
     /// 3-tier coverage is unaffected.
     fn specialists_service(&self) -> specialists::SpecialistsService {
         let user_dir = self.specialists_user_tier.dir();
+        let catalog = self.catalog_scope();
         let service = if self.specialists_bundled_dir.is_none() {
             if let Some(dir) = self
                 .effective_settings()
@@ -3899,21 +3900,30 @@ impl Services {
                 .dir
                 .filter(|d| !d.is_empty())
             {
-                specialists::SpecialistsService::with_base_replacement(user_dir, PathBuf::from(dir))
+                specialists::SpecialistsService::with_base_replacement(
+                    user_dir,
+                    PathBuf::from(dir),
+                    catalog,
+                )
             } else {
-                specialists::SpecialistsService::new(user_dir, self.specialists_bundled_dir.clone())
+                specialists::SpecialistsService::new(
+                    user_dir,
+                    self.specialists_bundled_dir.clone(),
+                    catalog,
+                )
             }
         } else {
-            specialists::SpecialistsService::new(user_dir, self.specialists_bundled_dir.clone())
+            specialists::SpecialistsService::new(
+                user_dir,
+                self.specialists_bundled_dir.clone(),
+                catalog,
+            )
         };
-        let service = if let Some(store) = self.specialists_user_tier.store() {
+        if let Some(store) = self.specialists_user_tier.store() {
             service.with_user_store(store)
         } else {
             service
-        };
-        service
-            .with_host_catalog(self.host_catalog_policy())
-            .with_bundled_skills(self.bundled_skills_root())
+        }
     }
 
     fn specialist_list_inner(
@@ -7012,6 +7022,15 @@ impl Services {
                 self.configured_scratch_root()
                     .map(|scratch| scratch.join("bundled-skills"))
             })
+    }
+
+    /// Host-catalog isolation scope paired with [`Self::bundled_skills_root`].
+    #[must_use]
+    pub fn catalog_scope(&self) -> intent_core::CatalogScope {
+        intent_core::CatalogScope::from_policy(
+            self.host_catalog_policy(),
+            self.bundled_skills_root(),
+        )
     }
 
     /// Configure the Assistant (`__chief__`) workspace's file root — the
@@ -21875,8 +21894,8 @@ impl WorkspaceApi for Services {
         Services::host_catalog_policy(self)
     }
 
-    fn bundled_skills_dir(&self) -> Option<PathBuf> {
-        Services::bundled_skills_root(self)
+    fn catalog_scope(&self) -> intent_core::CatalogScope {
+        Services::catalog_scope(self)
     }
 
     fn is_replica(&self) -> bool {
@@ -23026,13 +23045,9 @@ impl WorkspaceApi for Services {
             let workspace_path = crate::git_ops::worktree_path(&ws).unwrap_or_default();
 
             // Check if skills changed and emit event if they did
-            let bundled_root = self.bundled_skills_root();
-            let (skills, changed) = skills::check_skills_changed(
-                &workspace_path.to_string_lossy(),
-                self.host_catalog_policy(),
-                bundled_root.as_deref(),
-            )
-            .await;
+            let catalog = self.catalog_scope();
+            let (skills, changed) =
+                skills::check_skills_changed(&workspace_path.to_string_lossy(), &catalog).await;
             if changed {
                 publish_event(self.event_bus.as_ref(), skills_changed_event(&workspace_id)).await;
             }
@@ -23062,13 +23077,9 @@ impl WorkspaceApi for Services {
             self.require_member(&workspace_id).await?;
             let ws = self.store.get_workspace(&workspace_id).await?;
             let workspace_path = crate::git_ops::worktree_path(&ws).unwrap_or_default();
-            let bundled_root = self.bundled_skills_root();
-            let (skills, changed) = skills::check_skills_changed(
-                &workspace_path.to_string_lossy(),
-                self.host_catalog_policy(),
-                bundled_root.as_deref(),
-            )
-            .await;
+            let catalog = self.catalog_scope();
+            let (skills, changed) =
+                skills::check_skills_changed(&workspace_path.to_string_lossy(), &catalog).await;
             if changed {
                 publish_event(self.event_bus.as_ref(), skills_changed_event(&workspace_id)).await;
             }

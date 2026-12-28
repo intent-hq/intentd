@@ -612,7 +612,9 @@ pub(crate) async fn assemble_system_prompt(
         agent_session,
         workspace_api_docs,
         Some(&crate::skill_catalog::SkillEnvironment::new(
-            agent_type, None,
+            agent_type,
+            None,
+            intent_core::CatalogScope::HostLocal,
         )),
         None,
     )
@@ -868,8 +870,7 @@ async fn assemble_system_prompt_layers(
         let repo_path = crate::git_ops::worktree_path(ws).unwrap_or_default();
         let skills = crate::skills::discover_skills_for_prompt(
             &repo_path.to_string_lossy(),
-            environment.host_catalog(),
-            environment.bundled_skills(),
+            environment.catalog(),
         )
         .await;
         match (entry.context.skills_block)(&crate::harness::SkillsBlockInputs {
@@ -1975,6 +1976,7 @@ This is a test skill.
         let service = crate::specialists::SpecialistsService::new(
             Some(temp_dir.path().join("user")),
             Some(temp_dir.path().join("bundled")),
+            intent_core::CatalogScope::HostLocal,
         )
         .with_embedded(crate::specialists::EMBEDDED_BUNDLED_V3_8);
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/specialists/v3.8");

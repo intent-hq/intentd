@@ -384,7 +384,7 @@ fn mcp_configs_launch_through_plugin_exec_with_plugin_ids() {
 /// `plugin.list` is empty), while desktop (`HostLocal`) keeps them.
 #[test]
 fn a_cloud_tenant_gets_no_plugin_skills_from_the_shared_folder() {
-    use intent_core::HostCatalogPolicy;
+    use intent_core::CatalogScope;
     let home = crate::test_support::test_tempdir("intentd-plugin-tenant-");
     let paths = PluginPaths::new(home.path().join(".intent"));
     let root = paths.plugin_dir("acme");
@@ -395,43 +395,40 @@ fn a_cloud_tenant_gets_no_plugin_skills_from_the_shared_folder() {
         &skill("solo"),
     );
     let found = crate::skills::discover_skills_sync(None, Some(home.path().to_path_buf()));
-    let names = |policy: HostCatalogPolicy| -> Vec<String> {
-        crate::skills::for_catalog(policy, found.clone())
+    let names = |scope: &CatalogScope| -> Vec<String> {
+        crate::skills::for_catalog(scope, found.clone())
             .into_iter()
             .map(|s| s.name)
             .collect()
     };
-    assert_eq!(names(HostCatalogPolicy::HostLocal), ["acme:review", "solo"]);
+    let isolated = CatalogScope::tenant_isolated(None);
+    assert_eq!(names(&CatalogScope::HostLocal), ["acme:review", "solo"]);
     assert!(
-        !names(HostCatalogPolicy::TenantIsolated).contains(&"acme:review".to_string()),
+        !names(&isolated).contains(&"acme:review".to_string()),
         "{:?}",
-        names(HostCatalogPolicy::TenantIsolated)
+        names(&isolated)
     );
     // `discover_skills_sync_for_catalog` with `TenantIsolated` skips `$HOME`
     // and plugin scanning altogether.
     let isolated_direct = crate::skills::discover_skills_sync_for_catalog(
         None,
         Some(home.path().to_path_buf()),
-        HostCatalogPolicy::TenantIsolated,
-        None,
+        &isolated,
     );
     assert!(isolated_direct.is_empty(), "{isolated_direct:?}");
     // `skill.read` reads from the tenant's list: an isolated tenant cannot open
     // a plugin skill by name.
-    let read = |policy: HostCatalogPolicy| {
+    let read = |scope: &CatalogScope| {
         crate::skills::read_listed_skill(
-            &crate::skills::for_catalog(policy, found.clone()),
+            &crate::skills::for_catalog(scope, found.clone()),
             "acme:review",
         )
     };
-    assert!(read(HostCatalogPolicy::HostLocal).is_ok());
+    assert!(read(&CatalogScope::HostLocal).is_ok());
     assert!(
-        matches!(
-            read(HostCatalogPolicy::TenantIsolated),
-            Err(intent_core::Error::NotFound(_))
-        ),
+        matches!(read(&isolated), Err(intent_core::Error::NotFound(_))),
         "{:?}",
-        read(HostCatalogPolicy::TenantIsolated)
+        read(&isolated)
     );
 }
 
@@ -477,7 +474,7 @@ async fn a_cloud_tenant_gets_no_plugin_mcp_servers_from_the_shared_folder() {
 /// Its workspace's project skills stay. Desktop (`HostLocal`) keeps every tier.
 #[test]
 fn a_cloud_tenant_reads_no_skill_from_the_servers_user_tiers() {
-    use intent_core::HostCatalogPolicy;
+    use intent_core::CatalogScope;
     let home = crate::test_support::test_tempdir("intentd-user-tier-");
     let workspace = crate::test_support::test_tempdir("intentd-user-tier-ws-");
     let paths = PluginPaths::new(home.path().join(".intent"));
@@ -507,14 +504,15 @@ fn a_cloud_tenant_reads_no_skill_from_the_servers_user_tiers() {
         Some(workspace.path()),
         Some(home.path().to_path_buf()),
     );
-    let names = |policy: HostCatalogPolicy| -> Vec<String> {
-        crate::skills::for_catalog(policy, found.clone())
+    let names = |scope: &CatalogScope| -> Vec<String> {
+        crate::skills::for_catalog(scope, found.clone())
             .into_iter()
             .map(|s| s.name)
             .collect()
     };
+    let isolated = CatalogScope::tenant_isolated(None);
     assert_eq!(
-        names(HostCatalogPolicy::HostLocal),
+        names(&CatalogScope::HostLocal),
         [
             "acme:review",
             "proj",
@@ -524,12 +522,11 @@ fn a_cloud_tenant_reads_no_skill_from_the_servers_user_tiers() {
             "user-intent",
         ]
     );
-    assert_eq!(names(HostCatalogPolicy::TenantIsolated), ["proj"]);
+    assert_eq!(names(&isolated), ["proj"]);
     let isolated_direct: Vec<String> = crate::skills::discover_skills_sync_for_catalog(
         Some(workspace.path()),
         Some(home.path().to_path_buf()),
-        HostCatalogPolicy::TenantIsolated,
-        None,
+        &isolated,
     )
     .into_iter()
     .map(|s| s.name)

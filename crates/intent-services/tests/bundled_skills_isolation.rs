@@ -9,7 +9,7 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use intent_core::{with_caller, Caller, WorkspaceApi as _, WorkspaceId};
+use intent_core::{with_caller, Caller, CatalogScope, WorkspaceApi as _, WorkspaceId};
 use intent_services::Services;
 use serde_json::Value;
 
@@ -83,6 +83,10 @@ async fn tenant_isolated_skill_list_and_read_ignore_tampered_home_and_use_explic
     let svc_a = Services::new(store_a)
         .with_orchestrator_mode(true)
         .with_bundled_skills_dir(explicit_root.clone());
+    assert_eq!(
+        svc_a.catalog_scope(),
+        CatalogScope::tenant_isolated(Some(explicit_root.clone()))
+    );
 
     let listed_a = with_caller(Caller::Daemon, svc_a.skill_list(WorkspaceId::chief()))
         .await
@@ -117,6 +121,10 @@ async fn tenant_isolated_skill_list_and_read_ignore_tampered_home_and_use_explic
     let svc_b = Services::new(store_b)
         .with_orchestrator_mode(true)
         .with_scratch_root(scratch_b.clone());
+    assert_eq!(
+        svc_b.catalog_scope(),
+        CatalogScope::tenant_isolated(Some(scratch_b.join("bundled-skills")))
+    );
 
     let listed_b = with_caller(Caller::Daemon, svc_b.skill_list(WorkspaceId::chief()))
         .await
@@ -216,4 +224,73 @@ async fn tenant_isolated_skill_list_succeeds_with_read_only_home_and_process_fal
         !ro_home.join(".intent").exists(),
         "TenantIsolated must never create .intent under read-only $HOME"
     );
+}
+
+#[tokio::test]
+async fn tenant_isolated_specialists_resolve_bundled_skills_from_tenant_scope() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let home = tmp.path().join("server-home");
+    let home_intent = home.join(".intent");
+    std::fs::create_dir_all(&home_intent).expect("mk server-home .intent");
+
+    let _env = EnvRestore::set(&[
+        ("HOME", Some(&home)),
+        ("USERPROFILE", Some(&home)),
+        ("INTENTD_USER_DIR", Some(&home_intent)),
+    ]);
+
+    let workspace_dir = tmp.path().join("workspace");
+    let claude_agents = workspace_dir.join(".claude/agents");
+    std::fs::create_dir_all(&claude_agents).expect("mk project .claude/agents");
+    std::fs::write(
+        claude_agents.join("view-builder.md"),
+        "---\nname: view-builder\ndescription: Builds Intent views\nskills:\n  - intent-view\n---\n\nBuild views.\n",
+    )
+    .expect("write claude project agent");
+
+    let tenant_bundled = tmp.path().join("tenant-c/scratch/bundled-skills");
+    let store = intent_store::Store::open(&tmp.path().join("c.db"))
+        .await
+        .expect("open store C");
+    let svc = Services::new(store)
+        .with_orchestrator_mode(true)
+        .with_bundled_skills_dir(tenant_bundled.clone());
+    assert_eq!(
+        svc.catalog_scope(),
+        CatalogScope::tenant_isolated(Some(tenant_bundled.clone()))
+    );
+
+    let listed = with_caller(
+        Caller::Daemon,
+        svc.specialist_list(Some(workspace_dir.to_string_lossy().into_owned()), None),
+    )
+    .await
+    .expect("specialist.list");
+    let builder = listed["specialists"]
+        .as_array()
+        .expect("specialists array")
+        .iter()
+        .find(|s| s["id"].as_str() == Some("view-builder"))
+        .unwrap_or_else(|| panic!("expected view-builder specialist in {listed}"));
+    assert_eq!(
+        builder.get("requiredSkills"),
+        Some(&serde_json::json!(["intent-view"])),
+        "view-builder must declare requiredSkills: {builder}"
+    );
+    assert!(
+        builder.get("missingSkills").is_none(),
+        "bundled intent-view skill must be satisfied from tenant scope: {builder}"
+    );
+    assert!(
+        tenant_bundled.join("intent-view/SKILL.md").is_file(),
+        "specialist.list must materialize bundled skills under the tenant's bundled-skills dir"
+    );
+    assert!(
+        !home_intent.join("bundled-skills").exists(),
+        "specialist.list must never touch $HOME/.intent/bundled-skills under TenantIsolated"
+    );
+
+    intent_services::skills::evict_bundled_root(&tenant_bundled);
 }

@@ -54,16 +54,16 @@ const NO_LOCAL_PROVIDER_SPAWN: Gate = Gate::Text(
 );
 const SKILLS_HOST_CATALOG_GATE: Gate = Gate::Text(
     "crates/intent-services/src/skills.rs",
-    "if !policy.is_isolated()",
+    "if !scope.is_isolated()",
 );
 const SKILLS_BUNDLED_ROOT_ISOLATION_GATE: Gate = Gate::Fn(
     "crates/intent-services/src/skills.rs",
     "resolve_bundled_root",
-    "if policy.is_isolated()",
+    "CatalogScope::TenantIsolated { bundled_skills }",
 );
 const SKILLS_WATCHER_HOST_CATALOG_GATE: Gate = Gate::Text(
     "crates/intent-services/src/events/skills_watcher.rs",
-    "if policy.is_isolated()",
+    "if catalog.is_isolated()",
 );
 const PLUGINS_HOST_CATALOG_GATE: Gate = Gate::Text(
     "crates/intent-services/src/plugins.rs",
@@ -75,7 +75,7 @@ const MCP_SERVERS_HOST_CATALOG_GATE: Gate = Gate::Text(
 );
 const REGISTRY_HOST_CATALOG_GATE: Gate = Gate::Text(
     "crates/intent-services/src/events/registry.rs",
-    "let host_catalog = services.host_catalog_policy();",
+    "let catalog = services.catalog_scope();",
 );
 const SECRET_SOURCE_HOST_CREDS_GATE: Gate = Gate::Fn(
     "crates/intent-services/src/lib.rs",
@@ -92,17 +92,27 @@ const GH_LOGOUT_HOST_CREDS_GATE: Gate = Gate::Text(
 );
 const SPECIALISTS_DIR_ISOLATION_GATE: Gate = Gate::Fn(
     "crates/intent-services/src/specialists.rs",
-    "with_host_catalog",
-    "if host_catalog.is_isolated() && matches!(self.user_tier, UserTier::Dir(_))",
+    "user_tier_for_catalog",
+    "if catalog.is_isolated()",
+);
+const SPECIALISTS_NEW_ISOLATION_GATE: Gate = Gate::Fn(
+    "crates/intent-services/src/specialists.rs",
+    "new",
+    "user_tier_for_catalog(user_dir, &catalog)",
+);
+const SPECIALISTS_REPLACEMENT_ISOLATION_GATE: Gate = Gate::Fn(
+    "crates/intent-services/src/specialists.rs",
+    "with_base_replacement",
+    "user_tier_for_catalog(user_dir, &catalog)",
 );
 const SPECIALISTS_CLAUDE_ISOLATION_GATE: Gate = Gate::Fn(
     "crates/intent-services/src/specialists.rs",
     "claude_catalog_with_diagnostics",
-    "if self.host_catalog.is_isolated()",
+    "if self.catalog.is_isolated()",
 );
 const SPECIALISTS_WATCHER_ISOLATION_GATE: Gate = Gate::Text(
     "crates/intent-services/src/events/specialists_watcher.rs",
-    "user_store.is_some() || host_catalog.is_isolated()",
+    "user_store.is_some() || catalog.is_isolated()",
 );
 const SPECIALISTS_USER_DIR_ISOLATION_GATE: Gate = Gate::Fn(
     "crates/intent-services/src/lib.rs",
@@ -591,11 +601,11 @@ fn orchestrator_host_isolation_gates_hold() {
             ),
         ),
         (
-            "tenant_watch.rs HeadCheckouts forwards bundled_skills_dir",
+            "tenant_watch.rs HeadCheckouts forwards catalog_scope",
             &Gate::Fn(
                 "crates/intentd-server/src/tenant_watch.rs",
-                "bundled_skills_dir",
-                "WorkspaceApi::bundled_skills_dir(&self.services)",
+                "catalog_scope",
+                "WorkspaceApi::catalog_scope(&self.services)",
             ),
         ),
         (
@@ -611,8 +621,16 @@ fn orchestrator_host_isolation_gates_hold() {
             &GH_LOGOUT_HOST_CREDS_GATE,
         ),
         (
-            "specialists.rs with_host_catalog suppresses UserTier::Dir",
+            "specialists.rs user_tier_for_catalog suppresses UserTier::Dir",
             &SPECIALISTS_DIR_ISOLATION_GATE,
+        ),
+        (
+            "specialists.rs SpecialistsService::new uses user_tier_for_catalog",
+            &SPECIALISTS_NEW_ISOLATION_GATE,
+        ),
+        (
+            "specialists.rs SpecialistsService::with_base_replacement uses user_tier_for_catalog",
+            &SPECIALISTS_REPLACEMENT_ISOLATION_GATE,
         ),
         (
             "specialists.rs claude_catalog_with_diagnostics host-catalog gate",

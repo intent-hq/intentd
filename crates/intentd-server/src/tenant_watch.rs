@@ -217,8 +217,8 @@ impl WorkspaceApi for HeadCheckouts {
         WorkspaceApi::host_catalog_policy(&self.services)
     }
 
-    fn bundled_skills_dir(&self) -> Option<std::path::PathBuf> {
-        WorkspaceApi::bundled_skills_dir(&self.services)
+    fn catalog_scope(&self) -> intent_core::CatalogScope {
+        WorkspaceApi::catalog_scope(&self.services)
     }
 
     fn specialists_user_dir(&self) -> Option<std::path::PathBuf> {
@@ -465,8 +465,8 @@ mod tests {
             intent_core::HostCatalogPolicy::TenantIsolated
         );
         assert_eq!(
-            WorkspaceApi::bundled_skills_dir(&checkouts),
-            Some(bundled_dir)
+            WorkspaceApi::catalog_scope(&checkouts),
+            intent_core::CatalogScope::tenant_isolated(Some(bundled_dir))
         );
 
         let api: Arc<dyn WorkspaceApi> = Arc::new(checkouts);

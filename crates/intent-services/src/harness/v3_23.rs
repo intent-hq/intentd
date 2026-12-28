@@ -85,6 +85,7 @@ mod tests {
         let svc = SpecialistsService::new(
             Some(dir.path().to_path_buf()),
             Some(dir.path().join("bundle")),
+            intent_core::CatalogScope::HostLocal,
         )
         .with_embedded(EMBEDDED_BUNDLED_V3_23);
         let (git, _, _) = svc.resolve_prompt_injection("pr-reviewer", None).unwrap();
