@@ -12356,7 +12356,6 @@ impl Services {
         image_blocks: Option<Value>,
     ) -> Result<Option<Value>> {
         use base64::Engine as _;
-        use tokio::io::AsyncReadExt as _;
         if image_block_ref_ids(image_blocks.as_ref()).is_empty() {
             return Ok(image_blocks);
         }
@@ -12389,39 +12388,7 @@ impl Services {
                 .get_attachment(id)
                 .await
                 .map_err(|e| invalid(format!("cannot load attachment record: {e}")))?;
-            let root = crate::file_ops::resolve_root(
-                &self.store,
-                &record.workspace_id,
-                None,
-                self.chief_cwd_root.as_deref(),
-            )
-            .await;
-            if root.is_empty() || !std::path::Path::new(&root).is_absolute() {
-                return Err(invalid(
-                    "attachment workspace has no safe resolved root".into(),
-                ));
-            }
-            let path = crate::file_ops::resolve_attachment_source(&root, &record.stored_path)
-                .map_err(|e| invalid(format!("stored path is unsafe: {e}")))?;
-            let metadata = tokio::fs::metadata(&path)
-                .await
-                .map_err(|e| invalid(format!("cannot access attachment file: {e}")))?;
-            if !metadata.is_file() {
-                return Err(invalid("attachment must be a regular file".into()));
-            }
-            if metadata.len() > IMAGE_REF_MAX_BYTES {
-                return Err(invalid(format!(
-                    "attachment exceeds the {IMAGE_REF_MAX_BYTES} byte cap for image references"
-                )));
-            }
-            let file = tokio::fs::File::open(&path)
-                .await
-                .map_err(|e| invalid(format!("cannot open attachment file: {e}")))?;
-            let mut bytes = Vec::new();
-            file.take(IMAGE_REF_MAX_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .await
-                .map_err(|e| invalid(format!("cannot read attachment file: {e}")))?;
+            let bytes = self.read_image_attachment_bytes(&record, &invalid).await?;
             if bytes.len() as u64 > IMAGE_REF_MAX_BYTES {
                 return Err(invalid(format!(
                     "attachment exceeds the {IMAGE_REF_MAX_BYTES} byte cap for image references"
@@ -12443,6 +12410,113 @@ impl Services {
             out.push(json!({ "type": "image", "data": data, "mimeType": mime }));
         }
         Ok(Some(Value::Array(out)))
+    }
+
+    async fn read_image_attachment_bytes(
+        &self,
+        record: &intent_store::AttachmentRecord,
+        invalid: &impl Fn(String) -> Error,
+    ) -> Result<Vec<u8>> {
+        use tokio::io::AsyncReadExt as _;
+        let blobs = self.attachment_blobs();
+        if blobs.is_object_backed() {
+            return match blobs
+                .read_range(
+                    &record.workspace_id,
+                    None,
+                    record,
+                    IMAGE_REF_MAX_BYTES,
+                    None,
+                )
+                .await
+            {
+                Ok(blob) => Ok(blob.bytes),
+                Err(Error::InvalidParams(msg)) if msg.contains("attachment-too-large-for-link") => {
+                    Err(invalid(format!(
+                        "attachment exceeds the {IMAGE_REF_MAX_BYTES} byte cap for image references"
+                    )))
+                }
+                Err(err @ (Error::StorageUnavailable(_) | Error::CloudManaged(_))) => Err(err),
+                Err(err) => Err(invalid(format!("cannot access attachment file: {err}"))),
+            };
+        }
+        let root = crate::file_ops::resolve_root(
+            &self.store,
+            &record.workspace_id,
+            None,
+            self.chief_cwd_root.as_deref(),
+        )
+        .await;
+        let has_safe_root = !root.is_empty() && std::path::Path::new(&root).is_absolute();
+        let local_missing_err = if has_safe_root {
+            let path = crate::file_ops::resolve_attachment_source(&root, &record.stored_path)
+                .map_err(|e| invalid(format!("stored path is unsafe: {e}")))?;
+            match tokio::fs::metadata(&path).await {
+                Ok(metadata) => {
+                    if !metadata.is_file() {
+                        return Err(invalid("attachment must be a regular file".into()));
+                    }
+                    if metadata.len() > IMAGE_REF_MAX_BYTES {
+                        return Err(invalid(format!(
+                            "attachment exceeds the {IMAGE_REF_MAX_BYTES} byte cap for image references"
+                        )));
+                    }
+                    match tokio::fs::File::open(&path).await {
+                        Ok(file) => {
+                            let mut bytes = Vec::new();
+                            file.take(IMAGE_REF_MAX_BYTES + 1)
+                                .read_to_end(&mut bytes)
+                                .await
+                                .map_err(|e| {
+                                    invalid(format!("cannot read attachment file: {e}"))
+                                })?;
+                            return Ok(bytes);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(e.to_string()),
+                        Err(e) => {
+                            return Err(invalid(format!("cannot open attachment file: {e}")));
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(e.to_string()),
+                Err(e) => return Err(invalid(format!("cannot access attachment file: {e}"))),
+            }
+        } else {
+            None
+        };
+
+        if let Ok(Some(home)) = self.machine_home(&record.workspace_id).await {
+            return match self
+                .read_attachment_from_home(
+                    &home,
+                    &record.workspace_id,
+                    &record.stored_path,
+                    IMAGE_REF_MAX_BYTES,
+                    None,
+                    false,
+                )
+                .await
+            {
+                Ok(read) => Ok(read.bytes),
+                Err(Error::InvalidParams(msg)) if msg.contains("attachment-too-large-for-link") => {
+                    Err(invalid(format!(
+                        "attachment exceeds the {IMAGE_REF_MAX_BYTES} byte cap for image references"
+                    )))
+                }
+                Err(Error::InvalidParams(msg)) if msg.contains("stored path is unsafe") => {
+                    Err(invalid(msg))
+                }
+                Err(err) => Err(invalid(format!("cannot access attachment file: {err}"))),
+            };
+        }
+
+        if let Some(reason) = local_missing_err {
+            Err(invalid(format!("cannot access attachment file: {reason}")))
+        } else {
+            Err(invalid(
+                "attachment workspace has no safe resolved root".into(),
+            ))
+        }
     }
 
     /// `agent.sendMessage`: persist the user message; on failure auto-queue

@@ -3825,11 +3825,87 @@ impl Services {
             }
             return Ok(result);
         }
-        tokio::task::spawn_blocking(move || {
-            file_ops::attachment_data(&root, &record, max_bytes, range)
-        })
-        .await
-        .map_err(|e| Error::Internal(format!("attachment read failed: {e}")))?
+        let local_root = root.clone();
+        let local_record = record.clone();
+        let local = if local_root.is_empty() {
+            None
+        } else {
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    file_ops::attachment_data(&local_root, &local_record, max_bytes, range)
+                })
+                .await
+                .map_err(|e| Error::Internal(format!("attachment read failed: {e}")))?,
+            )
+        };
+        let fallback_err = match local {
+            None => None,
+            Some(Err(Error::Internal(msg))) if msg.contains("attachment file was deleted") => {
+                Some(Error::Internal(msg))
+            }
+            Some(other) => return other,
+        };
+        if let Ok(Some(home)) = self.machine_home(workspace_id).await {
+            let include_sha = matches!(range, Some((0, _)));
+            let fetched = match self
+                .read_attachment_from_home(
+                    &home,
+                    workspace_id,
+                    &record.stored_path,
+                    max_bytes,
+                    range,
+                    include_sha,
+                )
+                .await
+            {
+                Ok(read) => read,
+                Err(Error::PathNotFound { .. }) => {
+                    return Err(file_ops::deleted_attachment(&record));
+                }
+                Err(Error::Internal(ref msg))
+                    if msg.contains("No such file or directory")
+                        || msg.contains("not found")
+                        || msg.contains("ENOENT") =>
+                {
+                    return Err(file_ops::deleted_attachment(&record));
+                }
+                Err(Error::InvalidParams(msg)) if msg.contains("attachment-too-large-for-link") => {
+                    return Err(Error::InvalidParams(format!(
+                        "attachment-too-large-for-link: \"{}\" exceeds {max_bytes} bytes; a remote agent can copy attachments of at most {max_bytes} bytes. Continue without this file, or ask the user to share it another way.",
+                        record.file_name
+                    )));
+                }
+                Err(err) => return Err(err),
+            };
+            if range.is_none() {
+                file_ops::check_attachment_size(fetched.total_size)?;
+            }
+            let mut result = serde_json::json!({
+                "fileName": record.file_name,
+                "size": fetched.bytes.len(),
+                "uploadedAt": record.uploaded_at,
+                "data": base64::engine::general_purpose::STANDARD.encode(&fetched.bytes),
+            });
+            if let Some((offset, _)) = range {
+                result["size"] = serde_json::json!(fetched.total_size);
+                result["offset"] = serde_json::json!(offset);
+                if offset == 0 {
+                    if let Some(sha) = fetched.sha256 {
+                        result["sha256"] = serde_json::json!(sha);
+                    }
+                }
+            }
+            if let Some(mime) = &record.mime_type {
+                result["mimeType"] = serde_json::json!(mime);
+            }
+            return Ok(result);
+        }
+        match fallback_err {
+            Some(err) => Err(err),
+            None => Err(Error::Internal(
+                "workspace has no resolved filesystem root".to_string(),
+            )),
+        }
     }
 
     /// Resolve the effective auto-commit state for a workspace (spec Diagnosis

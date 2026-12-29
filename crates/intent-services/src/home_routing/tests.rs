@@ -1314,3 +1314,330 @@ async fn reconnect_reconciliation_evicts_offline_edits_and_deletes_without_furth
         "offline-deleted attachment must route to home after reconnect"
     );
 }
+
+#[intent_test_macros::daemon_test]
+async fn early_file_created_before_keep_home_placement_does_not_delete_mirror() {
+    use intent_core::node_link::{HomeEvent, HomeEvents};
+
+    let h = home_harness(Some(json!({ "from": "home" }))).await;
+    let worktree = h.dir.path().join("work");
+    let att_dir = worktree.join(crate::file_ops::ATTACHMENTS_DIR);
+    std::fs::create_dir_all(&att_dir).unwrap();
+    send_attachment_snapshot(&h, &[]).await;
+
+    // `file:created` arrives before `keep_home_placement` writes the local mirror
+    // (for example, an early watch echo or an older runner's empty-file create).
+    h.services
+        .publish_home_events(
+            "node-1",
+            HomeEvents {
+                workspace_id: h.ws.clone(),
+                home_id: h.home_id.clone(),
+                events: vec![HomeEvent {
+                    event_type: "file:created".into(),
+                    data: json!({
+                        "path": ".intent/attachments/raced.png",
+                        "relativePath": ".intent/attachments/raced.png",
+                        "action": "create",
+                        "sha256": sha256_hex(b""),
+                    }),
+                }],
+            },
+        )
+        .await;
+
+    let placed = json!({
+        "ok": true,
+        "attachmentId": "att-raced",
+        "path": ".intent/attachments/raced.png",
+        "fileName": "raced.png",
+        "size": 9,
+        "uploadedAt": intent_core::now_iso(),
+    });
+    h.services
+        .keep_home_placement(
+            &h.ws,
+            &h.home_id,
+            Some("node-1"),
+            &placed,
+            &crate::file_ops::AttachmentSource::Bytes(b"png-bytes"),
+            Some("image/png"),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let mirror_path = att_dir.join("raced.png");
+    assert_eq!(std::fs::read(&mirror_path).unwrap(), b"png-bytes");
+
+    let resolved = h
+        .services
+        .resolve_image_block_refs(Some(
+            json!([{ "type": "image", "attachmentId": "att-raced" }]),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        resolved[0]["data"],
+        json!(base64::engine::general_purpose::STANDARD.encode(b"png-bytes"))
+    );
+}
+
+/// A mock home port that serves `file.readChunk` from an in-memory map of
+/// workspace-relative paths to bytes.
+struct ChunkHomePort {
+    files: std::sync::Mutex<HashMap<String, Vec<u8>>>,
+    calls: std::sync::Mutex<Vec<(String, Map<String, Value>)>>,
+}
+
+impl ChunkHomePort {
+    fn new(entries: &[(&str, Vec<u8>)]) -> Arc<Self> {
+        let mut files = HashMap::new();
+        for (path, bytes) in entries {
+            files.insert((*path).to_owned(), bytes.clone());
+        }
+        Arc::new(Self {
+            files: std::sync::Mutex::new(files),
+            calls: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl crate::feature_ports::RemoteLaunchPort for ChunkHomePort {
+    fn placements<'a>(
+        &'a self,
+        svc: &'a Services,
+    ) -> intent_core::BoxFuture<'a, Result<intent_core::placement::PlatformAvailability>> {
+        crate::feature_ports::UnavailableRemoteLaunch.placements(svc)
+    }
+    fn placement_help<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+        render: intent_core::machine_selection::PlacementHelpRenderer,
+    ) -> intent_core::BoxFuture<'a, Option<String>> {
+        crate::feature_ports::UnavailableRemoteLaunch.placement_help(svc, workspace_id, render)
+    }
+    fn admit<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+        placement: &'a intent_core::placement::AgentPlacement,
+        needs: &'a intent_core::remote_launch::RemoteLaunchNeeds,
+    ) -> intent_core::BoxFuture<'a, Result<intent_core::remote_launch::RemotePlacementView>> {
+        crate::feature_ports::UnavailableRemoteLaunch.admit(svc, workspace_id, placement, needs)
+    }
+    fn launch<'a>(
+        &'a self,
+        svc: &'a Services,
+        request: intent_core::remote_launch::RemoteLaunchRequest,
+    ) -> intent_core::BoxFuture<'a, Result<()>> {
+        crate::feature_ports::UnavailableRemoteLaunch.launch(svc, request)
+    }
+    fn runtime<'a>(
+        &'a self,
+        svc: &'a Services,
+        agent_id: &'a intent_core::AgentId,
+    ) -> intent_core::BoxFuture<'a, Result<Arc<crate::feature_ports::RemoteRuntime>>> {
+        crate::feature_ports::UnavailableRemoteLaunch.runtime(svc, agent_id)
+    }
+    fn home_call<'a>(
+        &'a self,
+        _svc: &'a Services,
+        _home: &'a WorkspaceHome,
+        _workspace_id: &'a WorkspaceId,
+        method: &'a str,
+        params: Map<String, Value>,
+        _timeout: Duration,
+    ) -> intent_core::BoxFuture<
+        'a,
+        Result<std::result::Result<Value, intent_core::node_link::HomeCallError>>,
+    > {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((method.to_owned(), params.clone()));
+        let res = if method == "file.readChunk" {
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            let length = params.get("length").and_then(Value::as_u64).unwrap_or(0);
+            let guard = self.files.lock().unwrap();
+            match guard.get(path) {
+                Some(bytes) => {
+                    let size = bytes.len() as u64;
+                    let start = usize::try_from(offset)
+                        .unwrap_or(usize::MAX)
+                        .min(bytes.len());
+                    let take = usize::try_from(length)
+                        .unwrap_or(usize::MAX)
+                        .min(bytes.len() - start);
+                    let slice = &bytes[start..start + take];
+                    Ok(json!({
+                        "content": base64::engine::general_purpose::STANDARD.encode(slice),
+                        "bytesRead": take,
+                        "size": size,
+                    }))
+                }
+                None => Err(intent_core::node_link::HomeCallError {
+                    code: -32603,
+                    message: format!("No such file or directory: {path}"),
+                    data: None,
+                }),
+            }
+        } else {
+            Err(intent_core::node_link::HomeCallError {
+                code: -32601,
+                message: format!("unexpected method: {method}"),
+                data: None,
+            })
+        };
+        Box::pin(async move { Ok(res) })
+    }
+}
+
+#[intent_test_macros::daemon_test]
+async fn resolve_image_block_refs_and_remote_attachment_data_fall_back_to_home_when_mirror_missing()
+{
+    let dir = crate::test_support::test_tempdir("home-fallback-image");
+    let worktree = dir.path().join("work");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let store = intent_store::Store::open(&dir.path().join("state.db"))
+        .await
+        .unwrap();
+    let ws = WorkspaceId::new();
+    let home_id = intent_core::HomeId::new();
+    let now = intent_core::now_iso();
+    store
+        .insert_workspace(&intent_core::Workspace {
+            id: ws.clone(),
+            title: "WS".into(),
+            branch: "main".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            worktree_path: Some(worktree.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    store
+        .set_workspace_home(
+            &ws,
+            &WorkspaceHome {
+                home_id: home_id.clone(),
+                node_id: Some("node-1".into()),
+                cloud_machine_id: None,
+                name: "intent1".into(),
+                state: intent_core::HomeState::Attached,
+                since: now.clone(),
+                last_backup_at: None,
+                backup_warning: false,
+                setup: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Multi-chunk (> HOME_PIECE_BYTES = 4 MiB) payload held only on the home
+    // machine (local orchestrator mirror evicted / missing).
+    let big_bytes: Vec<u8> = (0..(HOME_PIECE_BYTES + 1234))
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let port = ChunkHomePort::new(&[
+        (".intent/attachments/evicted.png", big_bytes.clone()),
+        (".intent/attachments/small.png", b"small-img".to_vec()),
+    ]);
+    let services = Services::new_isolated(store.clone())
+        .with_orchestrator_mode(true)
+        .with_remote_launch_port(port.clone());
+
+    for (id, name, size) in [
+        (
+            "att-evicted",
+            "evicted.png",
+            i64::try_from(big_bytes.len()).unwrap(),
+        ),
+        ("att-small", "small.png", 9),
+        ("att-gone-everywhere", "gone.png", 5),
+    ] {
+        store
+            .insert_attachment(&intent_store::AttachmentRecord {
+                id: id.into(),
+                workspace_id: ws.clone(),
+                file_name: name.into(),
+                mime_type: Some("image/png".into()),
+                size,
+                uploaded_at: now.clone(),
+                stored_path: format!(".intent/attachments/{name}"),
+                object_key: None,
+                sha256: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    // 1. Multi-chunk image reference resolves from the home machine when the
+    // local mirror file is missing.
+    let resolved = services
+        .resolve_image_block_refs(Some(json!([
+            { "type": "image", "attachmentId": "att-evicted" }
+        ])))
+        .await
+        .expect("should fall back to home")
+        .unwrap();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(resolved[0]["data"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(decoded, big_bytes);
+    assert_eq!(resolved[0]["mimeType"], json!("image/png"));
+    assert!(
+        port.calls.lock().unwrap().len() >= 2,
+        "multi-chunk read should issue >= 2 file.readChunk calls"
+    );
+
+    // 2. When missing on BOTH orchestrator and home, still fails closed with
+    // the actionable Reattach error.
+    let err = services
+        .resolve_image_block_refs(Some(json!([
+            { "type": "image", "attachmentId": "att-gone-everywhere" }
+        ])))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidParams(_)), "{err}");
+    let text = err.to_string();
+    assert!(
+        text.contains("imageBlocks[0]")
+            && text.contains("att-gone-everywhere")
+            && text.contains("cannot access attachment file")
+            && text.contains("Reattach"),
+        "{text}"
+    );
+
+    // 3. `remote_attachment_data` falls back to home for both full and ranged
+    // reads (producing whole-file sha256 on offset == 0).
+    let full = services
+        .remote_attachment_data(&ws, "att-small", 1024 * 1024, None)
+        .await
+        .expect("full home fallback");
+    assert_eq!(
+        full["data"],
+        json!(base64::engine::general_purpose::STANDARD.encode(b"small-img"))
+    );
+
+    let ranged = services
+        .remote_attachment_data(&ws, "att-evicted", 1024 * 1024, Some((0, 64)))
+        .await
+        .expect("ranged home fallback");
+    assert_eq!(ranged["size"], json!(big_bytes.len()));
+    assert_eq!(ranged["offset"], json!(0));
+    assert_eq!(ranged["sha256"], json!(sha256_hex(&big_bytes)));
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(ranged["data"].as_str().unwrap())
+            .unwrap(),
+        big_bytes[..64]
+    );
+}

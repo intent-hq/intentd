@@ -429,17 +429,34 @@ impl AttachmentBlobs for LocalAttachmentBlobs {
                         .map_err(|e| Error::Internal(format!("keep the attachment: {e}")))?;
                 }
             }
+            let staging_dir = target
+                .parent()
+                .and_then(Path::parent)
+                .or_else(|| target.parent())
+                .unwrap_or_else(|| Path::new(root));
+            let tmp = staging_dir.join(format!(".att-keep-{}.tmp", uuid::Uuid::new_v4().simple()));
             let size = match source {
                 crate::file_ops::AttachmentSource::Bytes(bytes) => {
-                    tokio::fs::write(&target, bytes)
-                        .await
-                        .map_err(|e| Error::Internal(format!("keep the attachment: {e}")))?;
+                    if let Err(e) = tokio::fs::write(&tmp, bytes).await {
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        return Err(Error::Internal(format!("keep the attachment: {e}")));
+                    }
                     bytes.len() as u64
                 }
-                crate::file_ops::AttachmentSource::CopyFrom(from) => tokio::fs::copy(from, &target)
-                    .await
-                    .map_err(|e| Error::Internal(format!("keep the attachment: {e}")))?,
+                crate::file_ops::AttachmentSource::CopyFrom(from) => {
+                    match tokio::fs::copy(from, &tmp).await {
+                        Ok(n) => n,
+                        Err(e) => {
+                            let _ = tokio::fs::remove_file(&tmp).await;
+                            return Err(Error::Internal(format!("keep the attachment: {e}")));
+                        }
+                    }
+                }
             };
+            if let Err(e) = tokio::fs::rename(&tmp, &target).await {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(Error::Internal(format!("keep the attachment: {e}")));
+            }
             Ok(KeptAttachmentBlob {
                 kept: true,
                 object_key: None,
@@ -1341,6 +1358,12 @@ mod tests {
             std::fs::read(dir.path().join(".intent/attachments/from-home.txt")).unwrap(),
             b"home-bytes"
         );
+        let leftover: Vec<_> = std::fs::read_dir(dir.path().join(".intent"))
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".att-"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
 
         assert!(
             !blobs

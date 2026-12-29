@@ -21583,6 +21583,190 @@ async fn resolve_image_block_refs_inlines_attachment_bytes() {
     assert!(text.contains("aggregate cap"), "{text}");
 }
 
+/// `resolve_image_block_refs` must read from `AttachmentBlobs` when object-backed
+/// (cloud / object-mode orchestrator) even when the workspace has no local root,
+/// while preserving size caps and propagating `StorageUnavailable`.
+#[tokio::test]
+async fn resolve_image_block_refs_reads_object_backed_attachment_blobs() {
+    use base64::Engine as _;
+    use intent_core::{BoxFuture, Result, Workspace};
+    use std::collections::HashMap;
+    use std::path::Path;
+
+    struct StubObjectAttachments {
+        blobs: HashMap<String, Vec<u8>>,
+        fail_unavailable: bool,
+    }
+
+    impl crate::storage_ports::AttachmentBlobs for StubObjectAttachments {
+        fn is_object_backed(&self) -> bool {
+            true
+        }
+        fn place<'a>(
+            &'a self,
+            _workspace_id: &'a WorkspaceId,
+            _attachment_id: &'a str,
+            _root: Option<&'a str>,
+            _file_name: &'a str,
+            _source: &'a crate::file_ops::AttachmentSource<'a>,
+        ) -> BoxFuture<'a, Result<crate::storage_ports::PlacedAttachmentBlob>> {
+            Box::pin(async { Err(Error::Internal("unused".into())) })
+        }
+        fn keep_home_copy<'a>(
+            &'a self,
+            _workspace_id: &'a WorkspaceId,
+            _attachment_id: &'a str,
+            _root: Option<&'a str>,
+            _stored_path: &'a str,
+            _source: &'a crate::file_ops::AttachmentSource<'a>,
+        ) -> BoxFuture<'a, Result<crate::storage_ports::KeptAttachmentBlob>> {
+            Box::pin(async { Err(Error::Internal("unused".into())) })
+        }
+        fn delete_placed<'a>(
+            &'a self,
+            _workspace_id: &'a WorkspaceId,
+            _root: Option<&'a str>,
+            _stored_path: &'a str,
+            _object_key: Option<&'a str>,
+            _size: u64,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+        fn exists<'a>(
+            &'a self,
+            _workspace_id: &'a WorkspaceId,
+            _root: Option<&'a str>,
+            record: &'a intent_store::AttachmentRecord,
+        ) -> BoxFuture<'a, Result<bool>> {
+            let ok = self.blobs.contains_key(&record.id);
+            Box::pin(async move { Ok(ok) })
+        }
+        fn read_range<'a>(
+            &'a self,
+            _workspace_id: &'a WorkspaceId,
+            _root: Option<&'a str>,
+            record: &'a intent_store::AttachmentRecord,
+            max_bytes: u64,
+            _range: Option<(u64, u64)>,
+        ) -> BoxFuture<'a, Result<crate::storage_ports::AttachmentBlobBytes>> {
+            let fail = self.fail_unavailable;
+            let found = self.blobs.get(&record.id).cloned();
+            let path = record.stored_path.clone();
+            Box::pin(async move {
+                if fail {
+                    return Err(Error::StorageUnavailable("s3 down".into()));
+                }
+                let Some(bytes) = found else {
+                    return Err(Error::Internal(format!("attachment file missing: {path}")));
+                };
+                let total_size = bytes.len() as u64;
+                if total_size > max_bytes {
+                    return Err(Error::InvalidParams(format!(
+                        "attachment-too-large-for-link: {total_size} > {max_bytes}"
+                    )));
+                }
+                Ok(crate::storage_ports::AttachmentBlobBytes { bytes, total_size })
+            })
+        }
+        fn import_file<'a>(
+            &'a self,
+            _workspace_id: &'a WorkspaceId,
+            _attachment_id: &'a str,
+            _source_path: &'a Path,
+        ) -> BoxFuture<'a, Result<Option<crate::storage_ports::ImportedAttachmentBlob>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let ws_id = WorkspaceId::from("ws-obj-img");
+    let ts = now_iso();
+    store
+        .insert_workspace(&Workspace {
+            id: ws_id.clone(),
+            title: "Cloud WS".into(),
+            branch: "main".into(),
+            created_at: ts.clone(),
+            updated_at: ts.clone(),
+            worktree_path: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for (id, name) in [("att-obj", "cloud.png"), ("att-obj-gone", "gone.png")] {
+        store
+            .insert_attachment(&intent_store::AttachmentRecord {
+                id: id.into(),
+                workspace_id: ws_id.clone(),
+                file_name: name.into(),
+                mime_type: Some("image/png".into()),
+                size: 11,
+                uploaded_at: ts.clone(),
+                stored_path: format!(".intent/attachments/{name}"),
+                object_key: Some(format!("tenants/t/attachments/ws-obj-img/{id}")),
+                sha256: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let mut blobs = HashMap::new();
+    blobs.insert("att-obj".to_owned(), b"cloud-bytes".to_vec());
+    let services = Services::new_isolated(store.clone()).with_attachment_blobs(Arc::new(
+        StubObjectAttachments {
+            blobs: blobs.clone(),
+            fail_unavailable: false,
+        },
+    ));
+
+    let out = services
+        .resolve_image_block_refs(Some(
+            json!([{ "type": "image", "attachmentId": "att-obj" }]),
+        ))
+        .await
+        .expect("object-backed image resolves without local root")
+        .unwrap();
+    assert_eq!(
+        out[0]["data"],
+        json!(base64::engine::general_purpose::STANDARD.encode(b"cloud-bytes"))
+    );
+    assert_eq!(out[0]["mimeType"], json!("image/png"));
+
+    let missing_err = services
+        .resolve_image_block_refs(Some(
+            json!([{ "type": "image", "attachmentId": "att-obj-gone" }]),
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(missing_err, Error::InvalidParams(_)),
+        "{missing_err}"
+    );
+    assert!(
+        missing_err
+            .to_string()
+            .contains("cannot access attachment file"),
+        "{missing_err}"
+    );
+
+    let outage_svc =
+        Services::new_isolated(store).with_attachment_blobs(Arc::new(StubObjectAttachments {
+            blobs,
+            fail_unavailable: true,
+        }));
+    let outage_err = outage_svc
+        .resolve_image_block_refs(Some(
+            json!([{ "type": "image", "attachmentId": "att-obj" }]),
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(outage_err, Error::StorageUnavailable(_)),
+        "{outage_err}"
+    );
+}
+
 /// An image lost after ingress must park the real worker in Error without
 /// delivering a partial prompt, losing retry attachments, or leaking its slot.
 #[tokio::test]
