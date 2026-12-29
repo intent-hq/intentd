@@ -2903,7 +2903,7 @@ async fn run_interleaving(case: &'static Case) {
                     (Holder::Refresh, Action::PatConnect(_))
                 ) {
                     let v = timeout(
-                        intentd_test_support::test_timeout(Duration::from_secs(15)),
+                        intentd_test_support::test_timeout(Duration::from_secs(5)),
                         &mut handle,
                     )
                     .await
@@ -2986,7 +2986,7 @@ async fn run_interleaving(case: &'static Case) {
                 };
                 assert!(
                     timeout(
-                        intentd_test_support::test_timeout(Duration::from_secs(15)),
+                        intentd_test_support::test_timeout(Duration::from_secs(5)),
                         unrelated
                     )
                     .await
