@@ -2008,3 +2008,523 @@ async fn sub_agent_question_ask_denied_over_wss() {
         "sub-agent denial must not masquerade as a settings gate: {text}"
     );
 }
+
+async fn run_opencode_propose_turn<S>(
+    rpc: &mut WebSocketStream<S>,
+    sub: &mut WebSocketStream<S>,
+    req_id_base: i64,
+    ws_id: &str,
+    agent_id: &str,
+    prompt: &str,
+) -> (String, String, String)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let sent = wss_rpc(
+        rpc,
+        req_id_base,
+        "agent.sendMessage",
+        json!({ "workspaceId": ws_id, "agentId": agent_id, "content": prompt }),
+    )
+    .await;
+    assert_eq!(sent["success"], true, "{sent}");
+
+    let mut completed_tool: Option<Value> = None;
+    let mut message_id: Option<String> = None;
+    loop {
+        let frame = wss_event(sub, 60).await;
+        let ev = &frame["params"]["event"];
+        if ev["data"]["agentId"].as_str() != Some(agent_id) {
+            continue;
+        }
+        if ev["type"] == "agent:tool:call" && ev["data"]["status"] == "completed" {
+            completed_tool = Some(ev["data"].clone());
+        }
+        if ev["type"] == "agent:stream:end" && message_id.is_none() {
+            message_id = ev["data"]["messageId"].as_str().map(str::to_string);
+        }
+        if ev["type"] == "agent:idle" {
+            break;
+        }
+    }
+    let message_id = message_id.expect("turn messageId");
+
+    let tool = completed_tool.expect("completed agent:tool:call event");
+    assert_eq!(tool["toolName"], "execute", "{tool}");
+    assert_eq!(tool["toolKind"], "other", "{tool}");
+    let registered = tool["registeredAttachments"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected registeredAttachments array: {tool:#}"));
+    assert_eq!(registered.len(), 1, "{tool:#}");
+    let block_ids = tool["proposalBlockIds"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected proposalBlockIds array: {tool:#}"));
+    assert_eq!(block_ids.len(), 1, "{tool:#}");
+    let proposal_block_id = block_ids[0].as_str().expect("proposal block id");
+
+    let conversation = wss_rpc(
+        rpc,
+        req_id_base + 1,
+        "agent.getConversation",
+        json!({ "workspaceId": ws_id, "agentId": agent_id }),
+    )
+    .await;
+    let msg = conversation["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .find(|m| m["id"].as_str() == Some(message_id.as_str()))
+        .unwrap_or_else(|| panic!("turn message persisted: {conversation:#}"));
+    let card_block = msg["contentBlocks"]
+        .as_array()
+        .expect("contentBlocks")
+        .iter()
+        .find(|b| b["id"].as_str() == Some(proposal_block_id))
+        .unwrap_or_else(|| panic!("standalone Apply card persisted: {msg:#}"));
+    assert_eq!(card_block["type"], "resource", "{card_block:#}");
+    assert_eq!(
+        card_block["resource"]["mimeType"], PROPOSAL_MIME,
+        "{card_block:#}"
+    );
+    let proposal: Value = serde_json::from_str(
+        card_block["resource"]["text"]
+            .as_str()
+            .expect("resource text"),
+    )
+    .expect("parse proposal resource JSON");
+    assert_eq!(proposal["kind"], "workspace-create", "{proposal:#}");
+    let proposal_id = proposal["applyToolCallId"]
+        .as_str()
+        .expect("applyToolCallId")
+        .to_string();
+    assert!(
+        proposal_id.starts_with("workspace-create-"),
+        "unexpected proposalId: {proposal_id}"
+    );
+    let idempotency_key = proposal["payload"]["params"]["idempotencyKey"]
+        .as_str()
+        .expect("idempotencyKey")
+        .to_string();
+    assert!(
+        idempotency_key.starts_with("sibling-workspace-"),
+        "unexpected idempotencyKey: {idempotency_key}"
+    );
+    assert_eq!(
+        proposal["payload"]["params"]["baseRef"], "feat/m7-stage2",
+        "{proposal:#}"
+    );
+
+    let lite = wss_rpc(
+        rpc,
+        req_id_base + 2,
+        "agent.get",
+        json!({ "agentId": agent_id }),
+    )
+    .await;
+    let pending = lite["agent"]["metadata"]["pendingProposals"]
+        .as_array()
+        .unwrap_or_else(|| panic!("pendingProposals array: {lite:#}"));
+    assert!(
+        pending.iter().any(|entry| {
+            entry["proposalId"].as_str() == Some(proposal_id.as_str())
+                && entry["messageId"].as_str() == Some(message_id.as_str())
+        }),
+        "proposal must be pending in agent metadata: {lite:#}"
+    );
+
+    (proposal_id, idempotency_key, message_id)
+}
+
+async fn run_opencode_apply_turn<S>(
+    rpc: &mut WebSocketStream<S>,
+    sub: &mut WebSocketStream<S>,
+    req_id_base: i64,
+    ws_id: &str,
+    agent_id: &str,
+    target: &str,
+) -> String
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let sent = wss_rpc(
+        rpc,
+        req_id_base,
+        "agent.sendMessage",
+        json!({
+            "workspaceId": ws_id,
+            "agentId": agent_id,
+            "content": format!("OPENCODE_APPLY:{target}")
+        }),
+    )
+    .await;
+    assert_eq!(sent["success"], true, "{sent}");
+    // Drain until `agent:idle` so any daemon-queued proposal-resolution notice
+    // turn finishes before the next user turn starts, while keeping the first
+    // `agent:stream:end` message id belonging to the applyProposal turn itself.
+    let mut message_id: Option<String> = None;
+    loop {
+        let frame = wss_event(sub, 60).await;
+        let ev = &frame["params"]["event"];
+        if ev["data"]["agentId"].as_str() != Some(agent_id) {
+            continue;
+        }
+        if ev["type"] == "agent:stream:end" && message_id.is_none() {
+            message_id = ev["data"]["messageId"].as_str().map(str::to_string);
+        }
+        if ev["type"] == "agent:idle" {
+            break;
+        }
+    }
+    let message_id = message_id.expect("apply messageId");
+
+    let conversation = wss_rpc(
+        rpc,
+        req_id_base + 1,
+        "agent.getConversation",
+        json!({ "workspaceId": ws_id, "agentId": agent_id }),
+    )
+    .await;
+    let msg = conversation["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .find(|m| m["id"].as_str() == Some(message_id.as_str()))
+        .unwrap_or_else(|| panic!("apply turn message persisted: {conversation:#}"));
+    msg["contentBlocks"]
+        .as_array()
+        .expect("contentBlocks")
+        .iter()
+        .find(|b| b["type"] == "text")
+        .and_then(|b| b["text"].as_str())
+        .unwrap_or_else(|| panic!("assistant response text carrying tool result: {msg:#}"))
+        .to_string()
+}
+
+/// Regression for intent-hq/intent#12082 (same `OpenCode` Code Mode root cause
+/// fixed in intent-hq/intentd#4703 for #11960): an outer `OpenCode` `execute`
+/// tool call with `kind: "other"` (`toolKind: "other"`) invokes
+/// `workspace-mcp.workspace_api` calling `ws.workspace.proposeSibling` and
+/// returns its envelope verbatim. Verifies end-to-end over WSS that:
+/// 1. The completed `agent:tool:call` carries `registeredAttachments` and
+///    `proposalBlockIds`.
+/// 2. The standalone Apply card persists in conversation and populates
+///    `pendingProposals`.
+/// 3. Later turns apply by `proposalId` and by `idempotencyKey`, each creating
+///    one workspace and resolving the card as `applied`.
+/// 4. Retrying an already-applied proposal (by `proposalId` or `idempotencyKey`)
+///    never creates a duplicate workspace.
+#[tokio::test]
+async fn opencode_execute_propose_sibling_registers_renders_and_applies_idempotently() {
+    let Some(script) = gate("WSS OpenCode execute proposeSibling/applyProposal E2E") else {
+        return;
+    };
+
+    let data_dir_guard = temp_data_dir();
+    let data_dir = data_dir_guard.path().to_path_buf();
+    let repo_path = data_dir.join("source-repository");
+    assert!(Command::new("git")
+        .args(["init", "-b", "main"])
+        .arg(&repo_path)
+        .status()
+        .expect("run git init")
+        .success());
+    for (key, value) in [("user.name", "Test"), ("user.email", "test@example.com")] {
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo_path)
+            .args(["config", key, value])
+            .status()
+            .expect("run git config")
+            .success());
+    }
+    std::fs::write(
+        repo_path.join("README.md"),
+        "opencode proposeSibling test\n",
+    )
+    .unwrap();
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&repo_path)
+        .args(["add", "README.md"])
+        .status()
+        .expect("run git add")
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&repo_path)
+        .args(["commit", "-m", "initial"])
+        .status()
+        .expect("run git commit")
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&repo_path)
+        .args(["branch", "feat/m7-stage2"])
+        .status()
+        .expect("create baseRef branch")
+        .success());
+
+    let ws_id = seed_workspace_only(&data_dir, Some(&repo_path)).await;
+    let propose_code_1 = r#"return await ws.workspace.proposeSibling({
+        title: "M6 server folder sync",
+        baseRef: "feat/m7-stage2",
+        initialPrompt: "Implement M6 server folder sync."
+    });"#;
+    let propose_code_2 = r#"return await ws.workspace.proposeSibling({
+        title: "M6 server folder sync part 2",
+        baseRef: "feat/m7-stage2",
+        initialPrompt: "Implement M6 server folder sync part 2."
+    });"#;
+    let apply_code =
+        "return await ws.workspace.applyProposal({{PROMPT_ARG}}, { userRequested: true });";
+
+    let behavior = json!({
+        "rules": [
+            {
+                "ifPromptContains": "OPENCODE_PROPOSE_1",
+                "toolCall": {
+                    "name": "workspace_api",
+                    "arguments": { "code": propose_code_1, "summary": "propose sibling workspace 1" }
+                },
+                "response": "First proposal filed.",
+                "emitToolBlocks": true,
+                "opencodeExecuteShape": true,
+                "opencodeExecuteKind": "other"
+            },
+            {
+                "ifPromptContains": "OPENCODE_PROPOSE_2",
+                "toolCall": {
+                    "name": "workspace_api",
+                    "arguments": { "code": propose_code_2, "summary": "propose sibling workspace 2" }
+                },
+                "response": "Second proposal filed.",
+                "emitToolBlocks": true,
+                "opencodeExecuteShape": true,
+                "opencodeExecuteKind": "other"
+            },
+            {
+                "ifPromptContains": "OPENCODE_APPLY:",
+                "promptArgPrefix": "OPENCODE_APPLY:",
+                "toolCall": {
+                    "name": "workspace_api",
+                    "arguments": { "code": apply_code, "summary": "apply sibling proposal" }
+                },
+                "responseFromToolResultText": true,
+                "emitToolBlocks": true,
+                "opencodeExecuteShape": true,
+                "opencodeExecuteKind": "other"
+            }
+        ],
+        "response": "plain response"
+    })
+    .to_string();
+
+    let env: [(&str, &str); 3] = [
+        ("INTENTD_AUTH_TOKEN", TOKEN),
+        ("MOCK_AGENT_SCRIPT_PATH", &script),
+        ("MOCK_AGENT_BEHAVIOR", &behavior),
+    ];
+    let child = spawn_serve(&data_dir, &env);
+    let _daemon = Daemon {
+        child,
+        data_dir: data_dir.clone(),
+    };
+    let socket = data_dir.join("intentd.sock");
+    assert!(await_uds(&socket).await, "daemon did not start");
+    let status = common::await_wss_status(&socket).await;
+    let port = u16::try_from(status["result"]["port"].as_u64().expect("port")).unwrap();
+    let fingerprint = status["result"]["fingerprint"]
+        .as_str()
+        .expect("fingerprint")
+        .to_string();
+    let cfg = client_config(&fingerprint);
+
+    let mut sub = connect_ws(port, cfg.clone()).await;
+    wss_rpc(
+        &mut sub,
+        1,
+        "events.subscribe",
+        json!({ "eventTypes": ["agent:*"], "workspaceId": ws_id }),
+    )
+    .await;
+    let mut created_sub = connect_ws(port, cfg.clone()).await;
+    wss_rpc(
+        &mut created_sub,
+        2,
+        "events.subscribe",
+        json!({ "eventTypes": ["workspace:created"] }),
+    )
+    .await;
+    let mut rpc = connect_ws(port, cfg).await;
+    let settings = wss_rpc(
+        &mut rpc,
+        3,
+        "settings.update",
+        json!({ "changes": [
+            { "path": "workspaceApi.toonOutput", "value": false },
+            { "path": "model.defaultProvider", "value": "mock" },
+        ] }),
+    )
+    .await;
+    assert_eq!(settings["applied"][0]["value"], json!(false), "{settings}");
+    assert_eq!(settings["applied"][1]["value"], json!("mock"), "{settings}");
+
+    let created = wss_rpc(
+        &mut rpc,
+        10,
+        "agent.create",
+        json!({ "workspaceId": ws_id, "name": "OpenCodeProposer", "model": "default", "provider": "mock" }),
+    )
+    .await;
+    let agent_id = created["agent"]["id"].as_str().unwrap().to_string();
+
+    // Turn 1: first proposal via OpenCode execute (`kind: "other"`).
+    let (proposal_id_1, idempotency_key_1, _msg_1) = run_opencode_propose_turn(
+        &mut rpc,
+        &mut sub,
+        20,
+        &ws_id,
+        &agent_id,
+        "OPENCODE_PROPOSE_1",
+    )
+    .await;
+
+    // Turn 2: apply first proposal by proposalId.
+    let apply_text_1 =
+        run_opencode_apply_turn(&mut rpc, &mut sub, 30, &ws_id, &agent_id, &proposal_id_1).await;
+    let apply_1: Value = serde_json::from_str(&apply_text_1)
+        .unwrap_or_else(|e| panic!("apply by proposalId returned non-JSON ({e}): {apply_text_1}"));
+    assert_eq!(apply_1["ok"], true, "{apply_1:#}");
+    assert_eq!(apply_1["proposalId"], proposal_id_1, "{apply_1:#}");
+    assert_eq!(apply_1["outcome"], "applied", "{apply_1:#}");
+    assert_eq!(
+        apply_1["workspace"]["title"], "M6 server folder sync",
+        "{apply_1:#}"
+    );
+    let created_ws_1 = apply_1["workspace"]["id"]
+        .as_str()
+        .expect("created workspace 1 id")
+        .to_string();
+    assert_ne!(created_ws_1, ws_id);
+
+    let created_event_1 = loop {
+        let frame = wss_event(&mut created_sub, 30).await;
+        let ev = &frame["params"]["event"];
+        if ev["type"] == "workspace:created" && ev["data"]["workspaceId"] == created_ws_1 {
+            break ev["data"].clone();
+        }
+    };
+    assert_eq!(created_event_1["origin"]["proposalId"], proposal_id_1);
+
+    let listed = wss_rpc(&mut rpc, 35, "workspace.list", json!({})).await;
+    assert_eq!(
+        listed["workspaces"].as_array().map(Vec::len),
+        Some(2),
+        "exactly one sibling workspace created: {listed:#}"
+    );
+
+    // Turn 3: retry by proposalId must resolve idempotently without creating a duplicate.
+    let retry_text_1 =
+        run_opencode_apply_turn(&mut rpc, &mut sub, 40, &ws_id, &agent_id, &proposal_id_1).await;
+    let retry_1: Value = serde_json::from_str(&retry_text_1)
+        .unwrap_or_else(|e| panic!("retry by proposalId returned non-JSON ({e}): {retry_text_1}"));
+    assert_eq!(retry_1["ok"], true, "{retry_1:#}");
+    assert_eq!(retry_1["proposalId"], proposal_id_1, "{retry_1:#}");
+    assert_eq!(retry_1["outcome"], "applied", "{retry_1:#}");
+    assert_eq!(retry_1["alreadyResolved"], true, "{retry_1:#}");
+
+    // Turn 4: retry by already-applied idempotencyKey must not create a duplicate.
+    let retry_key_text_1 = run_opencode_apply_turn(
+        &mut rpc,
+        &mut sub,
+        50,
+        &ws_id,
+        &agent_id,
+        &idempotency_key_1,
+    )
+    .await;
+    assert!(
+        retry_key_text_1.contains("Error:"),
+        "resolved idempotencyKey retry should error cleanly: {retry_key_text_1}"
+    );
+    let listed = wss_rpc(&mut rpc, 55, "workspace.list", json!({})).await;
+    assert_eq!(
+        listed["workspaces"].as_array().map(Vec::len),
+        Some(2),
+        "retries must never create a duplicate workspace: {listed:#}"
+    );
+
+    // Turn 5: second proposal via OpenCode execute (`kind: "other"`).
+    let (proposal_id_2, idempotency_key_2, _msg_2) = run_opencode_propose_turn(
+        &mut rpc,
+        &mut sub,
+        60,
+        &ws_id,
+        &agent_id,
+        "OPENCODE_PROPOSE_2",
+    )
+    .await;
+    assert_ne!(proposal_id_2, proposal_id_1);
+    assert_ne!(idempotency_key_2, idempotency_key_1);
+
+    // Turn 6: apply second proposal by idempotencyKey.
+    let apply_text_2 = run_opencode_apply_turn(
+        &mut rpc,
+        &mut sub,
+        70,
+        &ws_id,
+        &agent_id,
+        &idempotency_key_2,
+    )
+    .await;
+    let apply_2: Value = serde_json::from_str(&apply_text_2).unwrap_or_else(|e| {
+        panic!("apply by idempotencyKey returned non-JSON ({e}): {apply_text_2}")
+    });
+    assert_eq!(apply_2["ok"], true, "{apply_2:#}");
+    assert_eq!(apply_2["proposalId"], proposal_id_2, "{apply_2:#}");
+    assert_eq!(apply_2["outcome"], "applied", "{apply_2:#}");
+    assert_eq!(
+        apply_2["workspace"]["title"], "M6 server folder sync part 2",
+        "{apply_2:#}"
+    );
+    let created_ws_2 = apply_2["workspace"]["id"]
+        .as_str()
+        .expect("created workspace 2 id")
+        .to_string();
+    assert_ne!(created_ws_2, ws_id);
+    assert_ne!(created_ws_2, created_ws_1);
+
+    // Turn 7: retry second proposal by proposalId -> idempotent, still 3 workspaces total.
+    let retry_text_2 =
+        run_opencode_apply_turn(&mut rpc, &mut sub, 80, &ws_id, &agent_id, &proposal_id_2).await;
+    let retry_2: Value = serde_json::from_str(&retry_text_2)
+        .unwrap_or_else(|e| panic!("retry 2 returned non-JSON ({e}): {retry_text_2}"));
+    assert_eq!(retry_2["ok"], true, "{retry_2:#}");
+    assert_eq!(retry_2["proposalId"], proposal_id_2, "{retry_2:#}");
+    assert_eq!(retry_2["outcome"], "applied", "{retry_2:#}");
+    assert_eq!(retry_2["alreadyResolved"], true, "{retry_2:#}");
+
+    let listed = wss_rpc(&mut rpc, 85, "workspace.list", json!({})).await;
+    assert_eq!(
+        listed["workspaces"].as_array().map(Vec::len),
+        Some(3),
+        "two distinct proposals created exactly two sibling workspaces: {listed:#}"
+    );
+    let lite = wss_rpc(&mut rpc, 86, "agent.get", json!({ "agentId": agent_id })).await;
+    assert_eq!(
+        lite["agent"]["metadata"]["proposalResolutions"],
+        json!({
+            proposal_id_1.as_str(): "applied",
+            proposal_id_2.as_str(): "applied",
+        }),
+        "{lite:#}"
+    );
+    assert_eq!(
+        lite["agent"]["metadata"]["proposalCreatedWorkspaces"],
+        json!({
+            proposal_id_1.as_str(): created_ws_1,
+            proposal_id_2.as_str(): created_ws_2,
+        }),
+        "{lite:#}"
+    );
+}
