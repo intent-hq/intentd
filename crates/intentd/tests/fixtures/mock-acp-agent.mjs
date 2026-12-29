@@ -1097,8 +1097,27 @@ async function handlePrompt(id, params) {
     fs.appendFileSync(active.attachmentRetrievalLog,
       JSON.stringify({ attachmentId, result: retrieval }) + '\n');
   }
+  const promptArg =
+    typeof active.promptArgPrefix === 'string' && promptText.includes(active.promptArgPrefix)
+      ? promptText
+          .slice(promptText.indexOf(active.promptArgPrefix) + active.promptArgPrefix.length)
+          .trim()
+      : null;
   const toolResults = [];
-  for (const toolCall of toolCalls) {
+  for (const rawToolCall of toolCalls) {
+    const toolCall =
+      promptArg !== null && typeof rawToolCall?.arguments?.code === 'string'
+        ? {
+            ...rawToolCall,
+            arguments: {
+              ...rawToolCall.arguments,
+              code: rawToolCall.arguments.code.replaceAll(
+                '{{PROMPT_ARG}}',
+                JSON.stringify(promptArg),
+              ),
+            },
+          }
+        : rawToolCall;
     try {
       // Opt-in real-time tool lifecycle: expose the open call before invoking
       // MCP, with a test-owned barrier to observe the pre-write state.
@@ -1187,6 +1206,11 @@ async function handlePrompt(id, params) {
   // Opt-in dynamic response for E2E cases where the agent-side JS must derive
   // its final prose from the real MCP result (for example, an exact message
   // link returned after reading a conversation).
+  if (active.responseFromToolResultText === true) {
+    const lastResult = toolResults.at(-1)?.result;
+    const textItem = lastResult?.content?.find((item) => item?.type === 'text');
+    base = typeof textItem?.text === 'string' ? textItem.text : '';
+  }
   if (typeof active.responseFromToolResultField === 'string') {
     const lastResult = toolResults.at(-1)?.result;
     const textItem = lastResult?.content?.find((item) => item?.type === 'text');
@@ -1275,7 +1299,10 @@ async function handlePrompt(id, params) {
             sessionUpdate: 'tool_call',
             toolCallId,
             title: 'execute',
-            kind: 'execute',
+            kind:
+              typeof active.opencodeExecuteKind === 'string'
+                ? active.opencodeExecuteKind
+                : 'execute',
             status: 'in_progress',
             rawInput: { code: executeCode },
           },
