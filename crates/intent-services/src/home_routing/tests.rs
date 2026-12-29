@@ -1385,9 +1385,13 @@ async fn early_file_created_before_keep_home_placement_does_not_delete_mirror() 
 }
 
 /// A mock home port that serves `file.readChunk` from an in-memory map of
-/// workspace-relative paths to bytes.
+/// workspace-relative paths to bytes, optional synthetic declared sizes (to test
+/// over-200-MiB caps without allocating 200 MiB), and optional one-shot truncation
+/// after the first chunk (to test premature EOF / mid-read file changes).
 struct ChunkHomePort {
     files: std::sync::Mutex<HashMap<String, Vec<u8>>>,
+    declared_sizes: std::sync::Mutex<HashMap<String, u64>>,
+    truncate_after_first_read: std::sync::Mutex<HashMap<String, usize>>,
     calls: std::sync::Mutex<Vec<(String, Map<String, Value>)>>,
 }
 
@@ -1399,8 +1403,24 @@ impl ChunkHomePort {
         }
         Arc::new(Self {
             files: std::sync::Mutex::new(files),
+            declared_sizes: std::sync::Mutex::new(HashMap::new()),
+            truncate_after_first_read: std::sync::Mutex::new(HashMap::new()),
             calls: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    fn set_declared_size(&self, path: &str, size: u64) {
+        self.declared_sizes
+            .lock()
+            .unwrap()
+            .insert(path.to_owned(), size);
+    }
+
+    fn truncate_after_first_chunk(&self, path: &str, new_len: usize) {
+        self.truncate_after_first_read
+            .lock()
+            .unwrap()
+            .insert(path.to_owned(), new_len);
     }
 }
 
@@ -1465,27 +1485,34 @@ impl crate::feature_ports::RemoteLaunchPort for ChunkHomePort {
                 .unwrap_or_default();
             let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
             let length = params.get("length").and_then(Value::as_u64).unwrap_or(0);
-            let guard = self.files.lock().unwrap();
-            match guard.get(path) {
+            let mut guard = self.files.lock().unwrap();
+            let override_size = self.declared_sizes.lock().unwrap().get(path).copied();
+            match guard.get_mut(path) {
                 Some(bytes) => {
-                    let size = bytes.len() as u64;
+                    let size = override_size.unwrap_or(bytes.len() as u64);
                     let start = usize::try_from(offset)
                         .unwrap_or(usize::MAX)
                         .min(bytes.len());
                     let take = usize::try_from(length)
                         .unwrap_or(usize::MAX)
                         .min(bytes.len() - start);
-                    let slice = &bytes[start..start + take];
+                    let slice = bytes[start..start + take].to_vec();
+                    let truncate_to = self.truncate_after_first_read.lock().unwrap().remove(path);
+                    if let Some(new_len) = truncate_to {
+                        bytes.truncate(new_len);
+                    }
                     Ok(json!({
-                        "content": base64::engine::general_purpose::STANDARD.encode(slice),
+                        "content": base64::engine::general_purpose::STANDARD.encode(&slice),
                         "bytesRead": take,
                         "size": size,
                     }))
                 }
+                // Match `router::domain_to_rpc`'s real wire encoding for `Error::PathNotFound`:
+                // generic `"Internal error"` message with the detail string in `data`.
                 None => Err(intent_core::node_link::HomeCallError {
                     code: -32603,
-                    message: format!("No such file or directory: {path}"),
-                    data: None,
+                    message: "Internal error".into(),
+                    data: Some(json!(format!("file not found: {path} (os error 2)"))),
                 }),
             }
         } else {
@@ -1549,7 +1576,18 @@ async fn resolve_image_block_refs_and_remote_attachment_data_fall_back_to_home_w
     let port = ChunkHomePort::new(&[
         (".intent/attachments/evicted.png", big_bytes.clone()),
         (".intent/attachments/small.png", b"small-img".to_vec()),
+        (".intent/attachments/huge.png", b"x".to_vec()),
+        (".intent/attachments/shrinking-full.png", big_bytes.clone()),
+        (
+            ".intent/attachments/shrinking-ranged.png",
+            big_bytes.clone(),
+        ),
+        (".intent/attachments/shrinking-hash.png", big_bytes.clone()),
     ]);
+    port.set_declared_size(
+        ".intent/attachments/huge.png",
+        crate::file_ops::ATTACHMENT_COPY_MAX_BYTES + 1,
+    );
     let services = Services::new_isolated(store.clone())
         .with_orchestrator_mode(true)
         .with_remote_launch_port(port.clone());
@@ -1562,6 +1600,22 @@ async fn resolve_image_block_refs_and_remote_attachment_data_fall_back_to_home_w
         ),
         ("att-small", "small.png", 9),
         ("att-gone-everywhere", "gone.png", 5),
+        ("att-huge", "huge.png", 10),
+        (
+            "att-shrinking-full",
+            "shrinking-full.png",
+            i64::try_from(big_bytes.len()).unwrap(),
+        ),
+        (
+            "att-shrinking-ranged",
+            "shrinking-ranged.png",
+            i64::try_from(big_bytes.len()).unwrap(),
+        ),
+        (
+            "att-shrinking-hash",
+            "shrinking-hash.png",
+            i64::try_from(big_bytes.len()).unwrap(),
+        ),
     ] {
         store
             .insert_attachment(&intent_store::AttachmentRecord {
@@ -1598,8 +1652,9 @@ async fn resolve_image_block_refs_and_remote_attachment_data_fall_back_to_home_w
         "multi-chunk read should issue >= 2 file.readChunk calls"
     );
 
-    // 2. When missing on BOTH orchestrator and home, still fails closed with
-    // the actionable Reattach error.
+    // 2. When missing on BOTH orchestrator and home (real router wire shape:
+    // message="Internal error", data="file not found: ..."), resolve_image_block_refs
+    // surfaces the real detail and remote_attachment_data returns deleted_attachment.
     let err = services
         .resolve_image_block_refs(Some(json!([
             { "type": "image", "attachmentId": "att-gone-everywhere" }
@@ -1612,8 +1667,19 @@ async fn resolve_image_block_refs_and_remote_attachment_data_fall_back_to_home_w
         text.contains("imageBlocks[0]")
             && text.contains("att-gone-everywhere")
             && text.contains("cannot access attachment file")
+            && text.contains("file not found")
             && text.contains("Reattach"),
         "{text}"
+    );
+    let gone_data_err = services
+        .remote_attachment_data(&ws, "att-gone-everywhere", 1024 * 1024, None)
+        .await
+        .unwrap_err();
+    assert!(
+        gone_data_err
+            .to_string()
+            .contains("attachment file was deleted from the workspace store"),
+        "{gone_data_err}"
     );
 
     // 3. `remote_attachment_data` falls back to home for both full and ranged
@@ -1639,5 +1705,70 @@ async fn resolve_image_block_refs_and_remote_attachment_data_fall_back_to_home_w
             .decode(ranged["data"].as_str().unwrap())
             .unwrap(),
         big_bytes[..64]
+    );
+
+    // 4. Over-200-MiB file reports `attachment-exceeds-cap` ahead of `max_bytes`
+    // in `remote_attachment_data`, and preserves the image-cap message in
+    // `resolve_image_block_refs`.
+    let huge_data_err = services
+        .remote_attachment_data(&ws, "att-huge", 5 * 1024 * 1024, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(huge_data_err, Error::InvalidParams(ref m) if m.contains("attachment-exceeds-cap")),
+        "{huge_data_err}"
+    );
+    let huge_img_err = services
+        .resolve_image_block_refs(Some(
+            json!([{ "type": "image", "attachmentId": "att-huge" }]),
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(huge_img_err, Error::InvalidParams(ref m) if m.contains("byte cap for image references")),
+        "{huge_img_err}"
+    );
+
+    // 5. Mid-transfer truncation (premature EOF / size change between chunks)
+    // must fail closed rather than returning partial bytes or a mismatched size.
+    port.truncate_after_first_chunk(".intent/attachments/shrinking-full.png", HOME_PIECE_BYTES);
+    let trunc_full = services
+        .resolve_image_block_refs(Some(json!([
+            { "type": "image", "attachmentId": "att-shrinking-full" }
+        ])))
+        .await
+        .unwrap_err();
+    assert!(
+        trunc_full
+            .to_string()
+            .contains("cannot access attachment file"),
+        "{trunc_full}"
+    );
+
+    port.truncate_after_first_chunk(".intent/attachments/shrinking-ranged.png", HOME_PIECE_BYTES);
+    let trunc_ranged = services
+        .remote_attachment_data(
+            &ws,
+            "att-shrinking-ranged",
+            10 * 1024 * 1024,
+            Some((0, (HOME_PIECE_BYTES + 100) as u64)),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        trunc_ranged.to_string().contains("changed during read")
+            || trunc_ranged.to_string().contains("ended early"),
+        "{trunc_ranged}"
+    );
+
+    port.truncate_after_first_chunk(".intent/attachments/shrinking-hash.png", 1024);
+    let trunc_hash = services
+        .remote_attachment_data(&ws, "att-shrinking-hash", 1024 * 1024, Some((0, 64)))
+        .await
+        .unwrap_err();
+    assert!(
+        trunc_hash.to_string().contains("changed during read")
+            || trunc_hash.to_string().contains("ended early"),
+        "{trunc_hash}"
     );
 }

@@ -12431,7 +12431,10 @@ impl Services {
                 .await
             {
                 Ok(blob) => Ok(blob.bytes),
-                Err(Error::InvalidParams(msg)) if msg.contains("attachment-too-large-for-link") => {
+                Err(Error::InvalidParams(msg))
+                    if msg.contains("attachment-too-large-for-link")
+                        || msg.contains("attachment-exceeds-cap") =>
+                {
                     Err(invalid(format!(
                         "attachment exceeds the {IMAGE_REF_MAX_BYTES} byte cap for image references"
                     )))
@@ -12498,7 +12501,10 @@ impl Services {
                 .await
             {
                 Ok(read) => Ok(read.bytes),
-                Err(Error::InvalidParams(msg)) if msg.contains("attachment-too-large-for-link") => {
+                Err(Error::InvalidParams(msg))
+                    if msg.contains("attachment-too-large-for-link")
+                        || msg.contains("attachment-exceeds-cap") =>
+                {
                     Err(invalid(format!(
                         "attachment exceeds the {IMAGE_REF_MAX_BYTES} byte cap for image references"
                     )))

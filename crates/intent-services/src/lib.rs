@@ -3877,9 +3877,6 @@ impl Services {
                 }
                 Err(err) => return Err(err),
             };
-            if range.is_none() {
-                file_ops::check_attachment_size(fetched.total_size)?;
-            }
             let mut result = serde_json::json!({
                 "fileName": record.file_name,
                 "size": fetched.bytes.len(),

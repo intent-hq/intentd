@@ -1737,6 +1737,17 @@ impl Services {
         };
 
         let piece_cap = HOME_PIECE_BYTES as u64;
+        let premature_eof = |cur: u64, expected: u64, observed_size: Option<u64>| {
+            let detail = match observed_size {
+                Some(obs) if obs != expected => format!(
+                    "home attachment changed during read ({rel}: expected {expected} bytes, now {obs} bytes at offset {cur})"
+                ),
+                _ => format!(
+                    "home attachment ended early during read ({rel}: expected {expected} bytes, got EOF at offset {cur})"
+                ),
+            };
+            Error::Internal(detail)
+        };
         if let Some((offset, length)) = range {
             let want_total = length.min(max_bytes);
             let first_len = piece_cap.min(want_total.max(1));
@@ -1748,6 +1759,9 @@ impl Services {
                 )));
             }
             let target = want_total.min(total_size.saturating_sub(offset));
+            if target > 0 && first_bytes.is_empty() {
+                return Err(premature_eof(offset, total_size, Some(total_size)));
+            }
             let mut bytes = Vec::with_capacity(usize::try_from(target).unwrap_or(0));
             if want_total > 0 && !first_bytes.is_empty() {
                 let take = usize::try_from(target)
@@ -1758,9 +1772,9 @@ impl Services {
             while (bytes.len() as u64) < target {
                 let remaining = target - bytes.len() as u64;
                 let cur = offset.saturating_add(bytes.len() as u64);
-                let (chunk, _) = fetch_chunk(cur, piece_cap.min(remaining)).await?;
-                if chunk.is_empty() {
-                    break;
+                let (chunk, chunk_size) = fetch_chunk(cur, piece_cap.min(remaining)).await?;
+                if chunk_size != total_size || chunk.is_empty() {
+                    return Err(premature_eof(cur, total_size, Some(chunk_size)));
                 }
                 let take = usize::try_from(remaining)
                     .unwrap_or(usize::MAX)
@@ -1776,9 +1790,10 @@ impl Services {
                 }
                 while hashed_offset < total_size {
                     let remaining = total_size - hashed_offset;
-                    let (chunk, _) = fetch_chunk(hashed_offset, piece_cap.min(remaining)).await?;
-                    if chunk.is_empty() {
-                        break;
+                    let (chunk, chunk_size) =
+                        fetch_chunk(hashed_offset, piece_cap.min(remaining)).await?;
+                    if chunk_size != total_size || chunk.is_empty() {
+                        return Err(premature_eof(hashed_offset, total_size, Some(chunk_size)));
                     }
                     let take = usize::try_from(remaining)
                         .unwrap_or(usize::MAX)
@@ -1798,10 +1813,14 @@ impl Services {
         } else {
             let first_len = piece_cap.min(max_bytes.max(1));
             let (first_bytes, total_size) = fetch_chunk(0, first_len).await?;
+            crate::file_ops::check_attachment_size(total_size)?;
             if total_size > max_bytes {
                 return Err(Error::InvalidParams(format!(
                     "attachment-too-large-for-link: {total_size} bytes exceeds limit {max_bytes} bytes"
                 )));
+            }
+            if total_size > 0 && first_bytes.is_empty() {
+                return Err(premature_eof(0, total_size, Some(total_size)));
             }
             let mut bytes = Vec::with_capacity(usize::try_from(total_size).unwrap_or(0));
             bytes.extend_from_slice(&first_bytes);
@@ -1814,9 +1833,9 @@ impl Services {
             while (bytes.len() as u64) < total_size {
                 let offset = bytes.len() as u64;
                 let remaining = total_size - offset;
-                let (chunk, _) = fetch_chunk(offset, piece_cap.min(remaining)).await?;
-                if chunk.is_empty() {
-                    break;
+                let (chunk, chunk_size) = fetch_chunk(offset, piece_cap.min(remaining)).await?;
+                if chunk_size != total_size || chunk.is_empty() {
+                    return Err(premature_eof(offset, total_size, Some(chunk_size)));
                 }
                 if (bytes.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
                     return Err(Error::InvalidParams(format!(
@@ -1824,6 +1843,13 @@ impl Services {
                     )));
                 }
                 bytes.extend_from_slice(&chunk);
+            }
+            if bytes.len() as u64 != total_size {
+                return Err(premature_eof(
+                    bytes.len() as u64,
+                    total_size,
+                    Some(bytes.len() as u64),
+                ));
             }
             let sha256 = include_sha256.then(|| {
                 let digest = sha2::Sha256::digest(&bytes);
@@ -1884,12 +1910,26 @@ impl Drop for OpenUpload {
 }
 
 /// The home's error for an attachment call, as a domain error: its
-/// message, `-32602` as invalid params, anything else internal.
+/// message, `-32602` as invalid params, anything else internal (surfacing a
+/// string `data` detail when the RPC envelope used the generic `"Internal
+/// error"` message, as `router::domain_to_rpc` does for `Error::PathNotFound`).
 pub(crate) fn home_error(error: &intent_core::node_link::HomeCallError) -> Error {
     if error.code == -32602 {
         Error::InvalidParams(error.message.clone())
     } else {
-        Error::Internal(error.message.clone())
+        let detail = error
+            .data
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let message = match detail {
+            Some(detail) if error.message.eq_ignore_ascii_case("internal error") => {
+                detail.to_owned()
+            }
+            _ => error.message.clone(),
+        };
+        Error::Internal(message)
     }
 }
 

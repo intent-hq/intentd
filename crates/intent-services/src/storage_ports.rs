@@ -429,11 +429,7 @@ impl AttachmentBlobs for LocalAttachmentBlobs {
                         .map_err(|e| Error::Internal(format!("keep the attachment: {e}")))?;
                 }
             }
-            let staging_dir = target
-                .parent()
-                .and_then(Path::parent)
-                .or_else(|| target.parent())
-                .unwrap_or_else(|| Path::new(root));
+            let staging_dir = Path::new(root).join(".intent");
             let tmp = staging_dir.join(format!(".att-keep-{}.tmp", uuid::Uuid::new_v4().simple()));
             let size = match source {
                 crate::file_ops::AttachmentSource::Bytes(bytes) => {
