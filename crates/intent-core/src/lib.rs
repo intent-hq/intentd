@@ -288,8 +288,9 @@ pub use repository_context::{
     ReviewSelectionResolution, ReviewSelectionSource, ReviewTarget, SavedReviewSelection,
 };
 pub use secrets::{
-    create_dir_private, write_private, write_private_hidden, FileSecretStore, InMemorySecretStore,
-    SecretStore, SharedSecretStore, WithoutHostCredentials,
+    create_dir_private, scale_secret_store_timeout, secret_store_timeout, write_private,
+    write_private_hidden, FileSecretStore, InMemorySecretStore, SecretStore, SharedSecretStore,
+    WithoutHostCredentials,
 };
 pub use server_control::{
     InviteLinkBuilder, InviteLinkEnvelope, ResolvedInviteLinkEnvelope, ServerControl,

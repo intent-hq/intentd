@@ -174,12 +174,13 @@ enum Entry {
 }
 
 impl AsyncTokenStore {
-    /// Wrap `inner` with the production timeout / TTL defaults.
+    /// Wrap `inner` with the production timeout / TTL defaults (stretched by
+    /// `INTENTD_TEST_TIMEOUT_MULTIPLIER` when exported by a test or CI runner).
     pub fn new(inner: Arc<dyn TokenStore>) -> Self {
         Self::with_timings(
             inner,
-            DEFAULT_LOAD_TIMEOUT,
-            DEFAULT_WRITE_TIMEOUT,
+            intent_core::secret_store_timeout(DEFAULT_LOAD_TIMEOUT),
+            intent_core::secret_store_timeout(DEFAULT_WRITE_TIMEOUT),
             DEFAULT_CACHE_TTL,
             DEFAULT_WARN_INTERVAL,
         )
@@ -191,8 +192,8 @@ impl AsyncTokenStore {
     pub fn new_for_replica(inner: Arc<dyn TokenStore>) -> Self {
         Self::with_timings(
             inner,
-            DEFAULT_LOAD_TIMEOUT,
-            DEFAULT_WRITE_TIMEOUT,
+            intent_core::secret_store_timeout(DEFAULT_LOAD_TIMEOUT),
+            intent_core::secret_store_timeout(DEFAULT_WRITE_TIMEOUT),
             REPLICA_CACHE_TTL,
             DEFAULT_WARN_INTERVAL,
         )

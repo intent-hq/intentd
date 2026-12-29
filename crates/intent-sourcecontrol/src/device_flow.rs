@@ -516,7 +516,7 @@ async fn persist_token(
             result
         },
         lease,
-        SECRET_WRITE_TIMEOUT,
+        intent_core::secret_store_timeout(SECRET_WRITE_TIMEOUT),
     )
     .await
 }
@@ -551,7 +551,12 @@ where
 #[cfg(test)]
 pub(crate) async fn revoke_token(store: FileSecretStore) -> Result<()> {
     let handle = tokio::task::spawn_blocking(move || store.delete(SECRET_ACCOUNT));
-    match timeout(SECRET_WRITE_TIMEOUT, handle).await {
+    match timeout(
+        intent_core::secret_store_timeout(SECRET_WRITE_TIMEOUT),
+        handle,
+    )
+    .await
+    {
         Ok(Ok(Ok(()))) => Ok(()),
         Ok(Ok(Err(e))) => Err(Error::Api(format!("could not delete github token: {e}"))),
         Ok(Err(join_err)) => Err(Error::Api(format!(

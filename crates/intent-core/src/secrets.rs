@@ -44,8 +44,34 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::error::{Error, Result};
+
+/// Highest stretch applied to secret-store budgets when
+/// `INTENTD_TEST_TIMEOUT_MULTIPLIER` is exported by a test or CI runner.
+const MAX_SECRET_STORE_TIMEOUT_MULTIPLIER: f64 = 6.0;
+
+/// Scale a blocking secret-store timeout budget by
+/// `INTENTD_TEST_TIMEOUT_MULTIPLIER` (clamped to `1.0..=6.0`) when set, leaving
+/// production defaults untouched when unset or invalid.
+#[must_use]
+pub fn secret_store_timeout(base: Duration) -> Duration {
+    // uncapped-budget: allow — bounded at MAX_SECRET_STORE_TIMEOUT_MULTIPLIER × base for daemon secret-store I/O under test/CI load
+    let multiplier = std::env::var("INTENTD_TEST_TIMEOUT_MULTIPLIER").ok();
+    scale_secret_store_timeout(base, multiplier.as_deref())
+}
+
+/// Pure helper backing [`secret_store_timeout`].
+#[must_use]
+pub fn scale_secret_store_timeout(base: Duration, multiplier: Option<&str>) -> Duration {
+    let factor = multiplier
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(1.0)
+        .clamp(1.0, MAX_SECRET_STORE_TIMEOUT_MULTIPLIER);
+    Duration::try_from_secs_f64(base.as_secs_f64() * factor).unwrap_or(Duration::MAX)
+}
 
 /// Environment variable that overrides the default secrets-file path.
 pub(crate) const SECRETS_FILE_ENV: &str = "INTENTD_SECRETS_FILE";
@@ -335,16 +361,11 @@ impl SecretStore for FileSecretStore {
         if let Some(backend) = &self.backend {
             return backend.restore_if_unchanged(guard, written, restore);
         }
-        // One process owns the file: load, compare, write, as the default.
+        // One process owns the file: load, compare, write as one atomic file update.
         if !holds_written(FileSecretStore::load(self, guard)?.as_deref(), written) {
             return Ok(false);
         }
-        for (account, prior) in restore {
-            match prior {
-                Some(value) => FileSecretStore::store(self, account, value)?,
-                None => FileSecretStore::delete(self, account)?,
-            }
-        }
+        self.update_many(restore)?;
         Ok(true)
     }
 
@@ -533,6 +554,48 @@ impl FileSecretStore {
         }
         let mut map = self.read_map();
         if map.remove(account).is_none() {
+            return Ok(());
+        }
+        self.persist(&map)
+    }
+
+    /// Apply a batch of `(account, value)` mutations (`Some` stores, `None`
+    /// deletes) in one atomic file rewrite + `fsync` when file-backed, avoiding
+    /// redundant sequential flushes and partial intermediate states on disk.
+    /// Absent deletes are idempotent and skip rewriting when no key changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if rewriting the secrets file or backend fails.
+    pub fn update_many(&self, updates: &[(&str, Option<&str>)]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        if let Some(backend) = &self.backend {
+            for (account, value) in updates {
+                match value {
+                    Some(v) => backend.store(account, v)?,
+                    None => backend.delete(account)?,
+                }
+            }
+            return Ok(());
+        }
+        let mut map = self.read_map();
+        let mut persist_needed = false;
+        for (account, value) in updates {
+            match value {
+                Some(v) => {
+                    map.insert((*account).to_string(), (*v).to_string());
+                    persist_needed = true;
+                }
+                None => {
+                    if map.remove(*account).is_some() {
+                        persist_needed = true;
+                    }
+                }
+            }
+        }
+        if !persist_needed {
             return Ok(());
         }
         self.persist(&map)
@@ -956,6 +1019,100 @@ mod tests {
             .unwrap()
             .keys()
             .any(|account| account != "token" && account.ends_with("token")));
+    }
+
+    #[test]
+    fn update_many_applies_stores_and_deletes_and_skips_absent_only_rewrites() {
+        let tmp = TempDir::new();
+        let file_store = tmp.store();
+        let backend = InMemorySecretStore::default();
+        let over_backend =
+            FileSecretStore::with_backend("tenant", std::sync::Arc::new(backend.clone()));
+        let derived = over_backend.derived("derived", "scope");
+
+        // Deleting absent keys does not create the backing file.
+        file_store
+            .update_many(&[("missing_a", None), ("missing_b", None)])
+            .unwrap();
+        assert!(!file_store.path().exists());
+
+        for store in [&file_store, &over_backend, &derived] {
+            store.update_many(&[]).unwrap();
+            store
+                .update_many(&[
+                    ("token", Some("access-1")),
+                    ("refresh", Some("refresh-1")),
+                    ("expires", Some("12345")),
+                ])
+                .unwrap();
+            assert_eq!(
+                store.load_many(&["token", "refresh", "expires"]).unwrap(),
+                vec![
+                    Some("access-1".into()),
+                    Some("refresh-1".into()),
+                    Some("12345".into()),
+                ]
+            );
+            // Replace token and clear siblings in one batch.
+            store
+                .update_many(&[
+                    ("token", Some("pat-1")),
+                    ("refresh", None),
+                    ("expires", None),
+                ])
+                .unwrap();
+            assert_eq!(
+                store.load_many(&["token", "refresh", "expires"]).unwrap(),
+                vec![Some("pat-1".into()), None, None]
+            );
+            // Delete all keys in one batch.
+            store
+                .update_many(&[("token", None), ("refresh", None), ("expires", None)])
+                .unwrap();
+            assert_eq!(
+                store.load_many(&["token", "refresh", "expires"]).unwrap(),
+                vec![None, None, None]
+            );
+        }
+
+        // Corrupt file is replaced cleanly when any store is in the batch.
+        std::fs::write(file_store.path(), "not-json").unwrap();
+        file_store
+            .update_many(&[("token", Some("fresh")), ("refresh", None)])
+            .unwrap();
+        assert_eq!(file_store.load("token").unwrap().as_deref(), Some("fresh"));
+    }
+
+    #[test]
+    fn scale_secret_store_timeout_keeps_production_default_and_clamps_test_multiplier() {
+        let base = Duration::from_secs(10);
+        for setting in [
+            None,
+            Some(""),
+            Some("bogus"),
+            Some("NaN"),
+            Some("inf"),
+            Some("0.5"),
+            Some("-2"),
+        ] {
+            assert_eq!(
+                scale_secret_store_timeout(base, setting),
+                base,
+                "{setting:?}"
+            );
+        }
+        assert_eq!(
+            scale_secret_store_timeout(base, Some("3")),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            scale_secret_store_timeout(base, Some(" 2.5 ")),
+            Duration::from_secs(25)
+        );
+        assert_eq!(
+            scale_secret_store_timeout(base, Some("20")),
+            Duration::from_secs(60)
+        );
     }
 
     #[test]
