@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.568] - 2026-12-29
+
+### 🐛 Bug Fixes
+
+- *(secrets)* Batch GitLab secret-store writes and scale write timeout budgets ([#4770](https://github.com/intent-hq/intentd/pull/4770))
+
+
 ## [0.11.567] - 2026-12-28
 
 ### 🚀 Features
