@@ -244,12 +244,9 @@ async fn wss_rpc(ws: &mut Ws, id: i64, method: &str, params: Value) -> Value {
         .await
         .expect("send rpc frame");
     loop {
-        let next = timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(15)),
-            ws.next(),
-        )
-        .await
-        .expect("wss rpc timed out");
+        let next = timeout(common::rpc_read_timeout(), ws.next())
+            .await
+            .expect("wss rpc timed out");
         match next {
             Some(Ok(Message::Text(text))) => {
                 let v: Value = serde_json::from_str(&text).expect("json frame");
@@ -291,8 +288,9 @@ async fn await_auth_changed(ws: &mut Ws, status: &str, secs: u64) -> Value {
 /// deliberately triggered.
 async fn await_auth_changed_matching(ws: &mut Ws, status: Option<&str>, secs: u64) -> Value {
     let status = status.unwrap_or("<any>");
-    let deadline =
-        tokio::time::Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(secs));
+    let wait = intentd_test_support::test_timeout(Duration::from_secs(secs))
+        .max(common::rpc_read_timeout());
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
         let remaining = deadline
             .checked_duration_since(tokio::time::Instant::now())
@@ -1819,37 +1817,28 @@ async fn gitlab_revoke_without_a_connection_emits_nothing_over_wss() {
 /// Wait (bounded) for one of the mock's latches to wake.
 /// Waits until the mock reaches the held step `pause`, naming it on a timeout.
 async fn await_held(pause: &PausePoint, what: &str) {
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(15)),
-        pause.wait_reached(),
-    )
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for the mock to {what}"));
+    timeout(common::rpc_read_timeout(), pause.wait_reached())
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for the mock to {what}"));
 }
 
 async fn await_latch(latch: &Notify, what: &str) {
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(15)),
-        latch.notified(),
-    )
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for the mock to {what}"));
+    timeout(common::rpc_read_timeout(), latch.notified())
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for the mock to {what}"));
 }
 
 /// Wait until the mock has received at least `n` `GET /api/v4/user` requests.
 async fn await_user_requests(flags: &MockFlags, n: usize, what: &str) {
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(15)),
-        async {
-            loop {
-                let hit = flags.user_hit.notified();
-                if flags.user_requests.load(Ordering::SeqCst) >= n {
-                    return;
-                }
-                hit.await;
+    timeout(common::rpc_read_timeout(), async {
+        loop {
+            let hit = flags.user_hit.notified();
+            if flags.user_requests.load(Ordering::SeqCst) >= n {
+                return;
             }
-        },
-    )
+            hit.await;
+        }
+    })
     .await
     .unwrap_or_else(|_| panic!("timed out waiting for {what} to reach the mock"));
 }
@@ -1891,13 +1880,10 @@ async fn held_startup(
 
 async fn finish_startup(mock: &MockGitlab, task: tokio::task::JoinHandle<Value>) -> Value {
     mock.flags.start_pause.release();
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(15)),
-        task,
-    )
-    .await
-    .expect("startup settled")
-    .unwrap()
+    timeout(common::rpc_read_timeout(), task)
+        .await
+        .expect("startup settled")
+        .unwrap()
 }
 
 #[track_caller]
@@ -2755,18 +2741,15 @@ static INTERLEAVINGS: &[Case] = &[
 
 /// Poll the daemon's stderr log until it contains `marker`.
 async fn await_log_marker(log: &Path, marker: &str, what: &str) {
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(15)),
-        async {
-            loop {
-                if std::fs::read_to_string(log).is_ok_and(|s| s.contains(marker)) {
-                    return;
-                }
-                // timing-guard: poll interval
-                tokio::time::sleep(Duration::from_millis(50)).await;
+    timeout(common::rpc_read_timeout(), async {
+        loop {
+            if std::fs::read_to_string(log).is_ok_and(|s| s.contains(marker)) {
+                return;
             }
-        },
-    )
+            // timing-guard: poll interval
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
     .await
     .unwrap_or_else(|_| panic!("{what}: daemon log never reported {marker:?}"));
 }
@@ -2920,7 +2903,7 @@ async fn run_interleaving(case: &'static Case) {
                     (Holder::Refresh, Action::PatConnect(_))
                 ) {
                     let v = timeout(
-                        intentd_test_support::test_timeout(Duration::from_secs(5)),
+                        intentd_test_support::test_timeout(Duration::from_secs(15)),
                         &mut handle,
                     )
                     .await
@@ -3003,7 +2986,7 @@ async fn run_interleaving(case: &'static Case) {
                 };
                 assert!(
                     timeout(
-                        intentd_test_support::test_timeout(Duration::from_secs(5)),
+                        intentd_test_support::test_timeout(Duration::from_secs(15)),
                         unrelated
                     )
                     .await

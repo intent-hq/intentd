@@ -241,24 +241,39 @@ fn unix_now() -> u64 {
 /// Returns [`Error::Api`] when the store cannot be read or the read times out.
 pub async fn stored_credential(store: FileSecretStore) -> Result<StoredCredential> {
     let handle = tokio::task::spawn_blocking(move || -> intent_core::Result<StoredCredential> {
-        let has_token = store
-            .load(SECRET_ACCOUNT)?
+        let mut values = store
+            .load_many(&[
+                SECRET_ACCOUNT,
+                REFRESH_SECRET_ACCOUNT,
+                EXPIRES_AT_SECRET_ACCOUNT,
+            ])?
+            .into_iter();
+        let has_token = values
+            .next()
+            .flatten()
             .is_some_and(|t| !t.trim().is_empty());
         if !has_token {
             return Ok(StoredCredential::None);
         }
-        let has_refresh = store
-            .load(REFRESH_SECRET_ACCOUNT)?
+        let has_refresh = values
+            .next()
+            .flatten()
             .is_some_and(|t| !t.trim().is_empty());
         if !has_refresh {
             return Ok(StoredCredential::Pat);
         }
-        let expires_at = store
-            .load(EXPIRES_AT_SECRET_ACCOUNT)?
+        let expires_at = values
+            .next()
+            .flatten()
             .and_then(|s| s.trim().parse::<u64>().ok());
         Ok(StoredCredential::Device { expires_at })
     });
-    match timeout(SECRET_WRITE_TIMEOUT, handle).await {
+    match timeout(
+        intent_core::secret_store_timeout(SECRET_WRITE_TIMEOUT),
+        handle,
+    )
+    .await
+    {
         Ok(Ok(Ok(c))) => Ok(c),
         Ok(Ok(Err(e))) => Err(Error::Api(format!(
             "could not read gitlab credential state: {e}"
@@ -512,7 +527,12 @@ async fn refresh_grant_inner(
     } else {
         let store = store.clone();
         let handle = tokio::task::spawn_blocking(move || store.load(REFRESH_SECRET_ACCOUNT));
-        match timeout(SECRET_WRITE_TIMEOUT, handle).await {
+        match timeout(
+            intent_core::secret_store_timeout(SECRET_WRITE_TIMEOUT),
+            handle,
+        )
+        .await
+        {
             Ok(Ok(Ok(Some(t)))) if !t.trim().is_empty() => SecretString::from(t),
             Ok(Ok(Ok(_))) => {
                 return Err(Error::Auth(format!(
@@ -1454,9 +1474,11 @@ pub fn token_revocation(
 ) -> impl FnOnce() -> intent_core::Result<()> + Send + 'static {
     move || {
         let _lease = lease;
-        store.delete(SECRET_ACCOUNT)?;
-        store.delete(REFRESH_SECRET_ACCOUNT)?;
-        store.delete(EXPIRES_AT_SECRET_ACCOUNT)
+        store.update_many(&[
+            (SECRET_ACCOUNT, None),
+            (REFRESH_SECRET_ACCOUNT, None),
+            (EXPIRES_AT_SECRET_ACCOUNT, None),
+        ])
     }
 }
 
@@ -1571,7 +1593,7 @@ async fn persist_tokens_observed(
             )
         },
         "persist",
-        SECRET_WRITE_TIMEOUT,
+        intent_core::secret_store_timeout(SECRET_WRITE_TIMEOUT),
         lease,
         observer,
     )
@@ -1599,15 +1621,15 @@ fn write_token_material(
     expires_at: Option<u64>,
     observer: Option<&dyn GitlabWriteObserver>,
 ) -> intent_core::Result<()> {
-    store.store(SECRET_ACCOUNT, token.expose_secret())?;
-    match refresh_token {
-        Some(refresh) => store.store(REFRESH_SECRET_ACCOUNT, refresh.expose_secret())?,
-        None => store.delete(REFRESH_SECRET_ACCOUNT)?,
-    }
-    match expires_at {
-        Some(at) => store.store(EXPIRES_AT_SECRET_ACCOUNT, &at.to_string()),
-        None => store.delete(EXPIRES_AT_SECRET_ACCOUNT),
-    }?;
+    let expiry_str = expires_at.map(|at| at.to_string());
+    store.update_many(&[
+        (SECRET_ACCOUNT, Some(token.expose_secret())),
+        (
+            REFRESH_SECRET_ACCOUNT,
+            refresh_token.map(ExposeSecret::expose_secret),
+        ),
+        (EXPIRES_AT_SECRET_ACCOUNT, expiry_str.as_deref()),
+    ])?;
     if let Some(observer) = observer {
         observer.persisted_credential(
             token.expose_secret(),
@@ -1660,12 +1682,14 @@ async fn revoke_gitlab_token_inner(
 ) -> Result<()> {
     run_blocking_observed(
         move || {
-            store.delete(SECRET_ACCOUNT)?;
-            store.delete(REFRESH_SECRET_ACCOUNT)?;
-            store.delete(EXPIRES_AT_SECRET_ACCOUNT)
+            store.update_many(&[
+                (SECRET_ACCOUNT, None),
+                (REFRESH_SECRET_ACCOUNT, None),
+                (EXPIRES_AT_SECRET_ACCOUNT, None),
+            ])
         },
         "delete",
-        SECRET_WRITE_TIMEOUT,
+        intent_core::secret_store_timeout(SECRET_WRITE_TIMEOUT),
         lease,
         observer,
     )

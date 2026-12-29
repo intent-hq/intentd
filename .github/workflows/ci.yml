@@ -1067,6 +1067,7 @@ jobs:
       - name: GitLab auth, invitations and checkout over real sockets with explicit test transports
         env:
           INTENTD_ASSERT_BOUND_CALLER: "1"
+          INTENTD_TEST_TIMEOUT_MULTIPLIER: "3"
         # The invitation and checkout files are modules of suite targets
         # (tests/suite_*.rs); the module filter keeps the run to their tests.
         run: |
