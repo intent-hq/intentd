@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.569] - 2026-12-29
+
+### 🧪 Testing
+
+- *(e2e)* Add OpenCode execute proposeSibling and applyProposal regression test ([#4773](https://github.com/intent-hq/intentd/pull/4773))
+
+
 ## [0.11.568] - 2026-12-29
 
 ### 🐛 Bug Fixes
