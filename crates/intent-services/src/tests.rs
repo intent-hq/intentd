@@ -43612,6 +43612,134 @@ mod turn_token_usage {
             "Renamed builder"
         );
     }
+
+    /// Regression for intent-hq/intent#12094: `workspace:tokenUsage-changed`
+    /// is transient (writes zero rows to the `SQLite` `event` table) and both
+    /// the broadcast and `workspace.getTokenUsage` stay strictly bounded when
+    /// a workspace accumulates hundreds of agent sessions.
+    #[tokio::test]
+    async fn token_usage_event_is_transient_and_bounded_across_many_agents() {
+        use intent_core::{WorkspaceApi, TOKEN_USAGE_MAX_AGENTS, TOKEN_USAGE_OTHER_AGENT_ID};
+        use intent_store::EventQuery;
+
+        let h = harness().await;
+        let agent_count = TOKEN_USAGE_MAX_AGENTS + 70;
+        let mut last_agent = AgentId::new();
+        for i in 0..agent_count {
+            let n = u64::try_from(i).expect("index fits u64");
+            let id = AgentId::new();
+            let mut session =
+                agent_session(&id, &h.ws, if i % 2 == 0 { "model-a" } else { "model-b" });
+            session.name = format!("Worker {i}");
+            h.store
+                .insert_agent_session(&session)
+                .await
+                .expect("insert session");
+            let snap = intent_core::TokenUsageTotals {
+                input_tokens: (n + 1) * 100,
+                output_tokens: (n + 1) * 10,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                thought_tokens: 0,
+                cost: None,
+            };
+            h.store
+                .set_agent_session_token_usage(&h.ws, &id, &snap)
+                .await
+                .expect("set session usage");
+            last_agent = id;
+        }
+
+        let mut sub = subscribe_usage(&h);
+        h.services
+            .persist_turn_token_usage(
+                &last_agent,
+                &h.ws,
+                Some(&acp_usage(99_999, 1_000, 0, 0)),
+                None,
+            )
+            .await;
+
+        let ev = recv_usage_event(&mut sub).await;
+        let ev_bytes = serde_json::to_vec(&ev).unwrap().len();
+        assert!(
+            ev_bytes < 64 * 1024,
+            "workspace:tokenUsage-changed frame must stay bounded: {ev_bytes} B"
+        );
+        let ev_by_agent = ev["data"]["tokenUsage"]["byAgentId"]
+            .as_object()
+            .expect("byAgentId object");
+        assert_eq!(ev_by_agent.len(), TOKEN_USAGE_MAX_AGENTS + 1);
+        assert!(ev_by_agent.contains_key(TOKEN_USAGE_OTHER_AGENT_ID));
+        assert_eq!(
+            ev["data"]["tokenUsage"]["agentNames"][TOKEN_USAGE_OTHER_AGENT_ID],
+            "Other (70 agents)"
+        );
+
+        // Zero persisted event rows in the durable SQLite event table.
+        let persisted = h
+            .store
+            .query_events(&EventQuery {
+                workspace_id: Some(h.ws.clone()),
+                event_types: vec![WORKSPACE_TOKEN_USAGE_CHANGED.to_string()],
+                ..Default::default()
+            })
+            .await
+            .expect("query events");
+        assert!(
+            persisted.is_empty(),
+            "workspace:tokenUsage-changed must not persist rows to event table"
+        );
+
+        // `workspace.getTokenUsage` returns the same bounded payload, and also
+        // bounds a pre-upgrade oversized `workspace.token_usage` JSON on read.
+        let rpc_usage = intent_core::with_caller(
+            intent_core::Caller::Daemon,
+            h.services.get_token_usage(h.ws.clone()),
+        )
+        .await
+        .expect("get_token_usage");
+        assert_eq!(rpc_usage.by_agent_id.len(), TOKEN_USAGE_MAX_AGENTS + 1);
+
+        let mut oversized = intent_core::TokenUsage::default();
+        for i in 0..(TOKEN_USAGE_MAX_AGENTS + 30) {
+            let n = u64::try_from(i).expect("index fits u64");
+            let id = format!("agent-legacy-{i:04}");
+            let t = intent_core::TokenUsageTotals {
+                input_tokens: (n + 1) * 50,
+                output_tokens: 5,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                thought_tokens: 0,
+                cost: None,
+            };
+            oversized.totals.input_tokens += t.input_tokens;
+            oversized.totals.output_tokens += t.output_tokens;
+            oversized.by_agent_id.insert(id, t);
+        }
+        sqlx::query("UPDATE workspace SET token_usage=? WHERE id=?")
+            .bind(serde_json::to_string(&oversized).unwrap())
+            .bind(&h.ws.0)
+            .execute(h.store.write_pool())
+            .await
+            .expect("write oversized legacy snapshot");
+
+        let bounded_read = intent_core::with_caller(
+            intent_core::Caller::Daemon,
+            h.services.get_token_usage(h.ws.clone()),
+        )
+        .await
+        .expect("get_token_usage on oversized legacy row");
+        assert_eq!(bounded_read.by_agent_id.len(), TOKEN_USAGE_MAX_AGENTS + 1);
+        assert_eq!(bounded_read.totals, oversized.totals);
+        assert_eq!(
+            bounded_read
+                .agent_names
+                .get(TOKEN_USAGE_OTHER_AGENT_ID)
+                .map(String::as_str),
+            Some("Other (30 agents)")
+        );
+    }
 }
 
 /// Wire-payload tests for the `host.providerDiscovery` payload

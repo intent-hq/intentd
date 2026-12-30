@@ -37,12 +37,12 @@ pub(crate) const EPHEMERAL_TYPE_PREFIXES: &[&str] = &[
 
 /// Exact event types the ephemeral retention sweep removes.
 ///
-/// `terminal:data` (live PTY output) and `script:output` (script PTY output
+/// `terminal:data` (live PTY output), `script:output` (script PTY output
 /// chunks, monorepo#620; exact type, not a `script:` prefix, so
-/// `script:state` survives) are now published transient (broadcast-only,
-/// never persisted) at the emit site, as are the `host:exec:stdout`/`stderr`
-/// chunks; they stay listed so rows persisted by older daemon versions still
-/// age out.
+/// `script:state` survives), `workspace:tokenUsage-changed`
+/// (intent-hq/intent#12094), and `host:exec:stdout`/`stderr` chunks are now
+/// published transient (broadcast-only, never persisted) at the emit site;
+/// they stay listed so rows persisted by older daemon versions still age out.
 ///
 /// The rest are high-churn state-notification families (spec P3: 20k+ rows
 /// each on the dev seat, never previously swept). Every consumer takes these

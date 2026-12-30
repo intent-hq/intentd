@@ -1193,11 +1193,23 @@ pub fn token_usage_reported(
     reported(baseline) || reported(snapshot)
 }
 
+/// Maximum number of individual agents retained in [`TokenUsage::by_agent_id`],
+/// [`TokenUsage::by_agent_model`], and [`TokenUsage::agent_names`] (PROTOCOL §5.23).
+/// Additional active agents are rolled into [`TOKEN_USAGE_OTHER_AGENT_ID`] so
+/// `workspace.getTokenUsage` and `workspace:tokenUsage-changed` stay bounded O(1)
+/// regardless of how many sessions a workspace accumulates.
+pub const TOKEN_USAGE_MAX_AGENTS: usize = 50;
+
+/// Synthetic agent bucket key holding the rolled-up usage of active agents
+/// beyond [`TOKEN_USAGE_MAX_AGENTS`] (PROTOCOL §5.23).
+pub const TOKEN_USAGE_OTHER_AGENT_ID: &str = "other";
+
 /// Durable token-usage snapshot returned by `workspace.getTokenUsage` and pushed
 /// via `workspace:tokenUsage-changed` (PROTOCOL §5.23 / §6.5). `byAgentId` keys
-/// are `agent-{uuid}`; `byModel` keys are the effective model name (`"unknown"`
-/// fallback); `lastScanAt` is the RFC-3339 timestamp of the last internal scan
-/// (`null` before the first scan).
+/// are `agent-{uuid}` (plus [`TOKEN_USAGE_OTHER_AGENT_ID`] when capped);
+/// `byModel` keys are the effective model name (`"unknown"` fallback);
+/// `lastScanAt` is the RFC-3339 timestamp of the last internal scan (`null`
+/// before the first scan).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsage {

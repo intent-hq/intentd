@@ -125,7 +125,10 @@ async fn a_desktop_start_runs_a_due_token_usage_scan_job() {
         })
         .await
         .expect("query the events");
-    assert_eq!(events.len(), 1, "the scan announced the tally once");
+    assert!(
+        events.is_empty(),
+        "workspace:tokenUsage-changed is transient (broadcast-only, never persisted)"
+    );
     let status = store
         // live-store-write: allow — a read, after the daemon exited (waited above)
         .job_status(SCAN_JOB, "")
