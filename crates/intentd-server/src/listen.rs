@@ -246,6 +246,7 @@ struct StatusControl {
 #[derive(Default)]
 struct UsageSample {
     cpu_percent: f32,
+    host_cpu_percent: Option<f32>,
     load_average: Option<intent_transport::LoadAverage>,
     memory_bytes: u64,
     local_v4: Vec<String>,
@@ -290,6 +291,9 @@ async fn sample_usage(
         .ok()
         .zip(sysinfo::get_current_pid().ok());
     let process = Arc::new(std::sync::Mutex::new(process));
+    let host_cpu = Arc::new(std::sync::Mutex::new(
+        intent_services::host_resources::HostCpuSampler::new(),
+    ));
     let mut tick = tokio::time::interval(USAGE_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ticks = 0_u32;
@@ -302,6 +306,7 @@ async fn sample_usage(
         let routes = ticks.is_multiple_of(ROUTES_EVERY);
         ticks = ticks.wrapping_add(1);
         let process = process.clone();
+        let host_cpu = host_cpu.clone();
         let workspaces_root = workspaces_root.clone();
         let read = tokio::task::spawn_blocking(move || {
             let mut process = process
@@ -319,6 +324,10 @@ async fn sample_usage(
                     .process(*pid)
                     .map(|process| (process.cpu_usage(), process.memory()))
             });
+            let host_cpu_percent = host_cpu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sample();
             let load_average = intent_services::host_resources::sample_load_average().and_then(
                 |(one, five, fifteen)| intent_transport::LoadAverage::new(one, five, fifteen),
             );
@@ -333,14 +342,14 @@ async fn sample_usage(
                     workspaces_root.as_deref().and_then(disk_sample),
                 )
             });
-            (usage, load_average, routes)
+            (usage, host_cpu_percent, load_average, routes)
         })
         .await;
         let owner_counts = match &replica_store {
             Some(store) => crate::agent_counts::read_owner_counts(store, USAGE_INTERVAL).await,
             None => None,
         };
-        let Ok((usage, load_average, routes)) = read else {
+        let Ok((usage, host_cpu_percent, load_average, routes)) = read else {
             continue;
         };
         let mut sample = sample
@@ -351,6 +360,7 @@ async fn sample_usage(
             sample.cpu_percent = cpu;
             sample.memory_bytes = memory;
         }
+        sample.host_cpu_percent = host_cpu_percent;
         sample.load_average = load_average;
         if let Some((v4, v6, names, disk)) = routes {
             sample.local_v4 = v4;
@@ -377,6 +387,7 @@ impl StatusControl {
             .and_then(|s| s.agent_manager());
         let (
             cpu_percent,
+            host_cpu_percent,
             load_average,
             memory_bytes,
             local_ips,
@@ -398,6 +409,7 @@ impl StatusControl {
             };
             (
                 sample.cpu_percent,
+                sample.host_cpu_percent,
                 sample.load_average,
                 sample.memory_bytes,
                 local_ips,
@@ -446,6 +458,7 @@ impl StatusControl {
             device_kind: self.host.device_kind.clone(),
             hardware_model: self.host.hardware_model.clone(),
             cpu_percent,
+            host_cpu_percent,
             load_average,
             memory_bytes,
             child_processes: None,

@@ -82,6 +82,11 @@ pub struct SystemStatus {
     /// full core, so values may exceed 100 on multi-core hosts. The first
     /// sample after startup may legitimately read 0.
     pub cpu_percent: f32,
+    /// Whole-host CPU usage across all cores (`[0.0, 100.0]`) from the
+    /// background sampler. `None` until the second sample establishes a delta
+    /// or when the OS returns an invalid/unavailable reading; presence-detected
+    /// on the wire (omitted when `None`, never null). Administrator-only.
+    pub host_cpu_percent: Option<f32>,
     /// Host 1-, 5-, and 15-minute load averages from the background sampler.
     /// `None` on platforms without load averages (Windows) or when the OS
     /// returns invalid readings; presence-detected on the wire (omitted when
@@ -643,6 +648,20 @@ pub(crate) fn status_json(status: &SystemStatus, is_local: bool) -> Value {
     }
     if let Some(hardware_model) = &status.hardware_model {
         host.insert("hardwareModel".into(), hardware_model.clone().into());
+    }
+    if let Some(host_cpu) = status
+        .host_cpu_percent
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| {
+            let clamped = v.min(100.0);
+            if clamped == 0.0 {
+                0.0
+            } else {
+                clamped
+            }
+        })
+    {
+        obj.insert("hostCpuPercent".into(), host_cpu.into());
     }
     if let Some(load) = status
         .load_average

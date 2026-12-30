@@ -78,6 +78,63 @@ impl HostSampler {
     }
 }
 
+/// Samples whole-host CPU usage across all cores (`[0.0, 100.0]`) for
+/// `system.status.hostCpuPercent`, independent of process-scoped refreshes.
+pub struct HostCpuSampler {
+    /// `None` where sysinfo does not support the platform.
+    system: Option<sysinfo::System>,
+    refreshed: Option<Instant>,
+    last: Option<f32>,
+}
+
+impl Default for HostCpuSampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HostCpuSampler {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            system: sysinfo::System::new().ok(),
+            refreshed: None,
+            last: None,
+        }
+    }
+
+    /// Sample whole-host CPU usage across all cores (`[0.0, 100.0]`).
+    /// The first call establishes the baseline and returns `None`; subsequent
+    /// calls at least `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL` later publish the
+    /// latest delta. Calls inside that interval return the previous reading.
+    pub fn sample(&mut self) -> Option<f32> {
+        let system = self.system.as_mut()?;
+        let now = Instant::now();
+        let due = self
+            .refreshed
+            .is_none_or(|at| now.duration_since(at) >= sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+        if due {
+            system.refresh_cpu_usage();
+            if self.refreshed.is_some() {
+                self.last = sanitize_host_cpu_percent(system.global_cpu_usage());
+            }
+            self.refreshed = Some(now);
+        }
+        self.last
+    }
+}
+
+/// Validate and clamp a whole-host CPU percentage into `[0.0, 100.0]`.
+/// Rejects non-finite and negative readings and normalizes `-0.0` to `0.0`.
+#[must_use]
+pub fn sanitize_host_cpu_percent(value: f32) -> Option<f32> {
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let clamped = value.min(100.0);
+    Some(if clamped == 0.0 { 0.0 } else { clamped })
+}
+
 /// The host's 1-, 5-, and 15-minute load averages; `None` on Windows, which
 /// has no load average, or when the OS returns invalid readings.
 #[must_use]
@@ -246,6 +303,38 @@ mod tests {
         assert_eq!(per_cpu_percent(f64::NAN, 4), None);
         assert_eq!(per_cpu_percent(-1.0, 4), None);
         assert_eq!(per_cpu_percent(1.0, 0), None);
+    }
+
+    #[test]
+    fn host_cpu_percent_sanitizes_and_clamps_readings() {
+        assert_eq!(sanitize_host_cpu_percent(0.0), Some(0.0));
+        let neg_zero = sanitize_host_cpu_percent(-0.0).unwrap();
+        assert_eq!(neg_zero.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(sanitize_host_cpu_percent(42.5), Some(42.5));
+        assert_eq!(sanitize_host_cpu_percent(100.0), Some(100.0));
+        assert_eq!(sanitize_host_cpu_percent(104.2), Some(100.0));
+        assert_eq!(sanitize_host_cpu_percent(-0.1), None);
+        assert_eq!(sanitize_host_cpu_percent(f32::NAN), None);
+        assert_eq!(sanitize_host_cpu_percent(f32::INFINITY), None);
+        assert_eq!(sanitize_host_cpu_percent(f32::NEG_INFINITY), None);
+    }
+
+    #[test]
+    fn host_cpu_sampler_reports_after_second_refresh() {
+        let mut sampler = HostCpuSampler::new();
+        if sampler.system.is_none() {
+            eprintln!("skipping: sysinfo unavailable on this platform");
+            return;
+        }
+        assert_eq!(sampler.sample(), None, "first refresh only sets baseline");
+        assert_eq!(sampler.sample(), None, "too soon for a second CPU refresh");
+        // timing-guard: CPU use is a delta over the platform's minimum interval
+        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+        let reading = sampler.sample();
+        assert!(
+            reading.is_some_and(|pct| (0.0..=100.0).contains(&pct)),
+            "{reading:?}"
+        );
     }
 
     #[test]

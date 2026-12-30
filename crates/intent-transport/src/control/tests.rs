@@ -44,6 +44,7 @@ impl FakeControl {
                 device_kind: Some("macStudio".to_string()),
                 hardware_model: Some("Mac Studio".to_string()),
                 cpu_percent: 12.5,
+                host_cpu_percent: Some(64.5),
                 load_average: Some(LoadAverage {
                     one: 1.42,
                     five: 1.18,
@@ -185,6 +186,7 @@ fn status_json_local_vs_remote_locality() {
     assert_eq!(local["buildCommit"], "0123456789abcdef");
     assert_eq!(local["uptimeSeconds"], 123);
     assert_eq!(local["cpuPercent"], 12.5);
+    assert_eq!(local["hostCpuPercent"], 64.5);
     assert_eq!(
         local["loadAverage"],
         json!({ "one": 1.42, "five": 1.18, "fifteen": 0.95 })
@@ -256,6 +258,7 @@ fn status_json_uds_only_has_no_port_or_fingerprint() {
         device_kind: None,
         hardware_model: None,
         cpu_percent: 0.0,
+        host_cpu_percent: None,
         load_average: None,
         memory_bytes: 0,
         child_processes: None,
@@ -311,6 +314,8 @@ fn status_json_uds_only_has_no_port_or_fingerprint() {
     assert!(!obj.contains_key("fileWatch"));
     // A daemon that does not report link counts ⇒ remoteLinks is ABSENT.
     assert!(!obj.contains_key("remoteLinks"));
+    // Unsampled host CPU ⇒ hostCpuPercent is ABSENT, not null.
+    assert!(!obj.contains_key("hostCpuPercent"));
     // No load average (e.g. Windows) ⇒ loadAverage is ABSENT, not null.
     assert!(!obj.contains_key("loadAverage"));
     // No descriptor sample / unreadable limit ⇒ fd fields are ABSENT, not null.
@@ -398,6 +403,34 @@ fn status_json_carries_the_workspaces_disk_fields_when_sampled() {
 /// `remoteLinks` carries the live daemon-to-daemon link counts: the
 /// backends linked in to this machine and the exposed machines it is linked
 /// out to, zero when none, and is administrator-only.
+#[test]
+fn status_json_carries_host_cpu_percent_and_omits_invalid_values() {
+    let mut status = FakeControl::new().status;
+    let v = status_json(&status, true);
+    assert_eq!(v["hostCpuPercent"], 64.5);
+    assert!(
+        !super::COLLABORATOR_STATUS_FIELDS.contains(&"hostCpuPercent"),
+        "whole-host CPU stays administrator-only"
+    );
+
+    status.host_cpu_percent = Some(104.0);
+    let v = status_json(&status, true);
+    assert_eq!(v["hostCpuPercent"], 100.0);
+
+    status.host_cpu_percent = Some(-0.0);
+    let v = status_json(&status, true);
+    assert_eq!(v["hostCpuPercent"], 0.0);
+
+    for invalid in [None, Some(-0.1), Some(f32::NAN), Some(f32::INFINITY)] {
+        status.host_cpu_percent = invalid;
+        let v = status_json(&status, true);
+        assert!(
+            !v.as_object().unwrap().contains_key("hostCpuPercent"),
+            "invalid host_cpu_percent {invalid:?} must be omitted"
+        );
+    }
+}
+
 #[test]
 fn status_json_carries_load_average_and_omits_invalid_values() {
     let mut status = FakeControl::new().status;

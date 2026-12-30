@@ -144,6 +144,30 @@ async fn status_then_stop_shuts_down_and_restarts_cleanly() {
                 "loadAverage.{field} = {value}: {resp}"
             );
         }
+        // `hostCpuPercent` is omitted until the ~1 s background tick produces
+        // the first global CPU delta; poll briefly to verify it lands in range.
+        let host_cpu = timeout(common::daemon_startup_timeout(), async {
+            if let Some(value) = r.get("hostCpuPercent").and_then(Value::as_f64) {
+                return value;
+            }
+            loop {
+                // timing-guard: poll interval while waiting for the 1 s hostCpuPercent background sampler
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let polled = rpc(&socket, "system.status").await;
+                if let Some(value) = polled["result"]
+                    .get("hostCpuPercent")
+                    .and_then(Value::as_f64)
+                {
+                    return value;
+                }
+            }
+        })
+        .await
+        .expect("hostCpuPercent sampled before timeout");
+        assert!(
+            host_cpu.is_finite() && (0.0..=100.0).contains(&host_cpu),
+            "hostCpuPercent = {host_cpu}"
+        );
     }
     // Supervision probe (intent-hq/intent#3875): always present, and false
     // here — the daemon was spawned by the test harness, not a sitter.

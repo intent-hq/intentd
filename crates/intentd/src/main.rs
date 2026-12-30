@@ -3938,6 +3938,7 @@ struct ProcUsage {
     cpu_bits: std::sync::atomic::AtomicU32,
     memory_bytes: std::sync::atomic::AtomicU64,
     fd_count: std::sync::atomic::AtomicU64,
+    host_cpu_percent: std::sync::RwLock<Option<f32>>,
     load_average: std::sync::RwLock<Option<intent_transport::LoadAverage>>,
 }
 
@@ -3967,6 +3968,20 @@ impl ProcUsage {
     fn fd_count(&self) -> Option<u64> {
         let n = self.fd_count.load(std::sync::atomic::Ordering::Relaxed);
         (n > 0).then_some(n)
+    }
+
+    fn store_host_cpu_percent(&self, percent: Option<f32>) {
+        *self
+            .host_cpu_percent
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = percent;
+    }
+
+    fn host_cpu_percent(&self) -> Option<f32> {
+        *self
+            .host_cpu_percent
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn store_load_average(&self, load: Option<intent_transport::LoadAverage>) {
@@ -4180,6 +4195,10 @@ fn spawn_proc_usage_sampler() -> Arc<ProcUsage> {
         );
     };
     sample_load(&usage);
+    let mut host_cpu = intent_services::host_resources::HostCpuSampler::new();
+    // Establish the first global CPU baseline synchronously; the first 1 s tick
+    // publishes the initial delta as `hostCpuPercent`.
+    usage.store_host_cpu_percent(host_cpu.sample());
 
     // Descriptor sampling does not need the pid, so a pid lookup failure only
     // disables the cpu/memory half of the tick.
@@ -4218,6 +4237,7 @@ fn spawn_proc_usage_sampler() -> Arc<ProcUsage> {
             if let Some((sys, sample)) = cpu_mem.as_mut() {
                 sample(sys, &task_usage);
             }
+            task_usage.store_host_cpu_percent(host_cpu.sample());
             sample_fds(&task_usage);
             sample_load(&task_usage);
         }
@@ -5243,6 +5263,7 @@ impl SystemControl for DaemonControl {
             device_kind: host_environment.device_kind,
             hardware_model: host_environment.hardware_model,
             cpu_percent,
+            host_cpu_percent: self.proc_usage.host_cpu_percent(),
             load_average: self.proc_usage.load_average(),
             memory_bytes,
             child_processes: child_tree.as_ref().map(|s| s.count),
@@ -8077,6 +8098,9 @@ fn print_status(config: &Config, r: &Value) {
         "  cpuPercent: {:.1}",
         r["cpuPercent"].as_f64().unwrap_or(0.0)
     );
+    if let Some(host_cpu) = r["hostCpuPercent"].as_f64() {
+        println!("  hostCpuPercent: {host_cpu:.1}");
+    }
     if let (Some(one), Some(five), Some(fifteen)) = (
         r["loadAverage"]["one"].as_f64(),
         r["loadAverage"]["five"].as_f64(),
