@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.573] - 2026-12-30
+
+### 🐛 Bug Fixes
+
+- *(providers)* Probe bundled CLI and neutral cwd for provider auth status ([#4785](https://github.com/intent-hq/intentd/pull/4785))
+
+
 ## [0.11.572] - 2026-12-30
 
 ### 🐛 Bug Fixes
