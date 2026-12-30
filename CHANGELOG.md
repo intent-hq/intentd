@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.571] - 2026-12-30
+
+### 🐛 Bug Fixes
+
+- Bound tokenUsage payloads, make tokenUsage-changed transient, and strip Windows verbatim PATH entries ([#4777](https://github.com/intent-hq/intentd/pull/4777))
+
+
 ## [0.11.570] - 2026-12-30
 
 ### 🐛 Bug Fixes
