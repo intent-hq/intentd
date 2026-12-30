@@ -255,16 +255,16 @@ const SITES: &[(&str, CloudClass)] = &[
         CloudClass::Scratch,
     ),
     (
+        "crates/intent-services/src/bundled_cli.rs",
+        CloudClass::NotOnServer(&[ORCHESTRATOR_MODE, NO_LOCAL_PROVIDER_SPAWN, CLAUDE_AUTH_START]),
+    ),
+    (
         "crates/intent-services/src/checkout_ownership.rs",
         CloudClass::Repos("A3d: workspace checkout root ownership"),
     ),
     (
         "crates/intent-services/src/checkout_transfer.rs",
         CloudClass::Scratch,
-    ),
-    (
-        "crates/intent-services/src/claude_auth_flow.rs",
-        CloudClass::NotOnServer(&[ORCHESTRATOR_MODE, CLAUDE_AUTH_START]),
     ),
     (
         "crates/intent-services/src/events/skills_watcher.rs",

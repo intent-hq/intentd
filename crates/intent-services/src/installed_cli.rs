@@ -232,10 +232,7 @@ impl InstalledContext {
             Err(error) if error.cli_missing => error,
             found => return found,
         };
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .filter(|home| !home.is_empty())
-            .map(PathBuf::from);
+        let home = crate::bundled_cli::default_home();
         let runtime = bundled_for_missing(cli, home.as_deref(), install)
             .await
             .map_err(|reason| DiscoveryError {

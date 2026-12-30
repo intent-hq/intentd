@@ -521,14 +521,18 @@ fn claude_identity(value: &Value) -> Option<AuthIdentity> {
 /// path) is passed through untouched — absolutizing it would put the
 /// process CWD at the head of the child's PATH.
 fn probe_command(program: &OsStr) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(program);
     let program_path = std::path::Path::new(program);
     let program_path = if program_path.components().count() > 1 {
         std::path::absolute(program_path).unwrap_or_else(|_| program_path.to_path_buf())
     } else {
         program_path.to_path_buf()
     };
-    cmd.env("PATH", intent_providers::enhanced_path(Some(&program_path)));
+    let mut cmd = tokio::process::Command::new(&program_path);
+    // Run every CLI/npx auth probe from a readable neutral folder, never the
+    // daemon's own cwd (which can be `/root` under a system service or a
+    // workspace whose `package.json` trips `npx`'s local tree scan).
+    cmd.current_dir(crate::provider_cli_launch::neutral_cwd())
+        .env("PATH", intent_providers::enhanced_path(Some(&program_path)));
     cmd
 }
 
@@ -662,8 +666,12 @@ async fn probe_provider(
         intent_providers::installed_cli::InstalledCli::for_provider(provider_id),
     ) {
         (Some(profile), Some(cli)) => {
-            match crate::installed_cli::InstalledContext::discover_for(cli, Some(profile.clone()))
-                .await
+            match crate::installed_cli::InstalledContext::discover_or_bundled(
+                cli,
+                Some(profile.clone()),
+                false,
+            )
+            .await
             {
                 Ok(context) => Some(context),
                 Err(_) => return AuthVerdict::default(),
@@ -940,28 +948,50 @@ impl AuthStatusCache {
             .unwrap_or(0)
     }
 
-    /// Store a probe outcome UNLESS a runtime demotion/promotion landed since
-    /// `epoch` was captured: the runtime observed an authoritative outcome
-    /// from the provider's adapter, which supersedes a probe that started
-    /// earlier. The demotions lock is held across the store so a demotion
-    /// cannot slip between the check and the write (lock order: demotions →
-    /// entries, same as [`AuthStatusCache::demote`]).
+    /// Store a probe outcome under `cache_key` UNLESS a runtime
+    /// demotion/promotion landed on `epoch_key` since `epoch` was captured:
+    /// the runtime observed an authoritative outcome from the provider's
+    /// adapter, which supersedes a probe that started earlier. When
+    /// `cache_key != epoch_key` (a fallback `#npx` probe) and the epoch is
+    /// unchanged, any stale entry under `epoch_key` is removed atomically
+    /// under the same lock so a pre-login demotion cannot shadow the fresh
+    /// fallback verdict.
+    ///
+    /// The demotions lock is held across the store so a demotion cannot slip
+    /// between the check and the write (lock order: demotions → entries, same
+    /// as [`AuthStatusCache::demote`]).
     ///
     /// Returns the verdict callers must serve: the stored probe outcome, or —
     /// when superseded — the authoritative cached verdict that displaced it,
     /// so joined `providerAuthStatus` responses never expose a stale verdict
     /// (or identity metadata) that a mid-flight demotion just cleared.
-    fn store_probe(&self, provider_id: &str, verdict: AuthVerdict, epoch: u64) -> AuthVerdict {
+    fn store_probe_for(
+        &self,
+        cache_key: &str,
+        epoch_key: &str,
+        verdict: AuthVerdict,
+        epoch: u64,
+    ) -> AuthVerdict {
         let demotions = self.demotions.lock().expect("auth demotions poisoned");
-        if demotions.get(provider_id).copied().unwrap_or(0) != epoch {
+        if demotions.get(epoch_key).copied().unwrap_or(0) != epoch {
             tracing::debug!(
-                provider = provider_id,
+                provider = epoch_key,
+                cache_key,
                 "auth probe outcome discarded — an authoritative runtime verdict superseded it"
             );
-            return self.fresh(provider_id).unwrap_or_default();
+            return self.fresh(epoch_key).unwrap_or_default();
         }
-        self.store(provider_id, verdict.clone());
+        let mut entries = self.entries.lock().expect("auth cache poisoned");
+        if cache_key != epoch_key {
+            entries.remove(epoch_key);
+        }
+        entries.insert(cache_key.to_owned(), (Instant::now(), verdict.clone()));
         verdict
+    }
+
+    #[cfg(test)]
+    fn store_probe(&self, provider_id: &str, verdict: AuthVerdict, epoch: u64) -> AuthVerdict {
+        self.store_probe_for(provider_id, provider_id, verdict, epoch)
     }
 
     /// Harden the provider's verdict to `Some(false)` after an authoritative
@@ -1219,8 +1249,8 @@ fn age_cached_verdict_for_tests(provider_id: &str, by: Duration) {
 /// otherwise the binary is resolved and the probe runs single-flighted
 /// (concurrent callers — forced or not — share the in-flight result).
 /// Not-installed providers short-circuit to `None` without probing, or run
-/// the npx probe ([`npx_probe`]) cached under its own key, so an install is
-/// picked up immediately; an uninstall — or an
+/// the bundled-CLI / npx probe ([`fallback_probe`]) cached under its own key,
+/// so an install is picked up immediately; an uninstall — or an
 /// `override_path` change to an already-cached provider — within the
 /// TTL serves the stale cached value until expiry (accepted — the next
 /// expired or forced read reports `None`).
@@ -1235,7 +1265,7 @@ async fn resolve_auth_status(
         }
     }
     let Some(program) = resolve_probe_binary(provider_id, override_path.as_deref()) else {
-        let Some(probe) = npx_probe(provider_id) else {
+        let Some(probe) = fallback_probe(provider_id) else {
             return AuthVerdict::default();
         };
         let key = npx_cache_key(provider_id);
@@ -1244,7 +1274,7 @@ async fn resolve_auth_status(
                 return cached;
             }
         }
-        return resolve_cached(&key, probe).await;
+        return resolve_cached_for(&key, provider_id, probe).await;
     };
     resolve_cached(provider_id, async {
         probe_provider(provider_id, program, override_path.as_deref(), None).await
@@ -1252,22 +1282,78 @@ async fn resolve_auth_status(
     .await
 }
 
+/// An existing complete Intent-managed bundled CLI for `provider_id` when the
+/// host CLI is missing. Never downloads or installs anything.
+async fn existing_bundled_cli(
+    provider_id: &'static str,
+) -> Option<intent_providers::installed_cli::InstalledCliRuntime> {
+    let cli = intent_providers::installed_cli::InstalledCli::for_provider(provider_id)?;
+    let bundled = intent_providers::adapter_cli::missing_fallback(provider_id)?;
+    let home = crate::bundled_cli::default_home()?;
+    let root = crate::bundled_cli::root_in(&home)?;
+    tokio::task::spawn_blocking(move || crate::bundled_cli::existing(&root, cli, &bundled))
+        .await
+        .ok()
+        .flatten()
+}
+
 /// The sign-in probe for a provider with no installed CLI that still runs
-/// from an npm package through npx: its own pinned package
-/// ([`crate::provider_cli_launch`]), or Intent's bundled CLI for Codex /
-/// Claude Code. It never downloads: a package not yet cached (by a launch or
-/// a Log in) is unknown, and so is a provider without an auth command
-/// (Droid). Otherwise the CLI's own tri-state verdict stands, so only an
+/// via Intent's bundled CLI (`~/.local/share/intent/providers/bundled-cli`)
+/// or from an npm package through npx ([`crate::provider_cli_launch`]).
+/// Never downloads: a bundled copy not yet installed and an npx package not
+/// yet cached are both unknown, and so is a provider without an auth command
+/// (Droid). An existing complete bundled CLI (e.g. installed by guided Claude
+/// sign-in or an earlier launch) is probed directly before falling back to
+/// npx's cache. Otherwise the CLI's own tri-state verdict stands, so only an
 /// explicit logout is `false` and slow or inconclusive checks never block
 /// agent creation.
-fn npx_probe(
+fn fallback_probe(
     provider_id: &'static str,
 ) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = AuthVerdict> + Send>>> {
     let provider = intent_providers::find_provider(provider_id)?;
-    let (cli, command) = crate::provider_cli_launch::ProviderCli::npx_with_bundled(provider_id)?;
+    let has_bundled = intent_providers::installed_cli::InstalledCli::for_provider(provider_id)
+        .is_some()
+        && intent_providers::adapter_cli::missing_fallback(provider_id).is_some();
+    let npx_fallback = crate::provider_cli_launch::ProviderCli::npx_with_bundled(provider_id);
+    if !has_bundled && npx_fallback.is_none() {
+        return None;
+    }
     let auth_args = provider.auth_check_args.unwrap_or_default();
     Some(Box::pin(async move {
-        if auth_args.is_empty() || !cli.runs_without_download(CLI_AUTH_TIMEOUT).await {
+        if auth_args.is_empty() {
+            return AuthVerdict::default();
+        }
+        if has_bundled {
+            if let Some(runtime) = existing_bundled_cli(provider_id).await {
+                return match provider_id {
+                    "claude-code" => {
+                        let status =
+                            check_claude_code_auth_cli(runtime.path().as_os_str(), auth_args, None)
+                                .await;
+                        AuthVerdict {
+                            authenticated: status.probe.auth_status(),
+                            identity: status.identity,
+                            status_note: None,
+                        }
+                    }
+                    _ => AuthVerdict::plain(
+                        check_provider_auth_cli_in(
+                            provider_id,
+                            runtime.path().as_os_str(),
+                            auth_args,
+                            None,
+                            None,
+                        )
+                        .await
+                        .auth_status(),
+                    ),
+                };
+            }
+        }
+        let Some((cli, command)) = npx_fallback else {
+            return AuthVerdict::default();
+        };
+        if !cli.runs_without_download(CLI_AUTH_TIMEOUT).await {
             return AuthVerdict::default();
         }
         // A stub left by an unfinished install is not a sign-out: remove it
@@ -1316,29 +1402,41 @@ fn npx_cache_key(provider_id: &str) -> String {
     format!("{provider_id}#npx")
 }
 
+/// Run `probe` single-flighted under `cache_key` and store its outcome unless
+/// a runtime demotion/promotion on `epoch_key` superseded it. When
+/// `cache_key != epoch_key` (fallback `#npx` probes), an unsuperseded probe
+/// atomically clears any stale cached entry under `epoch_key` so a pre-login
+/// demotion never shadows the fresh verdict.
+async fn resolve_cached_for<F>(cache_key: &str, epoch_key: &str, probe: F) -> AuthVerdict
+where
+    F: std::future::Future<Output = AuthVerdict>,
+{
+    let cell = cache().join_inflight(cache_key);
+    let verdict = cell
+        .get_or_init(|| async {
+            // Captured before the probe runs: a runtime demotion landing
+            // while the probe is in flight supersedes its (older) outcome —
+            // `store_probe_for` drops the store instead of overwriting the
+            // authoritative hard `false` (PR #1650 review), and hands back
+            // the superseding cached verdict so every joined caller serves
+            // the authoritative outcome, not the stale probe result.
+            let epoch = cache().demotion_epoch(epoch_key);
+            let verdict = probe.await;
+            cache().store_probe_for(cache_key, epoch_key, verdict, epoch)
+        })
+        .await
+        .clone();
+    cache().finish_inflight(cache_key, &cell);
+    verdict
+}
+
 /// Run `probe` single-flighted under cache key `key` and store its outcome
 /// unless a runtime demotion/promotion of the same key superseded it.
 async fn resolve_cached<F>(key: &str, probe: F) -> AuthVerdict
 where
     F: std::future::Future<Output = AuthVerdict>,
 {
-    let cell = cache().join_inflight(key);
-    let verdict = cell
-        .get_or_init(|| async {
-            // Captured before the probe runs: a runtime demotion landing
-            // while the probe is in flight supersedes its (older) outcome —
-            // `store_probe` drops the store instead of overwriting the
-            // authoritative hard `false` (PR #1650 review), and hands back
-            // the superseding cached verdict so every joined caller serves
-            // the authoritative outcome, not the stale probe result.
-            let epoch = cache().demotion_epoch(key);
-            let verdict = probe.await;
-            cache().store_probe(key, verdict, epoch)
-        })
-        .await
-        .clone();
-    cache().finish_inflight(key, &cell);
-    verdict
+    resolve_cached_for(key, key, probe).await
 }
 
 /// Auth-cache key of a named profile: its reference plus the saved settings
@@ -1366,11 +1464,58 @@ pub(crate) fn cached_profile_auth_verdict(profile: &intent_acp::ProfileEnv) -> O
         .and_then(|verdict| verdict.authenticated)
 }
 
-/// Auth status of a named profile (Codex or Claude Code), probed with the
-/// profile's resolved installed context — the same environment its model
-/// probes, one-shot calls and persistent launches use — and cached under
-/// [`profile_auth_cache_key`]. A missing installation is unknown. Returns the
-/// wire entry `{ id: providerRef, authenticated, identity? }`.
+/// Cached-npx sign-in probe for a named profile of a provider with a
+/// `fallback_npx_package` (`auggie`, `grok`) when its host CLI is not
+/// installed. Never downloads: an uncached package returns unknown (`None`).
+fn fallback_npx_profile_probe(
+    provider_id: &'static str,
+    profile: Arc<intent_acp::ProfileEnv>,
+) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = AuthVerdict> + Send>>> {
+    if intent_providers::installed_cli::InstalledCli::for_provider(provider_id).is_some() {
+        return None;
+    }
+    let provider = intent_providers::find_provider(provider_id)?;
+    let auth_args = provider.auth_check_args.unwrap_or_default();
+    if auth_args.is_empty() {
+        return None;
+    }
+    let (cli, command) = crate::provider_cli_launch::ProviderCli::npx_with_bundled(provider_id)?;
+    Some(Box::pin(async move {
+        if !cli.runs_without_download(CLI_AUTH_TIMEOUT).await {
+            return AuthVerdict::default();
+        }
+        if cli
+            .remove_unfinished_install(
+                command,
+                crate::provider_cli_launch::UNFINISHED_INSTALL_GRACE,
+            )
+            .await
+        {
+            return AuthVerdict::default();
+        }
+        let overlay = crate::agent_manager::local_launch_overlay(&profile);
+        let (program, mut args) = cli.cached_program();
+        args.extend_from_slice(auth_args);
+        AuthVerdict::plain(
+            check_provider_auth_cli_in(
+                provider_id,
+                program.as_os_str(),
+                &args,
+                None,
+                Some(&overlay),
+            )
+            .await
+            .auth_status(),
+        )
+    }))
+}
+
+/// Auth status of a named profile, probed with the profile's resolved context
+/// or launch overlay — the same environment its model probes, one-shot calls
+/// and persistent launches use — and cached under [`profile_auth_cache_key`].
+/// Falls back to an existing complete bundled CLI (Claude Code / Codex) or a
+/// cached npx package (Auggie / Grok) when the host CLI is missing; never
+/// downloads. Returns the wire entry `{ id: providerRef, authenticated, identity? }`.
 pub(crate) async fn profile_auth_status(
     profile: Arc<intent_acp::ProfileEnv>,
     force: bool,
@@ -1379,23 +1524,37 @@ pub(crate) async fn profile_auth_status(
     let reference = profile.provider_ref().to_owned();
     let key = profile_auth_cache_key(&profile);
     let cached = if force { None } else { cache().fresh(&key) };
-    let verdict = match cached {
-        Some(cached) => cached,
-        None => {
-            match intent_providers::find_provider(intent_providers::base_provider_id(&reference))
-                .map(|provider| provider.id)
-                .and_then(|base| {
-                    resolve_probe_binary(base, override_path.as_deref()).map(|bin| (base, bin))
-                }) {
-                Some((base, program)) => {
-                    resolve_cached(&key, async {
-                        probe_provider(base, program, override_path.as_deref(), Some(profile)).await
-                    })
-                    .await
+    let verdict = if let Some(cached) = cached {
+        cached
+    } else if let Some(base) =
+        intent_providers::find_provider(intent_providers::base_provider_id(&reference))
+            .map(|provider| provider.id)
+    {
+        let program = if let Some(bin) = resolve_probe_binary(base, override_path.as_deref()) {
+            Some(bin)
+        } else {
+            existing_bundled_cli(base)
+                .await
+                .map(|runtime| runtime.path().as_os_str().to_owned())
+        };
+        if let Some(program) = program {
+            resolve_cached(&key, async {
+                probe_provider(base, program, override_path.as_deref(), Some(profile)).await
+            })
+            .await
+        } else if let Some(probe) = fallback_npx_profile_probe(base, profile) {
+            let npx_key = npx_cache_key(&key);
+            if !force {
+                if let Some(cached) = cache().fresh(&npx_key) {
+                    return auth_status_entry(&reference, &cached);
                 }
-                None => AuthVerdict::default(),
             }
+            resolve_cached_for(&npx_key, &key, probe).await
+        } else {
+            AuthVerdict::default()
         }
+    } else {
+        AuthVerdict::default()
     };
     auth_status_entry(&reference, &verdict)
 }
@@ -1960,6 +2119,20 @@ mod tests {
             .next()
             .expect("PATH has entries");
         assert_ne!(std::path::Path::new(first), cwd);
+    }
+
+    /// Every CLI/npx auth probe runs from a readable neutral folder so an
+    /// unreadable daemon cwd (`/root`) or a workspace `package.json` cannot
+    /// break `npx --no` probes for Auggie, Grok, Codex, or Claude Code.
+    #[test]
+    fn probe_command_runs_from_neutral_cwd() {
+        let cmd = probe_command(std::ffi::OsStr::new("npx"));
+        let dir = cmd
+            .as_std()
+            .get_current_dir()
+            .expect("probe_command sets a neutral working directory");
+        assert_eq!(dir, crate::provider_cli_launch::neutral_cwd());
+        assert!(std::fs::read_dir(dir).is_ok(), "{dir:?} must be readable");
     }
 
     #[test]
@@ -2551,8 +2724,105 @@ while IFS= read -r unexpected; do exit 95; done"#,
         // A fresh probe (epoch captured after the demotion) stores normally.
         let epoch = cache().demotion_epoch(key);
         let served = cache().store_probe(key, AuthVerdict::plain(Some(true)), epoch);
-        assert_eq!(cache().fresh(key), Some(AuthVerdict::plain(Some(true))));
+        assert_eq!(
+            cache().fresh("test-stale-probe-demote"),
+            Some(AuthVerdict::plain(Some(true)))
+        );
         assert_eq!(served, AuthVerdict::plain(Some(true)));
+    }
+
+    /// Fallback (`#npx`) probes share the base/profile key's demotion epoch:
+    /// - A pre-existing runtime demotion on the base/profile key is atomically
+    ///   cleared when a subsequent fallback probe succeeds without a newer
+    ///   demotion (so forced post-login rechecks unblock both default and
+    ///   profile auth gates).
+    /// - A runtime demotion that lands while a fallback probe is in flight
+    ///   supersedes the probe (and any concurrent joiner), preserving the
+    ///   authoritative `Some(false)` and never writing stale `Some(true)` or
+    ///   identity to `#npx`.
+    #[tokio::test]
+    async fn fallback_probe_epoch_clears_prior_demotion_and_respects_midflight_demotion() {
+        let identity = AuthIdentity {
+            email: Some("dev@example.com".into()),
+            org_name: None,
+            subscription_type: None,
+        };
+
+        // 1. Pre-existing demotion on a profile key is cleared atomically when
+        // a forced fallback probe completes without a newer demotion.
+        let prof = profile("grok@test-fallback-recover", "f1", &[]);
+        let prof_key = profile_auth_cache_key(&prof);
+        let prof_npx = npx_cache_key(&prof_key);
+        demote_profile_auth_verdict(&prof);
+        assert_eq!(cached_profile_auth_verdict(&prof), Some(false));
+
+        let recovered = resolve_cached_for(&prof_npx, &prof_key, async {
+            AuthVerdict::plain(Some(true))
+        })
+        .await;
+        assert_eq!(recovered, AuthVerdict::plain(Some(true)));
+        assert_eq!(
+            cached_profile_auth_verdict(&prof),
+            None,
+            "stale pre-login profile demotion must be cleared atomically"
+        );
+        assert_eq!(
+            cache().fresh(&prof_npx),
+            Some(AuthVerdict::plain(Some(true)))
+        );
+
+        // 2. Mid-flight demotion supersedes an in-flight fallback probe AND any
+        // concurrent caller that joins it after the demotion landed.
+        let base_key = "test-fallback-midflight-demote";
+        let npx_key = npx_cache_key(base_key);
+        let pause = intentd_test_support::PausePoint::new("fallback auth probe");
+        let probe_pause = Arc::clone(&pause);
+        let stale_identity = identity.clone();
+
+        let first = tokio::spawn({
+            let npx_key = npx_key.clone();
+            async move {
+                resolve_cached_for(&npx_key, base_key, async move {
+                    probe_pause.pause().await;
+                    AuthVerdict {
+                        authenticated: Some(true),
+                        identity: Some(stale_identity),
+                        status_note: None,
+                    }
+                })
+                .await
+            }
+        });
+
+        pause.wait_reached().await;
+        cache().demote(base_key);
+
+        // A second caller (modeling a concurrent `force: true` recheck) joins
+        // the already-in-flight pre-demotion probe; it must NOT erase the
+        // authoritative mid-flight demotion.
+        let mut second = std::pin::pin!(resolve_cached_for(&npx_key, base_key, async {
+            panic!("second caller must join the in-flight probe")
+        }));
+        tokio::select! {
+            biased;
+            _ = &mut second => panic!("second caller must wait on in-flight probe"),
+            () = std::future::ready(()) => {}
+        }
+        pause.release();
+
+        let (r1, r2) = tokio::join!(first, second);
+        assert_eq!(r1.unwrap(), AuthVerdict::plain(Some(false)));
+        assert_eq!(r2, AuthVerdict::plain(Some(false)));
+        assert_eq!(
+            cache().fresh(base_key),
+            Some(AuthVerdict::plain(Some(false))),
+            "authoritative mid-flight demotion must remain intact"
+        );
+        assert_eq!(
+            cache().fresh(&npx_key),
+            None,
+            "superseded fallback probe must not populate #npx with stale verdict"
+        );
     }
 
     /// A live test-prompt success hardens the verdict to `true`, and its
@@ -2894,5 +3164,212 @@ while IFS= read -r unexpected; do exit 95; done"#,
             auth_cache_key("codex")
         );
         assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// Subprocess harness with clean HOME and a failing `npx` (no `_npx` cache)
+    /// and complete Intent-managed bundled copies of Claude Code and Codex
+    /// under `$HOME/.local/share/intent/providers/bundled-cli`.
+    #[cfg(unix)]
+    fn bundled_cli_auth_subprocess() -> bool {
+        use intent_providers::installed_cli::InstalledCli;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        if std::env::var_os("INTENT_TEST_BUNDLED_AUTH_CHILD").is_some() {
+            return false;
+        }
+        let dir = unique_temp_dir("bundled-cli-auth");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (name, script) in [
+            ("shell", "#!/bin/sh\nexit 0\n"),
+            ("npx", "#!/bin/sh\n: > \"$HOME/npx-called\"\nexit 1\n"),
+        ] {
+            let path = bin.join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let root = crate::bundled_cli::root_in(dir.path()).unwrap();
+        for (provider_id, cli, script) in [
+            (
+                "claude-code",
+                InstalledCli::Claude,
+                r#"#!/bin/sh
+[ "$*" = 'auth status' ] || exit 64
+if [ -n "$CLAUDE_CONFIG_DIR" ] && [ -f "$CLAUDE_CONFIG_DIR/auth-reply" ]; then
+  cat "$CLAUDE_CONFIG_DIR/auth-reply"
+else
+  cat "$HOME/claude-auth-reply"
+fi
+"#,
+            ),
+            (
+                "codex",
+                InstalledCli::Codex,
+                r#"#!/bin/sh
+[ "$*" = 'login status' ] || exit 64
+[ -f "$HOME/codex-logged-in" ]
+"#,
+            ),
+        ] {
+            let bundled = intent_providers::adapter_cli::missing_fallback(provider_id).unwrap();
+            let version_dir = crate::bundled_cli::version_dir(&root, &bundled);
+            let bundled_bin = version_dir.join("node_modules/.bin");
+            std::fs::create_dir_all(&bundled_bin).unwrap();
+            let exe = bundled_bin.join(cli.command());
+            std::fs::write(&exe, script).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(version_dir.join(".intent-bundled-ready"), bundled.spec()).unwrap();
+        }
+
+        let log_path = dir.path().join("test.log");
+        let log = std::fs::File::create(&log_path).unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "provider_auth::tests::bundled_cli_auth_probes_without_host_cli_or_npx_cache",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
+            .env("INTENT_TEST_BUNDLED_AUTH_CHILD", "1")
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .env("SHELL", bin.join("shell"))
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log));
+        let mut child = intentd_test_support::GuardedChild::spawn(&mut command).unwrap();
+        let status = child
+            .wait_with_timeout(intentd_test_support::test_timeout(Duration::from_secs(60)))
+            .unwrap()
+            .expect("isolated bundled-cli auth test timed out");
+        assert!(
+            status.success(),
+            "{}",
+            std::fs::read_to_string(log_path).unwrap()
+        );
+        true
+    }
+
+    /// Regression: guided Claude login installs `@anthropic-ai/claude-code`
+    /// under Intent's `bundled-cli` directory rather than npm's `_npx` cache.
+    /// `host.providerAuthStatus` and `profile_auth_status` must probe an
+    /// existing complete bundled CLI (Claude Code and Codex) directly without
+    /// downloading or requiring an `_npx` cache hit, and a forced post-login
+    /// probe must clear any pre-login runtime demotion on the base key.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bundled_cli_auth_probes_without_host_cli_or_npx_cache() {
+        if bundled_cli_auth_subprocess() {
+            return;
+        }
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+
+        // 1. Default Claude Code via bundled CLI (logged in with identity, then logged out).
+        std::fs::write(
+            home.join("claude-auth-reply"),
+            r#"{"loggedIn":true,"email":"ubuntu@example.com","orgName":"Acme","subscriptionType":"max"}"#,
+        )
+        .unwrap();
+        let claude_verdict = fallback_probe("claude-code")
+            .expect("claude-code fallback probe")
+            .await;
+        assert_eq!(claude_verdict.authenticated, Some(true));
+        assert_eq!(
+            claude_verdict.identity,
+            Some(AuthIdentity {
+                email: Some("ubuntu@example.com".into()),
+                org_name: Some("Acme".into()),
+                subscription_type: Some("max".into()),
+            })
+        );
+        assert!(
+            !home.join("npx-called").exists(),
+            "existing bundled CLI must be probed directly without calling npx"
+        );
+
+        std::fs::write(home.join("claude-auth-reply"), r#"{"loggedIn":false}"#).unwrap();
+        let claude_out = fallback_probe("claude-code")
+            .expect("claude-code fallback probe")
+            .await;
+        assert_eq!(claude_out.authenticated, Some(false));
+        assert!(claude_out.identity.is_none());
+
+        // 2. Default Codex via bundled CLI (logged out, then logged in).
+        let codex_out = fallback_probe("codex").expect("codex fallback probe").await;
+        assert_eq!(codex_out.authenticated, Some(false));
+        std::fs::write(home.join("codex-logged-in"), "1").unwrap();
+        let codex_in = fallback_probe("codex").expect("codex fallback probe").await;
+        assert_eq!(codex_in.authenticated, Some(true));
+        assert!(
+            !home.join("npx-called").exists(),
+            "existing bundled Codex CLI must be probed directly without calling npx"
+        );
+
+        // 3. Full `provider_auth_status` + pre-login demotion clearing + `profile_auth_status`
+        // when no host `claude` CLI exists anywhere in enhanced_path_dirs.
+        if resolve_probe_binary("claude-code", None).is_none() {
+            std::fs::write(
+                home.join("claude-auth-reply"),
+                r#"{"loggedIn":true,"email":"ubuntu@example.com","subscriptionType":"pro"}"#,
+            )
+            .unwrap();
+            demote_auth_verdict("claude-code");
+            assert_eq!(cached_auth_verdict("claude-code"), Some(false));
+
+            let forced = provider_auth_status(Some("claude-code"), true, &HashMap::new())
+                .await
+                .expect("forced status");
+            assert_eq!(
+                forced["providers"][0],
+                json!({
+                    "id": "claude-code",
+                    "authenticated": true,
+                    "identity": {
+                        "email": "ubuntu@example.com",
+                        "subscriptionType": "pro"
+                    }
+                })
+            );
+            assert_ne!(
+                cached_auth_verdict("claude-code"),
+                Some(false),
+                "forced post-login probe must clear pre-login runtime demotion"
+            );
+            let cached = provider_auth_status(Some("claude-code"), false, &HashMap::new())
+                .await
+                .expect("cached status");
+            assert_eq!(cached["providers"][0]["authenticated"], json!(true));
+
+            // Named Claude Code profile with isolated CLAUDE_CONFIG_DIR.
+            let profile_dir = home.join("work-claude");
+            std::fs::create_dir_all(&profile_dir).unwrap();
+            std::fs::write(
+                profile_dir.join("auth-reply"),
+                r#"{"loggedIn":true,"email":"work@example.com"}"#,
+            )
+            .unwrap();
+            let work_profile = profile(
+                "claude-code@work",
+                "f1",
+                &[("CLAUDE_CONFIG_DIR", Some(profile_dir.to_str().unwrap()))],
+            );
+            let entry = profile_auth_status(work_profile, true, None).await;
+            assert_eq!(
+                entry,
+                json!({
+                    "id": "claude-code@work",
+                    "authenticated": true,
+                    "identity": { "email": "work@example.com" }
+                })
+            );
+            assert!(
+                !home.join("npx-called").exists(),
+                "full status and profile probes must not call npx when bundled CLI exists"
+            );
+        }
     }
 }

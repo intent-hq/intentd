@@ -22,6 +22,18 @@ pub(crate) const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
 const READY: &str = ".intent-bundled-ready";
 const STDERR_TAIL: usize = 600;
 
+/// Home directory used to locate Intent's bundled CLIs when no launch
+/// environment overrides it: `HOME` / `USERPROFILE`, falling back to the OS
+/// user home directory (for services started without `HOME`).
+#[must_use]
+pub(crate) fn default_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()))
+}
+
 /// `<home>/.local/share/intent/providers/bundled-cli`, beside Intent's other
 /// managed provider runtimes. `home` is the launch environment's home.
 #[must_use]
