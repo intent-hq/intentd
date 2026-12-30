@@ -244,6 +244,13 @@ async fn the_token_usage_scan_runs_as_the_tenants_job() {
     let served = serve(&pool, &tenant, dir.path(), &fast()).await;
     let store = served.services().store().clone();
     let ws = intent_core::WorkspaceId::new();
+    let mut sub = served
+        .bus()
+        .subscribe(intent_services::events::SubscriptionFilter {
+            workspace_id: Some(ws.0.clone()),
+            event_types: vec!["workspace:tokenUsage-changed".into()],
+            ..Default::default()
+        });
     store
         .insert_workspace(&intent_services::test_support::fixtures::workspace(&ws))
         .await
@@ -269,25 +276,24 @@ async fn the_token_usage_scan_runs_as_the_tenants_job() {
     .expect("the scan ran as the tenant's job");
     assert_eq!(finished.period, Some(Duration::from_millis(100)));
     assert_eq!(finished.last_error, None);
-    tokio::time::timeout(wait(), async {
-        loop {
-            let events = store
-                .query_events(&intent_store::EventQuery {
-                    workspace_id: Some(ws.clone()),
-                    event_types: vec!["workspace:tokenUsage-changed".into()],
-                    ..Default::default()
-                })
-                .await
-                .expect("query the events");
-            if !events.is_empty() {
-                return;
-            }
-            // timing-guard: poll until the event bus wrote the event
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the scan announced the tally");
+    let batch = tokio::time::timeout(wait(), sub.recv())
+        .await
+        .expect("the scan announced the tally")
+        .expect("subscription open");
+    assert!(!batch.is_empty());
+    assert_eq!(batch[0].event_type, "workspace:tokenUsage-changed");
+    let persisted = store
+        .query_events(&intent_store::EventQuery {
+            workspace_id: Some(ws.clone()),
+            event_types: vec!["workspace:tokenUsage-changed".into()],
+            ..Default::default()
+        })
+        .await
+        .expect("query the events");
+    assert!(
+        persisted.is_empty(),
+        "workspace:tokenUsage-changed is broadcast-only (never persisted)"
+    );
     let loop_leases: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM lease WHERE tenant_id = $1 AND scope = 'token-usage-scan'",
     )

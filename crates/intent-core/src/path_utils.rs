@@ -846,7 +846,9 @@ pub fn simplify_path(path: &Path) -> &Path {
 
 /// Owned, platform-parametrized counterpart to [`simplify_path`] (test seam —
 /// lets POSIX tests exercise Windows `\\?\` stripping on synthetic paths).
-/// On Windows this delegates directly to `dunce::simplified`.
+/// On Windows, drive paths delegate to `dunce::simplified` and safe
+/// `\\?\UNC\server\share\...` paths simplify to `\\server\share\...`
+/// (`dunce 1.0` leaves `Prefix::VerbatimUNC` untouched).
 #[must_use]
 pub fn simplify_path_for(path: PathBuf, is_windows: bool) -> PathBuf {
     if !is_windows {
@@ -854,7 +856,8 @@ pub fn simplify_path_for(path: PathBuf, is_windows: bool) -> PathBuf {
     }
     #[cfg(windows)]
     {
-        dunce::simplified(&path).to_path_buf()
+        let simplified = dunce::simplified(&path).to_path_buf();
+        simplify_windows_verbatim_unc(simplified)
     }
     #[cfg(not(windows))]
     {
@@ -862,7 +865,8 @@ pub fn simplify_path_for(path: PathBuf, is_windows: bool) -> PathBuf {
     }
 }
 
-#[cfg(not(windows))]
+const WINDOWS_MAX_PATH: usize = 260;
+
 fn is_windows_reserved_device_name(segment: &str) -> bool {
     let stem = segment.split('.').next().unwrap_or(segment);
     let upper = stem.to_ascii_uppercase();
@@ -893,7 +897,6 @@ fn is_windows_reserved_device_name(segment: &str) -> bool {
     )
 }
 
-#[cfg(not(windows))]
 fn windows_segments_safe(rest: &str) -> bool {
     if rest.contains('/') {
         return false;
@@ -912,18 +915,28 @@ fn windows_segments_safe(rest: &str) -> bool {
     true
 }
 
-#[cfg(not(windows))]
-fn simplify_windows_verbatim_str(path: PathBuf) -> PathBuf {
-    const WINDOWS_MAX_PATH: usize = 260;
+fn simplify_windows_verbatim_unc(path: PathBuf) -> PathBuf {
     let Some(raw) = path.to_str() else {
         return path;
     };
-    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        if unc.len() + 2 <= WINDOWS_MAX_PATH && unc.contains('\\') && windows_segments_safe(unc) {
-            return PathBuf::from(format!(r"\\{unc}"));
-        }
+    let Some(unc) = raw.strip_prefix(r"\\?\UNC\") else {
         return path;
+    };
+    let mut parts = unc.split('\\');
+    let has_server_and_share =
+        parts.next().is_some_and(|s| !s.is_empty()) && parts.next().is_some_and(|s| !s.is_empty());
+    if has_server_and_share && unc.len() + 2 <= WINDOWS_MAX_PATH && windows_segments_safe(unc) {
+        return PathBuf::from(format!(r"\\{unc}"));
     }
+    path
+}
+
+#[cfg(not(windows))]
+fn simplify_windows_verbatim_str(path: PathBuf) -> PathBuf {
+    let path = simplify_windows_verbatim_unc(path);
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
     if let Some(rest) = raw.strip_prefix(r"\\?\") {
         let bytes = rest.as_bytes();
         let is_drive = bytes.len() >= 3
@@ -2092,8 +2105,16 @@ mod tests {
         let long_path = format!(r"\\?\C:\{}\nodejs", "a".repeat(260));
         let reserved = r"\\?\C:\tools\NUL\bin";
         let volume_guid = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\nodejs";
+        let malformed_unc_missing_server = r"\\?\UNC\\share\nodejs";
+        let malformed_unc_missing_share = r"\\?\UNC\server\";
 
-        for raw in [&long_path, reserved, volume_guid] {
+        for raw in [
+            long_path.as_str(),
+            reserved,
+            volume_guid,
+            malformed_unc_missing_server,
+            malformed_unc_missing_share,
+        ] {
             push_dir_for(&mut dirs, &mut seen, PathBuf::from(raw), true);
         }
         assert_eq!(
@@ -2102,8 +2123,10 @@ mod tests {
                 PathBuf::from(&long_path),
                 PathBuf::from(reserved),
                 PathBuf::from(volume_guid),
+                PathBuf::from(malformed_unc_missing_server),
+                PathBuf::from(malformed_unc_missing_share),
             ],
-            "paths requiring verbatim syntax must remain intact"
+            "paths requiring verbatim syntax or malformed UNC paths must remain intact"
         );
 
         // On POSIX (`is_windows = false`), paths pass through unchanged.
