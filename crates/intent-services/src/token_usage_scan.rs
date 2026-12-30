@@ -82,7 +82,7 @@ mod tests {
     use intent_store::{EventQuery, JobSeed, Store};
 
     use super::{TokenUsageScanJob, DEFAULT_SCAN_INTERVAL, TOKEN_USAGE_SCAN_JOB};
-    use crate::events::EventBus;
+    use crate::events::{EventBus, SubscriptionFilter};
     use crate::jobs::{JobHandler, JobLimits};
     use crate::periodic_shutdown_tests::{entered, hold};
     use crate::Services;
@@ -174,6 +174,10 @@ mod tests {
     #[tokio::test]
     async fn a_due_scan_runs_as_a_job_and_announces_each_change() {
         let (svc, store, bus, workspaces, _dir) = services().await;
+        let mut sub = bus.subscribe(SubscriptionFilter {
+            event_types: vec!["workspace:tokenUsage-changed".into()],
+            ..Default::default()
+        });
         due_now(&store, HOUR).await;
         let runner = svc
             .spawn_job_runner(vec![Arc::new(TokenUsageScanJob::new(HOUR))], fast())
@@ -197,9 +201,24 @@ mod tests {
             "due after its period"
         );
         assert_eq!(scanned(&store, &workspaces).await, workspaces.len());
+        let mut announced = std::collections::HashMap::<WorkspaceId, usize>::new();
+        while announced.values().sum::<usize>() < workspaces.len() {
+            let batch = tokio::time::timeout(wait(), sub.recv())
+                .await
+                .expect("tokenUsage-changed broadcast")
+                .expect("subscription open");
+            for ev in batch {
+                *announced.entry(ev.workspace_id).or_default() += 1;
+            }
+        }
         runner.abort();
         bus.shutdown().await.unwrap();
         for ws in &workspaces {
+            assert_eq!(
+                announced.get(ws).copied(),
+                Some(1),
+                "one change, one broadcast"
+            );
             let events = store
                 .query_events(&EventQuery {
                     workspace_id: Some(ws.clone()),
@@ -208,7 +227,10 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            assert_eq!(events.len(), 1, "one change, one event");
+            assert!(
+                events.is_empty(),
+                "workspace:tokenUsage-changed must be broadcast-only (never persisted to event table)"
+            );
         }
     }
 

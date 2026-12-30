@@ -9100,6 +9100,7 @@ impl Services {
                         .iter()
                         .map(|row| (row.0.as_str(), row.6.as_str())),
                 );
+                token_usage::bound_token_usage(&mut usage);
                 usage.last_scan_at = Some(now_iso());
 
                 if guard_zero_regression
@@ -9132,15 +9133,17 @@ impl Services {
         };
         #[cfg(test)]
         self.hold_periodic_commit("token").await;
-        // Post-commit publish: commits serialize at the write pool but these
-        // publishes can interleave, so a subscriber may briefly observe the
-        // events out of commit order. Each event still carries a committed
+        // Post-commit transient broadcast: `workspace.token_usage` is the
+        // durable source of truth and no consumer queries
+        // `workspace:tokenUsage-changed` back from the event log, so keeping
+        // it broadcast-only prevents gigabytes of high-churn event rows
+        // (intent-hq/intent#12094). Commits serialize at the write pool while
+        // broadcasts can interleave; each event carries a committed bounded
         // snapshot and the next event/scan converges (pre-existing).
-        publish_event(
+        publish_event_transient(
             self.event_bus.as_ref(),
-            token_usage_changed_event(workspace_id, &usage),
-        )
-        .await;
+            &token_usage_changed_event(workspace_id, &usage),
+        );
         Ok(true)
     }
 
@@ -29374,7 +29377,11 @@ impl WorkspaceApi for Services {
             // default (empty, `lastScanAt: null`) snapshot before the first scan;
             // `NotFound` propagates so the router maps it to `-32602` (§5.23).
             let ws = store.get_workspace(&id).await?;
-            Ok(ws.token_usage.unwrap_or_default())
+            let mut usage = ws.token_usage.unwrap_or_default();
+            // Bound pre-upgrade oversized snapshots on read too (no-op once
+            // already within `TOKEN_USAGE_MAX_AGENTS`).
+            token_usage::bound_token_usage(&mut usage);
+            Ok(usage)
         })
     }
 

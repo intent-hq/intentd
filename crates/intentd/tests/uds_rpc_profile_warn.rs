@@ -1329,18 +1329,30 @@ async fn workspace_get_stays_within_size_budget_with_many_agents_and_prs() {
         "workspace.get exceeded the soft size budget, log:\n{log}"
     );
 
-    // 3. Full tokenUsage remains available on workspace.getTokenUsage.
+    // 3. `workspace.getTokenUsage` serves the workspace usage bounded to
+    // `TOKEN_USAGE_MAX_AGENTS` individual agents plus the `"other"` rollup
+    // (preserving exact totals even for pre-upgrade oversized DB rows).
     let usage_resp = rpc_with_params(
         &socket,
         "workspace.getTokenUsage",
         json!({ "workspaceId": workspace_id }),
     )
     .await;
+    let usage_obj = &usage_resp["result"]["tokenUsage"];
     assert_eq!(
-        usage_resp["result"]["tokenUsage"]["byAgentId"]
-            .as_object()
-            .map(serde_json::Map::len),
-        Some(497)
+        usage_obj["byAgentId"].as_object().map(serde_json::Map::len),
+        Some(intent_core::TOKEN_USAGE_MAX_AGENTS + 1)
+    );
+    assert_eq!(
+        usage_obj["agentNames"][intent_core::TOKEN_USAGE_OTHER_AGENT_ID],
+        format!(
+            "Other ({} agents)",
+            497 - intent_core::TOKEN_USAGE_MAX_AGENTS
+        )
+    );
+    assert_eq!(
+        usage_obj["totals"]["inputTokens"],
+        ws.token_usage.as_ref().unwrap().totals.input_tokens
     );
 
     // 4. Full 250-entry PR pool is recoverable via paged workspace.listPullRequests.

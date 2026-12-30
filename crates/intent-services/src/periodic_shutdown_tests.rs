@@ -79,6 +79,11 @@ async fn token_scan_committed_tally_survives_job_runner_abort() {
         .await
         .unwrap();
     let bus = EventBus::new(store.clone());
+    let mut sub = bus.subscribe(crate::events::SubscriptionFilter {
+        workspace_id: Some(ws.0.clone()),
+        event_types: vec!["workspace:tokenUsage-changed".into()],
+        ..Default::default()
+    });
     let svc = Services::new_with_file_secrets(
         store.clone(),
         intent_core::FileSecretStore::with_path(dir.path().join("secrets.json")),
@@ -117,6 +122,15 @@ async fn token_scan_committed_tally_survives_job_runner_abort() {
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     drain_held(&svc, &commit).await;
+    let batch = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        sub.recv(),
+    )
+    .await
+    .expect("tokenUsage-changed broadcast arrived after drain")
+    .expect("subscription open");
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].event_type, "workspace:tokenUsage-changed");
     bus.shutdown().await.unwrap();
     store.close().await;
     let reopened = Store::open(&path).await.unwrap();
@@ -134,6 +148,9 @@ async fn token_scan_committed_tally_survives_job_runner_abort() {
         })
         .await
         .unwrap();
-    assert_eq!(events.len(), 1);
+    assert!(
+        events.is_empty(),
+        "workspace:tokenUsage-changed is broadcast-only (never persisted)"
+    );
     reopened.close().await;
 }

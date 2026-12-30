@@ -735,7 +735,7 @@ pub(crate) async fn fetch_agent_usage_rows(
     workspace_id: &WorkspaceId,
 ) -> Result<Vec<AgentUsageRow>> {
     let session_sql = "SELECT id, name, COALESCE(NULLIF(resolved_model,''), model) AS model, token_usage, token_usage_baseline \
-        FROM agent_session WHERE workspace_id = ?";
+        FROM agent_session WHERE workspace_id = ? ORDER BY id";
     let session_rows = sqlx::query(session_sql)
         .bind(&workspace_id.0)
         .fetch_all(&mut *conn)

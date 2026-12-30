@@ -14,10 +14,14 @@
 //! without a store or bus; only the read + `workspace:tokenUsage-changed` event
 //! cross the wire (the scan itself has no RPC, §6.8).
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use intent_acp::session::Usage;
-use intent_core::{token_usage_reported, TokenUsage, TokenUsageTotals, UsageCost};
+use intent_core::{
+    token_usage_reported, TokenUsage, TokenUsageCrossFilterRow, TokenUsageTotals, UsageCost,
+    TOKEN_USAGE_MAX_AGENTS, TOKEN_USAGE_OTHER_AGENT_ID,
+};
 use serde_json::Value;
 
 /// Model key used when an agent session has no recorded model (§5.23 fallback).
@@ -153,6 +157,179 @@ pub(crate) fn agent_names<'a>(
             (!name.is_empty() && has_usage).then(|| (agent_id.to_string(), name.to_string()))
         })
         .collect()
+}
+
+/// Bound `usage`'s per-agent projections (`by_agent_id`, `by_agent_model`,
+/// `agent_names`) to at most [`TOKEN_USAGE_MAX_AGENTS`] individual agents plus
+/// one synthetic [`TOKEN_USAGE_OTHER_AGENT_ID`] rollup bucket (PROTOCOL §5.23).
+///
+/// Workspaces with `<= TOKEN_USAGE_MAX_AGENTS` distinct non-other agents pass
+/// through unchanged, and calling this on an already-bounded snapshot is a
+/// no-op (idempotent). `totals` and `by_model` stay exact, and reducing
+/// `by_agent_id` or `by_agent_model` still reproduces `totals` and `by_model`.
+pub(crate) fn bound_token_usage(usage: &mut TokenUsage) {
+    bound_token_usage_to(usage, TOKEN_USAGE_MAX_AGENTS);
+}
+
+#[derive(Default)]
+struct OtherModelRollup {
+    totals: TokenUsageTotals,
+    cost: CostBucket,
+    human_messages: u64,
+    agent_messages: u64,
+}
+
+fn other_agents_label(count: usize) -> String {
+    if count == 1 {
+        "Other (1 agent)".to_string()
+    } else {
+        format!("Other ({count} agents)")
+    }
+}
+
+pub(crate) fn bound_token_usage_to(usage: &mut TokenUsage, max_agents: usize) {
+    let mut non_other_ids: HashSet<String> = usage
+        .by_agent_id
+        .keys()
+        .filter(|id| id.as_str() != TOKEN_USAGE_OTHER_AGENT_ID)
+        .cloned()
+        .collect();
+    if let Some(rows) = &usage.by_agent_model {
+        for row in rows {
+            if row.agent_id != TOKEN_USAGE_OTHER_AGENT_ID {
+                non_other_ids.insert(row.agent_id.clone());
+            }
+        }
+    }
+    if non_other_ids.len() <= max_agents {
+        return;
+    }
+
+    let mut message_counts: HashMap<String, u64> = HashMap::new();
+    let mut has_cell_activity: HashSet<String> = HashSet::new();
+    if let Some(rows) = &usage.by_agent_model {
+        for row in rows {
+            if row.agent_id == TOKEN_USAGE_OTHER_AGENT_ID {
+                continue;
+            }
+            let msgs = row.human_messages.saturating_add(row.agent_messages);
+            if msgs > 0 || row.totals != TokenUsageTotals::default() {
+                has_cell_activity.insert(row.agent_id.clone());
+                let entry = message_counts.entry(row.agent_id.clone()).or_insert(0);
+                *entry = entry.saturating_add(msgs);
+            }
+        }
+    }
+
+    let mut active: Vec<(String, u64, u64, u64)> = Vec::new();
+    let mut inactive: HashSet<String> = HashSet::new();
+    for id in non_other_ids {
+        let totals = usage.by_agent_id.get(&id);
+        let has_totals = totals.is_some_and(|t| *t != TokenUsageTotals::default());
+        let msgs = message_counts.get(&id).copied().unwrap_or(0);
+        if has_totals || has_cell_activity.contains(&id) {
+            let processed = totals.map_or(0, |t| {
+                t.input_tokens
+                    .saturating_add(t.output_tokens)
+                    .saturating_add(t.thought_tokens)
+            });
+            let cache = totals.map_or(0, |t| {
+                t.cache_read_tokens.saturating_add(t.cache_creation_tokens)
+            });
+            active.push((id, processed, cache, msgs));
+        } else {
+            inactive.insert(id);
+        }
+    }
+
+    if !inactive.is_empty() {
+        usage.by_agent_id.retain(|id, _| !inactive.contains(id));
+        usage.agent_names.retain(|id, _| !inactive.contains(id));
+        if let Some(rows) = &mut usage.by_agent_model {
+            rows.retain(|row| !inactive.contains(&row.agent_id));
+        }
+    }
+
+    if active.len() <= max_agents {
+        return;
+    }
+
+    active.sort_by(|a, b| {
+        (Reverse(a.1), Reverse(a.2), Reverse(a.3), a.0.as_str()).cmp(&(
+            Reverse(b.1),
+            Reverse(b.2),
+            Reverse(b.3),
+            b.0.as_str(),
+        ))
+    });
+
+    let overflow_count = active.len().saturating_sub(max_agents);
+    let kept_ids: HashSet<String> = active
+        .into_iter()
+        .take(max_agents)
+        .map(|(id, _, _, _)| id)
+        .collect();
+    rollup_overflow_agents(usage, &kept_ids, overflow_count, max_agents);
+}
+
+fn rollup_overflow_agents(
+    usage: &mut TokenUsage,
+    kept_ids: &HashSet<String>,
+    overflow_count: usize,
+    max_agents: usize,
+) {
+    let mut other_totals = TokenUsageTotals::default();
+    let mut other_cost = CostBucket::default();
+    let mut next_by_agent = BTreeMap::new();
+    for (id, entry) in std::mem::take(&mut usage.by_agent_id) {
+        if kept_ids.contains(&id) {
+            next_by_agent.insert(id, entry);
+        } else {
+            add_totals(&mut other_totals, &entry);
+            other_cost.add(entry.cost.as_ref());
+        }
+    }
+    other_totals.cost = other_cost.resolve();
+    next_by_agent.insert(TOKEN_USAGE_OTHER_AGENT_ID.to_string(), other_totals);
+    usage.by_agent_id = next_by_agent;
+
+    if let Some(rows) = &mut usage.by_agent_model {
+        let mut kept_rows = Vec::with_capacity(rows.len().min(max_agents.saturating_mul(2) + 8));
+        let mut other_by_model: BTreeMap<String, OtherModelRollup> = BTreeMap::new();
+        for row in std::mem::take(rows) {
+            if kept_ids.contains(&row.agent_id) {
+                kept_rows.push(row);
+            } else {
+                let bucket = other_by_model.entry(row.model).or_default();
+                add_totals(&mut bucket.totals, &row.totals);
+                bucket.cost.add(row.totals.cost.as_ref());
+                bucket.human_messages = bucket.human_messages.saturating_add(row.human_messages);
+                bucket.agent_messages = bucket.agent_messages.saturating_add(row.agent_messages);
+            }
+        }
+        for (model, mut bucket) in other_by_model {
+            bucket.totals.cost = bucket.cost.resolve();
+            kept_rows.push(TokenUsageCrossFilterRow {
+                agent_id: TOKEN_USAGE_OTHER_AGENT_ID.to_string(),
+                model,
+                totals: bucket.totals,
+                human_messages: bucket.human_messages,
+                agent_messages: bucket.agent_messages,
+            });
+        }
+        kept_rows.sort_by(|a, b| {
+            a.agent_id
+                .cmp(&b.agent_id)
+                .then_with(|| a.model.cmp(&b.model))
+        });
+        *rows = kept_rows;
+    }
+
+    usage.agent_names.retain(|id, _| kept_ids.contains(id));
+    usage.agent_names.insert(
+        TOKEN_USAGE_OTHER_AGENT_ID.to_string(),
+        other_agents_label(overflow_count),
+    );
 }
 
 /// Map one end-of-turn ACP `Usage` report into [`TokenUsageTotals`].
@@ -733,5 +910,187 @@ mod tests {
         // Empty model fallback
         let tally2 = agent_token_tally_from_contents("agent-2", None, &contents);
         assert_eq!(tally2.model, "");
+    }
+
+    #[test]
+    fn bound_token_usage_caps_1050_agents_preserving_exact_totals_and_cross_filter_invariants() {
+        let mut tallies = Vec::new();
+        let mut cross_rows = Vec::new();
+        let mut names = Vec::new();
+        for i in 0_u64..1_050 {
+            let agent_id = format!("agent-{i:04}");
+            let model = if i % 3 == 0 {
+                "claude-opus-4-6"
+            } else if i % 3 == 1 {
+                "claude-sonnet-4-6"
+            } else {
+                "gpt-5.4"
+            };
+            let mut t = totals((i + 1) * 100, (i + 1) * 20, (i + 1) * 5, i % 7);
+            t.cost = Some(cost(0.01, "USD"));
+            tallies.push(AgentTokenTally {
+                agent_id: agent_id.clone(),
+                model: model.to_string(),
+                totals: t.clone(),
+            });
+            cross_rows.push(TokenUsageCrossFilterRow {
+                agent_id: agent_id.clone(),
+                model: model.to_string(),
+                totals: t,
+                human_messages: 1,
+                agent_messages: 2,
+            });
+            names.push((agent_id, format!("Agent #{i}")));
+        }
+        cross_rows.sort_by(|a, b| {
+            a.agent_id
+                .cmp(&b.agent_id)
+                .then_with(|| a.model.cmp(&b.model))
+        });
+        let mut usage = aggregate_token_usage(&tallies);
+        usage.by_agent_model = Some(cross_rows);
+        usage.agent_names = agent_names(
+            &usage.by_agent_id,
+            names.iter().map(|(id, n)| (id.as_str(), n.as_str())),
+        );
+        let expected_totals = usage.totals.clone();
+        let expected_by_model = usage.by_model.clone();
+        let unbounded_bytes = serde_json::to_vec(&usage).unwrap().len();
+        assert!(
+            unbounded_bytes > 250_000,
+            "unbounded 1,050-agent snapshot should reproduce the bloat: {unbounded_bytes} B"
+        );
+
+        bound_token_usage(&mut usage);
+
+        // Strictly bounded size and cardinality.
+        assert_eq!(usage.by_agent_id.len(), TOKEN_USAGE_MAX_AGENTS + 1);
+        assert!(usage.by_agent_id.contains_key(TOKEN_USAGE_OTHER_AGENT_ID));
+        assert_eq!(
+            usage
+                .agent_names
+                .get(TOKEN_USAGE_OTHER_AGENT_ID)
+                .map(String::as_str),
+            Some("Other (1000 agents)")
+        );
+        // Top-ranked agents (highest i) kept individually.
+        assert!(usage.by_agent_id.contains_key("agent-1049"));
+        assert!(usage.by_agent_id.contains_key("agent-1000"));
+        assert!(!usage.by_agent_id.contains_key("agent-0999"));
+        let bounded_bytes = serde_json::to_vec(&usage).unwrap().len();
+        assert!(
+            bounded_bytes < 40_000,
+            "bounded snapshot must stay small O(1): {bounded_bytes} B"
+        );
+
+        // Totals and per-model aggregates stay exact.
+        assert_eq!(usage.totals, expected_totals);
+        assert_eq!(usage.by_model, expected_by_model);
+
+        // Reducing byAgentId reproduces totals exactly.
+        let mut sum_agents = TokenUsageTotals::default();
+        for entry in usage.by_agent_id.values() {
+            add_totals(&mut sum_agents, entry);
+        }
+        assert_eq!(sum_agents.input_tokens, expected_totals.input_tokens);
+        assert_eq!(sum_agents.output_tokens, expected_totals.output_tokens);
+        assert_eq!(
+            sum_agents.cache_read_tokens,
+            expected_totals.cache_read_tokens
+        );
+        assert_eq!(
+            sum_agents.cache_creation_tokens,
+            expected_totals.cache_creation_tokens
+        );
+        assert_eq!(sum_agents.thought_tokens, expected_totals.thought_tokens);
+
+        // Reducing byAgentModel reproduces byModel and exact message counts,
+        // and rows remain strictly unique and sorted by (agentId, model).
+        let rows = usage.by_agent_model.as_ref().unwrap();
+        for pair in rows.windows(2) {
+            assert!(
+                (&pair[0].agent_id, &pair[0].model) < (&pair[1].agent_id, &pair[1].model),
+                "byAgentModel must stay unique and sorted"
+            );
+        }
+        let mut sum_by_model: BTreeMap<String, TokenUsageTotals> = BTreeMap::new();
+        let mut total_human = 0_u64;
+        let mut total_agent = 0_u64;
+        for row in rows {
+            add_totals(
+                sum_by_model.entry(row.model.clone()).or_default(),
+                &row.totals,
+            );
+            total_human += row.human_messages;
+            total_agent += row.agent_messages;
+        }
+        assert_eq!(total_human, 1_050);
+        assert_eq!(total_agent, 2_100);
+        for (model, expected) in &expected_by_model {
+            let actual = &sum_by_model[model];
+            assert_eq!(actual.input_tokens, expected.input_tokens, "model {model}");
+            assert_eq!(
+                actual.output_tokens, expected.output_tokens,
+                "model {model}"
+            );
+            assert_eq!(
+                actual.thought_tokens, expected.thought_tokens,
+                "model {model}"
+            );
+        }
+
+        // Idempotent: bounding an already-bounded snapshot changes nothing.
+        let snapshot_after_first = usage.clone();
+        bound_token_usage(&mut usage);
+        assert_eq!(usage, snapshot_after_first);
+    }
+
+    #[test]
+    fn bound_token_usage_drops_zero_usage_agents_before_rolling_into_other() {
+        let mut tallies = Vec::new();
+        for i in 0_u64..80 {
+            let t = if i < 10 {
+                totals(100 + i, 10, 0, 0)
+            } else {
+                TokenUsageTotals::default()
+            };
+            tallies.push(AgentTokenTally {
+                agent_id: format!("agent-{i:03}"),
+                model: "sonnet-4".to_string(),
+                totals: t,
+            });
+        }
+        let mut usage = aggregate_token_usage(&tallies);
+        usage.by_agent_model = Some(Vec::new());
+        bound_token_usage(&mut usage);
+        assert_eq!(usage.by_agent_id.len(), 10);
+        assert!(!usage.by_agent_id.contains_key(TOKEN_USAGE_OTHER_AGENT_ID));
+    }
+
+    #[test]
+    fn bound_token_usage_singular_other_label_and_legacy_none_cross_filter() {
+        let mut tallies = Vec::new();
+        for i in 0_u64..4 {
+            tallies.push(AgentTokenTally {
+                agent_id: format!("agent-{i}"),
+                model: "sonnet-4".to_string(),
+                totals: totals((i + 1) * 10, 1, 0, 0),
+            });
+        }
+        let mut usage = aggregate_token_usage(&tallies);
+        assert!(usage.by_agent_model.is_none());
+        bound_token_usage_to(&mut usage, 3);
+        assert_eq!(usage.by_agent_id.len(), 4);
+        assert_eq!(
+            usage
+                .agent_names
+                .get(TOKEN_USAGE_OTHER_AGENT_ID)
+                .map(String::as_str),
+            Some("Other (1 agent)")
+        );
+        assert!(
+            usage.by_agent_model.is_none(),
+            "legacy snapshots with absent byAgentModel must keep it absent"
+        );
     }
 }

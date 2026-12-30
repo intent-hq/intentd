@@ -500,14 +500,32 @@ pub fn prewarm_login_shell_path() {
 }
 
 /// Helper to push a directory to the list if it's not empty and not already seen.
+/// Push a directory onto `dirs` if non-empty and not already present in `seen`.
+///
+/// On Windows, strips any verbatim prefix (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\server\share` -> `\\server\share`) when a plain form names the
+/// same path so child processes (`cmd.exe`, `npx.cmd`, Node.js) never receive
+/// verbatim `PATH` entries and verbatim/plain duplicates collapse to one entry.
 pub fn push_dir<S: std::hash::BuildHasher>(
     dirs: &mut Vec<PathBuf>,
     seen: &mut HashSet<PathBuf, S>,
     dir: PathBuf,
 ) {
+    push_dir_for(dirs, seen, dir, cfg!(windows));
+}
+
+/// [`push_dir`] parametrized on the platform (test seam — Windows CI is
+/// disabled, so the Windows verbatim-stripping arm is unit-tested on POSIX).
+pub fn push_dir_for<S: std::hash::BuildHasher>(
+    dirs: &mut Vec<PathBuf>,
+    seen: &mut HashSet<PathBuf, S>,
+    dir: PathBuf,
+    is_windows: bool,
+) {
     if dir.as_os_str().is_empty() {
         return;
     }
+    let dir = simplify_path_for(dir, is_windows);
     if seen.insert(dir.clone()) {
         dirs.push(dir);
     }
@@ -824,6 +842,112 @@ pub async fn canonicalize_async(path: impl AsRef<Path>) -> std::io::Result<PathB
 #[must_use]
 pub fn simplify_path(path: &Path) -> &Path {
     dunce::simplified(path)
+}
+
+/// Owned, platform-parametrized counterpart to [`simplify_path`] (test seam —
+/// lets POSIX tests exercise Windows `\\?\` stripping on synthetic paths).
+/// On Windows, drive paths delegate to `dunce::simplified` and safe
+/// `\\?\UNC\server\share\...` paths simplify to `\\server\share\...`
+/// (`dunce 1.0` leaves `Prefix::VerbatimUNC` untouched).
+#[must_use]
+pub fn simplify_path_for(path: PathBuf, is_windows: bool) -> PathBuf {
+    if !is_windows {
+        return path;
+    }
+    #[cfg(windows)]
+    {
+        let simplified = dunce::simplified(&path).to_path_buf();
+        simplify_windows_verbatim_unc(simplified)
+    }
+    #[cfg(not(windows))]
+    {
+        simplify_windows_verbatim_str(path)
+    }
+}
+
+const WINDOWS_MAX_PATH: usize = 260;
+
+fn is_windows_reserved_device_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn windows_segments_safe(rest: &str) -> bool {
+    if rest.contains('/') {
+        return false;
+    }
+    for seg in rest.split('\\') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." || seg.ends_with('.') || seg.ends_with(' ') {
+            return false;
+        }
+        if is_windows_reserved_device_name(seg) {
+            return false;
+        }
+    }
+    true
+}
+
+fn simplify_windows_verbatim_unc(path: PathBuf) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    let Some(unc) = raw.strip_prefix(r"\\?\UNC\") else {
+        return path;
+    };
+    let mut parts = unc.split('\\');
+    let has_server_and_share =
+        parts.next().is_some_and(|s| !s.is_empty()) && parts.next().is_some_and(|s| !s.is_empty());
+    if has_server_and_share && unc.len() + 2 <= WINDOWS_MAX_PATH && windows_segments_safe(unc) {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    path
+}
+
+#[cfg(not(windows))]
+fn simplify_windows_verbatim_str(path: PathBuf) -> PathBuf {
+    let path = simplify_windows_verbatim_unc(path);
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        let is_drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\';
+        if is_drive && rest.len() <= WINDOWS_MAX_PATH && windows_segments_safe(&rest[3..]) {
+            return PathBuf::from(rest);
+        }
+    }
+    path
 }
 
 /// Compare two Windows `Component::Prefix` values treating verbatim disk/UNC
@@ -1931,5 +2055,89 @@ mod tests {
             simplify_path(Path::new(r"\\?\C:\repo\sub")),
             Path::new(r"C:\repo\sub")
         );
+    }
+
+    #[test]
+    fn push_dir_strips_windows_verbatim_prefix_and_deduplicates() {
+        let mut dirs = Vec::new();
+        let mut seen = HashSet::new();
+
+        push_dir_for(
+            &mut dirs,
+            &mut seen,
+            PathBuf::from(r"\\?\C:\Program Files\nodejs"),
+            true,
+        );
+        push_dir_for(
+            &mut dirs,
+            &mut seen,
+            PathBuf::from(r"C:\Program Files\nodejs"),
+            true,
+        );
+        push_dir_for(
+            &mut dirs,
+            &mut seen,
+            PathBuf::from(r"\\?\UNC\server\share\nodejs"),
+            true,
+        );
+        push_dir_for(
+            &mut dirs,
+            &mut seen,
+            PathBuf::from(r"\\server\share\nodejs"),
+            true,
+        );
+
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from(r"C:\Program Files\nodejs"),
+                PathBuf::from(r"\\server\share\nodejs"),
+            ],
+            "verbatim drive and UNC paths must simplify and deduplicate against plain entries"
+        );
+    }
+
+    #[test]
+    fn push_dir_preserves_windows_verbatim_when_required_and_noop_on_posix() {
+        let mut dirs = Vec::new();
+        let mut seen = HashSet::new();
+
+        let long_path = format!(r"\\?\C:\{}\nodejs", "a".repeat(260));
+        let reserved = r"\\?\C:\tools\NUL\bin";
+        let volume_guid = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\nodejs";
+        let malformed_unc_missing_server = r"\\?\UNC\\share\nodejs";
+        let malformed_unc_missing_share = r"\\?\UNC\server\";
+
+        for raw in [
+            long_path.as_str(),
+            reserved,
+            volume_guid,
+            malformed_unc_missing_server,
+            malformed_unc_missing_share,
+        ] {
+            push_dir_for(&mut dirs, &mut seen, PathBuf::from(raw), true);
+        }
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from(&long_path),
+                PathBuf::from(reserved),
+                PathBuf::from(volume_guid),
+                PathBuf::from(malformed_unc_missing_server),
+                PathBuf::from(malformed_unc_missing_share),
+            ],
+            "paths requiring verbatim syntax or malformed UNC paths must remain intact"
+        );
+
+        // On POSIX (`is_windows = false`), paths pass through unchanged.
+        let mut posix_dirs = Vec::new();
+        let mut posix_seen = HashSet::new();
+        push_dir_for(
+            &mut posix_dirs,
+            &mut posix_seen,
+            PathBuf::from("/usr/local/bin"),
+            false,
+        );
+        assert_eq!(posix_dirs, vec![PathBuf::from("/usr/local/bin")]);
     }
 }
