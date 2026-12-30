@@ -1927,18 +1927,33 @@ fn auto_allow_once_partition() {
     }
 }
 
-/// Only Cursor carries a prompt-only provider note (its native-subagent
-/// restriction).
+/// Only Antigravity and Cursor carry a prompt-only provider note (their
+/// native-subagent restrictions).
 #[test]
 fn system_prompt_note_partition() {
     for id in all_provider_ids() {
         let note = find_provider(id).unwrap().system_prompt_note;
-        assert_eq!(note.is_some(), id == "cursor", "{id}");
+        assert_eq!(
+            note.is_some(),
+            matches!(id, "antigravity" | "cursor"),
+            "{id}"
+        );
     }
-    let note = find_provider("cursor").unwrap().system_prompt_note.unwrap();
+    let cursor_note = find_provider("cursor").unwrap().system_prompt_note.unwrap();
     assert!(
-        note.contains("Task") && note.contains("ws.agent.delegate"),
-        "{note}"
+        cursor_note.contains("Task") && cursor_note.contains("ws.agent.delegate"),
+        "{cursor_note}"
+    );
+    let agy_note = find_provider("antigravity")
+        .unwrap()
+        .system_prompt_note
+        .unwrap();
+    assert!(
+        agy_note.contains("invoke_subagent")
+            && agy_note.contains("define_subagent")
+            && agy_note.contains("ws.agent.create")
+            && agy_note.contains("ws.agent.delegate"),
+        "{agy_note}"
     );
 }
 

@@ -84,13 +84,14 @@ const REALISTIC_MAX_RATIO: f64 = 0.5;
 /// workspace-lineage map entries and `details()` fields (+54 chars), and
 /// 3.20's "Link other agents" section in `common.md` (+373 chars), and
 /// 3.22's isolated sub-agents sentence (+109 chars), and the `ws.secret.*`
-/// capability-map entry mentioning scripts (+10 chars). Revisit if
-/// either CLI's native load can be confirmed: add it to `native_rules` and drop
-/// its row.
+/// capability-map entry mentioning scripts (+10 chars), and Antigravity's
+/// `ANTIGRAVITY_SUBAGENT_PROMPT_NOTE` (+361 chars, antigravity only). Revisit
+/// if either CLI's native load can be confirmed: add it to `native_rules` and
+/// drop its row.
 const REALISTIC_INJECTED_RULES_CEILING: &[(&str, usize, usize)] = &[
     ("droid", 59_388, 57_452),
     ("grok", 59_388, 57_452),
-    ("antigravity", 59_388, 57_452),
+    ("antigravity", 59_749, 57_813),
 ];
 
 /// Clean-fixture ceiling per provider: `(provider, top-level chars,
@@ -110,7 +111,9 @@ const REALISTIC_INJECTED_RULES_CEILING: &[(&str, usize, usize)] = &[
 /// list and withdraw their own pending questions),
 /// and 3.22's isolated sub-agents sentence (+109 chars),
 /// and `ws.agent.retireChild` in the capability map (+13 chars),
-/// and the `ws.secret.*` capability-map entry mentioning scripts (+10 chars).
+/// and the `ws.secret.*` capability-map entry mentioning scripts (+10 chars),
+/// and Antigravity's `ANTIGRAVITY_SUBAGENT_PROMPT_NOTE` (+361 chars,
+/// antigravity only).
 /// Lower each row again as further cuts land.
 const CLEAN_CEILING: &[(&str, usize, usize)] = &[
     ("auggie", 28_651, 26_715),
@@ -122,7 +125,7 @@ const CLEAN_CEILING: &[(&str, usize, usize)] = &[
     ("pi", 28_651, 26_715),
     ("droid", 28_930, 26_994),
     ("grok", 28_930, 26_994),
-    ("antigravity", 28_930, 26_994),
+    ("antigravity", 29_291, 27_355),
     ("cursor", 28_879, 26_943),
     ("dsh", 28_651, 26_715),
     ("mock", 28_651, 26_715),
