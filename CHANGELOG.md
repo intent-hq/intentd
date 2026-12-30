@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.570] - 2026-12-30
+
+### 🐛 Bug Fixes
+
+- *(attachments)* Eliminate home mirror eviction race and add home/object fallbacks ([#4775](https://github.com/intent-hq/intentd/pull/4775))
+
+
 ## [0.11.569] - 2026-12-29
 
 ### 🧪 Testing
