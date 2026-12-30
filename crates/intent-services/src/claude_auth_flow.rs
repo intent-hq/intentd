@@ -981,7 +981,7 @@ async fn resolve_claude_binary(
     }
 
     if let Some(bundled) = intent_providers::adapter_cli::missing_fallback("claude-code") {
-        let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+        let home = crate::bundled_cli::default_home();
         if let Some(root) = home.as_deref().and_then(crate::bundled_cli::root_in) {
             match crate::bundled_cli::ensure(&root, InstalledCli::Claude, &bundled).await {
                 Ok(runtime) => return Ok(runtime.path().to_path_buf()),
