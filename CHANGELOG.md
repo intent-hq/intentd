@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.572] - 2026-12-30
+
+### 🐛 Bug Fixes
+
+- *(antigravity)* Add prompt-only native-subagent restriction ([#4781](https://github.com/intent-hq/intentd/pull/4781))
+
+
 ## [0.11.571] - 2026-12-30
 
 ### 🐛 Bug Fixes
