@@ -313,9 +313,35 @@ struct AttachedAttachmentState {
 #[derive(Clone, Default)]
 pub(crate) struct AttachedAttachmentInvalidations {
     inner: Arc<Mutex<HashMap<(WorkspaceId, HomeId), AttachedAttachmentState>>>,
+    mirror_locks: Arc<Mutex<HashMap<WorkspaceId, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
 }
 
 impl AttachedAttachmentInvalidations {
+    /// Serialize local-disk attachment mirror writes and evictions per
+    /// workspace so concurrent `keep_home_copy`, `publish_home_events`, and
+    /// post-mutation eviction never race or TOCTOU-delete a freshly written
+    /// mirror file. Never held across network RPCs or object-backed uploads.
+    pub(crate) async fn lock_local_mirror(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut map = self
+                .mirror_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = map.get(workspace_id).and_then(std::sync::Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(tokio::sync::Mutex::new(()));
+                map.insert(workspace_id.clone(), Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        lock.lock_owned().await
+    }
+
     fn is_fresh(
         &self,
         workspace_id: &WorkspaceId,
@@ -717,6 +743,10 @@ impl Services {
                         }
                         if let Some(worktree) = row.as_ref().and_then(crate::git_ops::worktree_path)
                         {
+                            let _mirror_guard = self
+                                .attached_attachment_invalidations
+                                .lock_local_mirror(&workspace_id)
+                                .await;
                             let verified =
                                 reconcile_local_attachments_dir(&worktree, remote_files).await;
                             self.attached_attachment_invalidations.set_reconciled(
@@ -741,40 +771,63 @@ impl Services {
                     if let Some(worktree) = row.as_ref().and_then(crate::git_ops::worktree_path) {
                         match classify_local_attachment_target(&worktree, raw) {
                             Some(LocalAttachmentTarget::Directory) => {
+                                let _mirror_guard = self
+                                    .attached_attachment_invalidations
+                                    .lock_local_mirror(&workspace_id)
+                                    .await;
                                 evict_local_attachments_dir(&worktree).await;
                                 self.attached_attachment_invalidations
                                     .clear_fresh(&workspace_id, &frame.home_id);
                                 continue;
                             }
                             Some(LocalAttachmentTarget::File(norm_rel)) => {
-                                let matched_local = if event.event_type == "file:deleted" {
-                                    false
-                                } else {
-                                    match data.get("sha256").and_then(Value::as_str) {
-                                        Some(expected) if !expected.is_empty() => {
-                                            local_attachment_sha256(&worktree, &norm_rel)
-                                                .await
-                                                .as_deref()
-                                                == Some(expected)
-                                        }
-                                        _ => false,
-                                    }
-                                };
-                                if matched_local {
-                                    self.attached_attachment_invalidations
-                                        .mark_verified_from_home(
-                                            &workspace_id,
-                                            &frame.home_id,
-                                            node_id,
-                                            &norm_rel,
-                                        );
-                                } else {
+                                let _mirror_guard = self
+                                    .attached_attachment_invalidations
+                                    .lock_local_mirror(&workspace_id)
+                                    .await;
+                                if event.event_type == "file:deleted" {
                                     evict_local_attachment_file(&worktree, &norm_rel).await;
                                     self.attached_attachment_invalidations.invalidate_path(
                                         &workspace_id,
                                         &frame.home_id,
                                         &norm_rel,
                                     );
+                                } else {
+                                    let local_sha =
+                                        local_attachment_sha256(&worktree, &norm_rel).await;
+                                    let expected = data
+                                        .get("sha256")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty());
+                                    match (local_sha.as_deref(), expected) {
+                                        (Some(local), Some(expected)) if local == expected => {
+                                            self.attached_attachment_invalidations
+                                                .mark_verified_from_home(
+                                                    &workspace_id,
+                                                    &frame.home_id,
+                                                    node_id,
+                                                    &norm_rel,
+                                                );
+                                        }
+                                        (Some(_), _) => {
+                                            evict_local_attachment_file(&worktree, &norm_rel).await;
+                                            self.attached_attachment_invalidations.invalidate_path(
+                                                &workspace_id,
+                                                &frame.home_id,
+                                                &norm_rel,
+                                            );
+                                        }
+                                        (None, _) => {
+                                            // No local mirror copy exists yet (e.g. `file:created`
+                                            // arrived before `keep_home_copy`): never issue a blind
+                                            // delete that could race a concurrent write.
+                                            self.attached_attachment_invalidations.invalidate_path(
+                                                &workspace_id,
+                                                &frame.home_id,
+                                                &norm_rel,
+                                            );
+                                        }
+                                    }
                                 }
                                 // Keep internal `.intent/attachments` invalidation
                                 // signals off the client-visible `file:*` stream.
@@ -1067,18 +1120,24 @@ impl Services {
         };
         if result.is_ok() {
             if let Some(wt) = worktree.as_deref() {
-                if evict_plan.evict_dir {
-                    evict_local_attachments_dir(wt).await;
-                    self.attached_attachment_invalidations
-                        .clear_fresh(workspace_id, &home.home_id);
-                } else {
-                    for norm_rel in evict_plan.files {
-                        evict_local_attachment_file(wt, &norm_rel).await;
-                        self.attached_attachment_invalidations.invalidate_path(
-                            workspace_id,
-                            &home.home_id,
-                            &norm_rel,
-                        );
+                if evict_plan.evict_dir || !evict_plan.files.is_empty() {
+                    let _mirror_guard = self
+                        .attached_attachment_invalidations
+                        .lock_local_mirror(workspace_id)
+                        .await;
+                    if evict_plan.evict_dir {
+                        evict_local_attachments_dir(wt).await;
+                        self.attached_attachment_invalidations
+                            .clear_fresh(workspace_id, &home.home_id);
+                    } else {
+                        for norm_rel in evict_plan.files {
+                            evict_local_attachment_file(wt, &norm_rel).await;
+                            self.attached_attachment_invalidations.invalidate_path(
+                                workspace_id,
+                                &home.home_id,
+                                &norm_rel,
+                            );
+                        }
                     }
                 }
             }
@@ -1417,6 +1476,15 @@ impl Services {
         let root_opt = (!root.is_empty()).then_some(root.as_str());
         let blobs = self.attachment_blobs();
         let object_backed = blobs.is_object_backed();
+        let _mirror_guard = if object_backed {
+            None
+        } else {
+            Some(
+                self.attached_attachment_invalidations
+                    .lock_local_mirror(workspace_id)
+                    .await,
+            )
+        };
         let kept = blobs
             .keep_home_copy(workspace_id, &id, root_opt, &path, source)
             .await?;
@@ -1626,6 +1694,190 @@ impl Services {
             .await?
             .map_err(|error| home_error(&error))
     }
+
+    /// Read a workspace attachment's bytes directly from its `machine_home` via
+    /// `file.readChunk` in pieces of at most [`HOME_PIECE_BYTES`]. Used as a
+    /// fallback when the orchestrator's local mirror copy is missing or evicted.
+    pub(crate) async fn read_attachment_from_home(
+        &self,
+        home: &WorkspaceHome,
+        workspace_id: &WorkspaceId,
+        stored_path: &str,
+        max_bytes: u64,
+        range: Option<(u64, u64)>,
+        include_sha256: bool,
+    ) -> Result<HomeAttachmentRead> {
+        let rel = crate::file_ops::normalize_attachment_rel_path(stored_path)
+            .ok_or_else(|| Error::InvalidParams(format!("stored path is unsafe: {stored_path}")))?;
+        let fetch_chunk = |offset: u64, length: u64| {
+            let rel = rel.clone();
+            async move {
+                let mut params = Map::new();
+                params.insert("path".into(), json!(rel));
+                params.insert("offset".into(), json!(offset));
+                params.insert("length".into(), json!(length));
+                let reply = self
+                    .attachment_call(home, workspace_id, "file.readChunk", params)
+                    .await?;
+                let total_size = reply
+                    .get("size")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| Error::Internal("home file.readChunk missing size".into()))?;
+                let encoded = reply
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Error::Internal("home file.readChunk missing content".into()))?;
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .map_err(|e| {
+                        Error::Internal(format!("home file.readChunk invalid base64: {e}"))
+                    })?;
+                Ok::<(Vec<u8>, u64), Error>((decoded, total_size))
+            }
+        };
+
+        let piece_cap = HOME_PIECE_BYTES as u64;
+        let premature_eof = |cur: u64, expected: u64, observed_size: Option<u64>| {
+            let detail = match observed_size {
+                Some(obs) if obs != expected => format!(
+                    "home attachment changed during read ({rel}: expected {expected} bytes, now {obs} bytes at offset {cur})"
+                ),
+                _ => format!(
+                    "home attachment ended early during read ({rel}: expected {expected} bytes, got EOF at offset {cur})"
+                ),
+            };
+            Error::Internal(detail)
+        };
+        if let Some((offset, length)) = range {
+            let want_total = length.min(max_bytes);
+            let first_len = piece_cap.min(want_total.max(1));
+            let (first_bytes, total_size) = fetch_chunk(offset, first_len).await?;
+            crate::file_ops::check_attachment_size(total_size)?;
+            if offset > total_size {
+                return Err(Error::InvalidParams(format!(
+                    "attachment-range-invalid: offset {offset} is past the end ({total_size} bytes)"
+                )));
+            }
+            let target = want_total.min(total_size.saturating_sub(offset));
+            if target > 0 && first_bytes.is_empty() {
+                return Err(premature_eof(offset, total_size, Some(total_size)));
+            }
+            let mut bytes = Vec::with_capacity(usize::try_from(target).unwrap_or(0));
+            if want_total > 0 && !first_bytes.is_empty() {
+                let take = usize::try_from(target)
+                    .unwrap_or(usize::MAX)
+                    .min(first_bytes.len());
+                bytes.extend_from_slice(&first_bytes[..take]);
+            }
+            while (bytes.len() as u64) < target {
+                let remaining = target - bytes.len() as u64;
+                let cur = offset.saturating_add(bytes.len() as u64);
+                let (chunk, chunk_size) = fetch_chunk(cur, piece_cap.min(remaining)).await?;
+                if chunk_size != total_size || chunk.is_empty() {
+                    return Err(premature_eof(cur, total_size, Some(chunk_size)));
+                }
+                let take = usize::try_from(remaining)
+                    .unwrap_or(usize::MAX)
+                    .min(chunk.len());
+                bytes.extend_from_slice(&chunk[..take]);
+            }
+            let sha256 = if include_sha256 {
+                let mut hasher = sha2::Sha256::new();
+                let mut hashed_offset = 0u64;
+                if offset == 0 {
+                    hasher.update(&bytes);
+                    hashed_offset = bytes.len() as u64;
+                }
+                while hashed_offset < total_size {
+                    let remaining = total_size - hashed_offset;
+                    let (chunk, chunk_size) =
+                        fetch_chunk(hashed_offset, piece_cap.min(remaining)).await?;
+                    if chunk_size != total_size || chunk.is_empty() {
+                        return Err(premature_eof(hashed_offset, total_size, Some(chunk_size)));
+                    }
+                    let take = usize::try_from(remaining)
+                        .unwrap_or(usize::MAX)
+                        .min(chunk.len());
+                    hasher.update(&chunk[..take]);
+                    hashed_offset = hashed_offset.saturating_add(take as u64);
+                }
+                Some(format_sha256_hex(hasher.finalize().as_slice()))
+            } else {
+                None
+            };
+            Ok(HomeAttachmentRead {
+                bytes,
+                total_size,
+                sha256,
+            })
+        } else {
+            let first_len = piece_cap.min(max_bytes.max(1));
+            let (first_bytes, total_size) = fetch_chunk(0, first_len).await?;
+            crate::file_ops::check_attachment_size(total_size)?;
+            if total_size > max_bytes {
+                return Err(Error::InvalidParams(format!(
+                    "attachment-too-large-for-link: {total_size} bytes exceeds limit {max_bytes} bytes"
+                )));
+            }
+            if total_size > 0 && first_bytes.is_empty() {
+                return Err(premature_eof(0, total_size, Some(total_size)));
+            }
+            let mut bytes = Vec::with_capacity(usize::try_from(total_size).unwrap_or(0));
+            bytes.extend_from_slice(&first_bytes);
+            if bytes.len() as u64 > max_bytes {
+                return Err(Error::InvalidParams(format!(
+                    "attachment-too-large-for-link: {} bytes exceeds limit {max_bytes} bytes",
+                    bytes.len()
+                )));
+            }
+            while (bytes.len() as u64) < total_size {
+                let offset = bytes.len() as u64;
+                let remaining = total_size - offset;
+                let (chunk, chunk_size) = fetch_chunk(offset, piece_cap.min(remaining)).await?;
+                if chunk_size != total_size || chunk.is_empty() {
+                    return Err(premature_eof(offset, total_size, Some(chunk_size)));
+                }
+                if (bytes.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+                    return Err(Error::InvalidParams(format!(
+                        "attachment-too-large-for-link: attachment exceeds limit {max_bytes} bytes"
+                    )));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            if bytes.len() as u64 != total_size {
+                return Err(premature_eof(
+                    bytes.len() as u64,
+                    total_size,
+                    Some(bytes.len() as u64),
+                ));
+            }
+            let sha256 = include_sha256.then(|| {
+                let digest = sha2::Sha256::digest(&bytes);
+                format_sha256_hex(digest.as_slice())
+            });
+            Ok(HomeAttachmentRead {
+                bytes,
+                total_size,
+                sha256,
+            })
+        }
+    }
+}
+
+pub(crate) struct HomeAttachmentRead {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) total_size: u64,
+    pub(crate) sha256: Option<String>,
+}
+
+fn format_sha256_hex(digest: &[u8]) -> String {
+    digest
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
 }
 
 /// The home's upload session of one placement: aborted when dropped
@@ -1658,12 +1910,26 @@ impl Drop for OpenUpload {
 }
 
 /// The home's error for an attachment call, as a domain error: its
-/// message, `-32602` as invalid params, anything else internal.
+/// message, `-32602` as invalid params, anything else internal (surfacing a
+/// string `data` detail when the RPC envelope used the generic `"Internal
+/// error"` message, as `router::domain_to_rpc` does for `Error::PathNotFound`).
 pub(crate) fn home_error(error: &intent_core::node_link::HomeCallError) -> Error {
     if error.code == -32602 {
         Error::InvalidParams(error.message.clone())
     } else {
-        Error::Internal(error.message.clone())
+        let detail = error
+            .data
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let message = match detail {
+            Some(detail) if error.message.eq_ignore_ascii_case("internal error") => {
+                detail.to_owned()
+            }
+            _ => error.message.clone(),
+        };
+        Error::Internal(message)
     }
 }
 

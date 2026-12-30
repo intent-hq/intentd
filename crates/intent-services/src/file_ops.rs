@@ -573,17 +573,14 @@ pub(crate) fn place_attachment(
         std::fs::write(&marker, "*\n").map_err(|e: std::io::Error| io_err(&e))?;
     }
 
+    let staged = stage_attachment_temp(&dir, source)?;
     let (stem, ext) = split_name(&name);
     let mut chosen = name.clone();
     let mut n = 2u32;
-    let full = loop {
+    loop {
         let candidate = dir.join(&chosen);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(_) => break candidate,
+        match std::fs::hard_link(staged.path(), &candidate) {
+            Ok(()) => break,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 chosen = if n > 1000 {
                     format!("{stem}-{}{ext}", uuid::Uuid::new_v4().simple())
@@ -592,24 +589,65 @@ pub(crate) fn place_attachment(
                 };
                 n += 1;
             }
+            Err(e) if hard_link_unsupported(&e) => {
+                claim_and_copy_fallback(&dir, staged.path(), stem, ext, &mut chosen, &mut n)?;
+                break;
+            }
             Err(e) => return Err(io_err(&e)),
         }
-    };
+    }
+    let size = staged.size();
+    drop(staged);
+    let rel = format!("{ATTACHMENTS_DIR}/{chosen}");
+    Ok(json!({
+        "ok": true,
+        "path": rel,
+        "fileName": chosen,
+        "size": size,
+    }))
+}
 
+struct StagedAttachmentTemp {
+    path: PathBuf,
+    size: u64,
+}
+
+impl StagedAttachmentTemp {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+impl Drop for StagedAttachmentTemp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Write an attachment payload to a hidden temp file in `.intent/` (outside
+/// `.intent/attachments/`) so watchers of `.intent/attachments/` never observe
+/// a 0-byte or partially written file before `hard_link` publishes it.
+fn stage_attachment_temp(
+    attachments_dir: &Path,
+    source: &AttachmentSource<'_>,
+) -> Result<StagedAttachmentTemp> {
+    let staging_dir = attachments_dir.parent().unwrap_or(attachments_dir);
+    let path = staging_dir.join(format!(".att-{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut guard = StagedAttachmentTemp { path, size: 0 };
     let size = match source {
         AttachmentSource::Bytes(bytes) => {
-            std::fs::write(&full, bytes).map_err(|e: std::io::Error| {
-                let _ = std::fs::remove_file(&full);
-                io_err(&e)
-            })?;
+            std::fs::write(&guard.path, bytes).map_err(|e: std::io::Error| io_err(&e))?;
             bytes.len() as u64
         }
         // The stat above classified the common cases; this residual arm
         // covers races (file replaced/removed between stat and copy) and
         // genuine I/O failures.
-        AttachmentSource::CopyFrom(src) => std::fs::copy(src, &full).map_err(|e| {
-            let _ = std::fs::remove_file(&full);
-            match e.kind() {
+        AttachmentSource::CopyFrom(src) => {
+            std::fs::copy(src, &guard.path).map_err(|e| match e.kind() {
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
                     Error::InvalidParams(format!("sourcePath does not exist: {}", src.display()))
                 }
@@ -625,16 +663,65 @@ pub(crate) fn place_attachment(
                     src.display()
                 )),
                 _ => Error::Internal(format!("failed to copy sourcePath {}: {e}", src.display())),
-            }
-        })?,
+            })?
+        }
     };
-    let rel = format!("{ATTACHMENTS_DIR}/{chosen}");
-    Ok(json!({
-        "ok": true,
-        "path": rel,
-        "fileName": chosen,
-        "size": size,
-    }))
+    guard.size = size;
+    Ok(guard)
+}
+
+fn hard_link_unsupported(e: &std::io::Error) -> bool {
+    if matches!(
+        e.kind(),
+        std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        // EPERM (1), EXDEV (18), EMLINK (31), ENOSYS / EOPNOTSUPP
+        if matches!(
+            e.raw_os_error(),
+            Some(libc::EPERM | libc::EXDEV | libc::EMLINK | libc::ENOSYS | libc::EOPNOTSUPP)
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn claim_and_copy_fallback(
+    dir: &Path,
+    staged: &Path,
+    stem: &str,
+    ext: &str,
+    chosen: &mut String,
+    n: &mut u32,
+) -> Result<()> {
+    let full = loop {
+        let candidate = dir.join(&*chosen);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(_) => break candidate,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                *chosen = if *n > 1000 {
+                    format!("{stem}-{}{ext}", uuid::Uuid::new_v4().simple())
+                } else {
+                    format!("{stem}-{}{ext}", *n)
+                };
+                *n += 1;
+            }
+            Err(e) => return Err(io_err(&e)),
+        }
+    };
+    std::fs::copy(staged, &full).map_err(|e| {
+        let _ = std::fs::remove_file(&full);
+        io_err(&e)
+    })?;
+    Ok(())
 }
 
 /// The largest attachment `ws.file.getAttachment` copies, for a local agent
@@ -724,7 +811,7 @@ pub(crate) fn get_attachment(
 }
 
 /// The error for a registry row whose stored file is gone from disk.
-fn deleted_attachment(record: &intent_store::AttachmentRecord) -> Error {
+pub(crate) fn deleted_attachment(record: &intent_store::AttachmentRecord) -> Error {
     Error::Internal(format!(
         "attachment file was deleted from the workspace store: \"{}\" (uploaded {}) no \
          longer exists on disk. Continue without this file — do not retry the download.",
@@ -1799,6 +1886,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(marker, "*\n");
+        // Staging temp files in .intent/ must be cleaned up after atomic link.
+        let leftover: Vec<_> = std::fs::read_dir(std::path::Path::new(&root).join(".intent"))
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".att-"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
     }
 
     #[test]
