@@ -1121,6 +1121,36 @@ fn enhanced_path_dirs_mirror_the_joined_spawn_path() {
 }
 
 #[test]
+fn enhanced_path_strips_windows_verbatim_nodejs_dir_from_provider_and_inherited() {
+    // Regression for intent-hq/intent#12095: a verbatim `\\?\C:\Program Files\nodejs`
+    // entry ahead of `C:\Program Files\nodejs` breaks `cmd.exe` batch resolution of `npx.cmd`.
+    let bin = std::path::PathBuf::from(r"\\?\C:\Program Files\nodejs\npx.cmd");
+    let inherited = std::ffi::OsStr::new(
+        r"\\?\C:\Program Files\nodejs;C:\Program Files\nodejs;C:\Windows\System32",
+    );
+    let dirs = args::enhanced_path_dirs_with_for(Some(&bin), None, Some(inherited), true);
+
+    assert_eq!(
+        dirs[0],
+        std::path::PathBuf::from(r"C:\Program Files\nodejs"),
+        "provider binary parent must be stripped of \\\\?\\ prefix"
+    );
+    assert!(
+        dirs.iter()
+            .all(|d| !d.to_string_lossy().starts_with(r"\\?\")),
+        "no verbatim prefix may enter child PATH: {dirs:?}"
+    );
+    let nodejs_count = dirs
+        .iter()
+        .filter(|d| *d == std::path::Path::new(r"C:\Program Files\nodejs"))
+        .count();
+    assert_eq!(
+        nodejs_count, 1,
+        "verbatim and plain nodejs entries must deduplicate to a single PATH entry: {dirs:?}"
+    );
+}
+
+#[test]
 fn fuzzy_and_override_resolution() {
     let pool = ["sonnet4.5", "sonnet4.6", "haiku4.5"];
     assert_eq!(

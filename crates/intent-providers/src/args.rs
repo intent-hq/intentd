@@ -534,21 +534,35 @@ pub(crate) fn enhanced_path_dirs_with(
     home: Option<&Path>,
     inherited_path: Option<&std::ffi::OsStr>,
 ) -> Vec<PathBuf> {
+    enhanced_path_dirs_with_for(provider_binary, home, inherited_path, cfg!(windows))
+}
+
+/// [`enhanced_path_dirs_with`] parametrized on the platform (test seam so
+/// Windows verbatim `\\?\` PATH regressions are covered on POSIX CI).
+pub(crate) fn enhanced_path_dirs_with_for(
+    provider_binary: Option<&Path>,
+    home: Option<&Path>,
+    inherited_path: Option<&std::ffi::OsStr>,
+    is_windows: bool,
+) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
     // 1. Provider binary directory (highest priority for co-located dependencies like node)
     if let Some(bin) = provider_binary {
-        if bin.is_absolute() {
-            if let Some(parent) = bin.parent() {
-                path_utils::push_dir(&mut dirs, &mut seen, parent.to_path_buf());
-            }
+        if let Some(parent) = absolute_parent_for(bin, is_windows) {
+            path_utils::push_dir_for(&mut dirs, &mut seen, parent, is_windows);
         }
     }
 
     // 2. ~/.augment/bin (auggie's install location, kept for auggie back-compat)
     if let Some(home) = home {
-        path_utils::push_dir(&mut dirs, &mut seen, home.join(".augment").join("bin"));
+        path_utils::push_dir_for(
+            &mut dirs,
+            &mut seen,
+            home.join(".augment").join("bin"),
+            is_windows,
+        );
     }
 
     // 3. Enriched tool directories (node, nvm, homebrew, volta, asdf, etc.)
@@ -556,17 +570,44 @@ pub(crate) fn enhanced_path_dirs_with(
         path_utils::enriched_tool_dirs_with_home(Some(home))
     });
     for dir in enriched_dirs {
-        path_utils::push_dir(&mut dirs, &mut seen, dir);
+        path_utils::push_dir_for(&mut dirs, &mut seen, dir, is_windows);
     }
 
     // 4. Inherited PATH (lowest priority)
     if let Some(path) = inherited_path {
-        for dir in std::env::split_paths(path) {
-            path_utils::push_dir(&mut dirs, &mut seen, dir);
+        if is_windows && !cfg!(windows) {
+            for entry in path.to_string_lossy().split(';') {
+                path_utils::push_dir_for(&mut dirs, &mut seen, PathBuf::from(entry), true);
+            }
+        } else {
+            for dir in std::env::split_paths(path) {
+                path_utils::push_dir_for(&mut dirs, &mut seen, dir, is_windows);
+            }
         }
     }
 
     dirs
+}
+
+fn absolute_parent_for(bin: &Path, is_windows: bool) -> Option<PathBuf> {
+    if is_windows && !cfg!(windows) {
+        let s = bin.to_str()?;
+        let is_win_abs = s.starts_with(r"\\")
+            || (s.len() >= 3
+                && s.as_bytes()[0].is_ascii_alphabetic()
+                && s.as_bytes()[1] == b':'
+                && s.as_bytes()[2] == b'\\');
+        if !is_win_abs {
+            return None;
+        }
+        let idx = s.rfind('\\')?;
+        return (idx > 0).then(|| PathBuf::from(&s[..idx]));
+    }
+    if bin.is_absolute() {
+        bin.parent().map(Path::to_path_buf)
+    } else {
+        None
+    }
 }
 
 /// Resolve the user's home directory from environment, cross-platform.

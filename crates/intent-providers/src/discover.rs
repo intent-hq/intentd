@@ -1045,8 +1045,11 @@ fn find_npx_in_dirs_for(
 fn npx_beside_node(node: &std::path::Path, is_windows: bool) -> Option<PathBuf> {
     let real_dir = intent_core::canonicalize(node)
         .ok()
-        .and_then(|real| real.parent().map(std::path::Path::to_path_buf));
-    let own_dir = node.parent().map(std::path::Path::to_path_buf);
+        .and_then(|real| real.parent().map(std::path::Path::to_path_buf))
+        .map(|dir| intent_core::path_utils::simplify_path_for(dir, is_windows));
+    let own_dir = node
+        .parent()
+        .map(|dir| intent_core::path_utils::simplify_path_for(dir.to_path_buf(), is_windows));
     let mut dirs: Vec<PathBuf> = Vec::with_capacity(2);
     for dir in [real_dir, own_dir].into_iter().flatten() {
         if !dirs.contains(&dir) {
