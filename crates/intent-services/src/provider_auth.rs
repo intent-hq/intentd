@@ -948,28 +948,50 @@ impl AuthStatusCache {
             .unwrap_or(0)
     }
 
-    /// Store a probe outcome UNLESS a runtime demotion/promotion landed since
-    /// `epoch` was captured: the runtime observed an authoritative outcome
-    /// from the provider's adapter, which supersedes a probe that started
-    /// earlier. The demotions lock is held across the store so a demotion
-    /// cannot slip between the check and the write (lock order: demotions →
-    /// entries, same as [`AuthStatusCache::demote`]).
+    /// Store a probe outcome under `cache_key` UNLESS a runtime
+    /// demotion/promotion landed on `epoch_key` since `epoch` was captured:
+    /// the runtime observed an authoritative outcome from the provider's
+    /// adapter, which supersedes a probe that started earlier. When
+    /// `cache_key != epoch_key` (a fallback `#npx` probe) and the epoch is
+    /// unchanged, any stale entry under `epoch_key` is removed atomically
+    /// under the same lock so a pre-login demotion cannot shadow the fresh
+    /// fallback verdict.
+    ///
+    /// The demotions lock is held across the store so a demotion cannot slip
+    /// between the check and the write (lock order: demotions → entries, same
+    /// as [`AuthStatusCache::demote`]).
     ///
     /// Returns the verdict callers must serve: the stored probe outcome, or —
     /// when superseded — the authoritative cached verdict that displaced it,
     /// so joined `providerAuthStatus` responses never expose a stale verdict
     /// (or identity metadata) that a mid-flight demotion just cleared.
-    fn store_probe(&self, provider_id: &str, verdict: AuthVerdict, epoch: u64) -> AuthVerdict {
+    fn store_probe_for(
+        &self,
+        cache_key: &str,
+        epoch_key: &str,
+        verdict: AuthVerdict,
+        epoch: u64,
+    ) -> AuthVerdict {
         let demotions = self.demotions.lock().expect("auth demotions poisoned");
-        if demotions.get(provider_id).copied().unwrap_or(0) != epoch {
+        if demotions.get(epoch_key).copied().unwrap_or(0) != epoch {
             tracing::debug!(
-                provider = provider_id,
+                provider = epoch_key,
+                cache_key,
                 "auth probe outcome discarded — an authoritative runtime verdict superseded it"
             );
-            return self.fresh(provider_id).unwrap_or_default();
+            return self.fresh(epoch_key).unwrap_or_default();
         }
-        self.store(provider_id, verdict.clone());
+        let mut entries = self.entries.lock().expect("auth cache poisoned");
+        if cache_key != epoch_key {
+            entries.remove(epoch_key);
+        }
+        entries.insert(cache_key.to_owned(), (Instant::now(), verdict.clone()));
         verdict
+    }
+
+    #[cfg(test)]
+    fn store_probe(&self, provider_id: &str, verdict: AuthVerdict, epoch: u64) -> AuthVerdict {
+        self.store_probe_for(provider_id, provider_id, verdict, epoch)
     }
 
     /// Harden the provider's verdict to `Some(false)` after an authoritative
@@ -1006,20 +1028,6 @@ impl AuthStatusCache {
                 status_note: prior.and_then(|verdict| verdict.status_note),
             },
         );
-    }
-
-    /// Drop a stale cached entry under `provider_id` unless a runtime
-    /// demotion/promotion landed since `epoch` was captured. Used when a
-    /// forced fallback (`#npx`) probe finishes so a pre-login runtime demotion
-    /// on the base key cannot shadow the fresh post-login verdict.
-    fn clear_if_epoch_unchanged(&self, provider_id: &str, epoch: u64) {
-        let demotions = self.demotions.lock().expect("auth demotions poisoned");
-        if demotions.get(provider_id).copied().unwrap_or(0) == epoch {
-            self.entries
-                .lock()
-                .expect("auth cache poisoned")
-                .remove(provider_id);
-        }
     }
 
     fn join_inflight(&self, provider_id: &str) -> Arc<OnceCell<AuthVerdict>> {
@@ -1266,12 +1274,7 @@ async fn resolve_auth_status(
                 return cached;
             }
         }
-        let base_epoch = cache().demotion_epoch(provider_id);
-        let verdict = resolve_cached(&key, probe).await;
-        if force {
-            cache().clear_if_epoch_unchanged(provider_id, base_epoch);
-        }
-        return verdict;
+        return resolve_cached_for(&key, provider_id, probe).await;
     };
     resolve_cached(provider_id, async {
         probe_provider(provider_id, program, override_path.as_deref(), None).await
@@ -1399,29 +1402,41 @@ fn npx_cache_key(provider_id: &str) -> String {
     format!("{provider_id}#npx")
 }
 
+/// Run `probe` single-flighted under `cache_key` and store its outcome unless
+/// a runtime demotion/promotion on `epoch_key` superseded it. When
+/// `cache_key != epoch_key` (fallback `#npx` probes), an unsuperseded probe
+/// atomically clears any stale cached entry under `epoch_key` so a pre-login
+/// demotion never shadows the fresh verdict.
+async fn resolve_cached_for<F>(cache_key: &str, epoch_key: &str, probe: F) -> AuthVerdict
+where
+    F: std::future::Future<Output = AuthVerdict>,
+{
+    let cell = cache().join_inflight(cache_key);
+    let verdict = cell
+        .get_or_init(|| async {
+            // Captured before the probe runs: a runtime demotion landing
+            // while the probe is in flight supersedes its (older) outcome —
+            // `store_probe_for` drops the store instead of overwriting the
+            // authoritative hard `false` (PR #1650 review), and hands back
+            // the superseding cached verdict so every joined caller serves
+            // the authoritative outcome, not the stale probe result.
+            let epoch = cache().demotion_epoch(epoch_key);
+            let verdict = probe.await;
+            cache().store_probe_for(cache_key, epoch_key, verdict, epoch)
+        })
+        .await
+        .clone();
+    cache().finish_inflight(cache_key, &cell);
+    verdict
+}
+
 /// Run `probe` single-flighted under cache key `key` and store its outcome
 /// unless a runtime demotion/promotion of the same key superseded it.
 async fn resolve_cached<F>(key: &str, probe: F) -> AuthVerdict
 where
     F: std::future::Future<Output = AuthVerdict>,
 {
-    let cell = cache().join_inflight(key);
-    let verdict = cell
-        .get_or_init(|| async {
-            // Captured before the probe runs: a runtime demotion landing
-            // while the probe is in flight supersedes its (older) outcome —
-            // `store_probe` drops the store instead of overwriting the
-            // authoritative hard `false` (PR #1650 review), and hands back
-            // the superseding cached verdict so every joined caller serves
-            // the authoritative outcome, not the stale probe result.
-            let epoch = cache().demotion_epoch(key);
-            let verdict = probe.await;
-            cache().store_probe(key, verdict, epoch)
-        })
-        .await
-        .clone();
-    cache().finish_inflight(key, &cell);
-    verdict
+    resolve_cached_for(key, key, probe).await
 }
 
 /// Auth-cache key of a named profile: its reference plus the saved settings
@@ -1534,7 +1549,7 @@ pub(crate) async fn profile_auth_status(
                     return auth_status_entry(&reference, &cached);
                 }
             }
-            resolve_cached(&npx_key, probe).await
+            resolve_cached_for(&npx_key, &key, probe).await
         } else {
             AuthVerdict::default()
         }
@@ -2709,8 +2724,105 @@ while IFS= read -r unexpected; do exit 95; done"#,
         // A fresh probe (epoch captured after the demotion) stores normally.
         let epoch = cache().demotion_epoch(key);
         let served = cache().store_probe(key, AuthVerdict::plain(Some(true)), epoch);
-        assert_eq!(cache().fresh(key), Some(AuthVerdict::plain(Some(true))));
+        assert_eq!(
+            cache().fresh("test-stale-probe-demote"),
+            Some(AuthVerdict::plain(Some(true)))
+        );
         assert_eq!(served, AuthVerdict::plain(Some(true)));
+    }
+
+    /// Fallback (`#npx`) probes share the base/profile key's demotion epoch:
+    /// - A pre-existing runtime demotion on the base/profile key is atomically
+    ///   cleared when a subsequent fallback probe succeeds without a newer
+    ///   demotion (so forced post-login rechecks unblock both default and
+    ///   profile auth gates).
+    /// - A runtime demotion that lands while a fallback probe is in flight
+    ///   supersedes the probe (and any concurrent joiner), preserving the
+    ///   authoritative `Some(false)` and never writing stale `Some(true)` or
+    ///   identity to `#npx`.
+    #[tokio::test]
+    async fn fallback_probe_epoch_clears_prior_demotion_and_respects_midflight_demotion() {
+        let identity = AuthIdentity {
+            email: Some("dev@example.com".into()),
+            org_name: None,
+            subscription_type: None,
+        };
+
+        // 1. Pre-existing demotion on a profile key is cleared atomically when
+        // a forced fallback probe completes without a newer demotion.
+        let prof = profile("grok@test-fallback-recover", "f1", &[]);
+        let prof_key = profile_auth_cache_key(&prof);
+        let prof_npx = npx_cache_key(&prof_key);
+        demote_profile_auth_verdict(&prof);
+        assert_eq!(cached_profile_auth_verdict(&prof), Some(false));
+
+        let recovered = resolve_cached_for(&prof_npx, &prof_key, async {
+            AuthVerdict::plain(Some(true))
+        })
+        .await;
+        assert_eq!(recovered, AuthVerdict::plain(Some(true)));
+        assert_eq!(
+            cached_profile_auth_verdict(&prof),
+            None,
+            "stale pre-login profile demotion must be cleared atomically"
+        );
+        assert_eq!(
+            cache().fresh(&prof_npx),
+            Some(AuthVerdict::plain(Some(true)))
+        );
+
+        // 2. Mid-flight demotion supersedes an in-flight fallback probe AND any
+        // concurrent caller that joins it after the demotion landed.
+        let base_key = "test-fallback-midflight-demote";
+        let npx_key = npx_cache_key(base_key);
+        let pause = intentd_test_support::PausePoint::new("fallback auth probe");
+        let probe_pause = Arc::clone(&pause);
+        let stale_identity = identity.clone();
+
+        let first = tokio::spawn({
+            let npx_key = npx_key.clone();
+            async move {
+                resolve_cached_for(&npx_key, base_key, async move {
+                    probe_pause.pause().await;
+                    AuthVerdict {
+                        authenticated: Some(true),
+                        identity: Some(stale_identity),
+                        status_note: None,
+                    }
+                })
+                .await
+            }
+        });
+
+        pause.wait_reached().await;
+        cache().demote(base_key);
+
+        // A second caller (modeling a concurrent `force: true` recheck) joins
+        // the already-in-flight pre-demotion probe; it must NOT erase the
+        // authoritative mid-flight demotion.
+        let mut second = std::pin::pin!(resolve_cached_for(&npx_key, base_key, async {
+            panic!("second caller must join the in-flight probe")
+        }));
+        tokio::select! {
+            biased;
+            _ = &mut second => panic!("second caller must wait on in-flight probe"),
+            () = std::future::ready(()) => {}
+        }
+        pause.release();
+
+        let (r1, r2) = tokio::join!(first, second);
+        assert_eq!(r1.unwrap(), AuthVerdict::plain(Some(false)));
+        assert_eq!(r2, AuthVerdict::plain(Some(false)));
+        assert_eq!(
+            cache().fresh(base_key),
+            Some(AuthVerdict::plain(Some(false))),
+            "authoritative mid-flight demotion must remain intact"
+        );
+        assert_eq!(
+            cache().fresh(&npx_key),
+            None,
+            "superseded fallback probe must not populate #npx with stale verdict"
+        );
     }
 
     /// A live test-prompt success hardens the verdict to `true`, and its
