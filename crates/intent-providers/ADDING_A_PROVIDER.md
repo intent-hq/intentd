@@ -252,6 +252,10 @@ certainly needs new normalization arms:
     `crates/intent-acp/src/tool_restrictions.rs`), applied at spawn.
   - opencode: `"permission": { "task": "deny" }` always emitted in
     `OPENCODE_CONFIG_CONTENT` (`build_provider_env`, `crates/intent-providers/src/args.rs`).
+  - antigravity / cursor: no selective tool-removal flag on `agy acp` / `cursor-agent acp`,
+    so both carry a prompt-only restriction via `ProviderConfig::system_prompt_note`
+    (`ANTIGRAVITY_SUBAGENT_PROMPT_NOTE` / `CURSOR_SUBAGENT_PROMPT_NOTE`, appended by
+    `rules::with_provider_prompt_note`).
   - claude-code: `disallowedTools: ["Task"]` in the `session/new` `_meta`
     (`build_session_meta`, `crates/intent-services/src/agent_session.rs`).
   - codex: every daemon entrypoint selects the reviewed `CODEX_ACP_NPX_PACKAGE`

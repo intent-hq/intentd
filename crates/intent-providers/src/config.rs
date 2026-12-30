@@ -405,10 +405,11 @@ pub struct ProviderConfig {
     /// reaches the chat only; an option no prefix matches has no scope.
     pub allow_always_scopes: &'static [(&'static str, AllowAlwaysScope)],
     /// Provider-specific section appended to the assembled system prompt
-    /// (prompt-only policy for a provider with no tool-level knob). Cursor:
-    /// its native `Task` subagent tool stays callable without the
+    /// (prompt-only policy for a provider with no selective tool-level knob).
+    /// Cursor: its native `Task` subagent tool stays callable without the
     /// `subagents` client capability and `cursor-agent acp` has no
-    /// disable-tool flag.
+    /// disable-tool flag. Antigravity: `agy acp` has no selective tool-removal
+    /// flag (`_meta.disableBuiltInTools` is an all-or-nothing boolean).
     pub system_prompt_note: Option<&'static str>,
     /// How this provider accepts named profiles (PROTOCOL §5.54); `None`
     /// when it accepts none. The one table behind every profile list:
@@ -470,6 +471,10 @@ pub const CURSOR_CREDENTIAL_STORE_ENV: &str = "AGENT_CLI_CREDENTIAL_STORE";
 /// Cursor's prompt-only native-subagent restriction
 /// ([`ProviderConfig::system_prompt_note`]).
 pub const CURSOR_SUBAGENT_PROMPT_NOTE: &str = "## Subagents\n\nDo not use Cursor's native Task (subagent) tool. To hand work to another agent, use Intent's delegation through the workspace tools (`ws.agent.create` or `ws.agent.delegate`), so the work stays visible in Intent.";
+
+/// Antigravity's prompt-only native-subagent restriction
+/// ([`ProviderConfig::system_prompt_note`]).
+pub const ANTIGRAVITY_SUBAGENT_PROMPT_NOTE: &str = "## Subagents\n\nDo not use Antigravity's built-in subagent or orchestration tools (`invoke_subagent`, `define_subagent`, `manage_subagents`, `send_message`, `run_workflow`, or `swarm`) — they run invisibly outside Intent. To hand work to another agent, use Intent's workspace tools (`ws.agent.create` or `ws.agent.delegate`) so the work stays visible in Intent.";
 
 impl ProviderConfig {
     /// ACP session selector supported by the pinned adapter. This is a
@@ -987,9 +992,11 @@ pub static ACP_PROVIDERS: &[ProviderConfig] = &[
         auth_error_patterns: Some(&["authentication required"]),
         login_command_hint: Some("agy acp --login"),
         login_docs_url: Some("https://antigravity.google/docs"),
-        // No spawn-time tool removal: `agy acp` has no disable-tool flag.
-        // Role restrictions are prompt-only; MCP-side filtering still covers
-        // workspace tools.
+        // No spawn-time tool removal: `agy acp` has no selective disable-tool
+        // flag (`_meta.disableBuiltInTools` is an all-or-nothing boolean).
+        // Role and native-subagent restrictions are prompt-only; MCP-side
+        // filtering still covers workspace tools.
+        system_prompt_note: Some(ANTIGRAVITY_SUBAGENT_PROMPT_NOTE),
         // `agy acp` ignores a bare `GEMINI_API_KEY` unless `settings.json`
         // sets `modelProvider: "gemini"`, and takes `--gemini-dir` on argv
         // (no env var). An API key configuration runs in its own launch-only

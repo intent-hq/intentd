@@ -568,8 +568,9 @@ async fn antigravity_runs_agy_acp_and_applies_the_stored_model_over_wss() {
                 .is_some_and(|append| {
                     !append.trim().is_empty()
                         && append.contains(intent_acp::WORKSPACE_API_SYSTEM_PROMPT_HEADING)
+                        && append.contains(intent_providers::ANTIGRAVITY_SUBAGENT_PROMPT_NOTE)
                 }),
-            "instructions and ws.* reference ride agy's systemPrompt.append: {agent_session}"
+            "instructions, ws.* reference, and native-subagent restriction ride agy's systemPrompt.append: {agent_session}"
         );
         assert_eq!(
             agent_session["params"]["_meta"]["antigravity"]["eagerMcpServers"],

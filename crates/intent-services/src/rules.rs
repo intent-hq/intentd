@@ -530,9 +530,9 @@ pub(crate) fn provider_note_tag() -> LayerTag {
 }
 
 /// Append the provider's prompt-only note
-/// ([`intent_providers::ProviderConfig::system_prompt_note`]; Cursor's
-/// native-subagent restriction) to an assembled prompt. Other providers'
-/// prompts are returned unchanged.
+/// ([`intent_providers::ProviderConfig::system_prompt_note`]; Antigravity's
+/// and Cursor's native-subagent restrictions) to an assembled prompt. Other
+/// providers' prompts are returned unchanged.
 pub(crate) fn with_provider_prompt_note(
     prompt: String,
     provider: &intent_providers::ProviderConfig,
@@ -1198,21 +1198,31 @@ mod tests {
     use super::*;
     use intent_core::settings_file::AgentFeaturesSettings;
 
-    /// Cursor sessions get the prompt-only native-subagent restriction;
-    /// every other provider's prompt is unchanged.
+    /// Antigravity and Cursor sessions get their prompt-only native-subagent
+    /// restrictions; every other provider's prompt is unchanged.
     #[test]
-    fn provider_prompt_note_reaches_cursor_only() {
+    fn provider_prompt_note_reaches_configured_providers_only() {
         let base = "## Base\n\nInstructions.\n".to_string();
         for provider in intent_providers::ACP_PROVIDERS {
             let out = with_provider_prompt_note(base.clone(), provider);
-            if provider.id == "cursor" {
-                assert!(out.starts_with("## Base\n\nInstructions."), "{out}");
-                assert!(
-                    out.ends_with(intent_providers::CURSOR_SUBAGENT_PROMPT_NOTE),
-                    "{out}"
-                );
-            } else {
-                assert_eq!(out, base, "{}", provider.id);
+            match provider.id {
+                "antigravity" => {
+                    assert!(out.starts_with("## Base\n\nInstructions."), "{out}");
+                    assert!(
+                        out.ends_with(intent_providers::ANTIGRAVITY_SUBAGENT_PROMPT_NOTE),
+                        "{out}"
+                    );
+                }
+                "cursor" => {
+                    assert!(out.starts_with("## Base\n\nInstructions."), "{out}");
+                    assert!(
+                        out.ends_with(intent_providers::CURSOR_SUBAGENT_PROMPT_NOTE),
+                        "{out}"
+                    );
+                }
+                _ => {
+                    assert_eq!(out, base, "{}", provider.id);
+                }
             }
         }
     }

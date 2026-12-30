@@ -97,8 +97,8 @@ const FROZEN_SURFACES: &[(&str, usize, &str, usize, &str)] = &[
         "antigravity",
         9_482,
         "07435148c32b3875b75eed915eea47034e5e6cb3aff07e2a880bb135389ce81f",
-        257_671,
-        "a3bdccd40a09c5b8051f5b39a4f250ea8ddaee866a0407a5cd90157f85218791",
+        259_486,
+        "7689d91e7fc2de0347a4051af4f349d8623e3b87e536a7d7af211db3ea7a14b7",
     ),
     (
         "cursor",
