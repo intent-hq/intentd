@@ -8366,9 +8366,13 @@ impl crate::SqliteStore {
         .map_err(|e| Error::Internal(format!("message provenance read failed: {e}")))?;
         let usage_model = row.get::<String, _>("model");
         let parent_agent_id = row.get::<Option<String>, _>("parent_agent_id");
+        // Pre-classify as non-initial (`seq = 1`) outside the write transaction;
+        // if the inserted row receives `seq == 0`, re-classify with `seq = 0` inside
+        // the transaction so only the conversation's first message can qualify as an
+        // initial agent request.
         let timeline_meta_template = intent_core::condensed_timeline::classify_message_for_timeline(
             agent_id,
-            0,
+            1,
             id,
             role,
             content,
@@ -8491,8 +8495,22 @@ impl crate::SqliteStore {
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|e| Error::Internal(format!("append agent message failed: {e}")))?;
-            let mut timeline_meta = timeline_meta_template.clone();
-            timeline_meta.seq = seq;
+            let timeline_meta = if seq == 0 {
+                intent_core::condensed_timeline::classify_message_for_timeline(
+                    agent_id,
+                    0,
+                    id,
+                    role,
+                    content,
+                    metadata,
+                    created_at,
+                    parent_agent_id.as_deref(),
+                )
+            } else {
+                let mut meta = timeline_meta_template.clone();
+                meta.seq = seq;
+                meta
+            };
             crate::timeline_meta_repo::upsert_timeline_meta_sqlite_tx(
                 &mut tx,
                 &timeline_meta,

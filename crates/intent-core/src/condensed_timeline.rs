@@ -18,7 +18,7 @@ use crate::AgentId;
 
 /// Current canonical classifier version stored on `agent_message_timeline_meta`.
 /// Bumping this triggers lazy per-agent re-classification on the next condensed read.
-pub const TIMELINE_CLASSIFIER_VERSION: i32 = 1;
+pub const TIMELINE_CLASSIFIER_VERSION: i32 = 2;
 
 /// Maximum UTF-8 characters kept in `agent_message_timeline_meta.sender_label`.
 pub const TIMELINE_SENDER_LABEL_MAX_CHARS: usize = 80;
@@ -93,8 +93,9 @@ impl TimelineRole {
 
 /// Canonical entry kind stored in `agent_message_timeline_meta.entry_kind`.
 ///
-/// Values `1` (`Request`) and `2` (`ParentRequest`) are indexed by the partial
-/// index `idx_agent_message_timeline_requests` (`WHERE entry_kind IN (1, 2)`).
+/// Values `1` (`Request`) and `2` (`ParentRequest` — parent-agent messages and
+/// an agent's initial `seq == 0` message from another agent) are indexed by the
+/// partial index `idx_agent_message_timeline_requests` (`WHERE entry_kind IN (1, 2)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(i32)]
 pub enum TimelineEntryKind {
@@ -583,7 +584,23 @@ pub fn classify_message_for_timeline(
                         TimelineEntryKind::AutoAgent | TimelineEntryKind::AutoChief
                     ) && from_agent_id.as_deref() == Some(pid)
                 });
-                if is_parent {
+                let is_agent_sender = matches!(
+                    kind,
+                    TimelineEntryKind::AutoAgent | TimelineEntryKind::AutoChief
+                ) || (kind == TimelineEntryKind::AutoSystem
+                    && candidates.iter().any(|c| {
+                        let Some(obj) = c.as_object() else {
+                            return false;
+                        };
+                        obj.get("type").and_then(Value::as_str) == Some("lineage_message")
+                            && obj
+                                .get("fromWorkspaceId")
+                                .and_then(Value::as_str)
+                                .is_some_and(|w| !w.trim().is_empty())
+                    }));
+                let is_initial_agent_request =
+                    seq == 0 && is_agent_sender && from_agent_id.is_some();
+                if is_parent || is_initial_agent_request {
                     TimelineEntryKind::ParentRequest
                 } else {
                     if has_automatic_message_failure(&candidates) {
@@ -840,14 +857,16 @@ pub fn project_condensed_timeline(
         }
 
         let promoted = ctx.promoted_message_ids.contains(&meta.message_id);
-        let from_parent = meta.entry_kind == TimelineEntryKind::ParentRequest
-            || (ctx.parent_agent_id.is_some()
+        let from_agent_request = meta.entry_kind == TimelineEntryKind::ParentRequest
+            || (meta.from_agent_id.is_some()
                 && matches!(
                     meta.entry_kind,
                     TimelineEntryKind::AutoAgent | TimelineEntryKind::AutoChief
                 )
-                && meta.from_agent_id.as_deref() == ctx.parent_agent_id.as_deref());
-        let automatic = meta.entry_kind.is_automatic() && !from_parent;
+                && (meta.seq == 0
+                    || (ctx.parent_agent_id.is_some()
+                        && meta.from_agent_id.as_deref() == ctx.parent_agent_id.as_deref())));
+        let automatic = meta.entry_kind.is_automatic() && !from_agent_request;
 
         if promoted {
             open_reply_idx = None;
@@ -889,7 +908,7 @@ pub fn project_condensed_timeline(
             raw_entries.push(RawEntry::Request {
                 id: format!("request-{}", meta.message_id),
                 meta,
-                from_agent: from_parent,
+                from_agent: from_agent_request,
             });
         } else if matches!(meta.role, TimelineRole::Assistant | TimelineRole::Tool) {
             let has_answer =
@@ -2503,6 +2522,123 @@ mod tests {
             }
             other => panic!("expected updates, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn initial_agent_message_is_request_without_parent_and_later_ones_stay_updates() {
+        let metas = classify_all(
+            &[
+                (
+                    "m0",
+                    0,
+                    "user",
+                    "2026-12-10T10:01:00Z",
+                    json!([{"type":"text","text":"Implement Engine v1.1."}]),
+                    Some(
+                        json!({"type":"agent_message","fromAgentId":"agent-sponsor","fromAgentName":"Spec PM"}),
+                    ),
+                ),
+                (
+                    "m1",
+                    1,
+                    "assistant",
+                    "2026-12-10T10:01:03Z",
+                    json!([{"type":"text","text":"Starting on Engine v1.1."}]),
+                    None,
+                ),
+                (
+                    "m2",
+                    2,
+                    "user",
+                    "2026-12-10T10:01:10Z",
+                    json!([{"type":"text","text":"Follow-up from sponsor."}]),
+                    Some(
+                        json!({"type":"agent_message","fromAgentId":"agent-sponsor","fromAgentName":"Spec PM"}),
+                    ),
+                ),
+            ],
+            None,
+        );
+        assert_eq!(metas[0].entry_kind, TimelineEntryKind::ParentRequest);
+        assert_eq!(metas[2].entry_kind, TimelineEntryKind::AutoAgent);
+
+        let items = project_condensed_timeline(
+            &metas,
+            &TimelineSessionContext {
+                parent_agent_id: None,
+                provider: "codex".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(items.len(), 3);
+        assert!(matches!(
+            &items[0],
+            ProjectedTimelineItem::Request {
+                message_id,
+                from_agent: true,
+                ..
+            } if message_id == "m0"
+        ));
+        assert!(matches!(
+            &items[1],
+            ProjectedTimelineItem::Reply {
+                input_message_id: Some(input_id),
+                ..
+            } if input_id == "m0"
+        ));
+        assert!(matches!(
+            &items[2],
+            ProjectedTimelineItem::Updates {
+                visible_update_count: 1,
+                ..
+            }
+        ));
+
+        for (kind_type, extra_ws, expect_request) in [
+            ("chief_message", None, true),
+            ("lineage_message", Some("ws-parent"), true),
+            ("lineage_message", None, false),
+            ("hook_wake", None, false),
+        ] {
+            let mut md = json!({
+                "type": kind_type,
+                "fromAgentId": "agent-sender",
+                "fromAgentName": "Sender",
+            });
+            if let Some(ws) = extra_ws {
+                md.as_object_mut()
+                    .unwrap()
+                    .insert("fromWorkspaceId".to_string(), json!(ws));
+            }
+            let single = classify_message_for_timeline(
+                &AgentId::from("agent-top"),
+                0,
+                "m0",
+                "user",
+                &json!([{"type":"text","text":"Initial message"}]),
+                Some(&md),
+                "2026-12-10T10:01:00Z",
+                None,
+            );
+            assert_eq!(
+                single.entry_kind == TimelineEntryKind::ParentRequest,
+                expect_request,
+                "seq=0 {kind_type} (ws={extra_ws:?}) request classification"
+            );
+        }
+
+        // An agent_message without fromAgentId stays AutoAgent even at seq == 0.
+        let anonymous = classify_message_for_timeline(
+            &AgentId::from("agent-top"),
+            0,
+            "m0",
+            "user",
+            &json!([{"type":"text","text":"No sender id"}]),
+            Some(&json!({"type": "agent_message"})),
+            "2026-12-10T10:01:00Z",
+            None,
+        );
+        assert_eq!(anonymous.entry_kind, TimelineEntryKind::AutoAgent);
     }
 
     #[test]
