@@ -304,6 +304,8 @@ linear.listWorkflowStates guest=refused member=allowed chat=none
 linear.searchIssues guest=refused member=allowed chat=none
 linear.updateIssue guest=refused member=allowed chat=none
 linear.viewer guest=refused member=allowed chat=none
+mcp.elicitation.list guest=refused member=refused chat=none
+mcp.elicitation.respond guest=refused member=refused chat=none
 mcp.events.cancel guest=refused member=refused chat=none
 mcp.events.list guest=refused member=refused chat=none
 mcp.oauth.delete guest=refused member=refused chat=none

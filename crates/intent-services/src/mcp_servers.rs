@@ -34,8 +34,9 @@ use crate::mcp_client::http::scrub_url;
 use crate::mcp_client::http::{
     auth_failure_from_response, build_mcp_http_client, build_mcp_http_stream_client,
     check_http_status, classify_send_error, legacy_http_tool_session, modern_http_request,
-    modern_list_events_paginated, modern_list_tools_paginated, post_test_connection, probe_http,
-    HttpAuthFailure, HttpCallError, HttpProbeOutcome, HttpSseStream, SseFrame,
+    modern_http_request_raw, modern_list_events_paginated, modern_list_tools_paginated,
+    post_test_connection, probe_http, HttpAuthFailure, HttpCallError, HttpProbeOutcome,
+    HttpSseStream, SseFrame,
 };
 use crate::mcp_client::protocol::{
     attach_modern_meta, build_client_capabilities, classify_modern_rpc_error, extract_extensions,
@@ -48,6 +49,7 @@ use crate::mcp_client::{
     LegacyServerMeta, ModernServerMeta, ServerEra, MAX_PAGINATION_PAGES, MCP_CLIENT_NAME,
     MCP_EVENTS_EXTENSION_ID, MCP_LEGACY_STDIO_VERSION, MCP_MODERN_PROTOCOL_VERSION,
 };
+use crate::mcp_elicitation::{resolve_mrtr_retry_params, ElicitationContext, MAX_MRTR_ROUNDS};
 use crate::mcp_oauth::McpOauthService;
 use crate::settings::{AsyncSecretStore, REDACTED_PLACEHOLDER};
 use crate::settings_registry::SettingsRegistry;
@@ -1237,9 +1239,35 @@ impl McpHub {
         args: Value,
         timeout: Option<Duration>,
     ) -> Result<Value> {
+        self.call_tool_with_elicitation(server_id, tool_name, args, timeout, None)
+            .await
+    }
+
+    /// Forward `tools/call` with optional interactive MRTR `input_required`
+    /// elicitation support (enabled ONLY for interactive agent turns).
+    pub(crate) async fn call_tool_with_elicitation(
+        &self,
+        server_id: &str,
+        tool_name: &str,
+        args: Value,
+        timeout: Option<Duration>,
+        elicitation_ctx: Option<&ElicitationContext>,
+    ) -> Result<Value> {
         let timeout = timeout.unwrap_or(TOOL_TIMEOUT).min(TOOL_TIMEOUT_CAP);
         let params = json!({ "name": tool_name, "arguments": args });
-        self.forward(server_id, "tools/call", params, timeout).await
+        self.forward_with_elicitation(server_id, "tools/call", params, timeout, elicitation_ctx)
+            .await
+    }
+
+    /// Return the configured human-readable name for `server_id`, falling back
+    /// to `server_id` when no display name is set.
+    pub(crate) fn server_display_name(&self, server_id: &str) -> String {
+        let guard = self.inner.servers.lock().unwrap();
+        guard
+            .get(server_id)
+            .and_then(|rs| rs.config.get("name").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| server_id.to_string(), ToString::to_string)
     }
 
     /// Forward `tools/call` for a remote agent's provider, bounded by
@@ -1275,10 +1303,30 @@ impl McpHub {
         params: Value,
         timeout: Duration,
     ) -> Result<Value> {
+        self.forward_with_elicitation(server_id, method, params, timeout, None)
+            .await
+    }
+
+    async fn forward_with_elicitation(
+        &self,
+        server_id: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        elicitation_ctx: Option<&ElicitationContext>,
+    ) -> Result<Value> {
         match self.tool_target(server_id)? {
             ToolTarget::Stdio { conn, era } => {
-                self.forward_stdio(server_id, &conn, &era, method, params, timeout)
-                    .await
+                self.forward_stdio(
+                    server_id,
+                    &conn,
+                    &era,
+                    method,
+                    params,
+                    timeout,
+                    elicitation_ctx,
+                )
+                .await
             }
             ToolTarget::Http {
                 url,
@@ -1287,13 +1335,25 @@ impl McpHub {
                 era,
             } => {
                 self.forward_http(
-                    server_id, &url, &config, generation, &era, method, params, timeout,
+                    server_id,
+                    &url,
+                    &config,
+                    generation,
+                    &era,
+                    method,
+                    params,
+                    timeout,
+                    elicitation_ctx,
                 )
                 .await
             }
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards one stdio MCP request with optional MRTR elicitation loop"
+    )]
     async fn forward_stdio(
         &self,
         server_id: &str,
@@ -1302,6 +1362,7 @@ impl McpHub {
         method: &str,
         params: Value,
         timeout: Duration,
+        elicitation_ctx: Option<&ElicitationContext>,
     ) -> Result<Value> {
         let cancel = |id: i64| {
             (
@@ -1313,7 +1374,7 @@ impl McpHub {
             )
         };
         if let ServerEra::Modern(modern) = era {
-            let caps = build_client_capabilities(false);
+            let caps = build_client_capabilities(elicitation_ctx.is_some());
             if method == "tools/list" {
                 if let Some((cached, _)) =
                     self.inner
@@ -1338,25 +1399,52 @@ impl McpHub {
                 );
                 return Ok(result);
             }
-            let params_with_meta = attach_modern_meta(params, &modern.version, &caps);
-            let result = conn
-                .request_timeout_with_cancel(method, params_with_meta, timeout, cancel)
-                .await
-                .map_err(|e| match e {
-                    intent_acp::AcpError::Timeout(_) => {
-                        Error::Internal(format!("mcp {method} timed out"))
+            let base_params = params.clone();
+            let mut current_params = params;
+            let mut round = 0usize;
+            loop {
+                let params_with_meta = attach_modern_meta(current_params, &modern.version, &caps);
+                let result = conn
+                    .request_timeout_with_cancel(method, params_with_meta, timeout, cancel)
+                    .await
+                    .map_err(|e| match e {
+                        intent_acp::AcpError::Timeout(_) => {
+                            Error::Internal(format!("mcp {method} timed out"))
+                        }
+                        other => Error::Internal(format!("mcp {method} failed: {other}")),
+                    })?;
+                match parse_result_type(&result) {
+                    ResultType::Complete => return Ok(result),
+                    ResultType::InputRequired {
+                        input_requests,
+                        request_state,
+                    } => {
+                        let Some(ctx) = elicitation_ctx else {
+                            return Err(Error::Unsupported(format!(
+                                "mcp {method} requires interactive input (resultType: input_required)"
+                            )));
+                        };
+                        if round >= MAX_MRTR_ROUNDS {
+                            return Err(Error::Internal(format!(
+                                "mcp {method} exceeded maximum multi round-trip limit ({MAX_MRTR_ROUNDS})"
+                            )));
+                        }
+                        current_params = resolve_mrtr_retry_params(
+                            &base_params,
+                            input_requests.as_ref(),
+                            request_state.as_deref(),
+                            ctx,
+                        )
+                        .await?;
+                        round += 1;
                     }
-                    other => Error::Internal(format!("mcp {method} failed: {other}")),
-                })?;
-            return match parse_result_type(&result) {
-                ResultType::Complete => Ok(result),
-                ResultType::InputRequired { .. } => Err(Error::Unsupported(format!(
-                    "mcp {method} requires interactive input (resultType: input_required)"
-                ))),
-                ResultType::Other(other) => Err(Error::Unsupported(format!(
-                    "mcp {method} returned unsupported resultType `{other}`"
-                ))),
-            };
+                    ResultType::Other(other) => {
+                        return Err(Error::Unsupported(format!(
+                            "mcp {method} returned unsupported resultType `{other}`"
+                        )));
+                    }
+                }
+            }
         }
         conn.request_timeout_with_cancel(method, params, timeout, cancel)
             .await
@@ -1370,7 +1458,7 @@ impl McpHub {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "forwards one HTTP MCP request with cached era and generation fencing"
+        reason = "forwards one HTTP MCP request with cached era, generation fencing, and optional MRTR elicitation"
     )]
     async fn forward_http(
         &self,
@@ -1382,13 +1470,14 @@ impl McpHub {
         method: &str,
         params: Value,
         timeout: Duration,
+        elicitation_ctx: Option<&ElicitationContext>,
     ) -> Result<Value> {
         let headers = self.remote_headers(server_id, config).await;
         let egress_policy = self.egress_policy();
         let auth_fp = McpCache::auth_fingerprint(&headers);
 
         if let ServerEra::Modern(modern) = era {
-            let caps = build_client_capabilities(false);
+            let caps = build_client_capabilities(elicitation_ctx.is_some());
             if method == "tools/list" {
                 if let Some((cached, _)) =
                     self.inner
@@ -1432,102 +1521,147 @@ impl McpHub {
             }
 
             let client = build_mcp_http_client(url, &egress_policy, timeout).await?;
-            let tool_name = params.get("name").and_then(Value::as_str);
-            let mappings = tool_name.and_then(|name| {
-                self.inner.cache.header_mappings_for(
-                    server_id,
-                    CacheKind::ToolsList,
-                    &auth_fp,
-                    name,
-                )
-            });
-            let first = tokio::time::timeout(
-                timeout,
-                modern_http_request(
-                    &client,
-                    url,
-                    &headers,
-                    &modern.version,
-                    &caps,
-                    method,
-                    params.clone(),
-                    mappings.as_deref(),
-                ),
-            )
-            .await
-            .map_err(|_| Error::Internal(format!("mcp {method} timed out")))?;
+            let tool_name = params.get("name").and_then(Value::as_str).map(String::from);
+            let base_params = params.clone();
+            let mut current_params = params;
+            let mut round = 0usize;
 
-            return match first {
-                Ok(result) => Ok(result),
-                Err(HttpCallError::HeaderMismatch(_)) if method == "tools/call" => {
-                    // Per SEP-2243: refresh tools/list and retry once with updated headers.
-                    self.inner
-                        .cache
-                        .invalidate_kind(server_id, CacheKind::ToolsList);
-                    let refresh_epoch = self.inner.cache.epoch(server_id, CacheKind::ToolsList);
-                    let refreshed = tokio::time::timeout(
-                        timeout,
-                        modern_list_tools_paginated(&client, url, &headers, &modern.version, &caps),
+            loop {
+                let mappings = tool_name.as_deref().and_then(|name| {
+                    self.inner.cache.header_mappings_for(
+                        server_id,
+                        CacheKind::ToolsList,
+                        &auth_fp,
+                        name,
                     )
-                    .await
-                    .map_err(|_| Error::Internal(format!("mcp {method} timed out")))?;
-                    let fresh_mappings = match refreshed {
-                        Ok((list_res, map)) => {
-                            let (ttl_ms, scope) = parse_cache_hints(&list_res);
-                            let selected = tool_name.and_then(|n| map.get(n).cloned());
-                            if self.is_current_generation(server_id, generation) {
-                                self.inner.cache.put_if_epoch(
-                                    server_id,
-                                    CacheKind::ToolsList,
-                                    scope,
-                                    &auth_fp,
-                                    ttl_ms,
-                                    list_res,
-                                    map,
-                                    refresh_epoch,
-                                );
+                });
+                let first = tokio::time::timeout(
+                    timeout,
+                    modern_http_request_raw(
+                        &client,
+                        url,
+                        &headers,
+                        &modern.version,
+                        &caps,
+                        method,
+                        current_params.clone(),
+                        mappings.as_deref(),
+                    ),
+                )
+                .await
+                .map_err(|_| Error::Internal(format!("mcp {method} timed out")))?;
+
+                let raw_result = match first {
+                    Ok(result) => result,
+                    Err(HttpCallError::HeaderMismatch(_)) if method == "tools/call" => {
+                        // Per SEP-2243: refresh tools/list and retry once with updated headers.
+                        self.inner
+                            .cache
+                            .invalidate_kind(server_id, CacheKind::ToolsList);
+                        let refresh_epoch = self.inner.cache.epoch(server_id, CacheKind::ToolsList);
+                        let refreshed = tokio::time::timeout(
+                            timeout,
+                            modern_list_tools_paginated(
+                                &client,
+                                url,
+                                &headers,
+                                &modern.version,
+                                &caps,
+                            ),
+                        )
+                        .await
+                        .map_err(|_| Error::Internal(format!("mcp {method} timed out")))?;
+                        let fresh_mappings = match refreshed {
+                            Ok((list_res, map)) => {
+                                let (ttl_ms, scope) = parse_cache_hints(&list_res);
+                                let selected =
+                                    tool_name.as_deref().and_then(|n| map.get(n).cloned());
+                                if self.is_current_generation(server_id, generation) {
+                                    self.inner.cache.put_if_epoch(
+                                        server_id,
+                                        CacheKind::ToolsList,
+                                        scope,
+                                        &auth_fp,
+                                        ttl_ms,
+                                        list_res,
+                                        map,
+                                        refresh_epoch,
+                                    );
+                                }
+                                selected
                             }
-                            selected
+                            Err(HttpCallError::Auth(auth)) => {
+                                self.mark_auth_required_detail(server_id, generation, &auth)
+                                    .await;
+                                return Err(Error::Internal(auth.message));
+                            }
+                            Err(e) => return Err(e.into_error()),
+                        };
+                        let retry = tokio::time::timeout(
+                            timeout,
+                            modern_http_request_raw(
+                                &client,
+                                url,
+                                &headers,
+                                &modern.version,
+                                &caps,
+                                method,
+                                current_params,
+                                fresh_mappings.as_deref(),
+                            ),
+                        )
+                        .await
+                        .map_err(|_| Error::Internal(format!("mcp {method} timed out")))?;
+                        match retry {
+                            Ok(result) => result,
+                            Err(HttpCallError::Auth(auth)) => {
+                                self.mark_auth_required_detail(server_id, generation, &auth)
+                                    .await;
+                                return Err(Error::Internal(auth.message));
+                            }
+                            Err(e) => return Err(e.into_error()),
                         }
-                        Err(HttpCallError::Auth(auth)) => {
-                            self.mark_auth_required_detail(server_id, generation, &auth)
-                                .await;
-                            return Err(Error::Internal(auth.message));
+                    }
+                    Err(HttpCallError::Auth(auth)) => {
+                        self.mark_auth_required_detail(server_id, generation, &auth)
+                            .await;
+                        return Err(Error::Internal(auth.message));
+                    }
+                    Err(e) => return Err(e.into_error()),
+                };
+
+                match parse_result_type(&raw_result) {
+                    ResultType::Complete => return Ok(raw_result),
+                    ResultType::InputRequired {
+                        input_requests,
+                        request_state,
+                    } => {
+                        let Some(ctx) = elicitation_ctx else {
+                            return Err(Error::Unsupported(format!(
+                                "mcp {method} requires interactive input (resultType: input_required)"
+                            )));
+                        };
+                        if round >= MAX_MRTR_ROUNDS {
+                            return Err(Error::Internal(format!(
+                                "mcp {method} exceeded maximum multi round-trip limit ({MAX_MRTR_ROUNDS})"
+                            )));
                         }
-                        Err(e) => return Err(e.into_error()),
-                    };
-                    let retry = tokio::time::timeout(
-                        timeout,
-                        modern_http_request(
-                            &client,
-                            url,
-                            &headers,
-                            &modern.version,
-                            &caps,
-                            method,
-                            params,
-                            fresh_mappings.as_deref(),
-                        ),
-                    )
-                    .await
-                    .map_err(|_| Error::Internal(format!("mcp {method} timed out")))?;
-                    match retry {
-                        Ok(result) => Ok(result),
-                        Err(HttpCallError::Auth(auth)) => {
-                            self.mark_auth_required_detail(server_id, generation, &auth)
-                                .await;
-                            Err(Error::Internal(auth.message))
-                        }
-                        Err(e) => Err(e.into_error()),
+                        current_params = resolve_mrtr_retry_params(
+                            &base_params,
+                            input_requests.as_ref(),
+                            request_state.as_deref(),
+                            ctx,
+                        )
+                        .await?;
+                        round += 1;
+                    }
+                    ResultType::Other(other) => {
+                        return Err(Error::Unsupported(format!(
+                            "mcp {method} returned unsupported resultType `{other}`"
+                        )));
                     }
                 }
-                Err(HttpCallError::Auth(auth)) => {
-                    self.mark_auth_required_detail(server_id, generation, &auth)
-                        .await;
-                    Err(Error::Internal(auth.message))
-                }
-                Err(e) => Err(e.into_error()),
-            };
+            }
         }
 
         let session = http_tool_session(url, &headers, method, params, timeout, &egress_policy);
@@ -1556,9 +1690,10 @@ impl McpHub {
         let Some(store) = self.inner.oauth_store.as_ref() else {
             return headers;
         };
+        let server_url = config.get("url").and_then(Value::as_str);
         match McpOauthService::new(store)
             .with_egress_policy(self.egress_policy())
-            .authorization_header(server_id)
+            .authorization_header_for_url(server_id, server_url)
             .await
         {
             Ok(Some(value)) => headers.push(("Authorization".to_string(), value)),
@@ -3508,6 +3643,7 @@ impl<'a> McpServersService<'a> {
     /// `ws.mcp.callTool`: forward `tools/call` to one enabled server after
     /// the settings gates; the raw MCP result. `timeout_ms` is the caller
     /// override the hub caps at its own bound.
+    #[cfg(test)]
     pub(crate) async fn agent_call_tool(
         &self,
         workspace_id: Option<&str>,
@@ -3516,13 +3652,35 @@ impl<'a> McpServersService<'a> {
         args: Value,
         timeout_ms: Option<u64>,
     ) -> Result<Value> {
+        self.agent_call_tool_with_elicitation(
+            workspace_id,
+            server_id,
+            tool_name,
+            args,
+            timeout_ms,
+            None,
+        )
+        .await
+    }
+
+    /// `ws.mcp.callTool` with optional interactive MRTR elicitation context.
+    pub(crate) async fn agent_call_tool_with_elicitation(
+        &self,
+        workspace_id: Option<&str>,
+        server_id: &str,
+        tool_name: &str,
+        args: Value,
+        timeout_ms: Option<u64>,
+        elicitation_ctx: Option<&ElicitationContext>,
+    ) -> Result<Value> {
         self.require_agent_server(workspace_id, server_id).await?;
         self.hub
-            .call_tool(
+            .call_tool_with_elicitation(
                 server_id,
                 tool_name,
                 args,
                 timeout_ms.map(Duration::from_millis),
+                elicitation_ctx,
             )
             .await
     }
@@ -7030,5 +7188,199 @@ for line in sys.stdin:
         }
 
         hub.stop("modern-stdio").await;
+    }
+
+    #[tokio::test]
+    async fn modern_2026_07_28_mrtr_elicitation_round_trip_on_stdio_and_http() {
+        use crate::mcp_elicitation::{
+            emit_elicitation_resolved, ElicitationContext, McpElicitationManager,
+        };
+        use intent_core::events::{MCP_ELICITATION_REQUESTED, MCP_ELICITATION_RESOLVED};
+        use tokio::io::AsyncBufReadExt;
+
+        if !std::process::Command::new("node")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return;
+        }
+        let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../intentd/tests/fixtures/mock-mcp-server.mjs");
+        if !script.exists() {
+            return;
+        }
+
+        // 1. Modern stdio MRTR round-trip + non-interactive refusal.
+        let hub = McpHub::new();
+        let cfg = json!({
+            "id": "mrtr-stdio",
+            "name": "MRTR Stdio",
+            "transport": "stdio",
+            "command": "node",
+            "args": [script.to_string_lossy(), "--modern"],
+            "enabled": true,
+        });
+        let status = hub.start(cfg, true).await;
+        assert_eq!(status["state"], json!("running"), "status: {status}");
+
+        // Without interactive elicitation context, client does NOT advertise elicitation
+        // and the server rejects with -32021 MissingRequiredClientCapability.
+        let non_interactive = hub
+            .call_tool("mrtr-stdio", "elicit_confirm", json!({}), None)
+            .await;
+        assert!(non_interactive.is_err());
+
+        let manager = Arc::new(McpElicitationManager::new());
+        let event_bus = EventBus::new(Store::open_in_memory().await.unwrap());
+        let mut rx_events = event_bus.subscribe(crate::SubscriptionFilter::default());
+        let ctx = ElicitationContext::new(
+            Arc::clone(&manager),
+            Some(event_bus.clone()),
+            "ws-mrtr".to_string(),
+            "agent-mrtr".to_string(),
+            "mrtr-stdio".to_string(),
+            "MRTR Stdio".to_string(),
+        );
+
+        let mgr_task = Arc::clone(&manager);
+        let bus_task = event_bus.clone();
+        let responder = tokio::spawn(async move {
+            let ev = tokio::time::timeout(
+                intentd_test_support::test_timeout(Duration::from_secs(5)),
+                rx_events.recv(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+            assert_eq!(ev.event_type, MCP_ELICITATION_REQUESTED);
+            let req_id = ev.data["elicitation"]["requestId"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            mgr_task
+                .respond(
+                    "ws-mrtr",
+                    &req_id,
+                    "accept",
+                    Some(json!({ "code": "ALPHA-99" })),
+                )
+                .unwrap();
+            emit_elicitation_resolved(Some(&bus_task), "ws-mrtr", &req_id, "accept");
+            let ev2 = tokio::time::timeout(
+                intentd_test_support::test_timeout(Duration::from_secs(5)),
+                rx_events.recv(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+            assert_eq!(ev2.event_type, MCP_ELICITATION_RESOLVED);
+            assert!(!ev2.data.to_string().contains("ALPHA-99"));
+        });
+
+        let stdio_res = hub
+            .call_tool_with_elicitation("mrtr-stdio", "elicit_confirm", json!({}), None, Some(&ctx))
+            .await
+            .unwrap();
+        responder.await.unwrap();
+        assert_eq!(
+            stdio_res["content"][0]["text"],
+            json!("confirmed:accept:ALPHA-99:state=true:freshId=true")
+        );
+        hub.stop("mrtr-stdio").await;
+
+        // 2. Modern HTTP MRTR round-trip (proves fresh JSON-RPC id + state echo over HTTP).
+        let mut http_child = tokio::process::Command::new("node")
+            .arg(&script)
+            .arg("--http")
+            .arg("--modern")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn modern http mock");
+        let stdout = http_child.stdout.take().expect("stdout");
+        let mut lines = tokio::io::BufReader::new(stdout).lines();
+        let port_line = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            lines.next_line(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let port: u16 = port_line.strip_prefix("PORT=").unwrap().parse().unwrap();
+        let url = format!("http://127.0.0.1:{port}/mcp");
+
+        let http_status = hub.start(remote_cfg("mrtr-http", "http", &url), true).await;
+        assert_eq!(
+            http_status["state"],
+            json!("running"),
+            "status: {http_status}"
+        );
+
+        let mut rx_http = event_bus.subscribe(crate::SubscriptionFilter::default());
+        let http_ctx = ElicitationContext::new(
+            Arc::clone(&manager),
+            Some(event_bus.clone()),
+            "ws-mrtr".to_string(),
+            "agent-mrtr".to_string(),
+            "mrtr-http".to_string(),
+            "MRTR HTTP".to_string(),
+        );
+        let mgr_http = Arc::clone(&manager);
+        let bus_http = event_bus.clone();
+        let http_resp = tokio::spawn(async move {
+            let ev = tokio::time::timeout(
+                intentd_test_support::test_timeout(Duration::from_secs(5)),
+                rx_http.recv(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+            assert_eq!(ev.event_type, MCP_ELICITATION_REQUESTED);
+            let req_id = ev.data["elicitation"]["requestId"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            mgr_http
+                .respond(
+                    "ws-mrtr",
+                    &req_id,
+                    "accept",
+                    Some(json!({ "code": "BETA-42" })),
+                )
+                .unwrap();
+            emit_elicitation_resolved(Some(&bus_http), "ws-mrtr", &req_id, "accept");
+        });
+
+        let http_res = hub
+            .call_tool_with_elicitation(
+                "mrtr-http",
+                "elicit_confirm",
+                json!({}),
+                None,
+                Some(&http_ctx),
+            )
+            .await
+            .unwrap();
+        http_resp.await.unwrap();
+        assert_eq!(
+            http_res["content"][0]["text"],
+            json!("confirmed:accept:BETA-42:state=true:freshId=true")
+        );
+        hub.stop("mrtr-http").await;
+        let _ = http_child.kill().await;
     }
 }

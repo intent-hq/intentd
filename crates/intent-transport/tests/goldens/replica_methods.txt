@@ -305,6 +305,8 @@ linear.listWorkflowStates forward
 linear.searchIssues forward
 linear.updateIssue forward
 linear.viewer forward
+mcp.elicitation.list forward
+mcp.elicitation.respond forward
 mcp.events.cancel forward
 mcp.events.list forward
 mcp.oauth.delete forward

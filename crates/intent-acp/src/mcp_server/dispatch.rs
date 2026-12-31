@@ -956,6 +956,7 @@ fn make_workspace_host_with_pending(
                         registry,
                         &features,
                         is_sub_agent,
+                        pending.is_some(),
                         eval_budget,
                         arg,
                     )
@@ -1056,6 +1057,7 @@ async fn workspace_host_dispatch(
     turn_attachments: Option<Arc<TurnAttachmentRegistry>>,
     agent_features: &AgentFeaturesSettings,
     is_sub_agent: bool,
+    allow_elicitation: bool,
     eval_budget: super::bindings::EvalBudget,
     arg: Value,
 ) -> std::result::Result<Value, String> {
@@ -1132,6 +1134,7 @@ async fn workspace_host_dispatch(
         turn_attachments.as_ref(),
         agent_features,
         is_sub_agent,
+        allow_elicitation,
         eval_budget,
         method,
         &args,

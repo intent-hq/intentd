@@ -431,6 +431,8 @@ pub const REPLICA_RESOURCE_CLASSES: &[(&str, ResourceClass)] = &[
     ("linear.searchIssues", TENANT),
     ("linear.updateIssue", TENANT),
     ("linear.viewer", TENANT),
+    ("mcp.elicitation.list", TENANT),
+    ("mcp.elicitation.respond", TENANT),
     ("mcp.events.cancel", TENANT),
     ("mcp.events.list", TENANT),
     ("mcp.oauth.delete", TENANT),

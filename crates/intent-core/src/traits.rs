@@ -8903,6 +8903,9 @@ pub trait WorkspaceApi: Send + Sync {
     /// the raw MCP result. `timeout_ms` is a caller override the hub caps at
     /// its own bound. Same settings gates as [`Self::mcp_list_tools`],
     /// including the per-workspace disabled layer for `workspace_id`.
+    /// When `interactive_agent_id` is `Some` (an interactive agent turn, never
+    /// a background hook), MCP 2026-07-28 MRTR `input_required` elicitation is
+    /// enabled for that call.
     fn mcp_call_tool(
         &self,
         server_id: String,
@@ -8910,11 +8913,50 @@ pub trait WorkspaceApi: Send + Sync {
         args: serde_json::Value,
         timeout_ms: Option<u64>,
         workspace_id: Option<WorkspaceId>,
+        interactive_agent_id: Option<AgentId>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let _ = (server_id, tool_name, args, timeout_ms, workspace_id);
+        let _ = (
+            server_id,
+            tool_name,
+            args,
+            timeout_ms,
+            workspace_id,
+            interactive_agent_id,
+        );
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::mcp_call_tool not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `mcp.elicitation.list`: list pending interactive MRTR elicitations
+    /// (owner-only, PROTOCOL §5.22.4).
+    fn mcp_elicitation_list(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = workspace_id;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::mcp_elicitation_list not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `mcp.elicitation.respond`: answer a pending interactive MRTR elicitation
+    /// (owner-only, PROTOCOL §5.22.4).
+    fn mcp_elicitation_respond(
+        &self,
+        workspace_id: WorkspaceId,
+        request_id: String,
+        action: String,
+        content: Option<serde_json::Value>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, request_id, action, content);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::mcp_elicitation_respond not implemented".to_string(),
             ))
         })
     }

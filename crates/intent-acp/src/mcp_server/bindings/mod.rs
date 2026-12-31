@@ -360,6 +360,7 @@ pub(crate) async fn try_dispatch(
     turn_attachments: Option<&Arc<TurnAttachmentRegistry>>,
     features: &AgentFeaturesSettings,
     is_sub_agent: bool,
+    allow_elicitation: bool,
     eval_budget: EvalBudget,
     method: &str,
     args: &Value,
@@ -371,6 +372,7 @@ pub(crate) async fn try_dispatch(
         turn_attachments,
         features,
         is_sub_agent,
+        allow_elicitation,
         eval_budget,
         method,
         args,
@@ -392,6 +394,7 @@ async fn dispatch_binding(
     turn_attachments: Option<&Arc<TurnAttachmentRegistry>>,
     features: &AgentFeaturesSettings,
     is_sub_agent: bool,
+    allow_elicitation: bool,
     eval_budget: EvalBudget,
     method: &str,
     args: &Value,
@@ -595,9 +598,16 @@ async fn dispatch_binding(
             .map(Some);
     }
     if let Some(rest) = method.strip_prefix("mcp.") {
-        return mcp::dispatch(api, workspace_id, caller_agent_id, rest, args)
-            .await
-            .map(Some);
+        return mcp::dispatch(
+            api,
+            workspace_id,
+            caller_agent_id,
+            allow_elicitation,
+            rest,
+            args,
+        )
+        .await
+        .map(Some);
     }
     if let Some(rest) = method.strip_prefix("file.") {
         return file::dispatch(api, workspace_id, caller_agent_id, rest, args)
@@ -1294,6 +1304,7 @@ mod retired_workspace_tests {
                     None,
                     None,
                     &features,
+                    false,
                     false,
                     EvalBudget::starting_now(Duration::from_secs(30)),
                     method,

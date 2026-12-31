@@ -35,6 +35,7 @@ pub(crate) async fn dispatch(
     api: &Arc<dyn WorkspaceApi>,
     ws: &WorkspaceId,
     caller: Option<&AgentId>,
+    allow_elicitation: bool,
     method: &str,
     args: &Value,
 ) -> Result<Value, String> {
@@ -49,7 +50,14 @@ pub(crate) async fn dispatch(
                 .await
                 .map_err(map_err)
         }
-        "callTool" => call_tool(api, ws, args).await,
+        "callTool" => {
+            let interactive_agent = if allow_elicitation {
+                caller.cloned()
+            } else {
+                None
+            };
+            call_tool(api, ws, interactive_agent, args).await
+        }
         "listEvents" => {
             let server_id = req_str(args, "serverId")?;
             api.mcp_list_events(server_id, Some(ws.clone()))
@@ -89,6 +97,7 @@ pub(crate) async fn dispatch(
 async fn call_tool(
     api: &Arc<dyn WorkspaceApi>,
     ws: &WorkspaceId,
+    interactive_agent_id: Option<AgentId>,
     args: &Value,
 ) -> Result<Value, String> {
     let server_id = req_str(args, "serverId")?;
@@ -112,6 +121,7 @@ async fn call_tool(
         tool_args,
         timeout_ms,
         Some(ws.clone()),
+        interactive_agent_id,
     )
     .await
     .map_err(map_err)
@@ -138,6 +148,7 @@ mod tests {
             _args: Value,
             timeout_ms: Option<u64>,
             _workspace_id: Option<WorkspaceId>,
+            _interactive_agent_id: Option<AgentId>,
         ) -> BoxFuture<'_, Result<Value>> {
             self.seen_timeouts.lock().unwrap().push(timeout_ms);
             Box::pin(async move { Ok(json!({ "content": [] })) })
@@ -153,7 +164,7 @@ mod tests {
             args["timeoutMs"] = t;
         }
         let ws = WorkspaceId("ws-test".to_string());
-        call_tool(api, &ws, &args).await
+        call_tool(api, &ws, None, &args).await
     }
 
     #[tokio::test]

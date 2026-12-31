@@ -499,6 +499,12 @@ pub const MCP_SERVERS_STATUS_CHANGED: &str = "mcp.servers:status-changed";
 // MCP event subscription.
 pub const MCP_EVENTS_SUBSCRIPTION_CHANGED: &str = "mcp.events:subscription-changed";
 
+// MCP 2026-07-28 MRTR interactive elicitation (PROTOCOL §5.22.4/§6.5).
+// Transient, workspace-scoped, owner-only; `resolved` never carries submitted
+// form values.
+pub const MCP_ELICITATION_REQUESTED: &str = "mcp.elicitation:requested";
+pub const MCP_ELICITATION_RESOLVED: &str = "mcp.elicitation:resolved";
+
 // Settings events (new in intentd; PROTOCOL §5.12/§6.5, §9.8). Emitted after a
 // successful `settings.update`/`settings.reset`; the self-sufficient payload
 // `{ changes: [{ path, value }] }` carries the applied pairs with **sensitive**
@@ -816,6 +822,8 @@ pub const ALL_EVENT_TYPES: &[&str] = &[
     MCP_NOTIFICATION,
     MCP_SERVERS_STATUS_CHANGED,
     MCP_EVENTS_SUBSCRIPTION_CHANGED,
+    MCP_ELICITATION_REQUESTED,
+    MCP_ELICITATION_RESOLVED,
     SETTINGS_CHANGED,
     STORAGE_UPDATED,
     STORAGE_CLEANUP_COMPLETED,

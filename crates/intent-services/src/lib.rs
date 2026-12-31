@@ -1370,6 +1370,7 @@ pub struct Services {
     /// composition root, which spawns the monitor + reaps on shutdown).
     mcp_hub: ProcessLocal<Arc<McpHub>>,
     mcp_events: ProcessLocal<Arc<mcp_events::McpEventsManager>>,
+    mcp_elicitations: ProcessLocal<Arc<mcp_elicitation::McpElicitationManager>>,
     /// Context engine backing `search.codebase` retrieval (§8). Defaults to the
     /// `auggie`-backed engine; `search.codebase` falls back to the ripgrep/symbol
     /// path when the engine is `Unavailable` (§8.3). Shared across clones.
@@ -2438,6 +2439,10 @@ impl Services {
             mcp_events: ProcessLocal::new(
                 "mcp_events",
                 Arc::new(mcp_events::McpEventsManager::new()),
+            ),
+            mcp_elicitations: ProcessLocal::new(
+                "mcp_elicitations",
+                Arc::new(mcp_elicitation::McpElicitationManager::new()),
             ),
             context_engine: ProcessLocal::new(
                 "context_engine",
@@ -7554,6 +7559,65 @@ impl Services {
     #[must_use]
     pub(crate) fn mcp_events(&self) -> Arc<mcp_events::McpEventsManager> {
         (*self.mcp_events).clone()
+    }
+
+    #[must_use]
+    pub(crate) fn mcp_elicitations(&self) -> Arc<mcp_elicitation::McpElicitationManager> {
+        (*self.mcp_elicitations).clone()
+    }
+
+    pub(crate) fn cancel_agent_mcp_elicitations(&self, agent_id: &AgentId) {
+        for (ws_id, req_id) in self.mcp_elicitations().cancel_for_agent(agent_id.as_str()) {
+            mcp_elicitation::emit_elicitation_resolved(
+                self.event_bus.as_ref(),
+                &ws_id,
+                &req_id,
+                "cancel",
+            );
+        }
+    }
+
+    pub(crate) fn cancel_workspace_mcp_elicitations(&self, workspace_id: &WorkspaceId) {
+        for (ws_id, req_id) in self
+            .mcp_elicitations()
+            .cancel_for_workspace(workspace_id.as_str())
+        {
+            mcp_elicitation::emit_elicitation_resolved(
+                self.event_bus.as_ref(),
+                &ws_id,
+                &req_id,
+                "cancel",
+            );
+        }
+    }
+
+    pub(crate) fn cancel_server_mcp_elicitations(&self, server_id: &str) {
+        for (ws_id, req_id) in self.mcp_elicitations().cancel_for_server(server_id) {
+            mcp_elicitation::emit_elicitation_resolved(
+                self.event_bus.as_ref(),
+                &ws_id,
+                &req_id,
+                "cancel",
+            );
+        }
+    }
+
+    pub(crate) fn cancel_workspace_server_mcp_elicitations(
+        &self,
+        workspace_id: &WorkspaceId,
+        server_id: &str,
+    ) {
+        for (ws_id, req_id) in self
+            .mcp_elicitations()
+            .cancel_for_workspace_server(workspace_id.as_str(), server_id)
+        {
+            mcp_elicitation::emit_elicitation_resolved(
+                self.event_bus.as_ref(),
+                &ws_id,
+                &req_id,
+                "cancel",
+            );
+        }
     }
 
     /// Start every enabled, non-disabled external MCP server on daemon boot
@@ -23303,6 +23367,7 @@ impl WorkspaceApi for Services {
                 ))
                 .await?;
             self.cancel_server_mcp_event_subscriptions(&server_id).await;
+            self.cancel_server_mcp_elicitations(&server_id);
             Ok(out)
         })
     }
@@ -23331,8 +23396,10 @@ impl WorkspaceApi for Services {
                 if let Some(ws) = &workspace_id {
                     self.cancel_workspace_server_mcp_event_subscriptions(ws, &server_id)
                         .await;
+                    self.cancel_workspace_server_mcp_elicitations(ws, &server_id);
                 } else {
                     self.cancel_server_mcp_event_subscriptions(&server_id).await;
+                    self.cancel_server_mcp_elicitations(&server_id);
                 }
             }
             Ok(out)
@@ -23526,21 +23593,74 @@ impl WorkspaceApi for Services {
         args: serde_json::Value,
         timeout_ms: Option<u64>,
         workspace_id: Option<WorkspaceId>,
+        interactive_agent_id: Option<AgentId>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             self.require_host_execution("mcp.callTool").await?;
             if let Some(ws) = workspace_id.as_ref() {
                 self.require_member(ws).await?;
             }
+            let elicitation_ctx = match (workspace_id.as_ref(), interactive_agent_id) {
+                (Some(ws), Some(agent_id)) => {
+                    let server_name = self.mcp_hub().server_display_name(&server_id);
+                    Some(mcp_elicitation::ElicitationContext::new(
+                        self.mcp_elicitations(),
+                        self.event_bus.clone(),
+                        ws.as_str().to_string(),
+                        agent_id.as_str().to_string(),
+                        server_id.clone(),
+                        server_name,
+                    ))
+                }
+                _ => None,
+            };
             self.mcp_servers_service()
-                .agent_call_tool(
+                .agent_call_tool_with_elicitation(
                     workspace_id.as_ref().map(WorkspaceId::as_str),
                     &server_id,
                     &tool_name,
                     args,
                     timeout_ms,
+                    elicitation_ctx.as_ref(),
                 )
                 .await
+        })
+    }
+
+    fn mcp_elicitation_list(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            Self::require_administrator("mcp.elicitation.list")?;
+            Ok(self
+                .mcp_elicitations()
+                .list(workspace_id.as_ref().map(WorkspaceId::as_str)))
+        })
+    }
+
+    fn mcp_elicitation_respond(
+        &self,
+        workspace_id: WorkspaceId,
+        request_id: String,
+        action: String,
+        content: Option<serde_json::Value>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            Self::require_administrator("mcp.elicitation.respond")?;
+            let out = self.mcp_elicitations().respond(
+                workspace_id.as_str(),
+                &request_id,
+                &action,
+                content,
+            )?;
+            mcp_elicitation::emit_elicitation_resolved(
+                self.event_bus.as_ref(),
+                workspace_id.as_str(),
+                &request_id,
+                &action,
+            );
+            Ok(out)
         })
     }
 
@@ -45037,6 +45157,7 @@ pub mod event {}
 // Agent-Ecosystem modules (§18).
 mod instructions;
 mod mcp_client;
+pub mod mcp_elicitation;
 pub mod mcp_events;
 mod mcp_oauth;
 mod mcp_servers;

@@ -275,6 +275,8 @@ linear.listWorkflowStates tenant
 linear.searchIssues tenant
 linear.updateIssue tenant
 linear.viewer tenant
+mcp.elicitation.list tenant
+mcp.elicitation.respond tenant
 mcp.events.cancel tenant
 mcp.events.list tenant
 mcp.oauth.delete tenant

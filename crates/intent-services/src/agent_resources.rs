@@ -106,6 +106,7 @@ macro_rules! for_each_agent_resource {
         Hooks.$method($svc, $arg).await;
         PrMonitors.$method($svc, $arg).await;
         McpEventSubscriptions.$method($svc, $arg).await;
+        McpElicitations.$method($svc, $arg).await;
         CompletionWatches.$method($svc, $arg).await;
         RuntimeMemory.$method($svc, $arg).await;
         AgentTerminals.$method($svc, $arg).await;
@@ -334,6 +335,35 @@ impl AgentResource for McpEventSubscriptions {
         let _ = svc
             .cancel_workspace_mcp_event_subscriptions(workspace.workspace_id)
             .await;
+    }
+}
+
+/// Pending in-memory interactive MRTR elicitations (`mcp.elicitation.*`).
+struct McpElicitations;
+
+impl AgentResource for McpElicitations {
+    async fn agent_deleted(&self, svc: &Services, agent: DeletedAgent<'_>) {
+        svc.cancel_agent_mcp_elicitations(agent.agent_id);
+    }
+
+    async fn agent_retired(&self, svc: &Services, agent_id: &AgentId) {
+        svc.cancel_agent_mcp_elicitations(agent_id);
+    }
+
+    async fn agent_restored(&self, _svc: &Services, _agent_id: &AgentId) {}
+
+    async fn workspace_archived(&self, svc: &Services, sweep: &mut ArchiveSweep) {
+        svc.cancel_workspace_mcp_elicitations(&sweep.workspace_id);
+    }
+
+    async fn workspace_unarchived(&self, _svc: &Services, _workspace_id: &WorkspaceId) {}
+
+    async fn workspace_retired(&self, svc: &Services, workspace_id: &WorkspaceId) {
+        svc.cancel_workspace_mcp_elicitations(workspace_id);
+    }
+
+    async fn workspace_deleted(&self, svc: &Services, workspace: DeletedWorkspace<'_>) {
+        svc.cancel_workspace_mcp_elicitations(workspace.workspace_id);
     }
 }
 
