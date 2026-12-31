@@ -683,6 +683,7 @@ async fn suspended_interactive_wait_survives_past_exec_timeout() {
     let host: HostFn = Arc::new(|_| {
         Box::pin(async {
             let _guard = intent_js::enter_interactive_wait();
+            // timing-guard: intentionally exceed the 80ms eval budget + 250ms outer safety margin while holding an interactive wait guard
             tokio::time::sleep(Duration::from_millis(450)).await;
             Ok(serde_json::json!("completed-after-wait"))
         })
