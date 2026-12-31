@@ -384,7 +384,7 @@ API:
   ws.mcp.listTools(serverId) → { tools: [...] }  // Forward `tools/list` to one enabled external MCP server; the raw MCP result. Errors when the server is disabled (globally or for this workspace) or not running.
   ws.mcp.callTool(serverId, toolName, args?, timeoutMs?) → result  // Forward `tools/call` to one enabled external MCP server and return the raw MCP result. `args` defaults to `{}`; `timeoutMs` is a per-call override the daemon caps at its own bound.
   ws.mcp.listEvents(serverId) → { events: [...] }  // List event types advertised by an enabled MCP 2026-07-28 server supporting `io.modelcontextprotocol/events`.
-  ws.mcp.subscribeEvent({ serverId, eventName, arguments?, delivery?, ttlMs?, maxAgeMs?, coalesceMs? }) → { subscriptionId, deliveryMode, expiresAt, cursor? }  // Subscribe to an external MCP event so incoming occurrences wake this agent (prefers `push` via `events/stream` with automatic `poll` fallback; persists across restarts; payloads are delivered as untrusted data).
+  ws.mcp.subscribeEvent({ serverId, eventName, arguments?, delivery?, ttlMs?, maxAgeMs?, coalesceMs? }) → { subscriptionId, deliveryMode, expiresAt, cursor? }  // Subscribe to an external MCP event so incoming occurrences wake this agent (prefers `events/stream` with automatic `events/poll` fallback; persists across restarts; payloads are delivered as untrusted data).
   ws.mcp.listEventSubscriptions({ includeInactive? }?) → { subscriptions: [...] }  // List MCP event subscriptions owned by this agent.
   ws.mcp.unsubscribeEvent(subscriptionId) → { subscriptionId, cancelled }  // Cancel one active MCP event subscription owned by this agent.
 
@@ -733,7 +733,7 @@ API:
   ws.mcp.listTools(serverId) → { tools: [...] }  // Forward `tools/list` to one enabled external MCP server; the raw MCP result. Errors when the server is disabled (globally or for this workspace) or not running.
   ws.mcp.callTool(serverId, toolName, args?, timeoutMs?) → result  // Forward `tools/call` to one enabled external MCP server and return the raw MCP result. `args` defaults to `{}`; `timeoutMs` is a per-call override the daemon caps at its own bound.
   ws.mcp.listEvents(serverId) → { events: [...] }  // List event types advertised by an enabled MCP 2026-07-28 server supporting `io.modelcontextprotocol/events`.
-  ws.mcp.subscribeEvent({ serverId, eventName, arguments?, delivery?, ttlMs?, maxAgeMs?, coalesceMs? }) → { subscriptionId, deliveryMode, expiresAt, cursor? }  // Subscribe to an external MCP event so incoming occurrences wake this agent (prefers `push` via `events/stream` with automatic `poll` fallback; persists across restarts; payloads are delivered as untrusted data).
+  ws.mcp.subscribeEvent({ serverId, eventName, arguments?, delivery?, ttlMs?, maxAgeMs?, coalesceMs? }) → { subscriptionId, deliveryMode, expiresAt, cursor? }  // Subscribe to an external MCP event so incoming occurrences wake this agent (prefers `events/stream` with automatic `events/poll` fallback; persists across restarts; payloads are delivered as untrusted data).
   ws.mcp.listEventSubscriptions({ includeInactive? }?) → { subscriptions: [...] }  // List MCP event subscriptions owned by this agent.
   ws.mcp.unsubscribeEvent(subscriptionId) → { subscriptionId, cancelled }  // Cancel one active MCP event subscription owned by this agent.
 

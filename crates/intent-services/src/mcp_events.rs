@@ -863,13 +863,24 @@ impl Services {
                             } => {
                                 heartbeat_ms = granted;
                                 if let Some(c) = cursor {
-                                    row.cursor = Some(c.clone());
-                                    let _ = self.store().update_mcp_event_cursor(
-                                        &row.subscription_id,
-                                        Some(&c),
-                                        None,
-                                        &now_iso(),
-                                    ).await;
+                                    if let Err(err) = self
+                                        .store()
+                                        .update_mcp_event_cursor(
+                                            &row.subscription_id,
+                                            Some(&c),
+                                            None,
+                                            &now_iso(),
+                                        )
+                                        .await
+                                    {
+                                        tracing::warn!(
+                                            subscription_id = %row.subscription_id,
+                                            error = %err,
+                                            "Failed to persist initial stream cursor; keeping prior cursor"
+                                        );
+                                    } else {
+                                        row.cursor = Some(c);
+                                    }
                                 }
                                 if truncated {
                                     pending_truncated_gap = true;
@@ -877,21 +888,29 @@ impl Services {
                             }
                             StreamNotification::Heartbeat { cursor } => {
                                 if let Some(c) = cursor {
-                                    row.cursor = Some(c.clone());
-                                    let _ = self.store().update_mcp_event_cursor(
-                                        &row.subscription_id,
-                                        Some(&c),
-                                        None,
-                                        &now_iso(),
-                                    ).await;
+                                    if let Err(err) = self
+                                        .store()
+                                        .update_mcp_event_cursor(
+                                            &row.subscription_id,
+                                            Some(&c),
+                                            None,
+                                            &now_iso(),
+                                        )
+                                        .await
+                                    {
+                                        tracing::warn!(
+                                            subscription_id = %row.subscription_id,
+                                            error = %err,
+                                            "Failed to persist heartbeat cursor; keeping prior cursor"
+                                        );
+                                    } else {
+                                        row.cursor = Some(c);
+                                    }
                                 }
                             }
                             StreamNotification::Event(ev) => {
                                 let now = now_iso();
                                 let cursor_ref = ev.cursor.as_deref();
-                                if let Some(c) = cursor_ref {
-                                    row.cursor = Some(c.to_string());
-                                }
                                 // Persist the coalesced wake payload in the SAME DB transaction as
                                 // the eventId dedup receipt and cursor advance so a daemon stop
                                 // during `coalesceMs` never drops an already-consumed event.
@@ -902,7 +921,7 @@ impl Services {
                                     pending_truncated_gap,
                                     dropped_in_burst,
                                 );
-                                let is_new = self
+                                match self
                                     .store()
                                     .record_mcp_event_delivery(
                                         &row.subscription_id,
@@ -913,17 +932,45 @@ impl Services {
                                         &now,
                                     )
                                     .await
-                                    .unwrap_or(true);
-                                if is_new {
-                                    row.event_count += 1;
-                                    row.last_event_at = Some(now);
-                                    if pending_events.len() < MAX_EVENTS_PER_WAKE {
-                                        pending_events.push(ev);
-                                    } else {
-                                        dropped_in_burst += 1;
+                                {
+                                    Ok(is_new) => {
+                                        if let Some(c) = cursor_ref {
+                                            row.cursor = Some(c.to_string());
+                                        }
+                                        if is_new {
+                                            row.event_count += 1;
+                                            row.last_event_at = Some(now);
+                                            if pending_events.len() < MAX_EVENTS_PER_WAKE {
+                                                pending_events.push(ev);
+                                            } else {
+                                                dropped_in_burst += 1;
+                                            }
+                                            if pending_events.len() >= MAX_EVENTS_PER_WAKE
+                                                || coalesce_dur.is_zero()
+                                            {
+                                                flush_deadline = None;
+                                                self.flush_event_batch(
+                                                    row,
+                                                    &mut pending_events,
+                                                    &mut pending_truncated_gap,
+                                                    &mut dropped_in_burst,
+                                                    wake_timestamps,
+                                                )
+                                                .await;
+                                            } else if flush_deadline.is_none() {
+                                                flush_deadline =
+                                                    Some(tokio::time::Instant::now() + coalesce_dur);
+                                            }
+                                        }
                                     }
-                                    if pending_events.len() >= MAX_EVENTS_PER_WAKE || coalesce_dur.is_zero() {
-                                        flush_deadline = None;
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            subscription_id = %row.subscription_id,
+                                            event_id = %ev.event_id,
+                                            error = %err,
+                                            "Failed to persist streamed MCP event delivery; reconnecting from last durable cursor"
+                                        );
+                                        stream.cancel();
                                         self.flush_event_batch(
                                             row,
                                             &mut pending_events,
@@ -932,8 +979,11 @@ impl Services {
                                             wake_timestamps,
                                         )
                                         .await;
-                                    } else if flush_deadline.is_none() {
-                                        flush_deadline = Some(tokio::time::Instant::now() + coalesce_dur);
+                                        let wait = jittered_ms(INITIAL_RECONNECT_MS);
+                                        if sleep_or_stop(stop, wait).await {
+                                            return LoopOutcome::Done;
+                                        }
+                                        return LoopOutcome::Continue;
                                     }
                                 }
                             }
@@ -1062,15 +1112,16 @@ impl Services {
                     let next_poll_ms = resp.next_poll_ms.max(MIN_POLL_INTERVAL_MS);
                     row.poll_interval_ms = i64::try_from(next_poll_ms).unwrap_or(5_000);
 
-                    // Retain the prior durable cursor until EVERY event in this poll page is
-                    // recorded with its eventId and cumulative pending_wake; only advance
-                    // the cursor afterwards so a mid-page crash replays remaining events.
+                    // Retain the prior durable and in-memory cursor until EVERY event in this
+                    // poll page and the final cursor write succeed; on any persistence error,
+                    // retry the page with backoff (already-recorded events dedup by eventId).
                     let mut fresh: Vec<EventOccurrence> = Vec::new();
                     let mut dropped = 0usize;
+                    let mut persistence_failed = false;
                     for ev in resp.events {
                         let candidate_pending =
                             build_candidate_pending_wake(row, &fresh, &ev, resp.truncated, dropped);
-                        let is_new = self
+                        match self
                             .store()
                             .record_mcp_event_delivery(
                                 &row.subscription_id,
@@ -1081,30 +1132,51 @@ impl Services {
                                 &now,
                             )
                             .await
-                            .unwrap_or(true);
-                        if is_new {
-                            row.event_count += 1;
-                            row.last_event_at = Some(now.clone());
-                            if fresh.len() < MAX_EVENTS_PER_WAKE {
-                                fresh.push(ev);
-                            } else {
-                                dropped += 1;
+                        {
+                            Ok(true) => {
+                                row.event_count += 1;
+                                row.last_event_at = Some(now.clone());
+                                if fresh.len() < MAX_EVENTS_PER_WAKE {
+                                    fresh.push(ev);
+                                } else {
+                                    dropped += 1;
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    subscription_id = %row.subscription_id,
+                                    event_id = %ev.event_id,
+                                    error = %err,
+                                    "Failed to persist polled MCP event delivery; retaining prior cursor to retry page"
+                                );
+                                persistence_failed = true;
+                                break;
                             }
                         }
                     }
-                    if let Some(c) = &resp.cursor {
-                        row.cursor = Some(c.clone());
+                    if !persistence_failed {
+                        if let Err(err) = self
+                            .store()
+                            .update_mcp_event_cursor(
+                                &row.subscription_id,
+                                resp.cursor.as_deref(),
+                                Some(row.poll_interval_ms),
+                                &now,
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                subscription_id = %row.subscription_id,
+                                error = %err,
+                                "Failed to advance polled MCP event cursor; retaining prior cursor to retry page"
+                            );
+                            persistence_failed = true;
+                        } else if let Some(c) = &resp.cursor {
+                            row.cursor = Some(c.clone());
+                        }
                     }
-                    let _ = self
-                        .store()
-                        .update_mcp_event_cursor(
-                            &row.subscription_id,
-                            resp.cursor.as_deref(),
-                            Some(row.poll_interval_ms),
-                            &now,
-                        )
-                        .await;
-                    let mut gap = resp.truncated;
+                    let mut gap = !persistence_failed && resp.truncated;
                     if !fresh.is_empty() || gap {
                         self.flush_event_batch(
                             row,
@@ -1114,6 +1186,14 @@ impl Services {
                             wake_timestamps,
                         )
                         .await;
+                    }
+                    if persistence_failed {
+                        let sleep_dur = Duration::from_millis(error_backoff_ms).min(expiry_rem);
+                        error_backoff_ms = (error_backoff_ms * 2).min(MAX_RECONNECT_MS);
+                        if sleep_or_stop(stop, sleep_dur).await {
+                            return LoopOutcome::Done;
+                        }
+                        continue;
                     }
                     if resp.has_more {
                         // Drain backlog immediately per SEP-3415 (ignoring nextPollMs).
