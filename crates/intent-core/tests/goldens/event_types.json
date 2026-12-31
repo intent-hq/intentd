@@ -114,6 +114,8 @@
     "host:members-changed",
     "identity:auth-changed",
     "line-attribution:updated",
+    "mcp.elicitation:requested",
+    "mcp.elicitation:resolved",
     "mcp.events:subscription-changed",
     "mcp.servers:status-changed",
     "mcp:notification",

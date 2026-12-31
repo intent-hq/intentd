@@ -367,6 +367,8 @@ pub(crate) const RETIRED_UNGATED_METHODS: &[&str] = &[
     "linear.searchIssues",
     "linear.updateIssue",
     "linear.viewer",
+    "mcp.elicitation.list",
+    "mcp.elicitation.respond",
     "mcp.events.cancel",
     "mcp.events.list",
     "mcp.oauth.delete",

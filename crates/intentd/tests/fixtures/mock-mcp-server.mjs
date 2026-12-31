@@ -89,6 +89,7 @@ const MODERN_EVENTS = [
 let eventSeq = 0;
 const eventLog = [];
 let accessRevoked = false;
+let lastElicitRpcId = null;
 const eventStreams = new Set(); // { res, eventName, subId }
 
 function pushEventToStreams(occurrence) {
@@ -422,6 +423,61 @@ function respondModern(msg, headers = null) {
           },
         };
       }
+      if (name === 'elicit_confirm') {
+        const caps = msg.params?._meta?.['io.modelcontextprotocol/clientCapabilities'] ?? {};
+        if (!caps.elicitation) {
+          return {
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32021, message: 'Client does not advertise elicitation capability' },
+          };
+        }
+        const responses = msg.params?.inputResponses;
+        if (!responses) {
+          lastElicitRpcId = msg.id;
+          return {
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              resultType: 'input_required',
+              requestState: 'mrtr-state-round-1',
+              inputRequests: {
+                user_code: {
+                  method: 'elicitation/create',
+                  params: {
+                    mode: 'form',
+                    message: 'Enter confirmation code',
+                    requestedSchema: {
+                      type: 'object',
+                      properties: { code: { type: 'string' } },
+                      required: ['code'],
+                    },
+                  },
+                },
+              },
+              _meta: modernMeta(),
+            },
+          };
+        }
+        const stateOk = msg.params?.requestState === 'mrtr-state-round-1';
+        const freshId = lastElicitRpcId !== null && msg.id !== lastElicitRpcId;
+        const ans = responses.user_code ?? {};
+        const code = ans.content?.code ?? '';
+        return {
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            resultType: 'complete',
+            content: [
+              {
+                type: 'text',
+                text: `confirmed:${ans.action ?? 'none'}:${code}:state=${stateOk}:freshId=${freshId}`,
+              },
+            ],
+            _meta: modernMeta(),
+          },
+        };
+      }
       const input = msg.params?.arguments?.input ?? '';
       return {
         jsonrpc: '2.0',
@@ -580,6 +636,19 @@ function runHttp() {
         msg = JSON.parse(body);
       } catch {
         res.writeHead(400).end();
+        return;
+      }
+      if (
+        MODERN_MODE &&
+        process.env.MOCK_MCP_STEPUP_SCOPES &&
+        msg.method === 'tools/call' &&
+        msg.params?.name === 'need_scope'
+      ) {
+        res
+          .writeHead(403, {
+            'www-authenticate': `Bearer error="insufficient_scope", scope="${process.env.MOCK_MCP_STEPUP_SCOPES}"`,
+          })
+          .end();
         return;
       }
       if (MODERN_MODE && EVENTS_MODE && msg.method === 'events/stream') {

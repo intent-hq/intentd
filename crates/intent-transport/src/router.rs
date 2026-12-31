@@ -7793,6 +7793,27 @@ async fn mcp_methods(
                 Err(e) => Err(domain_to_rpc(e)),
             }
         }
+        "mcp.elicitation.list" => {
+            let workspace_id = opt_workspace_id(params);
+            api.mcp_elicitation_list(workspace_id)
+                .await
+                .map_err(domain_to_rpc)
+        }
+        "mcp.elicitation.respond" => {
+            let workspace_id = require_workspace_id(params)?;
+            let request_id = require_str_param(params, "requestId")?;
+            let action = require_str_param(params, "action")?;
+            let content = params.get("content").cloned();
+            match api
+                .mcp_elicitation_respond(workspace_id, request_id, action, content)
+                .await
+            {
+                Ok(v) => Ok(v),
+                Err(Error::InvalidParams(m)) => Err(invalid_params(m)),
+                Err(Error::NotFound(m)) => Err(not_found(m)),
+                Err(e) => Err(domain_to_rpc(e)),
+            }
+        }
         _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
     }
 }

@@ -1478,6 +1478,14 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
             vec![v("default", json!({}), Items("/tokens", seed::OAUTH_TOKENS))],
         ),
         fixed(
+            "mcp.elicitation.list",
+            "Pending interactive MCP elicitations in daemon memory.",
+            vec![
+                v("default", json!({}), Fixed("")),
+                v("workspace", json!({ "workspaceId": ws }), Fixed("")),
+            ],
+        ),
+        fixed(
             "mcp.events.list",
             "Active MCP event subscriptions (capped at 25 per workspace).",
             vec![

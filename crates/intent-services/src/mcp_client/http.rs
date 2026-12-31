@@ -512,12 +512,19 @@ async fn probe_http_legacy(
     })
 }
 
-/// Send one stateless MCP 2026-07-28 request over Streamable HTTP POST.
+/// Monotonic JSON-RPC id generator so every modern HTTP request (including MRTR
+/// retries) carries a distinct positive integer `id` per MCP 2026-07-28 MRTR
+/// requirement #3.
+static NEXT_MODERN_HTTP_RPC_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Send one stateless MCP 2026-07-28 request over Streamable HTTP POST,
+/// returning the raw JSON-RPC `result` without rejecting `input_required`
+/// (callers driving an MRTR retry loop inspect `parse_result_type`).
 #[expect(
     clippy::too_many_arguments,
     reason = "stateless modern request takes transport client, auth headers, protocol metadata, and optional x-mcp-header mappings"
 )]
-pub(crate) async fn modern_http_request(
+pub(crate) async fn modern_http_request_raw(
     client: &reqwest::Client,
     url: &str,
     headers: &[(String, String)],
@@ -527,11 +534,12 @@ pub(crate) async fn modern_http_request(
     params: Value,
     header_mappings: Option<&[HeaderMapping]>,
 ) -> std::result::Result<Value, HttpCallError> {
+    let rpc_id = NEXT_MODERN_HTTP_RPC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let params_with_meta = attach_modern_meta(params, version, capabilities);
     let extra = build_request_headers(method, &params_with_meta, header_mappings);
     let body = json!({
         "jsonrpc": "2.0",
-        "id": 1,
+        "id": rpc_id,
         "method": method,
         "params": params_with_meta,
     });
@@ -544,7 +552,7 @@ pub(crate) async fn modern_http_request(
         let text = resp.text().await.unwrap_or_default();
         return Err(classify_http_error(status, &text, method));
     }
-    let envelope = read_rpc_response(resp, 1)
+    let envelope = read_rpc_response(resp, rpc_id)
         .await
         .map_err(HttpCallError::Other)?;
     if let Some(ModernRpcError::HeaderMismatch { message }) =
@@ -566,9 +574,37 @@ pub(crate) async fn modern_http_request(
             data,
         });
     }
-    let result = validate_rpc_result(&envelope, 1, method)
-        .map_err(HttpCallError::Other)?
-        .clone();
+    validate_rpc_result(&envelope, rpc_id, method)
+        .cloned()
+        .map_err(HttpCallError::Other)
+}
+
+/// Send one stateless MCP 2026-07-28 request over Streamable HTTP POST.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stateless modern request takes transport client, auth headers, protocol metadata, and optional x-mcp-header mappings"
+)]
+pub(crate) async fn modern_http_request(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(String, String)],
+    version: &str,
+    capabilities: &Value,
+    method: &str,
+    params: Value,
+    header_mappings: Option<&[HeaderMapping]>,
+) -> std::result::Result<Value, HttpCallError> {
+    let result = modern_http_request_raw(
+        client,
+        url,
+        headers,
+        version,
+        capabilities,
+        method,
+        params,
+        header_mappings,
+    )
+    .await?;
     match parse_result_type(&result) {
         ResultType::Complete => Ok(result),
         ResultType::InputRequired { .. } => Err(HttpCallError::Other(Error::Unsupported(format!(

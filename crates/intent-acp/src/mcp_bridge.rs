@@ -441,11 +441,19 @@ async fn serve_connection<S: BridgeDispatch>(
                         // stdio proxy's `request_id`, so a wedged null-id
                         // request still gets its synthesized error line.
                         let started = Instant::now();
+                        let interactive_wait = intent_js::InteractiveWaitBudget::new(
+                            crate::mcp_server::dispatch::MAX_INTERACTIVE_WAIT,
+                        );
                         // The dispatch runs in its own task so the watchdog
                         // below still gets polled when the dispatch future
                         // wedges inside a synchronous poll; the guard aborts
                         // it if this request task is itself torn down.
-                        let mut dispatch = AbortOnDrop(tokio::spawn(dispatch_future));
+                        let mut dispatch = AbortOnDrop(tokio::spawn(
+                            intent_js::scope_interactive_wait(
+                                interactive_wait.clone(),
+                                dispatch_future,
+                            ),
+                        ));
                         tokio::select! {
                             joined = &mut dispatch.0 => match joined {
                                 Ok(Some(response)) => {
@@ -459,7 +467,10 @@ async fn serve_connection<S: BridgeDispatch>(
                                     tracing::warn!(%method, error = %e, "mcp bridge dispatch task failed");
                                 }
                             },
-                            () = tokio::time::sleep(dispatch_timeout) => {
+                            () = intent_js::sleep_until_budget_exceeded(
+                                dispatch_timeout,
+                                Some(&interactive_wait),
+                            ) => {
                                 dispatch.0.abort();
                                 tracing::warn!(
                                     %method,

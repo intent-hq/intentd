@@ -118,8 +118,18 @@ impl<'a> McpOauthService<'a> {
     /// scalar) so the FE's bag shape can evolve without a daemon change.
     pub(crate) async fn set(&self, server_id: &str, token_bag: Value) -> Result<Value> {
         let server_id = Self::require_server_id(server_id)?;
-        if self.egress_policy.is_restricted() {
-            if let Some(obj) = token_bag.as_object() {
+        if let Some(obj) = token_bag.as_object() {
+            for key in ["issuer", "resource"] {
+                if let Some(val) = obj.get(key) {
+                    if !val.is_null() {
+                        let raw = val.as_str().ok_or_else(|| {
+                            Error::InvalidParams(format!("mcp oauth `{key}` must be a URL string"))
+                        })?;
+                        validate_oauth_identifier_url(key, raw)?;
+                    }
+                }
+            }
+            if self.egress_policy.is_restricted() {
                 for key in ["token_endpoint", "tokenEndpoint"] {
                     if let Some(endpoint) = obj
                         .get(key)
@@ -142,6 +152,12 @@ impl<'a> McpOauthService<'a> {
         self.store
             .set_mcp_oauth_token(server_id, &raw, &now_iso())
             .await?;
+        // A freshly saved bag (possibly from a new issuer or re-auth) clears any
+        // prior refresh cooldown so the new credentials are immediately eligible.
+        REFRESH_FAILED_AT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(server_id);
         Ok(json!({ "serverId": server_id, "value": REDACTED_PLACEHOLDER }))
     }
 
@@ -162,11 +178,32 @@ impl<'a> McpOauthService<'a> {
     /// A lowercase `bearer` token type is capitalized (OAuth servers may
     /// return it lowercase); a missing `token_type` defaults to `Bearer`.
     pub(crate) async fn authorization_header(&self, server_id: &str) -> Result<Option<String>> {
+        self.authorization_header_for_url(server_id, None).await
+    }
+
+    /// Build the `Authorization` header for `server_id`, enforcing RFC 8707
+    /// resource binding when both the stored bag's `resource` URI and the
+    /// target `server_url` are known (SEP-2352 / MCP 2026-07-28 Authorization).
+    /// Refuses to send credentials minted for a different origin or path prefix.
+    pub(crate) async fn authorization_header_for_url(
+        &self,
+        server_id: &str,
+        server_url: Option<&str>,
+    ) -> Result<Option<String>> {
         let Some(raw) = self.store.get_mcp_oauth_token(server_id).await? else {
             return Ok(None);
         };
         let bag: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        if !bag_matches_target_url(server_id, &bag, server_url) {
+            return Ok(None);
+        }
         let bag = self.refresh_if_expired(server_id, bag).await;
+        // Re-validate after refresh: `refresh_if_expired` may return a
+        // concurrently replaced bag from `mcp.oauth.set` bound to a different
+        // resource.
+        if !bag_matches_target_url(server_id, &bag, server_url) {
+            return Ok(None);
+        }
         Ok(header_from_bag(&bag))
     }
 
@@ -419,6 +456,8 @@ struct RefreshParams {
     client_id: String,
     client_secret: Option<String>,
     scope: Option<String>,
+    resource: Option<String>,
+    issuer: Option<String>,
 }
 
 impl RefreshParams {
@@ -435,8 +474,58 @@ impl RefreshParams {
             client_id: field("client_id")?,
             client_secret: field("client_secret"),
             scope: field("scope"),
+            resource: field("resource"),
+            issuer: field("issuer"),
         })
     }
+}
+
+/// Validate an OAuth `issuer` or `resource` identifier URL (http/https, no fragment).
+fn validate_oauth_identifier_url(field: &str, raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::InvalidParams(format!(
+            "mcp oauth `{field}` must not be empty"
+        )));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| Error::InvalidParams(format!("mcp oauth `{field}` must be a valid URL")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(Error::InvalidParams(format!(
+            "mcp oauth `{field}` must use http or https scheme"
+        )));
+    }
+    if parsed.fragment().is_some() {
+        return Err(Error::InvalidParams(format!(
+            "mcp oauth `{field}` must not contain a URI fragment"
+        )));
+    }
+    Ok(())
+}
+
+/// True when `target_url` is covered by the token's RFC 8707 `bound_resource`
+/// (same scheme, host, effective port, and path equal to or a segment prefix of
+/// `target_url`).
+fn resource_matches_target(bound_resource: &str, target_url: &str) -> bool {
+    let (Ok(bound), Ok(target)) = (url::Url::parse(bound_resource), url::Url::parse(target_url))
+    else {
+        return false;
+    };
+    if bound.scheme() != target.scheme()
+        || bound.host_str() != target.host_str()
+        || bound.port_or_known_default() != target.port_or_known_default()
+    {
+        return false;
+    }
+    let bound_path = bound.path().trim_end_matches('/');
+    let target_path = target.path().trim_end_matches('/');
+    if bound_path.is_empty() {
+        return true;
+    }
+    target_path == bound_path
+        || target_path
+            .strip_prefix(bound_path)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Run one RFC 6749 §6 `refresh_token` grant: form-encoded POST to the bag's
@@ -470,6 +559,9 @@ async fn run_refresh(
     if let Some(scope) = &params.scope {
         form.push(("scope", scope.as_str()));
     }
+    if let Some(resource) = &params.resource {
+        form.push(("resource", resource.as_str()));
+    }
     let resp = client
         .post(&params.token_endpoint)
         .form(&form)
@@ -484,6 +576,18 @@ async fn run_refresh(
         .json()
         .await
         .map_err(|_| "token endpoint response was not valid JSON".to_string())?;
+    if let (Some(expected_iss), Some(returned_iss)) = (
+        params.issuer.as_deref(),
+        body.get("issuer")
+            .or_else(|| body.get("iss"))
+            .and_then(Value::as_str),
+    ) {
+        if returned_iss != expected_iss {
+            return Err(format!(
+                "token endpoint issuer mismatch (expected `{expected_iss}`, got `{returned_iss}`)"
+            ));
+        }
+    }
     if body
         .get("access_token")
         .and_then(Value::as_str)
@@ -551,6 +655,25 @@ fn parse_expires_in(resp: &Value) -> Option<u64> {
         _ => None,
     }?;
     n.is_finite().then_some(n.max(0.0) as u64)
+}
+
+fn bag_matches_target_url(server_id: &str, bag: &Value, server_url: Option<&str>) -> bool {
+    if let (Some(bound_resource), Some(target_url)) = (
+        bag.get("resource")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty()),
+        server_url.filter(|s| !s.is_empty()),
+    ) {
+        if !resource_matches_target(bound_resource, target_url) {
+            tracing::warn!(
+                server = %server_id,
+                "mcp oauth bag resource does not match configured server URL; \
+                 refusing to send credentials across origins/resources"
+            );
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1297,5 +1420,170 @@ mod tests {
         let hdr = allowed_svc.authorization_header(&allowed_id).await.unwrap();
         assert_eq!(hdr.as_deref(), Some("Bearer refreshed-token"));
         assert_eq!(ep.hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn set_validates_issuer_and_resource_urls() {
+        let (_tmp, store) = open().await;
+        let svc = McpOauthService::new(&store);
+
+        // Valid issuer & resource accepted.
+        svc.set(
+            "srv-valid",
+            json!({
+                "access_token": "tok",
+                "issuer": "https://auth.example.com",
+                "resource": "https://api.example.com/mcp",
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Fragment or bad scheme rejected.
+        for bad in [
+            json!({ "access_token": "tok", "issuer": "https://auth.example.com#frag" }),
+            json!({ "access_token": "tok", "issuer": "javascript:alert(1)" }),
+            json!({ "access_token": "tok", "resource": "not-a-url" }),
+            json!({ "access_token": "tok", "issuer": 123 }),
+        ] {
+            let err = svc.set("srv-bad", bad).await.unwrap_err();
+            assert!(matches!(err, Error::InvalidParams(_)), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resource_binding_blocks_cross_origin_and_sibling_path_token_use() {
+        let (_tmp, store) = open().await;
+        let svc = McpOauthService::new(&store);
+        svc.set(
+            "srv-bound",
+            json!({
+                "access_token": "bound-secret-token",
+                "resource": "https://api.example.com/mcp",
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Exact match & sub-path match succeed.
+        assert_eq!(
+            svc.authorization_header_for_url("srv-bound", Some("https://api.example.com/mcp"))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Bearer bound-secret-token")
+        );
+        assert_eq!(
+            svc.authorization_header_for_url("srv-bound", Some("https://api.example.com/mcp/v2"))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Bearer bound-secret-token")
+        );
+
+        // Different host, different port, or sibling prefix (/mcp-evil) refused.
+        for bad_target in [
+            "https://evil.example.com/mcp",
+            "https://api.example.com:8443/mcp",
+            "https://api.example.com/mcp-evil",
+            "http://api.example.com/mcp",
+        ] {
+            assert_eq!(
+                svc.authorization_header_for_url("srv-bound", Some(bad_target))
+                    .await
+                    .unwrap(),
+                None,
+                "must refuse sending token to {bad_target}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_forwards_resource_and_rejects_mismatched_issuer() {
+        let (_tmp, store) = open().await;
+        let svc = McpOauthService::new(&store);
+
+        // Refresh endpoint returning a different issuer must be rejected fail-soft.
+        let bad_ep = token_endpoint(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 70\r\n\r\n\
+             {\"access_token\":\"hijacked-token\",\"issuer\":\"https://attacker.example\"}",
+            0,
+        )
+        .await;
+        let bad_id = unique_id("iss-mismatch");
+        svc.set(
+            &bad_id,
+            json!({
+                "access_token": "old-token",
+                "refresh_token": "rt-1",
+                "token_endpoint": bad_ep.url,
+                "client_id": "cid-1",
+                "issuer": "https://legit.example.com",
+                "resource": "https://api.example.com/mcp",
+                "expires_at": now_secs() - 100,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let hdr = svc.authorization_header(&bad_id).await.unwrap();
+        assert_eq!(hdr.as_deref(), Some("Bearer old-token"));
+        let req = bad_ep.requests.lock().unwrap()[0].clone();
+        assert!(
+            req.contains("resource=https%3A%2F%2Fapi.example.com%2Fmcp"),
+            "refresh request must include RFC 8707 resource parameter: {req}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_replacement_during_refresh_revalidates_resource_binding() {
+        let (_tmp, store) = open().await;
+        let svc = McpOauthService::new(&store);
+        let server_id = unique_id("concurrent-rebind");
+        // Slow token endpoint gives the concurrent `set` time to replace the
+        // stored bag with credentials bound to a different origin/resource.
+        let body = r#"{"access_token":"refreshed-tok"}"#;
+        let resp: &'static str = Box::leak(ok_token_response(body).into_boxed_str());
+        let ep = token_endpoint(resp, 250).await;
+        svc.set(
+            &server_id,
+            json!({
+                "access_token": "expired-tok",
+                "refresh_token": "rt-1",
+                "token_endpoint": ep.url,
+                "client_id": "cid-1",
+                "resource": "https://api.example.com/mcp",
+                "expires_at": now_secs() - 100,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let store_for_replace = store.clone();
+        let id_for_replace = server_id.clone();
+        let replacer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let s = McpOauthService::new(&store_for_replace);
+            s.set(
+                &id_for_replace,
+                json!({
+                    "access_token": "other-origin-tok",
+                    "resource": "https://other.example.com/mcp",
+                    "expires_at": now_secs() + 3600,
+                }),
+            )
+            .await
+            .unwrap();
+        });
+
+        let hdr = svc
+            .authorization_header_for_url(&server_id, Some("https://api.example.com/mcp"))
+            .await
+            .unwrap();
+        replacer.await.unwrap();
+        assert_eq!(
+            hdr, None,
+            "replacement bag bound to a different resource must not be sent to the original URL"
+        );
     }
 }
