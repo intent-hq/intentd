@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.575] - 2026-12-31
+
+### 🚀 Features
+
+- *(status)* Report whole-host CPU usage in system.status ([#4784](https://github.com/intent-hq/intentd/pull/4784))
+- *(mcp)* Implement MCP Events extension with push streaming and poll fallback ([#4790](https://github.com/intent-hq/intentd/pull/4790))
+
+
 ## [0.11.574] - 2026-12-31
 
 ### 🚀 Features
