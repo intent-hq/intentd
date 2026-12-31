@@ -544,6 +544,36 @@ pub struct IncomingNotification {
     pub params: Value,
 }
 
+/// Handle to a long-lived JSON-RPC request started via [`Connection::start_request`].
+/// Dropping the handle removes the pending entry from the connection's map.
+pub struct PendingCall {
+    id: i64,
+    rx: oneshot::Receiver<std::result::Result<Value, JsonRpcError>>,
+    _guard: PendingEntryGuard,
+}
+
+impl PendingCall {
+    /// The JSON-RPC request id assigned to this call.
+    #[must_use]
+    pub fn id(&self) -> i64 {
+        self.id
+    }
+
+    /// Await the final JSON-RPC response for this request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AcpError::Rpc`] if the peer answered with an error or
+    /// [`AcpError::Transport`] if the response channel was dropped.
+    pub async fn wait(self) -> AcpResult<Value> {
+        match self.rx.await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(err)) => Err(AcpError::Rpc(err)),
+            Err(_) => Err(AcpError::Transport("response channel dropped".to_string())),
+        }
+    }
+}
+
 /// Hooks the reader forwards inbound traffic to, plus auth-error patterns the
 /// stderr drain matches against.
 #[derive(Default)]
@@ -1377,6 +1407,56 @@ impl Connection {
                 Err(AcpError::Transport("writer task closed".to_string()))
             }
         }
+    }
+
+    /// Send a JSON-RPC request and return its assigned id + response receiver
+    /// without waiting for the reply. Used by long-lived stdio subscription
+    /// requests (`subscriptions/listen`, `events/stream`) that correlate
+    /// notifications by `_meta["io.modelcontextprotocol/subscriptionId"]` and
+    /// later await a graceful completion response or cancel by id.
+    ///
+    /// Dropping the returned [`PendingCall`] removes the pending slot cleanly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AcpError::Rpc`] if stdout has already closed, [`AcpError::Json`]
+    /// if serialization fails, or [`AcpError::Transport`] if the writer task closed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub async fn start_request(&self, method: &str, params: Value) -> AcpResult<PendingCall> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if self.stdout_closed.load(Ordering::SeqCst) {
+                return Err(AcpError::Rpc(stdout_closed_error()));
+            }
+            pending.insert(
+                id,
+                PendingRequest {
+                    sender: tx,
+                    session_id: params
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                },
+            );
+        }
+        let guard = PendingEntryGuard {
+            pending: Arc::clone(&self.pending),
+            id,
+        };
+        let line = encode_message(Some(id), method, &params)?;
+        if self.writer_tx.send(line).await.is_err() {
+            return Err(AcpError::Transport("writer task closed".to_string()));
+        }
+        Ok(PendingCall {
+            id,
+            rx,
+            _guard: guard,
+        })
     }
 
     /// The request body shared by the `request_timeout*` entry points. The

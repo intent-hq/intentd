@@ -14,15 +14,34 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use intent_acp::{Connection, ConnectionHooks};
+use intent_acp::{Connection, ConnectionHooks, IncomingNotification};
 use intent_core::settings_file::SettingsFile;
 use intent_core::{events::MCP_SERVERS_STATUS_CHANGED, now_iso, Error, Result, WorkspaceId};
 use intent_store::{NewEvent, Store};
 use serde_json::{json, Map, Value};
 use tokio::io::AsyncRead;
 use tokio::process::{Child, Command};
+use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
 
+use crate::mcp_client::cache::{CacheKind, McpCache};
+#[cfg(test)]
+use crate::mcp_client::http::scrub_url;
+use crate::mcp_client::http::{
+    auth_failure_from_response, build_mcp_http_client, check_http_status, classify_send_error,
+    legacy_http_tool_session, modern_http_request, modern_list_tools_paginated,
+    post_test_connection, probe_http, HttpAuthFailure, HttpCallError, HttpProbeOutcome,
+};
+use crate::mcp_client::protocol::{
+    attach_modern_meta, build_client_capabilities, classify_modern_rpc_error, extract_extensions,
+    next_pagination_cursor, parse_cache_hints, parse_discover_result, parse_result_type,
+    select_modern_version, CacheScope, ModernRpcError, ResultType,
+};
+use crate::mcp_client::subscriptions::{spawn_http_listener, spawn_stdio_listener};
+use crate::mcp_client::{
+    LegacyServerMeta, ModernServerMeta, ServerEra, MAX_PAGINATION_PAGES, MCP_CLIENT_NAME,
+    MCP_LEGACY_STDIO_VERSION, MCP_MODERN_PROTOCOL_VERSION,
+};
 use crate::mcp_oauth::McpOauthService;
 use crate::settings::{AsyncSecretStore, REDACTED_PLACEHOLDER};
 use crate::settings_registry::SettingsRegistry;
@@ -31,12 +50,7 @@ use crate::{system_actor, EventBus};
 /// Keychain account for the sensitive `mcp.servers` setting (§9.8). Mirrors the
 /// `SettingsService` redaction seam — the config (with secrets) lives here.
 const SETTING_KEY: &str = "mcp.servers";
-/// MCP protocol version advertised on `initialize` (mirrors the stdio peers).
-const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
-/// MCP protocol version advertised on remote `http` probes: the earliest
-/// revision that defines the streamable-HTTP transport.
-const MCP_HTTP_PROTOCOL_VERSION: &str = "2025-03-26";
-/// Timeout for the `initialize`/`tools/list` handshake requests.
+/// Timeout for the discovery / `initialize` / `tools/list` startup requests.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Overall wall-clock bound for one remote probe (handshake + follow-ups),
 /// so a slow endpoint cannot hold a probe for multiple per-request timeouts.
@@ -57,9 +71,6 @@ const RESERVED_SERVER_NAME: &str = "workspace-mcp";
 /// than [`TOOL_TIMEOUT_CAP`]: it is the provider's own call, not a hook run.
 const PROXY_TOOL_TIMEOUT: Duration =
     intent_core::remote_launch::workspace_api::MCP_PROXY_CALL_TIMEOUT;
-/// `Accept` header required by MCP streamable HTTP (the server may answer a
-/// POST with either a plain JSON body or an SSE stream).
-const HTTP_ACCEPT: &str = "application/json, text/event-stream";
 /// Default health-check interval (parity: `HealthMonitor` 30s).
 const HEALTH_INTERVAL: Duration = Duration::from_secs(30);
 /// Consecutive ping failures before the monitor restarts a server (parity: 3).
@@ -126,6 +137,28 @@ fn status_auth_required(server_id: &str, last_error: &str) -> Value {
         Some(last_error),
         None,
     )
+}
+
+/// Attach additive MCP 2026-07-28 status metadata (`protocolVersion`, `extensions`,
+/// `requiredScopes`) to an `McpServerStatus` object, omitting empty/absent fields.
+fn enrich_status_metadata(
+    status: &mut Value,
+    era: Option<&ServerEra>,
+    required_scopes: Option<&[String]>,
+) {
+    let Some(obj) = status.as_object_mut() else {
+        return;
+    };
+    if let Some(era) = era {
+        obj.insert("protocolVersion".to_string(), json!(era.protocol_version()));
+        let exts = era.extensions();
+        if !exts.is_empty() {
+            obj.insert("extensions".to_string(), json!(exts));
+        }
+    }
+    if let Some(scopes) = required_scopes.filter(|s| !s.is_empty()) {
+        obj.insert("requiredScopes".to_string(), json!(scopes));
+    }
 }
 
 /// The `id` of a config Value (empty when absent).
@@ -391,12 +424,16 @@ async fn write_configs(secrets: &AsyncSecretStore, map: &Map<String, Value>) -> 
 /// Resolved forwarding target for one tool request against a tracked server.
 enum ToolTarget {
     /// Forward over the live stdio [`Connection`].
-    Stdio(Arc<Connection>),
-    /// Forward over a stateless streamable-HTTP session.
+    Stdio {
+        conn: Arc<Connection>,
+        era: ServerEra,
+    },
+    /// Forward over a Streamable HTTP endpoint.
     Http {
         url: String,
         config: Value,
         generation: u64,
+        era: ServerEra,
     },
 }
 
@@ -409,6 +446,8 @@ enum ServerRuntime {
         child: Box<Child>,
         pid: Option<u32>,
         conn: Arc<Connection>,
+        #[expect(dead_code, reason = "subscribed by events/stream over stdio in PR 2")]
+        notifications: broadcast::Sender<IncomingNotification>,
     },
     /// A remote (`http`/`sse`) endpoint probed over the network — no process.
     Remote,
@@ -416,11 +455,14 @@ enum ServerRuntime {
     FailedStdio,
 }
 
-/// A tracked MCP server: its config, transport runtime, the last published
-/// status, and the consecutive health-failure count (stdio only).
+/// A tracked MCP server: its config, transport runtime, negotiated protocol era,
+/// the last published status, optional `subscriptions/listen` stop handle, and
+/// the consecutive health-failure count (stdio only).
 struct RunningServer {
     config: Value,
     runtime: ServerRuntime,
+    era: Option<ServerEra>,
+    listener_stop: Option<watch::Sender<bool>>,
     status: Value,
     failures: u32,
     generation: u64,
@@ -431,6 +473,7 @@ struct HubInner {
     servers: Mutex<HashMap<String, RunningServer>>,
     bus: Mutex<Option<EventBus>>,
     oauth_store: Option<Store>,
+    cache: Arc<McpCache>,
     next_generation: AtomicU64,
     background_stop: tokio::sync::watch::Sender<bool>,
     /// Set on an orchestrator: stdio servers are refused ([`STDIO_REFUSED`]).
@@ -474,6 +517,7 @@ impl McpHub {
                 servers: Mutex::new(HashMap::new()),
                 bus: Mutex::new(None),
                 oauth_store,
+                cache: Arc::new(McpCache::default()),
                 next_generation: AtomicU64::new(1),
                 background_stop: tokio::sync::watch::channel(false).0,
                 stdio_refused: AtomicBool::new(false),
@@ -589,9 +633,13 @@ impl McpHub {
     /// Remove + reap `id` without emitting a `stopped` event (used before a
     /// (re)start, where a `running`/`error` event follows).
     async fn stop_inner(&self, id: &str) -> bool {
+        self.inner.cache.invalidate_server(id);
         let rs = self.inner.servers.lock().unwrap().remove(id);
         match rs {
             Some(mut rs) => {
+                if let Some(stop) = rs.listener_stop.take() {
+                    let _ = stop.send(true);
+                }
                 #[cfg(test)]
                 {
                     let park = self.inner.before_reap.lock().unwrap().take();
@@ -641,19 +689,49 @@ impl McpHub {
             spawn_stdio(&config).await
         };
         match spawned {
-            Ok((child, pid, conn, tool_count)) => {
-                let status =
-                    status_value(&id, "running", pid, tool_count, None, Some(now_millis()));
+            Ok(outcome) => {
+                let mut status = status_value(
+                    &id,
+                    "running",
+                    outcome.pid,
+                    outcome.tool_count,
+                    None,
+                    Some(now_millis()),
+                );
+                enrich_status_metadata(&mut status, Some(&outcome.era), None);
+                if let Some(tools_result) = outcome.tools_result {
+                    self.inner.cache.put(
+                        &id,
+                        CacheKind::ToolsList,
+                        outcome.tools_cache_scope,
+                        "stdio",
+                        outcome.tools_ttl_ms,
+                        tools_result,
+                        HashMap::new(),
+                    );
+                }
+                let conn = Arc::new(outcome.conn);
+                let generation = self.next_generation();
+                let listener_stop = self.maybe_spawn_stdio_subscription_listener(
+                    &id,
+                    generation,
+                    &outcome.era,
+                    &conn,
+                    &outcome.notifications,
+                );
                 let rs = RunningServer {
                     config,
                     runtime: ServerRuntime::Stdio {
-                        child: Box::new(child),
-                        pid,
-                        conn: Arc::new(conn),
+                        child: Box::new(outcome.child),
+                        pid: outcome.pid,
+                        conn,
+                        notifications: outcome.notifications,
                     },
+                    era: Some(outcome.era),
+                    listener_stop,
                     status: status.clone(),
                     failures: 0,
-                    generation: self.next_generation(),
+                    generation,
                 };
                 self.register_runtime(id, rs).await;
                 self.publish_status(&status).await;
@@ -664,6 +742,8 @@ impl McpHub {
                 let rs = RunningServer {
                     config,
                     runtime: ServerRuntime::FailedStdio,
+                    era: None,
+                    listener_stop: None,
                     status: status.clone(),
                     failures: 0,
                     generation: self.next_generation(),
@@ -679,13 +759,19 @@ impl McpHub {
     /// failed stdio spawn, a failed probe is retried by the health sweep —
     /// there is no process to restart, only status to flip.
     async fn start_remote(&self, id: String, config: Value) -> Value {
-        let status = self.remote_probe_status(&id, &config).await;
+        let (status, era) = self.remote_probe_status(&id, &config).await;
+        let generation = self.next_generation();
+        let listener_stop = era.as_ref().and_then(|era| {
+            self.maybe_spawn_http_subscription_listener(&id, generation, &config, era)
+        });
         let rs = RunningServer {
             config,
             runtime: ServerRuntime::Remote,
+            era,
+            listener_stop,
             status: status.clone(),
             failures: 0,
-            generation: self.next_generation(),
+            generation,
         };
         self.register_runtime(id, rs).await;
         self.publish_status(&status).await;
@@ -697,8 +783,133 @@ impl McpHub {
     async fn register_runtime(&self, id: String, server: RunningServer) {
         let displaced = self.inner.servers.lock().unwrap().insert(id, server);
         if let Some(mut displaced) = displaced {
+            if let Some(stop) = displaced.listener_stop.take() {
+                let _ = stop.send(true);
+            }
             reap(&mut displaced).await;
         }
+    }
+
+    fn maybe_spawn_stdio_subscription_listener(
+        &self,
+        server_id: &str,
+        generation: u64,
+        era: &ServerEra,
+        conn: &Arc<Connection>,
+        notifications: &broadcast::Sender<IncomingNotification>,
+    ) -> Option<watch::Sender<bool>> {
+        let tools_changed = era.supports_tools_list_changed();
+        let events_changed = era.supports_events_list_changed();
+        if !era.is_modern() || (!tools_changed && !events_changed) {
+            return None;
+        }
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let hub = self.clone();
+        let sid = server_id.to_string();
+        let on_tools_changed = Arc::new(move || {
+            let hub = hub.clone();
+            let sid = sid.clone();
+            intent_core::spawn_daemon(async move {
+                hub.refresh_tool_count_after_list_changed(&sid, generation)
+                    .await;
+            });
+        });
+        spawn_stdio_listener(
+            server_id.to_string(),
+            era.protocol_version().to_string(),
+            Arc::clone(conn),
+            notifications.subscribe(),
+            Arc::clone(&self.inner.cache),
+            tools_changed,
+            events_changed,
+            on_tools_changed,
+            stop_rx,
+        );
+        Some(stop_tx)
+    }
+
+    fn maybe_spawn_http_subscription_listener(
+        &self,
+        server_id: &str,
+        generation: u64,
+        config: &Value,
+        era: &ServerEra,
+    ) -> Option<watch::Sender<bool>> {
+        let tools_changed = era.supports_tools_list_changed();
+        let events_changed = era.supports_events_list_changed();
+        if !era.is_modern() || (!tools_changed && !events_changed) {
+            return None;
+        }
+        let url = config.get("url").and_then(Value::as_str)?.to_string();
+        if url.is_empty() {
+            return None;
+        }
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let hub_headers = self.clone();
+        let sid_headers = server_id.to_string();
+        let cfg_headers = config.clone();
+        let headers_fn = Arc::new(move || {
+            let hub = hub_headers.clone();
+            let sid = sid_headers.clone();
+            let cfg = cfg_headers.clone();
+            Box::pin(async move { hub.remote_headers(&sid, &cfg).await })
+                as intent_core::BoxFuture<'static, Vec<(String, String)>>
+        });
+        let hub_egress = self.clone();
+        let egress_fn = Arc::new(move || hub_egress.egress_policy());
+        let hub_refresh = self.clone();
+        let sid_refresh = server_id.to_string();
+        let on_tools_changed = Arc::new(move || {
+            let hub = hub_refresh.clone();
+            let sid = sid_refresh.clone();
+            intent_core::spawn_daemon(async move {
+                hub.refresh_tool_count_after_list_changed(&sid, generation)
+                    .await;
+            });
+        });
+        spawn_http_listener(
+            server_id.to_string(),
+            era.protocol_version().to_string(),
+            url,
+            headers_fn,
+            egress_fn,
+            Arc::clone(&self.inner.cache),
+            tools_changed,
+            events_changed,
+            on_tools_changed,
+            stop_rx,
+        );
+        Some(stop_tx)
+    }
+
+    async fn refresh_tool_count_after_list_changed(&self, server_id: &str, generation: u64) {
+        let Ok(result) = self.list_tools(server_id).await else {
+            return;
+        };
+        let Some(new_count) = result
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(|a| a.len() as u64)
+        else {
+            return;
+        };
+        let updated = {
+            let mut map = self.inner.servers.lock().unwrap();
+            let Some(rs) = map.get_mut(server_id) else {
+                return;
+            };
+            if rs.generation != generation {
+                return;
+            }
+            if rs.status.get("toolCount").and_then(Value::as_u64) == Some(new_count) {
+                return;
+            }
+            if let Some(obj) = rs.status.as_object_mut() {
+                obj.insert("toolCount".to_string(), json!(new_count));
+            }
+            rs.status.clone()
+        };
+        self.publish_status(&updated).await;
     }
 
     /// Restart `config`: stop-then-start (emits `stopped` then `running`/`error`).
@@ -708,47 +919,69 @@ impl McpHub {
         self.start(config, enable_user_servers).await
     }
 
-    /// One health sweep. stdio servers are pinged over their connection and
-    /// restarted after [`MAX_FAILURES`] consecutive failures. Remote
-    /// (`http`/`sse`) servers are re-probed from the daemon host and their
-    /// status flipped on transition — never restarted (no process to manage).
+    /// One health sweep. Modern stdio servers are checked with child liveness +
+    /// `server/discover` (since 2026-07-28 removes `ping`), legacy stdio servers
+    /// use `ping`, and either is restarted after [`MAX_FAILURES`] consecutive
+    /// failures. Remote (`http`/`sse`) servers are re-probed from the daemon
+    /// host and their status flipped on transition — never restarted.
     async fn health_tick(&self) {
         enum Probe {
-            Stdio(Arc<Connection>),
+            Stdio {
+                conn: Arc<Connection>,
+                modern_version: Option<String>,
+            },
             Remote(Value),
         }
-        let targets: Vec<(String, Probe)> = self
-            .inner
-            .servers
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|(id, rs)| {
-                let probe = match &rs.runtime {
-                    ServerRuntime::Stdio { conn, .. } => Probe::Stdio(conn.clone()),
-                    ServerRuntime::Remote => Probe::Remote(rs.config.clone()),
-                    ServerRuntime::FailedStdio => return None,
-                };
-                Some((id.clone(), probe))
-            })
-            .collect();
+        let targets: Vec<(String, Probe)> = {
+            let mut map = self.inner.servers.lock().unwrap();
+            map.iter_mut()
+                .filter_map(|(id, rs)| {
+                    let probe = match &mut rs.runtime {
+                        ServerRuntime::Stdio { child, conn, .. } => {
+                            // Fast-fail if child already exited.
+                            if matches!(child.try_wait(), Ok(Some(_))) {
+                                rs.failures = MAX_FAILURES;
+                            }
+                            let modern_version = match &rs.era {
+                                Some(ServerEra::Modern(m)) => Some(m.version.clone()),
+                                _ => None,
+                            };
+                            Probe::Stdio {
+                                conn: conn.clone(),
+                                modern_version,
+                            }
+                        }
+                        ServerRuntime::Remote => Probe::Remote(rs.config.clone()),
+                        ServerRuntime::FailedStdio => return None,
+                    };
+                    Some((id.clone(), probe))
+                })
+                .collect()
+        };
         // Remote probes run concurrently (each bounded by [`PROBE_TIMEOUT`]),
-        // so slow endpoints cannot serialize the sweep and starve stdio pings.
+        // so slow endpoints cannot serialize the sweep and starve stdio checks.
         // request-scope: allow — joined in place; MCP health probes (the hub and mcp.* methods are owner-only)
         let mut remote_probes = tokio::task::JoinSet::new();
         for (id, probe) in targets {
             if self.background_stopping() {
                 break;
             }
-            let conn = match probe {
+            let (conn, modern_version) = match probe {
                 Probe::Remote(config) => {
                     let hub = self.clone();
                     remote_probes.spawn(async move { hub.reprobe_remote(&id, &config).await });
                     continue;
                 }
-                Probe::Stdio(conn) => conn,
+                Probe::Stdio {
+                    conn,
+                    modern_version,
+                } => (conn, modern_version),
             };
-            if ping(&conn).await {
+            let healthy = match modern_version.as_deref() {
+                Some(version) => health_discover(&conn, version).await,
+                None => ping(&conn).await,
+            };
+            if healthy {
                 if let Some(rs) = self.inner.servers.lock().unwrap().get_mut(&id) {
                     rs.failures = 0;
                 }
@@ -776,8 +1009,8 @@ impl McpHub {
     /// `mcp.servers:status-changed` on a state transition. `startedAt` is
     /// preserved across consecutive `running` probes.
     async fn reprobe_remote(&self, id: &str, config: &Value) {
-        let mut next = self.remote_probe_status(id, config).await;
-        let changed = {
+        let (mut next, era) = self.remote_probe_status(id, config).await;
+        let (changed, maybe_spawn) = {
             let mut map = self.inner.servers.lock().unwrap();
             // The entry may have been stopped or replaced while the probe ran.
             let Some(rs) = map.get_mut(id) else { return };
@@ -792,9 +1025,33 @@ impl McpHub {
                     obj.insert("startedAt".into(), prev);
                 }
             }
+            if era.is_some() {
+                rs.era.clone_from(&era);
+            }
+            let spawn_info = if rs.listener_stop.is_none() {
+                era.as_ref().map(|e| (rs.generation, e.clone()))
+            } else {
+                None
+            };
             rs.status = next.clone();
-            changed
+            (changed, spawn_info)
         };
+        if let Some((generation, era)) = maybe_spawn {
+            if let Some(stop_tx) =
+                self.maybe_spawn_http_subscription_listener(id, generation, config, &era)
+            {
+                let mut map = self.inner.servers.lock().unwrap();
+                if let Some(rs) = map.get_mut(id) {
+                    if rs.generation == generation && rs.listener_stop.is_none() {
+                        rs.listener_stop = Some(stop_tx);
+                    } else {
+                        let _ = stop_tx.send(true);
+                    }
+                } else {
+                    let _ = stop_tx.send(true);
+                }
+            }
+        }
         if changed {
             self.publish_status(&next).await;
         }
@@ -835,6 +1092,9 @@ impl McpHub {
             map.drain().map(|(_, rs)| rs).collect()
         };
         for mut rs in victims {
+            if let Some(stop) = rs.listener_stop.take() {
+                let _ = stop.send(true);
+            }
             reap(&mut rs).await;
         }
     }
@@ -857,8 +1117,17 @@ impl McpHub {
         let rs = map
             .get(server_id)
             .ok_or_else(|| Error::NotFound(format!("mcp server {server_id} is not running")))?;
+        let default_legacy = || {
+            ServerEra::Legacy(LegacyServerMeta {
+                version: MCP_LEGACY_STDIO_VERSION.to_string(),
+                extensions: Vec::new(),
+            })
+        };
         match &rs.runtime {
-            ServerRuntime::Stdio { conn, .. } => Ok(ToolTarget::Stdio(conn.clone())),
+            ServerRuntime::Stdio { conn, .. } => Ok(ToolTarget::Stdio {
+                conn: conn.clone(),
+                era: rs.era.clone().unwrap_or_else(default_legacy),
+            }),
             ServerRuntime::FailedStdio => Err(Error::NotFound(format!(
                 "mcp server {server_id} is not running (state: error)"
             ))),
@@ -893,6 +1162,7 @@ impl McpHub {
                     url,
                     config: rs.config.clone(),
                     generation: rs.generation,
+                    era: rs.era.clone().unwrap_or_else(default_legacy),
                 })
             }
         }
@@ -953,45 +1223,260 @@ impl McpHub {
         timeout: Duration,
     ) -> Result<Value> {
         match self.tool_target(server_id)? {
-            ToolTarget::Stdio(conn) => {
-                let cancel = |id: i64| {
-                    (
-                        "notifications/cancelled".to_string(),
-                        json!({
-                            "requestId": id,
-                            "reason": format!("{method} timed out after {}ms", timeout.as_millis()),
-                        }),
-                    )
-                };
-                conn.request_timeout_with_cancel(method, params, timeout, cancel)
+            ToolTarget::Stdio { conn, era } => {
+                self.forward_stdio(server_id, &conn, &era, method, params, timeout)
                     .await
-                    .map_err(|e| match e {
-                        intent_acp::AcpError::Timeout(_) => {
-                            Error::Internal(format!("mcp {method} timed out"))
-                        }
-                        other => Error::Internal(format!("mcp {method} failed: {other}")),
-                    })
             }
             ToolTarget::Http {
                 url,
                 config,
                 generation,
+                era,
             } => {
-                let headers = self.remote_headers(server_id, &config).await;
-                let egress_policy = self.egress_policy();
-                let session =
-                    http_tool_session(&url, &headers, method, params, timeout, &egress_policy);
-                let outcome = tokio::time::timeout(timeout, session)
-                    .await
-                    .map_err(|_| Error::Internal(format!("mcp {method} timed out")))?;
-                if let Err(error) = &outcome {
-                    if is_auth_failure(error) {
-                        self.mark_auth_required(server_id, generation, error).await;
-                    }
-                }
-                outcome
+                self.forward_http(
+                    server_id, &url, &config, generation, &era, method, params, timeout,
+                )
+                .await
             }
         }
+    }
+
+    async fn forward_stdio(
+        &self,
+        server_id: &str,
+        conn: &Connection,
+        era: &ServerEra,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let cancel = |id: i64| {
+            (
+                "notifications/cancelled".to_string(),
+                json!({
+                    "requestId": id,
+                    "reason": format!("{method} timed out after {}ms", timeout.as_millis()),
+                }),
+            )
+        };
+        if let ServerEra::Modern(modern) = era {
+            let caps = build_client_capabilities(false);
+            if method == "tools/list" {
+                if let Some((cached, _)) =
+                    self.inner
+                        .cache
+                        .get(server_id, CacheKind::ToolsList, "stdio")
+                {
+                    return Ok(cached);
+                }
+                let result =
+                    stdio_list_tools_paginated(conn, &modern.version, &caps, timeout).await?;
+                let (ttl_ms, scope) = parse_cache_hints(&result);
+                self.inner.cache.put(
+                    server_id,
+                    CacheKind::ToolsList,
+                    scope,
+                    "stdio",
+                    ttl_ms,
+                    result.clone(),
+                    HashMap::new(),
+                );
+                return Ok(result);
+            }
+            let params_with_meta = attach_modern_meta(params, &modern.version, &caps);
+            let result = conn
+                .request_timeout_with_cancel(method, params_with_meta, timeout, cancel)
+                .await
+                .map_err(|e| match e {
+                    intent_acp::AcpError::Timeout(_) => {
+                        Error::Internal(format!("mcp {method} timed out"))
+                    }
+                    other => Error::Internal(format!("mcp {method} failed: {other}")),
+                })?;
+            return match parse_result_type(&result) {
+                ResultType::Complete => Ok(result),
+                ResultType::InputRequired { .. } => Err(Error::Unsupported(format!(
+                    "mcp {method} requires interactive input (resultType: input_required)"
+                ))),
+                ResultType::Other(other) => Err(Error::Unsupported(format!(
+                    "mcp {method} returned unsupported resultType `{other}`"
+                ))),
+            };
+        }
+        conn.request_timeout_with_cancel(method, params, timeout, cancel)
+            .await
+            .map_err(|e| match e {
+                intent_acp::AcpError::Timeout(_) => {
+                    Error::Internal(format!("mcp {method} timed out"))
+                }
+                other => Error::Internal(format!("mcp {method} failed: {other}")),
+            })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards one HTTP MCP request with cached era and generation fencing"
+    )]
+    async fn forward_http(
+        &self,
+        server_id: &str,
+        url: &str,
+        config: &Value,
+        generation: u64,
+        era: &ServerEra,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let headers = self.remote_headers(server_id, config).await;
+        let egress_policy = self.egress_policy();
+        let auth_fp = McpCache::auth_fingerprint(&headers);
+
+        if let ServerEra::Modern(modern) = era {
+            let caps = build_client_capabilities(false);
+            if method == "tools/list" {
+                if let Some((cached, _)) =
+                    self.inner
+                        .cache
+                        .get(server_id, CacheKind::ToolsList, &auth_fp)
+                {
+                    return Ok(cached);
+                }
+                let client = build_mcp_http_client(url, &egress_policy, timeout).await?;
+                let outcome = tokio::time::timeout(
+                    timeout,
+                    modern_list_tools_paginated(&client, url, &headers, &modern.version, &caps),
+                )
+                .await
+                .map_err(|_| Error::Internal(format!("mcp {method} timed out")))?;
+                return match outcome {
+                    Ok((result, mappings)) => {
+                        let (ttl_ms, scope) = parse_cache_hints(&result);
+                        self.inner.cache.put(
+                            server_id,
+                            CacheKind::ToolsList,
+                            scope,
+                            &auth_fp,
+                            ttl_ms,
+                            result.clone(),
+                            mappings,
+                        );
+                        Ok(result)
+                    }
+                    Err(HttpCallError::Auth(auth)) => {
+                        self.mark_auth_required_detail(server_id, generation, &auth)
+                            .await;
+                        Err(Error::Internal(auth.message))
+                    }
+                    Err(e) => Err(e.into_error()),
+                };
+            }
+
+            let client = build_mcp_http_client(url, &egress_policy, timeout).await?;
+            let tool_name = params.get("name").and_then(Value::as_str);
+            let mappings = tool_name.and_then(|name| {
+                self.inner.cache.header_mappings_for(
+                    server_id,
+                    CacheKind::ToolsList,
+                    &auth_fp,
+                    name,
+                )
+            });
+            let first = tokio::time::timeout(
+                timeout,
+                modern_http_request(
+                    &client,
+                    url,
+                    &headers,
+                    &modern.version,
+                    &caps,
+                    method,
+                    params.clone(),
+                    mappings.as_deref(),
+                ),
+            )
+            .await
+            .map_err(|_| Error::Internal(format!("mcp {method} timed out")))?;
+
+            return match first {
+                Ok(result) => Ok(result),
+                Err(HttpCallError::HeaderMismatch(_)) if method == "tools/call" => {
+                    // Per SEP-2243: refresh tools/list and retry once with updated headers.
+                    self.inner
+                        .cache
+                        .invalidate_kind(server_id, CacheKind::ToolsList);
+                    let refreshed = tokio::time::timeout(
+                        timeout,
+                        modern_list_tools_paginated(&client, url, &headers, &modern.version, &caps),
+                    )
+                    .await
+                    .map_err(|_| Error::Internal(format!("mcp {method} timed out")))?;
+                    let fresh_mappings = match refreshed {
+                        Ok((list_res, map)) => {
+                            let (ttl_ms, scope) = parse_cache_hints(&list_res);
+                            let selected = tool_name.and_then(|n| map.get(n).cloned());
+                            self.inner.cache.put(
+                                server_id,
+                                CacheKind::ToolsList,
+                                scope,
+                                &auth_fp,
+                                ttl_ms,
+                                list_res,
+                                map,
+                            );
+                            selected
+                        }
+                        Err(HttpCallError::Auth(auth)) => {
+                            self.mark_auth_required_detail(server_id, generation, &auth)
+                                .await;
+                            return Err(Error::Internal(auth.message));
+                        }
+                        Err(e) => return Err(e.into_error()),
+                    };
+                    let retry = tokio::time::timeout(
+                        timeout,
+                        modern_http_request(
+                            &client,
+                            url,
+                            &headers,
+                            &modern.version,
+                            &caps,
+                            method,
+                            params,
+                            fresh_mappings.as_deref(),
+                        ),
+                    )
+                    .await
+                    .map_err(|_| Error::Internal(format!("mcp {method} timed out")))?;
+                    match retry {
+                        Ok(result) => Ok(result),
+                        Err(HttpCallError::Auth(auth)) => {
+                            self.mark_auth_required_detail(server_id, generation, &auth)
+                                .await;
+                            Err(Error::Internal(auth.message))
+                        }
+                        Err(e) => Err(e.into_error()),
+                    }
+                }
+                Err(HttpCallError::Auth(auth)) => {
+                    self.mark_auth_required_detail(server_id, generation, &auth)
+                        .await;
+                    Err(Error::Internal(auth.message))
+                }
+                Err(e) => Err(e.into_error()),
+            };
+        }
+
+        let session = http_tool_session(url, &headers, method, params, timeout, &egress_policy);
+        let outcome = tokio::time::timeout(timeout, session)
+            .await
+            .map_err(|_| Error::Internal(format!("mcp {method} timed out")))?;
+        if let Err(error) = &outcome {
+            if is_auth_failure(error) {
+                self.mark_auth_required(server_id, generation, error).await;
+            }
+        }
+        outcome
     }
 
     /// Build outbound headers for a saved remote config. An explicit
@@ -1024,16 +1509,52 @@ impl McpHub {
         headers
     }
 
-    /// Probe a remote config and shape the result as its lifecycle status.
-    async fn remote_probe_status(&self, id: &str, config: &Value) -> Value {
+    /// Probe a remote config and shape the result as its lifecycle status + negotiated era.
+    async fn remote_probe_status(&self, id: &str, config: &Value) -> (Value, Option<ServerEra>) {
         let headers = self.remote_headers(id, config).await;
         let egress_policy = self.egress_policy();
+        let auth_fp = McpCache::auth_fingerprint(&headers);
         match probe_remote(config, &headers, &egress_policy).await {
-            Ok(tool_count) => {
-                status_value(id, "running", None, tool_count, None, Some(now_millis()))
+            Ok(Some(outcome)) => {
+                let mut status = status_value(
+                    id,
+                    "running",
+                    None,
+                    outcome.tool_count,
+                    None,
+                    Some(now_millis()),
+                );
+                enrich_status_metadata(&mut status, Some(&outcome.era), None);
+                if let Some(tools_result) = outcome.tools_result {
+                    self.inner.cache.put(
+                        id,
+                        CacheKind::ToolsList,
+                        outcome.tools_cache_scope,
+                        &auth_fp,
+                        outcome.tools_ttl_ms,
+                        tools_result,
+                        outcome.tool_header_mappings,
+                    );
+                }
+                (status, Some(outcome.era))
             }
-            Err(error) if is_auth_failure(&error) => status_auth_required(id, &error.to_string()),
-            Err(error) => status_error(id, &error.to_string()),
+            Ok(None) => (
+                status_value(id, "running", None, None, None, Some(now_millis())),
+                None,
+            ),
+            Err(HttpCallError::Auth(auth)) => {
+                let mut status = status_auth_required(id, &auth.message);
+                enrich_status_metadata(&mut status, None, auth.required_scopes.as_deref());
+                (status, None)
+            }
+            Err(err) => {
+                let e = err.into_error();
+                if is_auth_failure(&e) {
+                    (status_auth_required(id, &e.to_string()), None)
+                } else {
+                    (status_error(id, &e.to_string()), None)
+                }
+            }
         }
     }
 
@@ -1041,6 +1562,23 @@ impl McpHub {
     /// request receives 401/403. Publish only on a real state transition.
     async fn mark_auth_required(&self, server_id: &str, generation: u64, error: &Error) {
         let status = status_auth_required(server_id, &error.to_string());
+        self.apply_auth_required_status(server_id, generation, status)
+            .await;
+    }
+
+    async fn mark_auth_required_detail(
+        &self,
+        server_id: &str,
+        generation: u64,
+        auth: &HttpAuthFailure,
+    ) {
+        let mut status = status_auth_required(server_id, &auth.message);
+        enrich_status_metadata(&mut status, None, auth.required_scopes.as_deref());
+        self.apply_auth_required_status(server_id, generation, status)
+            .await;
+    }
+
+    async fn apply_auth_required_status(&self, server_id: &str, generation: u64, status: Value) {
         let changed = {
             let mut servers = self.inner.servers.lock().unwrap();
             let Some(server) = servers.get_mut(server_id) else {
@@ -1049,7 +1587,8 @@ impl McpHub {
             if !matches!(server.runtime, ServerRuntime::Remote) || server.generation != generation {
                 return;
             }
-            let changed = server.status.get("state") != status.get("state");
+            let changed = server.status.get("state") != status.get("state")
+                || server.status.get("requiredScopes") != status.get("requiredScopes");
             server.status = status.clone();
             changed
         };
@@ -1059,9 +1598,23 @@ impl McpHub {
     }
 }
 
-/// Spawn a stdio MCP server child and complete the MCP handshake, returning the
-/// child, its pid, the live [`Connection`], and the advertised tool count.
-async fn spawn_stdio(config: &Value) -> Result<(Child, Option<u32>, Connection, Option<u64>)> {
+struct SpawnStdioOutcome {
+    child: Child,
+    pid: Option<u32>,
+    conn: Connection,
+    notifications: broadcast::Sender<IncomingNotification>,
+    era: ServerEra,
+    tool_count: Option<u64>,
+    tools_result: Option<Value>,
+    tools_ttl_ms: Option<u64>,
+    tools_cache_scope: CacheScope,
+}
+
+/// Spawn a stdio MCP server child and run dual-era negotiation (`server/discover`
+/// with automatic legacy `initialize` fallback), returning the child, its pid,
+/// the live [`Connection`], notification broadcast handle, negotiated era, and
+/// initial tool discovery.
+async fn spawn_stdio(config: &Value) -> Result<SpawnStdioOutcome> {
     let transport = config
         .get("transport")
         .and_then(Value::as_str)
@@ -1125,9 +1678,33 @@ async fn spawn_stdio(config: &Value) -> Result<(Child, Option<u32>, Connection, 
         .stderr
         .take()
         .map(|s| Box::new(s) as Box<dyn AsyncRead + Unpin + Send>);
-    let conn = Connection::new(stdin, stdout, stderr, ConnectionHooks::default());
-    match mcp_handshake(&conn).await {
-        Ok(tool_count) => Ok((child, pid, conn, tool_count)),
+    let (notif_tx, mut notif_rx) = mpsc::unbounded_channel();
+    let (broadcast_tx, _) = broadcast::channel(256);
+    let forward_tx = broadcast_tx.clone();
+    intent_core::spawn_daemon(async move {
+        while let Some(notif) = notif_rx.recv().await {
+            let _ = forward_tx.send(notif);
+        }
+    });
+    let hooks = ConnectionHooks {
+        notifications: Some(notif_tx),
+        ..ConnectionHooks::default()
+    };
+    let conn = Connection::new(stdin, stdout, stderr, hooks);
+    match stdio_handshake(&conn).await {
+        Ok((era, tool_count, tools_result, tools_ttl_ms, tools_cache_scope)) => {
+            Ok(SpawnStdioOutcome {
+                child,
+                pid,
+                conn,
+                notifications: broadcast_tx,
+                era,
+                tool_count,
+                tools_result,
+                tools_ttl_ms,
+                tools_cache_scope,
+            })
+        }
         Err(error) => {
             reap_child(&mut child, pid).await;
             Err(error)
@@ -1135,50 +1712,246 @@ async fn spawn_stdio(config: &Value) -> Result<(Child, Option<u32>, Connection, 
     }
 }
 
-/// Run the MCP `initialize` → `notifications/initialized` → `tools/list`
-/// handshake, returning the advertised tool count (best-effort).
-async fn mcp_handshake(conn: &Connection) -> Result<Option<u64>> {
+/// Dual-era stdio negotiation: probe with `server/discover` (2026-07-28) first,
+/// and fall back to legacy `initialize` → `notifications/initialized` on any
+/// non-modern error or missing `supportedVersions`.
+async fn stdio_handshake(
+    conn: &Connection,
+) -> Result<(
+    ServerEra,
+    Option<u64>,
+    Option<Value>,
+    Option<u64>,
+    CacheScope,
+)> {
+    let caps = build_client_capabilities(false);
+    let discover_params = attach_modern_meta(json!({}), MCP_MODERN_PROTOCOL_VERSION, &caps);
+    match conn
+        .request_timeout("server/discover", discover_params, HANDSHAKE_TIMEOUT)
+        .await
+    {
+        Ok(res) => {
+            if let Some(info) = parse_discover_result(&res) {
+                if let Some(version) = select_modern_version(&info.supported_versions) {
+                    let era = ServerEra::Modern(ModernServerMeta {
+                        version: version.clone(),
+                        capabilities: info.capabilities,
+                        extensions: info.extensions,
+                        server_info: info.server_info,
+                    });
+                    let (tools_result, tool_count, ttl_ms, scope) =
+                        match stdio_list_tools_paginated(conn, &version, &caps, HANDSHAKE_TIMEOUT)
+                            .await
+                        {
+                            Ok(v) => {
+                                let count = v
+                                    .get("tools")
+                                    .and_then(Value::as_array)
+                                    .map(|a| a.len() as u64);
+                                let (ttl, scope) = parse_cache_hints(&v);
+                                (Some(v), count, ttl, scope)
+                            }
+                            Err(_) => (None, None, None, CacheScope::Private),
+                        };
+                    return Ok((era, tool_count, tools_result, ttl_ms, scope));
+                }
+                if !info
+                    .supported_versions
+                    .iter()
+                    .any(|v| !v.starts_with("2026-"))
+                {
+                    return Err(Error::Internal(format!(
+                        "mcp server supports no compatible protocol version: {:?}",
+                        info.supported_versions
+                    )));
+                }
+            }
+        }
+        Err(intent_acp::AcpError::Rpc(rpc)) => {
+            if let Some(modern_err) =
+                classify_modern_rpc_error(rpc.code, &rpc.message, rpc.data.as_ref())
+            {
+                match modern_err {
+                    ModernRpcError::UnsupportedProtocolVersion { supported, message } => {
+                        if let Some(retry_ver) = select_modern_version(&supported) {
+                            let retry_params = attach_modern_meta(json!({}), &retry_ver, &caps);
+                            let res = conn
+                                .request_timeout("server/discover", retry_params, HANDSHAKE_TIMEOUT)
+                                .await
+                                .map_err(|e| {
+                                    Error::Internal(format!("mcp server/discover failed: {e}"))
+                                })?;
+                            if let Some(info) = parse_discover_result(&res) {
+                                let era = ServerEra::Modern(ModernServerMeta {
+                                    version: retry_ver.clone(),
+                                    capabilities: info.capabilities,
+                                    extensions: info.extensions,
+                                    server_info: info.server_info,
+                                });
+                                let (tools_result, tool_count, ttl_ms, scope) =
+                                    match stdio_list_tools_paginated(
+                                        conn,
+                                        &retry_ver,
+                                        &caps,
+                                        HANDSHAKE_TIMEOUT,
+                                    )
+                                    .await
+                                    {
+                                        Ok(v) => {
+                                            let count = v
+                                                .get("tools")
+                                                .and_then(Value::as_array)
+                                                .map(|a| a.len() as u64);
+                                            let (ttl, scope) = parse_cache_hints(&v);
+                                            (Some(v), count, ttl, scope)
+                                        }
+                                        Err(_) => (None, None, None, CacheScope::Private),
+                                    };
+                                return Ok((era, tool_count, tools_result, ttl_ms, scope));
+                            }
+                        }
+                        if !supported.iter().any(|v| !v.starts_with("2026-")) {
+                            return Err(Error::Internal(format!(
+                                "mcp server/discover failed: {message}"
+                            )));
+                        }
+                    }
+                    ModernRpcError::HeaderMismatch { message }
+                    | ModernRpcError::MissingRequiredClientCapability { message } => {
+                        return Err(Error::Internal(format!(
+                            "mcp server/discover failed: {message}"
+                        )));
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            // Non-modern error or timeout: fall back to legacy `initialize`.
+        }
+    }
+
+    // Legacy stdio handshake: `initialize` → `notifications/initialized` → `tools/list`.
     let init = json!({
-        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "protocolVersion": MCP_LEGACY_STDIO_VERSION,
         "capabilities": {},
-        "clientInfo": { "name": "intentd", "version": env!("CARGO_PKG_VERSION") },
+        "clientInfo": { "name": MCP_CLIENT_NAME, "version": env!("CARGO_PKG_VERSION") },
     });
-    conn.request_timeout("initialize", init, HANDSHAKE_TIMEOUT)
+    let init_res = conn
+        .request_timeout("initialize", init, HANDSHAKE_TIMEOUT)
         .await
         .map_err(|e| Error::Internal(format!("mcp initialize failed: {e}")))?;
+    let proto = init_res
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .unwrap_or(MCP_LEGACY_STDIO_VERSION)
+        .to_string();
+    let extensions = init_res
+        .get("capabilities")
+        .map(extract_extensions)
+        .unwrap_or_default();
     let _ = conn.notify("notifications/initialized", json!({})).await;
-    let tool_count = match conn
+    let (tools_result, tool_count) = match conn
         .request_timeout("tools/list", json!({}), HANDSHAKE_TIMEOUT)
         .await
     {
-        Ok(v) => v
-            .get("tools")
-            .and_then(Value::as_array)
-            .map(|a| a.len() as u64),
-        Err(_) => None,
+        Ok(v) => {
+            let count = v
+                .get("tools")
+                .and_then(Value::as_array)
+                .map(|a| a.len() as u64);
+            (Some(v), count)
+        }
+        Err(_) => (None, None),
     };
-    Ok(tool_count)
+    Ok((
+        ServerEra::Legacy(LegacyServerMeta {
+            version: proto,
+            extensions,
+        }),
+        tool_count,
+        tools_result,
+        None,
+        CacheScope::Private,
+    ))
 }
 
-/// A health `ping`: true iff the server answers within [`PING_TIMEOUT`].
+/// Paginated modern `tools/list` over stdio (honoring empty-string cursors).
+async fn stdio_list_tools_paginated(
+    conn: &Connection,
+    version: &str,
+    capabilities: &Value,
+    timeout: Duration,
+) -> Result<Value> {
+    let mut all_tools = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut last_meta: Option<(Option<u64>, CacheScope)> = None;
+
+    for _ in 0..MAX_PAGINATION_PAGES {
+        let base_params = match &cursor {
+            Some(c) => json!({ "cursor": c }),
+            None => json!({}),
+        };
+        let params = attach_modern_meta(base_params, version, capabilities);
+        let page = conn
+            .request_timeout("tools/list", params, timeout)
+            .await
+            .map_err(|e| match e {
+                intent_acp::AcpError::Timeout(_) => {
+                    Error::Internal("mcp tools/list timed out".to_string())
+                }
+                other => Error::Internal(format!("mcp tools/list failed: {other}")),
+            })?;
+        last_meta = Some(parse_cache_hints(&page));
+        if let Some(tools) = page.get("tools").and_then(Value::as_array) {
+            all_tools.extend(tools.iter().cloned());
+        }
+        cursor = next_pagination_cursor(&page);
+        if cursor.is_none() {
+            break;
+        }
+    }
+
+    let mut out = json!({
+        "resultType": "complete",
+        "tools": all_tools,
+    });
+    if let Some((ttl_ms, scope)) = last_meta {
+        if let Some(ms) = ttl_ms {
+            out["ttlMs"] = json!(ms);
+        }
+        out["cacheScope"] = json!(match scope {
+            CacheScope::Public => "public",
+            CacheScope::Private => "private",
+        });
+    }
+    Ok(out)
+}
+
+/// A health `ping` for legacy stdio servers: true iff answered within [`PING_TIMEOUT`].
 async fn ping(conn: &Connection) -> bool {
     conn.request_timeout("ping", json!({}), PING_TIMEOUT)
         .await
         .is_ok()
 }
 
-/// Probe a remote MCP endpoint from the daemon host. `http` runs the full MCP
-/// handshake (`initialize` → `notifications/initialized` → `tools/list`) over
-/// streamable HTTP POST; `sse` is a reachability probe only (full SSE sessions
-/// are out of scope). `Ok` carries the advertised tool count (http only).
-/// The whole probe is bounded by [`PROBE_TIMEOUT`] on top of the per-request
-/// [`HANDSHAKE_TIMEOUT`]. Redirects are never followed: configured headers may
-/// carry credentials that reqwest would forward to a cross-host redirect.
+/// A health check for modern 2026-07-28 stdio servers (where `ping` was removed):
+/// calls the mandatory `server/discover` within [`PING_TIMEOUT`].
+async fn health_discover(conn: &Connection, version: &str) -> bool {
+    let caps = build_client_capabilities(false);
+    let params = attach_modern_meta(json!({}), version, &caps);
+    conn.request_timeout("server/discover", params, PING_TIMEOUT)
+        .await
+        .is_ok()
+}
+
+/// Probe a remote MCP endpoint from the daemon host. `http` runs dual-era
+/// `server/discover` with legacy `initialize` fallback; `sse` is a reachability
+/// probe only.
 async fn probe_remote(
     config: &Value,
     headers: &[(String, String)],
     egress_policy: &intent_core::EgressPolicy,
-) -> Result<Option<u64>> {
+) -> std::result::Result<Option<HttpProbeOutcome>, HttpCallError> {
     let transport = config
         .get("transport")
         .and_then(Value::as_str)
@@ -1187,26 +1960,27 @@ async fn probe_remote(
         .get("url")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::InvalidParams(format!("{transport} server requires a url")))?
+        .ok_or_else(|| {
+            HttpCallError::Other(Error::InvalidParams(format!(
+                "{transport} server requires a url"
+            )))
+        })?
         .to_string();
-    let client = intent_sourcecontrol::egress_http::build_pinned_client(
-        &url,
-        egress_policy,
-        None,
-        HANDSHAKE_TIMEOUT,
-        None,
-    )
-    .await
-    .map_err(Error::Internal)?;
+    let client = build_mcp_http_client(&url, egress_policy, HANDSHAKE_TIMEOUT)
+        .await
+        .map_err(HttpCallError::Other)?;
     let probe = async move {
         match transport {
-            "sse" => probe_sse(&client, &url, headers).await.map(|()| None),
-            _ => probe_http_handshake(&client, &url, headers).await,
+            "sse" => probe_sse(&client, &url, headers)
+                .await
+                .map(|()| None)
+                .map_err(HttpCallError::Other),
+            _ => probe_http(&client, &url, headers).await.map(Some),
         }
     };
     tokio::time::timeout(PROBE_TIMEOUT, probe)
         .await
-        .map_err(|_| Error::Internal("probe timed out".to_string()))?
+        .map_err(|_| HttpCallError::Other(Error::Internal("probe timed out".to_string())))?
 }
 
 /// The configured request headers of a remote config (`headers` object;
@@ -1305,24 +2079,26 @@ async fn test_connection_with(
     url: &str,
     headers: &[(String, String)],
 ) -> Value {
-    let init = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": MCP_HTTP_PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": { "name": "intentd", "version": env!("CARGO_PKG_VERSION") },
-        },
-    });
-    match post_rpc(client, url, headers, None, None, &init).await {
-        Ok(resp) => connection_status_value(resp.status().as_u16()),
+    match post_test_connection(client, url, headers).await {
+        Ok(resp) => {
+            let status_code = resp.status().as_u16();
+            let mut out = connection_status_value(status_code);
+            if status_code == 403 {
+                let auth = auth_failure_from_response(&resp);
+                if let Some(scopes) = auth.required_scopes {
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("requiredScopes".to_string(), json!(scopes));
+                    }
+                }
+            }
+            out
+        }
         Err(Error::Internal(msg)) => connection_error_value(&msg),
         Err(e) => connection_error_value(&e.to_string()),
     }
 }
 
-/// Map the HTTP status of the connection-test `initialize` POST onto the
+/// Map the HTTP status of the connection-test POST onto the
 /// `mcp.testConnection` result shape (§5.22.2).
 fn connection_status_value(status: u16) -> Value {
     match status {
@@ -1363,104 +2139,9 @@ async fn probe_sse(
     check_http_status(resp.status())
 }
 
-/// MCP handshake over streamable HTTP POST, mirroring the stdio handshake:
-/// `initialize` (required) → `notifications/initialized` (best-effort) →
-/// `tools/list` (best-effort tool count). The `Mcp-Session-Id` issued by
-/// `initialize` is echoed on follow-ups per the streamable-HTTP transport,
-/// and the session is torn down with a best-effort `DELETE` afterwards so
-/// periodic re-probes don't accumulate orphaned sessions server-side.
-async fn probe_http_handshake(
-    client: &reqwest::Client,
-    url: &str,
-    headers: &[(String, String)],
-) -> Result<Option<u64>> {
-    let init = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": MCP_HTTP_PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": { "name": "intentd", "version": env!("CARGO_PKG_VERSION") },
-        },
-    });
-    let resp = post_rpc(client, url, headers, None, None, &init).await?;
-    check_http_status(resp.status())?;
-    let session = resp
-        .headers()
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(String::from);
-    let envelope = read_rpc_response(resp, 1).await?;
-    let result = validate_rpc_result(&envelope, 1, "initialize")?;
-    // Revisions ≥2025-06-18 expect the negotiated version echoed back as an
-    // `MCP-Protocol-Version` header on subsequent HTTP requests.
-    let proto = result
-        .get("protocolVersion")
-        .and_then(Value::as_str)
-        .map(String::from);
-    let sid = session.as_deref();
-    let ver = proto.as_deref();
-    // Notification (servers typically answer 202); only authentication
-    // failures are fatal because later requests cannot use the session.
-    let inited = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-    if let Ok(resp) = post_rpc(client, url, headers, sid, ver, &inited).await {
-        if matches!(resp.status().as_u16(), 401 | 403) {
-            let error = check_http_status(resp.status()).unwrap_err();
-            delete_session(client, url, headers, sid, ver).await;
-            return Err(error);
-        }
-    }
-    let tools = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} });
-    let tool_count = match post_rpc(client, url, headers, sid, ver, &tools).await {
-        Ok(resp) if resp.status().is_success() => {
-            read_rpc_response(resp, 2).await.ok().and_then(|v| {
-                v.get("result")
-                    .and_then(|r| r.get("tools"))
-                    .and_then(Value::as_array)
-                    .map(|a| a.len() as u64)
-            })
-        }
-        Ok(resp) if matches!(resp.status().as_u16(), 401 | 403) => {
-            let error = check_http_status(resp.status()).unwrap_err();
-            delete_session(client, url, headers, sid, ver).await;
-            return Err(error);
-        }
-        _ => None,
-    };
-    delete_session(client, url, headers, sid, ver).await;
-    Ok(tool_count)
-}
-
-/// Best-effort streamable-HTTP session teardown (spec: clients SHOULD send
-/// HTTP DELETE). No-op when the server issued no session id.
-async fn delete_session(
-    client: &reqwest::Client,
-    url: &str,
-    headers: &[(String, String)],
-    session: Option<&str>,
-    protocol_version: Option<&str>,
-) {
-    let Some(sid) = session else { return };
-    let mut req = client.delete(url).header("Mcp-Session-Id", sid);
-    for (k, v) in headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
-    if let Some(ver) = protocol_version {
-        req = req.header("MCP-Protocol-Version", ver);
-    }
-    let _ = req.send().await;
-}
-
-/// One stateless streamable-HTTP tool session: `initialize` →
-/// `notifications/initialized` → `method` (`tools/list` / `tools/call`) →
-/// best-effort session DELETE. Returns the request's JSON-RPC `result`.
-/// Mirrors [`probe_http_handshake`]'s session handling (headers injected on
-/// every request, redirects never followed, credentials never echoed in
-/// errors). `timeout` bounds each request in the session so a slow tool can
-/// use the caller's full budget (a client-level [`HANDSHAKE_TIMEOUT`] would
-/// silently cap `tools/call` at 10s regardless of `timeoutMs`); the caller
-/// additionally bounds the whole session with the same timeout.
+/// Legacy streamable-HTTP tool session wrapper (`initialize` →
+/// `notifications/initialized` → `method` → `DELETE`), kept for legacy HTTP
+/// servers and existing unit tests.
 async fn http_tool_session(
     url: &str,
     headers: &[(String, String)],
@@ -1469,203 +2150,14 @@ async fn http_tool_session(
     timeout: Duration,
     egress_policy: &intent_core::EgressPolicy,
 ) -> Result<Value> {
-    let client = intent_sourcecontrol::egress_http::build_pinned_client(
-        url,
-        egress_policy,
-        None,
-        timeout,
-        None,
-    )
-    .await
-    .map_err(Error::Internal)?;
-    let init = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": MCP_HTTP_PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": { "name": "intentd", "version": env!("CARGO_PKG_VERSION") },
-        },
-    });
-    let resp = post_rpc(&client, url, headers, None, None, &init).await?;
-    check_http_status(resp.status())?;
-    let session = resp
-        .headers()
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(String::from);
-    let envelope = read_rpc_response(resp, 1).await?;
-    let result = validate_rpc_result(&envelope, 1, "initialize")?;
-    let proto = result
-        .get("protocolVersion")
-        .and_then(Value::as_str)
-        .map(String::from);
-    let sid = session.as_deref();
-    let ver = proto.as_deref();
-    let inited = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-    let _ = post_rpc(&client, url, headers, sid, ver, &inited).await;
-    let req = json!({ "jsonrpc": "2.0", "id": 2, "method": method, "params": params });
-    let outcome = async {
-        let resp = post_rpc(&client, url, headers, sid, ver, &req).await?;
-        check_http_status(resp.status())?;
-        let envelope = read_rpc_response(resp, 2).await?;
-        validate_rpc_result(&envelope, 2, method).cloned()
-    }
-    .await;
-    delete_session(&client, url, headers, sid, ver).await;
-    outcome
-}
-
-/// Validate a JSON-RPC 2.0 response envelope: `jsonrpc: "2.0"`, matching `id`,
-/// no `error`, and a `result` object present. Returns the `result`. This is
-/// what keeps a non-MCP JSON endpoint from being reported as `running`.
-fn validate_rpc_result<'a>(envelope: &'a Value, id: u64, method: &str) -> Result<&'a Value> {
-    if let Some(err) = envelope.get("error") {
-        return Err(Error::Internal(format!("mcp {method} failed: {err}")));
-    }
-    if envelope.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
-        || envelope.get("id").and_then(Value::as_u64) != Some(id)
-    {
-        return Err(Error::Internal(format!(
-            "mcp {method} failed: not a JSON-RPC 2.0 response"
-        )));
-    }
-    envelope
-        .get("result")
-        .ok_or_else(|| Error::Internal(format!("mcp {method} failed: response carries no result")))
-}
-
-/// POST one JSON-RPC message to a streamable-HTTP endpoint with the configured
-/// headers (plus the session id / negotiated protocol version when known).
-async fn post_rpc(
-    client: &reqwest::Client,
-    url: &str,
-    headers: &[(String, String)],
-    session: Option<&str>,
-    protocol_version: Option<&str>,
-    body: &Value,
-) -> Result<reqwest::Response> {
-    let mut req = client
-        .post(url)
-        .header(reqwest::header::ACCEPT, HTTP_ACCEPT)
-        .json(body);
-    for (k, v) in headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
-    if let Some(sid) = session {
-        req = req.header("Mcp-Session-Id", sid);
-    }
-    if let Some(ver) = protocol_version {
-        req = req.header("MCP-Protocol-Version", ver);
-    }
-    req.send().await.map_err(|e| classify_send_error(e, url))
-}
-
-/// Read a JSON-RPC response envelope from a streamable-HTTP reply: a JSON body
-/// directly, or the SSE frame carrying the response with `id`. The per-request
-/// SSE stream closes once the response is delivered, and the read is bounded
-/// by the client-wide timeout either way.
-async fn read_rpc_response(mut resp: reqwest::Response, id: u64) -> Result<Value> {
-    let ct = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
-    if !ct.starts_with("text/event-stream") {
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| Error::Internal(format!("read response failed: {e}")))?;
-        return serde_json::from_str(&text)
-            .map_err(|e| Error::Internal(format!("invalid JSON-RPC response: {e}")));
-    }
-    let mut buf = String::new();
-    loop {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
-                buf.push_str(&String::from_utf8_lossy(&chunk));
-                if let Some(v) = sse_response_for_id(&buf, id) {
-                    return Ok(v);
-                }
-            }
-            Ok(None) => break,
-            Err(e) => return Err(Error::Internal(format!("read response failed: {e}"))),
-        }
-    }
-    sse_response_for_id(&buf, id)
-        .ok_or_else(|| Error::Internal("no JSON-RPC response in SSE stream".to_string()))
-}
-
-/// Find the JSON-RPC envelope with `id` among the `data:` lines of an SSE
-/// buffer (a response fits one data line in practice).
-fn sse_response_for_id(buf: &str, id: u64) -> Option<Value> {
-    for line in buf.lines() {
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let Ok(v) = serde_json::from_str::<Value>(data.trim()) else {
-            continue;
-        };
-        if v.get("id").and_then(Value::as_u64) == Some(id) {
-            return Some(v);
-        }
-    }
-    None
-}
-
-/// Map a transport-level reqwest failure onto a user-facing `lastError`.
-/// These strings also reach agents through `ws.mcp.*` errors, so the URL is
-/// scrubbed of credentials and the reqwest error is stripped of its own URL
-/// echo before formatting. The timeout arm covers connect *and* response-read
-/// expiry, so it must not claim the failure happened while "connecting".
-fn classify_send_error(e: reqwest::Error, url: &str) -> Error {
-    let url = scrub_url(url);
-    if e.is_timeout() {
-        Error::Internal(format!("request to {url} timed out"))
-    } else if e.is_connect() {
-        Error::Internal(format!("unreachable from daemon host: {url}"))
-    } else {
-        let e = e.without_url();
-        Error::Internal(format!("request to {url} failed: {e}"))
-    }
-}
-
-/// Strip credential-bearing parts (userinfo, query, fragment) from a
-/// configured URL before it is embedded in an error message: remote MCP URLs
-/// may carry tokens as `user:pass@` userinfo or `?token=…` query params, and
-/// the non-sensitive server projection deliberately withholds the URL from
-/// agents — the error path must not undo that. Unparseable URLs are replaced
-/// wholesale rather than echoed.
-fn scrub_url(url: &str) -> String {
-    let Ok(mut u) = reqwest::Url::parse(url) else {
-        return "<configured url>".to_string();
-    };
-    let _ = u.set_username("");
-    let _ = u.set_password(None);
-    u.set_query(None);
-    u.set_fragment(None);
-    u.to_string()
-}
-
-/// Map a non-success HTTP status onto a user-facing `lastError`.
-fn check_http_status(status: reqwest::StatusCode) -> Result<()> {
-    if status.is_success() {
-        return Ok(());
-    }
-    let code = status.as_u16();
-    Err(match code {
-        401 | 403 => Error::Internal(format!(
-            "authentication failed (HTTP {code}) — authenticate or check configured credentials"
-        )),
-        500..=599 => Error::Internal(format!("server error (HTTP {code})")),
-        _ => Error::Internal(format!("unexpected HTTP {code} from server")),
-    })
+    let client = build_mcp_http_client(url, egress_policy, timeout).await?;
+    legacy_http_tool_session(&client, url, headers, method, params)
+        .await
+        .map_err(HttpCallError::into_error)
 }
 
 /// Whether an internally-shaped remote HTTP failure represents a 401/403.
-/// Only messages emitted by [`check_http_status`] reach this helper.
+/// Only messages emitted by [`check_http_status`] / [`auth_failure_from_response`] reach this helper.
 fn is_auth_failure(error: &Error) -> bool {
     matches!(error, Error::Internal(message) if message.starts_with("authentication failed (HTTP 401)") || message.starts_with("authentication failed (HTTP 403)"))
 }
@@ -4843,13 +5335,17 @@ for line in sys.stdin:
             .spawn()
             .expect("spawn sleep");
         let h = McpHub::new();
+        let (notifications, _) = broadcast::channel(16);
         let rs = RunningServer {
             config: stdio_cfg(id, "sleep"),
             runtime: ServerRuntime::Stdio {
                 child: Box::new(child),
                 pid: None,
                 conn: Arc::new(conn),
+                notifications,
             },
+            era: None,
+            listener_stop: None,
             status: status_value(id, "running", None, None, None, None),
             failures: 0,
             generation: h.next_generation(),
@@ -4866,6 +5362,8 @@ for line in sys.stdin:
         let rs = RunningServer {
             config,
             runtime: ServerRuntime::Remote,
+            era: None,
+            listener_stop: None,
             status: status_value(id, "running", None, None, None, None),
             failures: 0,
             generation: h.next_generation(),
@@ -5390,7 +5888,7 @@ for line in sys.stdin:
         let h = remote_hub("r-stale", "http", &url, json!({}));
         let old_generation = match h.tool_target("r-stale").unwrap() {
             ToolTarget::Http { generation, .. } => generation,
-            ToolTarget::Stdio(_) => panic!("expected HTTP target"),
+            ToolTarget::Stdio { .. } => panic!("expected HTTP target"),
         };
 
         let restarted = h.restart(remote_cfg("r-stale", "http", &url), true).await;
@@ -5584,5 +6082,296 @@ for line in sys.stdin:
         );
         assert!(hits.load(Ordering::SeqCst) >= 1);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn modern_2026_07_28_http_probe_pagination_cache_headers_and_retry() {
+        use std::sync::atomic::AtomicUsize;
+
+        let list_hits = Arc::new(AtomicUsize::new(0));
+        let call_hits = Arc::new(AtomicUsize::new(0));
+        let seen_tenant_headers = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/mcp");
+
+        let list_hits_srv = Arc::clone(&list_hits);
+        let call_hits_srv = Arc::clone(&call_hits);
+        let seen_headers_srv = Arc::clone(&seen_tenant_headers);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let list_hits_srv = Arc::clone(&list_hits_srv);
+                let call_hits_srv = Arc::clone(&call_hits_srv);
+                let seen_headers_srv = Arc::clone(&seen_headers_srv);
+                tokio::spawn(async move {
+                    while let Some(req) = read_http_request(&mut sock).await {
+                        let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                        let msg: Value = serde_json::from_str(body).unwrap_or_default();
+                        let method = msg["method"].as_str().unwrap_or("");
+                        let id = msg["id"].clone();
+
+                        let header_val = |target: &str| -> Option<String> {
+                            req.lines().find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.eq_ignore_ascii_case(target).then(|| v.trim().to_string())
+                            })
+                        };
+
+                        let resp = match method {
+                            "server/discover" => ok_json_response(
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "resultType": "complete",
+                                        "supportedVersions": ["2026-07-28"],
+                                        "capabilities": {
+                                            "tools": { "listChanged": false },
+                                            "extensions": {
+                                                "io.modelcontextprotocol/events": {
+                                                    "modes": ["stream", "poll"]
+                                                }
+                                            }
+                                        },
+                                        "_meta": {
+                                            "io.modelcontextprotocol/serverInfo": {
+                                                "name": "modern-stub",
+                                                "version": "2.0.0"
+                                            }
+                                        },
+                                        "ttlMs": 60_000,
+                                        "cacheScope": "public"
+                                    }
+                                })
+                                .to_string(),
+                            ),
+                            "tools/list" => {
+                                let count = list_hits_srv.fetch_add(1, Ordering::SeqCst);
+                                let has_cursor = msg["params"]
+                                    .as_object()
+                                    .is_some_and(|p| p.contains_key("cursor"));
+                                if has_cursor {
+                                    // First probe has no x-mcp-header; after retry refresh it adds x-mcp-header!
+                                    let props = if count >= 2 {
+                                        json!({
+                                            "input": { "type": "string" },
+                                            "tenant": { "type": "string", "x-mcp-header": "Tenant" }
+                                        })
+                                    } else {
+                                        json!({
+                                            "input": { "type": "string" },
+                                            "tenant": { "type": "string" }
+                                        })
+                                    };
+                                    ok_json_response(
+                                        &json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "resultType": "complete",
+                                                "tools": [{
+                                                    "name": "reverse",
+                                                    "inputSchema": {
+                                                        "$schema": "https://json-schema.org/draft/2020-12/schema",
+                                                        "type": "object",
+                                                        "properties": props
+                                                    }
+                                                }],
+                                                "ttlMs": 60_000,
+                                                "cacheScope": "public"
+                                            }
+                                        })
+                                        .to_string(),
+                                    )
+                                } else {
+                                    ok_json_response(
+                                        &json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "resultType": "complete",
+                                                "tools": [{
+                                                    "name": "echo",
+                                                    "inputSchema": {
+                                                        "$schema": "https://json-schema.org/draft/2020-12/schema",
+                                                        "type": "object",
+                                                        "properties": { "input": { "type": "string" } }
+                                                    }
+                                                }],
+                                                "nextCursor": "",
+                                                "ttlMs": 60_000,
+                                                "cacheScope": "public"
+                                            }
+                                        })
+                                        .to_string(),
+                                    )
+                                }
+                            }
+                            "tools/call" => {
+                                let attempt = call_hits_srv.fetch_add(1, Ordering::SeqCst);
+                                assert_eq!(header_val("mcp-method").as_deref(), Some("tools/call"));
+                                assert_eq!(header_val("mcp-name").as_deref(), Some("reverse"));
+                                let tenant_hdr = header_val("mcp-param-tenant");
+                                if let Some(h) = &tenant_hdr {
+                                    seen_headers_srv.lock().unwrap().push(h.clone());
+                                }
+                                if attempt == 0 {
+                                    // Trigger -32020 HeaderMismatch so client refreshes tools/list and retries with Mcp-Param-Tenant!
+                                    ok_json_response(
+                                        &json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": {
+                                                "code": -32020,
+                                                "message": "Mcp-Param-Tenant required"
+                                            }
+                                        })
+                                        .to_string(),
+                                    )
+                                } else {
+                                    ok_json_response(
+                                        &json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "resultType": "complete",
+                                                "content": [{ "type": "text", "text": "retried-ok" }],
+                                                "structuredContent": ["non-object", 123]
+                                            }
+                                        })
+                                        .to_string(),
+                                    )
+                                }
+                            }
+                            _ => ok_json_response(
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32601, "message": "unknown" }
+                                })
+                                .to_string(),
+                            ),
+                        };
+                        if sock.write_all(resp.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let hub = McpHub::new();
+        let status = hub.start(remote_cfg("modern-1", "http", &url), true).await;
+        assert_eq!(status["state"], json!("running"), "status: {status}");
+        assert_eq!(status["protocolVersion"], json!("2026-07-28"));
+        assert_eq!(status["toolCount"], json!(2));
+        assert_eq!(
+            status["extensions"],
+            json!(["io.modelcontextprotocol/events"])
+        );
+        // Probe fetched 2 pages across empty-string cursor `""`.
+        assert_eq!(list_hits.load(Ordering::SeqCst), 2);
+
+        // Cached tools/list must NOT hit the server again within ttlMs.
+        let cached = hub.list_tools("modern-1").await.unwrap();
+        assert_eq!(cached["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(list_hits.load(Ordering::SeqCst), 2);
+
+        // tools/call with non-ASCII tenant hits -32020 once, refreshes tools/list, and retries with Base64 sentinel header!
+        let call_res = hub
+            .call_tool(
+                "modern-1",
+                "reverse",
+                json!({ "input": "hi", "tenant": "caf\u{00e9}" }),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(call_res["content"][0]["text"], json!("retried-ok"));
+        assert_eq!(call_res["structuredContent"], json!(["non-object", 123]));
+        assert_eq!(call_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(list_hits.load(Ordering::SeqCst), 4);
+        let captured = seen_tenant_headers.lock().unwrap().clone();
+        assert_eq!(captured, vec!["=?base64?Y2Fmw6k=?=".to_string()]);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn modern_http_403_insufficient_scope_sets_required_scopes_on_status() {
+        let (url, guard) = http_stub(
+            "HTTP/1.1 403 Forbidden\r\nWWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"events:read tools:write\"\r\ncontent-length: 0\r\n\r\n",
+        )
+        .await;
+        let hub = McpHub::new();
+        let status = hub.start(remote_cfg("r-403", "http", &url), true).await;
+        guard.abort();
+        assert_eq!(status["state"], json!("auth_required"), "status: {status}");
+        assert_eq!(
+            status["requiredScopes"],
+            json!(["events:read", "tools:write"])
+        );
+    }
+
+    #[tokio::test]
+    async fn modern_2026_07_28_stdio_discover_health_and_subscriptions_listen() {
+        if !std::process::Command::new("node")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return;
+        }
+        let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../intentd/tests/fixtures/mock-mcp-server.mjs");
+        if !script.exists() {
+            return;
+        }
+        let hub = McpHub::new();
+        let cfg = json!({
+            "id": "modern-stdio",
+            "transport": "stdio",
+            "command": "node",
+            "args": [script.to_string_lossy(), "--modern"],
+            "enabled": true,
+        });
+        let status = hub.start(cfg, true).await;
+        assert_eq!(status["state"], json!("running"), "status: {status}");
+        assert_eq!(status["protocolVersion"], json!("2026-07-28"));
+        assert_eq!(status["toolCount"], json!(2));
+
+        // Modern health tick uses server/discover (ping returns -32601 on --modern).
+        hub.health_tick().await;
+        assert_eq!(hub.status("modern-stdio")["state"], json!("running"));
+
+        // Calling add_tool emits notifications/tools/list_changed over stdio subscriptions/listen.
+        let res = hub
+            .call_tool("modern-stdio", "add_tool", json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!(res["structuredContent"], json!(true));
+
+        let deadline = tokio::time::Instant::now()
+            + intentd_test_support::test_timeout(Duration::from_secs(5));
+        loop {
+            if hub.status("modern-stdio")["toolCount"] == json!(3) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "toolCount never updated via subscriptions/listen: {}",
+                hub.status("modern-stdio")
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        hub.stop("modern-stdio").await;
     }
 }

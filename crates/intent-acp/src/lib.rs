@@ -94,7 +94,9 @@ pub use tool_restrictions::{
     CLAUDE_CODE_ORCHESTRATOR_DISALLOWED_TOOLS, DROID_ORCHESTRATOR_DISALLOWED_TOOLS,
     EXECUTION_TOOLS, FILE_WRITE_TOOLS, SUBAGENT_TOOLS,
 };
-pub use transport::{Connection, ConnectionHooks, IncomingNotification, IncomingRequest};
+pub use transport::{
+    Connection, ConnectionHooks, IncomingNotification, IncomingRequest, PendingCall,
+};
 
 #[cfg(test)]
 mod tests;
