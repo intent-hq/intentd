@@ -657,3 +657,46 @@ async fn queued_microtask_exception_does_not_wait_on_pending_host_call() {
         other => panic!("expected Runtime, got {other:?}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_loop_is_killed_at_exec_timeout_even_while_interactive_wait_is_held() {
+    let budget = intent_js::InteractiveWaitBudget::new(Duration::from_secs(60));
+    let _active_guard = budget.enter();
+    let opts = EvalOptions {
+        timeout: Duration::from_millis(120),
+        memory_limit_bytes: None,
+        interactive_wait: Some(budget.clone()),
+    };
+    let err = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        eval("while (true) {}", &opts, None),
+    )
+    .await
+    .expect("hot loop must be killed at exec timeout even while interactive wait guard is held")
+    .expect_err("hot loop should time out");
+    assert!(matches!(err, JsError::Timeout { ms: 120 }), "got {err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn suspended_interactive_wait_survives_past_exec_timeout() {
+    let budget = intent_js::InteractiveWaitBudget::new(Duration::from_secs(60));
+    let host: HostFn = Arc::new(|_| {
+        Box::pin(async {
+            let _guard = intent_js::enter_interactive_wait();
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            Ok(serde_json::json!("completed-after-wait"))
+        })
+    });
+    let opts = EvalOptions {
+        timeout: Duration::from_millis(80),
+        memory_limit_bytes: None,
+        interactive_wait: Some(budget.clone()),
+    };
+    let out = intent_js::scope_interactive_wait(
+        budget,
+        eval("return await host(null);", &opts, Some(host)),
+    )
+    .await
+    .expect("suspended interactive wait should survive past exec timeout");
+    assert_eq!(out, serde_json::json!("completed-after-wait"));
+}

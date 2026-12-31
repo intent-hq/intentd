@@ -153,7 +153,7 @@ pub async fn eval(
     opts: &EvalOptions,
     host: Option<HostFn>,
 ) -> Result<serde_json::Value, JsError> {
-    eval_inner(code, opts, host.map(ordinary_host), None).await
+    Box::pin(eval_inner(code, opts, host.map(ordinary_host), None)).await
 }
 
 /// Evaluate with an interrupt flag for synchronous JavaScript execution.
@@ -167,7 +167,13 @@ pub async fn eval_with_cancellation(
     host: Option<HostFn>,
     cancelled: Arc<AtomicBool>,
 ) -> Result<serde_json::Value, JsError> {
-    eval_inner(code, opts, host.map(ordinary_host), Some(cancelled)).await
+    Box::pin(eval_inner(
+        code,
+        opts,
+        host.map(ordinary_host),
+        Some(cancelled),
+    ))
+    .await
 }
 
 fn ordinary_host(h: HostFn) -> GuardedHostFn {
@@ -193,7 +199,88 @@ pub async fn eval_guarded(
     opts: &EvalOptions,
     host: Option<GuardedHostFn>,
 ) -> Result<serde_json::Value, JsError> {
-    eval_inner(code, opts, host, None).await
+    Box::pin(eval_inner(code, opts, host, None)).await
+}
+
+/// Tracks cumulative synchronous JS execution time (poll duration) so the
+/// `QuickJS` interrupt handler strictly enforces `opts.timeout` on executing JS
+/// even while a separate pending host promise holds an `InteractiveWaitGuard`.
+#[derive(Clone)]
+struct JsExecBudget {
+    inner: Arc<std::sync::Mutex<JsExecBudgetState>>,
+    limit: Duration,
+}
+
+struct JsExecBudgetState {
+    accumulated: Duration,
+    poll_started: Option<Instant>,
+}
+
+impl JsExecBudget {
+    fn new(limit: Duration) -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(JsExecBudgetState {
+                accumulated: Duration::ZERO,
+                poll_started: None,
+            })),
+            limit,
+        }
+    }
+
+    fn enter_poll(&self) -> JsPollGuard<'_> {
+        let mut st = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.poll_started = Some(Instant::now());
+        JsPollGuard { budget: self }
+    }
+
+    fn is_exceeded(&self) -> bool {
+        let st = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let live = st
+            .poll_started
+            .map_or(Duration::ZERO, |started| started.elapsed());
+        st.accumulated.saturating_add(live) >= self.limit
+    }
+}
+
+struct JsPollGuard<'a> {
+    budget: &'a JsExecBudget,
+}
+
+impl Drop for JsPollGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self
+            .budget
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(started) = st.poll_started.take() {
+            st.accumulated = st.accumulated.saturating_add(started.elapsed());
+        }
+    }
+}
+
+struct TrackedPoll<F> {
+    inner: std::pin::Pin<Box<F>>,
+    budget: JsExecBudget,
+}
+
+impl<F: std::future::Future> std::future::Future for TrackedPoll<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let budget = self.budget.clone();
+        let _guard = budget.enter_poll();
+        self.inner.as_mut().poll(cx)
+    }
 }
 
 async fn eval_inner(
@@ -206,16 +293,14 @@ async fn eval_inner(
 
     // Guard against pathological timeouts (e.g. CLI users passing an
     // overflowing millisecond value): `Instant + Duration` panics on overflow.
-    let deadline = Instant::now()
+    let _ = Instant::now()
         .checked_add(opts.timeout)
         .ok_or_else(|| JsError::Engine("timeout is too large: Instant overflow".into()))?;
+    let exec_budget = JsExecBudget::new(opts.timeout);
+    let exec_budget_for_interrupt = exec_budget.clone();
     let interrupt = cancelled.clone();
-    let interactive_wait_for_interrupt = opts.interactive_wait.clone();
     rt.set_interrupt_handler(Some(Box::new(move || {
-        let effective = interactive_wait_for_interrupt
-            .as_ref()
-            .map_or(deadline, |w| w.effective_deadline(deadline));
-        Instant::now() >= effective
+        exec_budget_for_interrupt.is_exceeded()
             || interrupt
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Relaxed))
@@ -253,12 +338,17 @@ async fn eval_inner(
             }
         }
     };
+    let tracked_body = TrackedPoll {
+        inner: Box::pin(body),
+        budget: exec_budget.clone(),
+    };
+    let sleep_fut = Box::pin(crate::sleep_until_budget_exceeded(
+        opts.timeout.saturating_add(OUTER_SAFETY_MARGIN),
+        opts.interactive_wait.as_ref(),
+    ));
     let inner: Result<Result<serde_json::Value, RunErr>, ()> = tokio::select! {
-        res = body => Ok(res),
-        () = crate::sleep_until_budget_exceeded(
-            opts.timeout.saturating_add(OUTER_SAFETY_MARGIN),
-            opts.interactive_wait.as_ref(),
-        ) => Err(()),
+        res = tracked_body => Ok(res),
+        () = sleep_fut => Err(()),
     };
 
     if cancelled
@@ -267,16 +357,12 @@ async fn eval_inner(
     {
         return Err(JsError::Runtime("execution cancelled".into()));
     }
-    let final_deadline = opts
-        .interactive_wait
-        .as_ref()
-        .map_or(deadline, |w| w.effective_deadline(deadline));
     match inner {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(RunErr::Runtime(msg))) => {
-            // Interrupt-driven exceptions land here; if we've blown the budget
-            // classify as Timeout rather than Runtime.
-            if Instant::now() >= final_deadline {
+            // Interrupt-driven exceptions land here; if executing JS blew its
+            // budget classify as Timeout rather than Runtime.
+            if exec_budget.is_exceeded() {
                 Err(JsError::Timeout {
                     ms: timeout_ms(opts.timeout),
                 })

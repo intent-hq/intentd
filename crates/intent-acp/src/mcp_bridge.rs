@@ -449,7 +449,7 @@ async fn serve_connection<S: BridgeDispatch>(
                         // wedges inside a synchronous poll; the guard aborts
                         // it if this request task is itself torn down.
                         let mut dispatch = AbortOnDrop(tokio::spawn(
-                            crate::mcp_server::dispatch::with_interactive_wait(
+                            intent_js::scope_interactive_wait(
                                 interactive_wait.clone(),
                                 dispatch_future,
                             ),

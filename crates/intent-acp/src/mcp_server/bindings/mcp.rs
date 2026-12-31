@@ -56,11 +56,6 @@ pub(crate) async fn dispatch(
             } else {
                 None
             };
-            let _wait_guard = if interactive_agent.is_some() {
-                crate::mcp_server::dispatch::current_interactive_wait().map(|w| w.enter())
-            } else {
-                None
-            };
             call_tool(api, ws, interactive_agent, args).await
         }
         "listEvents" => {

@@ -207,7 +207,6 @@ pub struct InteractiveWaitBudget {
 struct InteractiveWaitState {
     active_waits: usize,
     wait_started: Option<tokio::time::Instant>,
-    wait_started_std: Option<std::time::Instant>,
     accumulated_pause: Duration,
     max_pause: Duration,
 }
@@ -218,6 +217,31 @@ pub struct InteractiveWaitGuard {
     budget: InteractiveWaitBudget,
 }
 
+tokio::task_local! {
+    static ACTIVE_INTERACTIVE_WAIT: InteractiveWaitBudget;
+}
+
+/// Scope an [`InteractiveWaitBudget`] around an async dispatch or host frame
+/// so nested user-input waits (such as MCP 2026-07-28 MRTR elicitation) can
+/// pause the enclosing wall-clock budget only while awaiting user input.
+pub async fn scope_interactive_wait<F: Future>(budget: InteractiveWaitBudget, fut: F) -> F::Output {
+    ACTIVE_INTERACTIVE_WAIT.scope(budget, fut).await
+}
+
+/// Return the [`InteractiveWaitBudget`] scoped to the current task, if any.
+#[must_use]
+pub fn current_interactive_wait() -> Option<InteractiveWaitBudget> {
+    ACTIVE_INTERACTIVE_WAIT.try_with(Clone::clone).ok()
+}
+
+/// Enter a pause guard on the currently scoped [`InteractiveWaitBudget`], if
+/// one is active. Callers must hold the returned guard only while awaiting
+/// interactive user input — never across ordinary network or tool execution.
+#[must_use]
+pub fn enter_interactive_wait() -> Option<InteractiveWaitGuard> {
+    current_interactive_wait().map(|b| b.enter())
+}
+
 impl InteractiveWaitBudget {
     /// Create a pause budget allowing up to `max_pause` cumulative extension.
     #[must_use]
@@ -226,7 +250,6 @@ impl InteractiveWaitBudget {
             inner: Arc::new(std::sync::Mutex::new(InteractiveWaitState {
                 active_waits: 0,
                 wait_started: None,
-                wait_started_std: None,
                 accumulated_pause: Duration::ZERO,
                 max_pause,
             })),
@@ -244,7 +267,6 @@ impl InteractiveWaitBudget {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if st.active_waits == 0 {
                 st.wait_started = Some(tokio::time::Instant::now());
-                st.wait_started_std = Some(std::time::Instant::now());
             }
             st.active_waits = st.active_waits.saturating_add(1);
         }
@@ -266,21 +288,6 @@ impl InteractiveWaitBudget {
             .wait_started
             .map_or(Duration::ZERO, |started| started.elapsed());
         st.accumulated_pause.saturating_add(live).min(st.max_pause)
-    }
-
-    /// Effective deadline using `std::time::Instant` (safe to call from
-    /// non-Tokio threads such as `QuickJS`'s interrupt handler).
-    #[must_use]
-    pub fn effective_deadline(&self, base_deadline: std::time::Instant) -> std::time::Instant {
-        let st = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let live = st
-            .wait_started_std
-            .map_or(Duration::ZERO, |started| started.elapsed());
-        let paused = st.accumulated_pause.saturating_add(live).min(st.max_pause);
-        base_deadline.checked_add(paused).unwrap_or(base_deadline)
     }
 
     fn effective_tokio_deadline(
@@ -325,7 +332,6 @@ impl Drop for InteractiveWaitGuard {
             st.active_waits = st.active_waits.saturating_sub(1);
             if st.active_waits == 0 {
                 let elapsed = st.wait_started.take().map(|started| started.elapsed());
-                st.wait_started_std = None;
                 if let Some(d) = elapsed {
                     st.accumulated_pause = st.accumulated_pause.saturating_add(d).min(st.max_pause);
                 }

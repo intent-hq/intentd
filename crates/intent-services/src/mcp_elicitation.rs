@@ -483,6 +483,7 @@ pub(crate) async fn resolve_mrtr_retry_params(
             };
             emit_elicitation_requested(ctx.event_bus.as_ref(), &ctx.workspace_id, &wire);
 
+            let _interactive_wait_guard = intent_js::enter_interactive_wait();
             match tokio::time::timeout(ctx.ttl, rx).await {
                 Ok(Ok(resp)) => {
                     guard.armed = false;
