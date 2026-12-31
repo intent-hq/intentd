@@ -1,6 +1,8 @@
 //! Pure MCP 2026-07-28 wire-protocol builders, parsers, error classification,
 //! and pagination/auth helpers.
 
+use std::time::{Duration, Instant};
+
 use serde_json::{json, Map, Value};
 
 use super::{MCP_CLIENT_NAME, MCP_EVENTS_EXTENSION_ID, MCP_MODERN_PROTOCOL_VERSION};
@@ -187,28 +189,74 @@ pub(crate) fn parse_cache_hints(result: &Value) -> (Option<u64>, CacheScope) {
     (ttl_ms, scope)
 }
 
-/// Combine caching hints across all pages of a paginated list response by keeping
-/// the most restrictive scope (`Private` if any page is `Private`) and the shortest
-/// expiry (absent or `0` on any page marks the aggregated result non-cacheable).
-#[must_use]
-pub(crate) fn combine_page_cache_hints(
-    acc: Option<(Option<u64>, CacheScope)>,
-    page: (Option<u64>, CacheScope),
-) -> (Option<u64>, CacheScope) {
-    let page_ttl = page.0.filter(|&ms| ms > 0);
-    match acc {
-        None => (page_ttl, page.1),
-        Some((acc_ttl, acc_scope)) => {
-            let ttl = match (acc_ttl, page_ttl) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                _ => None,
-            };
-            let scope = match (acc_scope, page.1) {
-                (CacheScope::Public, CacheScope::Public) => CacheScope::Public,
-                _ => CacheScope::Private,
-            };
-            (ttl, scope)
+/// Accumulates `ttlMs` and `cacheScope` across paginated list pages using
+/// absolute `Instant` deadlines captured when each page is received, so slow
+/// later pages cannot extend an earlier page's expiry past its advertised lifetime.
+#[derive(Debug, Clone)]
+pub(crate) struct PageCacheAccumulator {
+    seen_page: bool,
+    cacheable: bool,
+    earliest_expiry: Option<Instant>,
+    scope: CacheScope,
+}
+
+impl Default for PageCacheAccumulator {
+    fn default() -> Self {
+        Self {
+            seen_page: false,
+            cacheable: true,
+            earliest_expiry: None,
+            scope: CacheScope::Public,
         }
+    }
+}
+
+impl PageCacheAccumulator {
+    /// Record one page's `(ttl_ms, scope)` at the `Instant` it arrived.
+    pub(crate) fn record_page(&mut self, hints: (Option<u64>, CacheScope), received_at: Instant) {
+        self.seen_page = true;
+        if matches!(hints.1, CacheScope::Private) {
+            self.scope = CacheScope::Private;
+        }
+        match hints.0.filter(|&ms| ms > 0) {
+            Some(ms) if self.cacheable => {
+                let capped = Duration::from_millis(ms).min(Duration::from_secs(3_600));
+                if let Some(deadline) = received_at.checked_add(capped) {
+                    self.earliest_expiry = Some(
+                        self.earliest_expiry
+                            .map_or(deadline, |prev| prev.min(deadline)),
+                    );
+                } else {
+                    self.cacheable = false;
+                    self.earliest_expiry = None;
+                }
+            }
+            _ => {
+                self.cacheable = false;
+                self.earliest_expiry = None;
+            }
+        }
+    }
+
+    /// Compute the remaining cacheable lifetime `(remaining_ttl_ms, scope)` at `now`.
+    /// Returns `None` if no pages were recorded; returns `Some((None, scope))` when
+    /// any page was non-cacheable or has already expired by `now`.
+    #[must_use]
+    pub(crate) fn finish(&self, now: Instant) -> Option<(Option<u64>, CacheScope)> {
+        if !self.seen_page {
+            return None;
+        }
+        let remaining_ms = if self.cacheable {
+            self.earliest_expiry.and_then(|deadline| {
+                deadline
+                    .checked_duration_since(now)
+                    .map(|rem| u64::try_from(rem.as_millis()).unwrap_or(u64::MAX))
+                    .filter(|&ms| ms > 0)
+            })
+        } else {
+            None
+        };
+        Some((remaining_ms, self.scope))
     }
 }
 
@@ -497,21 +545,32 @@ mod tests {
     }
 
     #[test]
-    fn combine_page_cache_hints_keeps_most_restrictive_scope_and_ttl() {
-        let c1 = combine_page_cache_hints(None, (Some(0), CacheScope::Public));
-        let c1 = combine_page_cache_hints(Some(c1), (Some(60_000), CacheScope::Public));
-        assert_eq!(c1, (None, CacheScope::Public));
+    fn page_cache_accumulator_preserves_absolute_expiry_and_strictest_scope() {
+        let t0 = Instant::now();
 
-        let c2 = combine_page_cache_hints(None, (None, CacheScope::Public));
-        let c2 = combine_page_cache_hints(Some(c2), (Some(60_000), CacheScope::Public));
-        assert_eq!(c2, (None, CacheScope::Public));
+        // Page 1 ttl=1000ms at t0; page 2 arrives at t0+2000ms with ttl=60000ms -> already expired!
+        let mut expired = PageCacheAccumulator::default();
+        expired.record_page((Some(1_000), CacheScope::Public), t0);
+        let t2 = t0 + Duration::from_millis(2_000);
+        expired.record_page((Some(60_000), CacheScope::Public), t2);
+        assert_eq!(expired.finish(t2), Some((None, CacheScope::Public)));
 
-        let c3 = combine_page_cache_hints(None, (Some(5_000), CacheScope::Private));
-        let c3 = combine_page_cache_hints(Some(c3), (Some(60_000), CacheScope::Public));
-        assert_eq!(c3, (Some(5_000), CacheScope::Private));
+        // Page 1 ttl=1000ms at t0; page 2 arrives at t0+400ms with ttl=60000ms -> only 600ms left.
+        let mut partial = PageCacheAccumulator::default();
+        partial.record_page((Some(1_000), CacheScope::Private), t0);
+        let t1 = t0 + Duration::from_millis(400);
+        partial.record_page((Some(60_000), CacheScope::Public), t1);
+        assert_eq!(partial.finish(t1), Some((Some(600), CacheScope::Private)));
 
-        let c4 = combine_page_cache_hints(None, (Some(60_000), CacheScope::Public));
-        let c4 = combine_page_cache_hints(Some(c4), (Some(10_000), CacheScope::Public));
-        assert_eq!(c4, (Some(10_000), CacheScope::Public));
+        // Absent or zero TTL on any page marks the combined catalog non-cacheable.
+        let mut zero = PageCacheAccumulator::default();
+        zero.record_page((Some(0), CacheScope::Public), t0);
+        zero.record_page((Some(60_000), CacheScope::Public), t0);
+        assert_eq!(zero.finish(t0), Some((None, CacheScope::Public)));
+
+        let mut absent = PageCacheAccumulator::default();
+        absent.record_page((None, CacheScope::Public), t0);
+        absent.record_page((Some(60_000), CacheScope::Public), t0);
+        assert_eq!(absent.finish(t0), Some((None, CacheScope::Public)));
     }
 }

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use intent_acp::{Connection, ConnectionHooks, IncomingNotification};
 use intent_core::settings_file::SettingsFile;
@@ -33,10 +33,9 @@ use crate::mcp_client::http::{
     post_test_connection, probe_http, HttpAuthFailure, HttpCallError, HttpProbeOutcome,
 };
 use crate::mcp_client::protocol::{
-    attach_modern_meta, build_client_capabilities, classify_modern_rpc_error,
-    combine_page_cache_hints, extract_extensions, next_pagination_cursor, parse_cache_hints,
-    parse_discover_result, parse_result_type, select_modern_version, CacheScope, ModernRpcError,
-    ResultType,
+    attach_modern_meta, build_client_capabilities, classify_modern_rpc_error, extract_extensions,
+    next_pagination_cursor, parse_cache_hints, parse_discover_result, parse_result_type,
+    select_modern_version, CacheScope, ModernRpcError, PageCacheAccumulator, ResultType,
 };
 use crate::mcp_client::subscriptions::{spawn_http_listener, spawn_stdio_listener};
 use crate::mcp_client::{
@@ -1950,7 +1949,7 @@ async fn stdio_list_tools_paginated(
 ) -> Result<Value> {
     let mut all_tools = Vec::new();
     let mut cursor: Option<String> = None;
-    let mut last_meta: Option<(Option<u64>, CacheScope)> = None;
+    let mut cache_acc = PageCacheAccumulator::default();
 
     for _ in 0..MAX_PAGINATION_PAGES {
         let base_params = match &cursor {
@@ -1967,10 +1966,7 @@ async fn stdio_list_tools_paginated(
                 }
                 other => Error::Internal(format!("mcp tools/list failed: {other}")),
             })?;
-        last_meta = Some(combine_page_cache_hints(
-            last_meta,
-            parse_cache_hints(&page),
-        ));
+        cache_acc.record_page(parse_cache_hints(&page), Instant::now());
         if let Some(tools) = page.get("tools").and_then(Value::as_array) {
             all_tools.extend(tools.iter().cloned());
         }
@@ -1984,7 +1980,7 @@ async fn stdio_list_tools_paginated(
         "resultType": "complete",
         "tools": all_tools,
     });
-    if let Some((ttl_ms, scope)) = last_meta {
+    if let Some((ttl_ms, scope)) = cache_acc.finish(Instant::now()) {
         if let Some(ms) = ttl_ms {
             out["ttlMs"] = json!(ms);
         }
