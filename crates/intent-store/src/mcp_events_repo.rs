@@ -242,6 +242,21 @@ impl Store {
     ) -> Result<Vec<McpEventSubscriptionRow>> {
         dispatch!(self, backend => backend.cancel_mcp_event_subscriptions_for_server(server_id, updated_at).await)
     }
+
+    /// Cancel every active subscription in `workspace_id` targeting `server_id`,
+    /// returning the cancelled rows (leaving other workspaces untouched).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database write fails.
+    pub async fn cancel_mcp_event_subscriptions_for_workspace_server(
+        &self,
+        workspace_id: &str,
+        server_id: &str,
+        updated_at: &str,
+    ) -> Result<Vec<McpEventSubscriptionRow>> {
+        dispatch!(self, backend => backend.cancel_mcp_event_subscriptions_for_workspace_server(workspace_id, server_id, updated_at).await)
+    }
 }
 
 impl crate::SqliteStore {
@@ -606,6 +621,56 @@ impl crate::SqliteStore {
             updated_at,
         )
         .await
+    }
+
+    pub async fn cancel_mcp_event_subscriptions_for_workspace_server(
+        &self,
+        workspace_id: &str,
+        server_id: &str,
+        updated_at: &str,
+    ) -> Result<Vec<McpEventSubscriptionRow>> {
+        let mut tx = self
+            .write_pool()
+            .begin()
+            .await
+            .map_err(|e| Error::Internal(format!("begin cancel mcp events tx failed: {e}")))?;
+        let rows = sqlx::query(
+            "SELECT subscription_id, workspace_id, agent_id, server_id, event_name, \
+                    arguments_json, delivery_mode, cursor, state, poll_interval_ms, \
+                    max_age_ms, coalesce_ms, expires_at, event_count, wake_count, \
+                    last_event_at, last_error, pending_wake, created_at, updated_at \
+             FROM mcp_event_subscriptions \
+             WHERE workspace_id = ? AND server_id = ? AND state = 'active'",
+        )
+        .bind(workspace_id)
+        .bind(server_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| Error::Internal(format!("select mcp events to cancel failed: {e}")))?;
+        let mut cancelled: Vec<McpEventSubscriptionRow> =
+            rows.iter().map(row_from_sqlite).collect();
+        if !cancelled.is_empty() {
+            sqlx::query(
+                "UPDATE mcp_event_subscriptions \
+                 SET state = 'cancelled', pending_wake = NULL, updated_at = ? \
+                 WHERE workspace_id = ? AND server_id = ? AND state = 'active'",
+            )
+            .bind(updated_at)
+            .bind(workspace_id)
+            .bind(server_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Internal(format!("cancel mcp events update failed: {e}")))?;
+            for row in &mut cancelled {
+                row.state = "cancelled".to_string();
+                row.pending_wake = None;
+                row.updated_at = updated_at.to_string();
+            }
+        }
+        tx.commit()
+            .await
+            .map_err(|e| Error::Internal(format!("commit cancel mcp events tx failed: {e}")))?;
+        Ok(cancelled)
     }
 
     async fn cancel_mcp_event_subscriptions_with_sql(

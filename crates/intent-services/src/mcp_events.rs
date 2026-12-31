@@ -43,6 +43,10 @@ const INITIAL_RECONNECT_MS: u64 = 1_000;
 const MAX_RECONNECT_MS: u64 = 30_000;
 const POLL_ERROR_BACKOFF_MAX_MS: u64 = 60_000;
 const WAKE_BUDGET_WINDOW: Duration = Duration::from_secs(3_600);
+/// Upper bound on waiting for initial response headers when opening an
+/// `events/stream` or executing an `events/poll` request, so a server that
+/// accepts TCP and stalls before headers cannot pin a runner past retry/cancel.
+const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// In-memory task registry for active MCP event subscription runners.
 pub struct McpEventsManager {
@@ -167,6 +171,42 @@ fn jittered_ms(base_ms: u64) -> Duration {
     Duration::from_millis((base_ms.saturating_mul(factor)) / 1_000)
 }
 
+/// Build the serialized `pending_wake` outbox payload reflecting `pending_events`
+/// plus the newly arriving `candidate_ev`, persisted atomically inside
+/// `record_mcp_event_delivery` so a daemon crash during `coalesceMs` never drops
+/// an already-consumed event.
+fn build_candidate_pending_wake(
+    row: &McpEventSubscriptionRow,
+    pending_events: &[EventOccurrence],
+    candidate_ev: &EventOccurrence,
+    truncated_gap: bool,
+    dropped_in_burst: usize,
+) -> String {
+    let mut batch: Vec<EventOccurrence> =
+        Vec::with_capacity((pending_events.len() + 1).min(MAX_EVENTS_PER_WAKE));
+    batch.extend(pending_events.iter().cloned());
+    let dropped = if batch.len() < MAX_EVENTS_PER_WAKE {
+        batch.push(candidate_ev.clone());
+        dropped_in_burst
+    } else {
+        dropped_in_burst + 1
+    };
+    let content = format_event_wake_message(
+        &row.server_id,
+        &row.event_name,
+        &row.subscription_id,
+        &batch,
+        truncated_gap,
+        dropped,
+    );
+    json!({
+        "wakeId": Uuid::new_v4().to_string(),
+        "content": content,
+        "eventCount": batch.len(),
+    })
+    .to_string()
+}
+
 impl Services {
     /// Emit `mcp.events:subscription-changed` on the workspace event bus.
     async fn publish_mcp_event_subscription_changed(&self, row: &McpEventSubscriptionRow) {
@@ -210,6 +250,41 @@ impl Services {
                     expired_row.state = "expired".to_string();
                     expired_row.updated_at = now;
                     self.publish_mcp_event_subscription_changed(&expired_row)
+                        .await;
+                }
+                continue;
+            }
+            // Revalidate server/workspace access on startup so a server disabled
+            // (globally or for this workspace) or deleted while the daemon was
+            // down cannot resume delivering events or waking agents.
+            if let Err(reason) = self
+                .mcp_servers_service()
+                .check_agent_server_access(Some(&row.workspace_id), &row.server_id)
+                .await
+            {
+                let now = now_iso();
+                let reason_text = reason.to_string();
+                if self
+                    .store()
+                    .transition_mcp_event_state(
+                        &row.subscription_id,
+                        "cancelled",
+                        Some(&reason_text),
+                        &now,
+                    )
+                    .await
+                    .unwrap_or(false)
+                {
+                    let _ = self
+                        .store()
+                        .set_mcp_event_pending_wake(&row.subscription_id, None, false, &now)
+                        .await;
+                    let mut cancelled_row = row.clone();
+                    cancelled_row.state = "cancelled".to_string();
+                    cancelled_row.last_error = Some(reason_text);
+                    cancelled_row.pending_wake = None;
+                    cancelled_row.updated_at = now;
+                    self.publish_mcp_event_subscription_changed(&cancelled_row)
                         .await;
                 }
                 continue;
@@ -518,6 +593,51 @@ impl Services {
         }
     }
 
+    /// Cancel every active MCP event subscription in `workspace_id` targeting
+    /// `server_id` (workspace-scoped server disable), leaving other workspaces'
+    /// subscriptions for the same shared server untouched.
+    pub(crate) async fn cancel_workspace_server_mcp_event_subscriptions(
+        &self,
+        workspace_id: &WorkspaceId,
+        server_id: &str,
+    ) {
+        let now = now_iso();
+        let rows = match self
+            .store()
+            .cancel_mcp_event_subscriptions_for_workspace_server(
+                workspace_id.as_str(),
+                server_id,
+                &now,
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(
+                    workspace = %workspace_id,
+                    server = %server_id,
+                    error = %e,
+                    "failed to cancel workspace-server MCP event subscriptions"
+                );
+                return;
+            }
+        };
+        for row in rows {
+            self.mcp_events().stop_task(&row.subscription_id);
+            self.publish_mcp_event_subscription_changed(&row).await;
+            let notice = format_lifecycle_notice(
+                &row.server_id,
+                &row.event_name,
+                &row.subscription_id,
+                "cancelled",
+                "MCP server was disabled for this workspace.",
+            );
+            let _ = self
+                .deliver_wake_message(workspace_id, &AgentId(row.agent_id.clone()), &notice, None)
+                .await;
+        }
+    }
+
     /// Spawn the background runner task for one active subscription.
     fn spawn_mcp_event_runner(&self, row: McpEventSubscriptionRow) {
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -595,25 +715,53 @@ impl Services {
             if *stop.borrow() {
                 return LoopOutcome::Done;
             }
-            if is_expired(&row.expires_at) {
+            let expiry_rem = duration_until_expiry(&row.expires_at);
+            if expiry_rem.is_zero() {
                 self.finish_subscription_terminal(row, "expired", "Subscription TTL expired.")
                     .await;
                 return LoopOutcome::Done;
             }
-            match self
-                .mcp_hub()
-                .open_event_stream(
-                    &row.server_id,
-                    &row.event_name,
-                    arguments,
-                    row.cursor.as_deref(),
-                    row.max_age_ms,
-                    DEFAULT_HEARTBEAT_MS,
-                )
-                .await
-            {
-                Ok(handle) => break handle,
-                Err(failure) => {
+            let mut stop_open = stop.clone();
+            let open_wait = STREAM_OPEN_TIMEOUT.min(expiry_rem);
+            let hub = self.mcp_hub();
+            let open_outcome = tokio::select! {
+                biased;
+                () = async { let _ = stop_open.wait_for(|v| *v).await; } => {
+                    return LoopOutcome::Done;
+                }
+                () = tokio::time::sleep(expiry_rem) => {
+                    self.finish_subscription_terminal(row, "expired", "Subscription TTL expired.")
+                        .await;
+                    return LoopOutcome::Done;
+                }
+                res = tokio::time::timeout(
+                    open_wait,
+                    hub.open_event_stream(
+                        &row.server_id,
+                        &row.event_name,
+                        arguments,
+                        row.cursor.as_deref(),
+                        row.max_age_ms,
+                        DEFAULT_HEARTBEAT_MS,
+                    ),
+                ) => res,
+            };
+            match open_outcome {
+                Ok(Ok(handle)) => break handle,
+                Err(_elapsed) => {
+                    let msg = "event stream open timed out before response headers; retrying";
+                    row.last_error = Some(msg.to_string());
+                    let _ = self
+                        .store()
+                        .set_mcp_event_last_error(&row.subscription_id, Some(msg), &now_iso())
+                        .await;
+                    let wait = jittered_ms(backoff_ms).min(duration_until_expiry(&row.expires_at));
+                    if sleep_or_stop(stop, wait).await {
+                        return LoopOutcome::Done;
+                    }
+                    backoff_ms = (backoff_ms * 2).min(MAX_RECONNECT_MS);
+                }
+                Ok(Err(failure)) => {
                     match self
                         .handle_rpc_failure(row, failure, DeliveryMode::Push)
                         .await
@@ -744,6 +892,16 @@ impl Services {
                                 if let Some(c) = cursor_ref {
                                     row.cursor = Some(c.to_string());
                                 }
+                                // Persist the coalesced wake payload in the SAME DB transaction as
+                                // the eventId dedup receipt and cursor advance so a daemon stop
+                                // during `coalesceMs` never drops an already-consumed event.
+                                let candidate_pending = build_candidate_pending_wake(
+                                    row,
+                                    &pending_events,
+                                    &ev,
+                                    pending_truncated_gap,
+                                    dropped_in_burst,
+                                );
                                 let is_new = self
                                     .store()
                                     .record_mcp_event_delivery(
@@ -751,7 +909,7 @@ impl Services {
                                         &ev.event_id,
                                         &now,
                                         cursor_ref,
-                                        None,
+                                        Some(&candidate_pending),
                                         &now,
                                     )
                                     .await
@@ -873,18 +1031,32 @@ impl Services {
                     .await;
                 return LoopOutcome::Done;
             }
-            match self
-                .mcp_hub()
-                .poll_events(
-                    &row.server_id,
-                    &row.event_name,
-                    arguments,
-                    row.cursor.as_deref(),
-                    row.max_age_ms,
-                )
-                .await
-            {
-                Ok(resp) => {
+            let mut stop_poll = stop.clone();
+            let poll_wait = STREAM_OPEN_TIMEOUT.min(expiry_rem);
+            let hub = self.mcp_hub();
+            let poll_outcome = tokio::select! {
+                biased;
+                () = async { let _ = stop_poll.wait_for(|v| *v).await; } => {
+                    return LoopOutcome::Done;
+                }
+                () = tokio::time::sleep(expiry_rem) => {
+                    self.finish_subscription_terminal(row, "expired", "Subscription TTL expired.")
+                        .await;
+                    return LoopOutcome::Done;
+                }
+                res = tokio::time::timeout(
+                    poll_wait,
+                    hub.poll_events(
+                        &row.server_id,
+                        &row.event_name,
+                        arguments,
+                        row.cursor.as_deref(),
+                        row.max_age_ms,
+                    ),
+                ) => res,
+            };
+            match poll_outcome {
+                Ok(Ok(resp)) => {
                     error_backoff_ms = INITIAL_RECONNECT_MS * 2;
                     let now = now_iso();
                     if let Some(c) = &resp.cursor {
@@ -896,6 +1068,8 @@ impl Services {
                     let mut fresh: Vec<EventOccurrence> = Vec::new();
                     let mut dropped = 0usize;
                     for ev in resp.events {
+                        let candidate_pending =
+                            build_candidate_pending_wake(row, &fresh, &ev, resp.truncated, dropped);
                         let is_new = self
                             .store()
                             .record_mcp_event_delivery(
@@ -903,7 +1077,7 @@ impl Services {
                                 &ev.event_id,
                                 &now,
                                 resp.cursor.as_deref(),
-                                None,
+                                Some(&candidate_pending),
                                 &now,
                             )
                             .await
@@ -947,7 +1121,20 @@ impl Services {
                         return LoopOutcome::Done;
                     }
                 }
-                Err(failure) => {
+                Err(_elapsed) => {
+                    let msg = "event poll timed out; retrying";
+                    row.last_error = Some(msg.to_string());
+                    let _ = self
+                        .store()
+                        .set_mcp_event_last_error(&row.subscription_id, Some(msg), &now_iso())
+                        .await;
+                    let wait = jittered_ms(error_backoff_ms).min(expiry_rem);
+                    if sleep_or_stop(stop, wait).await {
+                        return LoopOutcome::Done;
+                    }
+                    error_backoff_ms = (error_backoff_ms * 2).min(POLL_ERROR_BACKOFF_MAX_MS);
+                }
+                Ok(Err(failure)) => {
                     match self
                         .handle_rpc_failure(row, failure, DeliveryMode::Poll)
                         .await
@@ -1249,12 +1436,16 @@ async fn sleep_or_stop(stop: &mut watch::Receiver<bool>, dur: Duration) -> bool 
 mod tests {
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
+    use std::sync::Mutex;
+    use std::time::Duration;
 
-    use intent_core::{AgentId, WorkspaceId};
-    use intent_store::Store;
+    use intent_core::{now_iso, AgentId, WorkspaceId};
+    use intent_store::{McpEventSubscriptionRow, Store};
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::sync::watch;
 
+    use super::add_millis_rfc3339;
     use crate::settings::{InMemorySecretStore, SecretStore};
     use crate::test_support::goldens;
     use crate::{Services, SettingsRegistry};
@@ -1552,5 +1743,412 @@ mod tests {
 
         svc.mcp_hub().begin_background_shutdown();
         svc.mcp_hub().shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn crash_during_coalesce_window_recovers_persisted_pending_wake_on_restart() {
+        if !node_available() || !mock_script_path().exists() {
+            return;
+        }
+        let (_mock, url) = spawn_events_http_mock().await;
+        let dir = crate::test_support::test_tempdir("mcp-events-coalesce-");
+        let db_path = dir.path().join("state.db");
+        let cfg_path = dir.path().join("config.toml");
+        let secrets: std::sync::Arc<dyn SecretStore> =
+            std::sync::Arc::new(InMemorySecretStore::default());
+
+        let build_svc = || {
+            let db_path = db_path.clone();
+            let cfg_path = cfg_path.clone();
+            let secrets = secrets.clone();
+            async move {
+                let store = Store::open(&db_path).await.expect("open store");
+                let reg = std::sync::Arc::new(
+                    SettingsRegistry::load(cfg_path).expect("load settings registry"),
+                );
+                reg.apply(&[
+                    ("model.defaultProvider".into(), json!("auggie")),
+                    ("providers.paths".into(), json!({ "auggie": "/bin/sh" })),
+                    ("mcp.enableUserServers".into(), json!(true)),
+                    ("agentFeatures.mcpTools".into(), json!(true)),
+                ])
+                .expect("apply settings");
+                Services::new_isolated(store)
+                    .with_settings_registry(reg)
+                    .with_secret_store(secrets)
+            }
+        };
+
+        let svc1 = build_svc().await;
+        let ws = WorkspaceId::new();
+        let agent = AgentId::new();
+        svc1.store()
+            .insert_workspace(&crate::test_support::fixtures::workspace(&ws))
+            .await
+            .expect("insert workspace");
+        goldens::seed_agent(&svc1, &ws, &agent).await;
+
+        svc1.mcp_servers_service()
+            .create(json!({
+                "id": "coal-srv",
+                "name": "Coalesce Mock",
+                "transport": "http",
+                "url": url,
+                "enabled": true,
+            }))
+            .await
+            .expect("create server");
+        svc1.mcp_servers_service()
+            .toggle("coal-srv", true)
+            .await
+            .expect("enable");
+
+        // Long coalesce window (30s): event arrives, is recorded atomically with pending_wake,
+        // and the daemon "crashes" BEFORE the coalesce timer fires.
+        let sub = svc1
+            .subscribe_mcp_event(
+                &ws,
+                &agent,
+                json!({
+                    "serverId": "coal-srv",
+                    "eventName": "turn.ready",
+                    "arguments": { "room": "9" },
+                    "coalesceMs": 30_000,
+                }),
+            )
+            .await
+            .expect("subscribe");
+        let sub_id = sub["subscriptionId"].as_str().unwrap().to_string();
+
+        // Wait until the SSE stream attaches and receives notifications/events/active.
+        let active_deadline = tokio::time::Instant::now()
+            + intentd_test_support::test_timeout(Duration::from_secs(5));
+        loop {
+            if svc1
+                .store()
+                .get_mcp_event_subscription(&sub_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .cursor
+                .is_some()
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < active_deadline,
+                "stream never became active"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        svc1.mcp_hub()
+            .call_tool(
+                "coal-srv",
+                "emit_event",
+                json!({
+                    "eventName": "turn.ready",
+                    "eventId": "evt-crash-1",
+                    "data": { "msg": "must survive coalesce crash" }
+                }),
+                None,
+            )
+            .await
+            .expect("emit evt-crash-1");
+
+        // Wait until the event receipt + pending_wake are atomically stored (no wake yet).
+        let deadline = tokio::time::Instant::now()
+            + intentd_test_support::test_timeout(Duration::from_secs(5));
+        loop {
+            let row = svc1
+                .store()
+                .get_mcp_event_subscription(&sub_id)
+                .await
+                .unwrap()
+                .unwrap();
+            if row.event_count >= 1 && row.pending_wake.is_some() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pending_wake was not persisted atomically on event receipt"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Simulate abrupt daemon stop before coalesce flush.
+        svc1.mcp_hub().begin_background_shutdown();
+        svc1.mcp_hub().shutdown().await;
+        drop(svc1);
+
+        // Restart on the same DB: startup recovery must deliver evt-crash-1 exactly once.
+        let svc2 = build_svc().await;
+        svc2.start_enabled_mcp_servers().await;
+
+        let wakes = goldens::wake_texts_when(&svc2, &agent, 1).await;
+        assert_eq!(wakes.len(), 1);
+        assert!(wakes[0].contains("evt-crash-1"), "wake: {}", wakes[0]);
+        assert!(
+            wakes[0].contains("must survive coalesce crash"),
+            "wake: {}",
+            wakes[0]
+        );
+
+        svc2.mcp_hub().begin_background_shutdown();
+        svc2.mcp_hub().shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn workspace_disable_cancels_only_that_workspace_and_blocks_startup_recovery() {
+        if !node_available() || !mock_script_path().exists() {
+            return;
+        }
+        let (_mock, url) = spawn_events_http_mock().await;
+        let (_tmp, svc, ws1) = goldens::setup().await;
+        let ws2 = WorkspaceId::new();
+        svc.store()
+            .insert_workspace(&crate::test_support::fixtures::workspace(&ws2))
+            .await
+            .expect("insert ws2");
+        let a1 = AgentId::new();
+        let a2 = AgentId::new();
+        goldens::seed_agent(&svc, &ws1, &a1).await;
+        goldens::seed_agent(&svc, &ws2, &a2).await;
+
+        svc.mcp_servers_service()
+            .create(json!({
+                "id": "shared-srv",
+                "name": "Shared Mock",
+                "transport": "http",
+                "url": url,
+                "enabled": true,
+            }))
+            .await
+            .expect("create");
+        svc.mcp_servers_service()
+            .toggle("shared-srv", true)
+            .await
+            .expect("enable");
+
+        let s1 = svc
+            .subscribe_mcp_event(
+                &ws1,
+                &a1,
+                json!({
+                    "serverId": "shared-srv",
+                    "eventName": "turn.ready",
+                    "coalesceMs": 0,
+                }),
+            )
+            .await
+            .expect("sub ws1");
+        let s2 = svc
+            .subscribe_mcp_event(
+                &ws2,
+                &a2,
+                json!({
+                    "serverId": "shared-srv",
+                    "eventName": "turn.ready",
+                    "coalesceMs": 0,
+                }),
+            )
+            .await
+            .expect("sub ws2");
+        let s1_id = s1["subscriptionId"].as_str().unwrap().to_string();
+        let s2_id = s2["subscriptionId"].as_str().unwrap().to_string();
+
+        // Disable shared-srv for ws1 only.
+        svc.mcp_servers_service()
+            .toggle_workspace(ws1.as_str(), "shared-srv", false)
+            .await
+            .expect("disable in ws1");
+        svc.cancel_workspace_server_mcp_event_subscriptions(&ws1, "shared-srv")
+            .await;
+
+        let r1 = svc
+            .store()
+            .get_mcp_event_subscription(&s1_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let r2 = svc
+            .store()
+            .get_mcp_event_subscription(&s2_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r1.state, "cancelled");
+        assert_eq!(r2.state, "active");
+
+        // Startup recovery also cancels a persisted active row whose server was disabled for its workspace.
+        let s3_row = McpEventSubscriptionRow {
+            subscription_id: "mcpevt-disabled-on-boot".to_string(),
+            workspace_id: ws1.as_str().to_string(),
+            agent_id: a1.as_str().to_string(),
+            server_id: "shared-srv".to_string(),
+            event_name: "turn.ready".to_string(),
+            arguments_json: "{}".to_string(),
+            delivery_mode: "push".to_string(),
+            cursor: None,
+            state: "active".to_string(),
+            poll_interval_ms: 5_000,
+            max_age_ms: None,
+            coalesce_ms: 0,
+            expires_at: add_millis_rfc3339(60_000),
+            event_count: 0,
+            wake_count: 0,
+            last_event_at: None,
+            last_error: None,
+            pending_wake: None,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        };
+        svc.store()
+            .insert_mcp_event_subscription(&s3_row)
+            .await
+            .expect("insert s3");
+        svc.resume_mcp_event_subscriptions().await;
+        let r3 = svc
+            .store()
+            .get_mcp_event_subscription("mcpevt-disabled-on-boot")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r3.state, "cancelled");
+
+        svc.mcp_hub().begin_background_shutdown();
+        svc.mcp_hub().shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stalled_stream_open_is_immediately_interrupted_on_cancel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Server answers `server/discover` and `tools/list` cleanly so the hub marks
+        // it modern + events-capable, then accepts TCP on `events/stream` and stalls
+        // forever without sending HTTP response headers.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (stream_hit_tx, stream_hit_rx) = tokio::sync::oneshot::channel::<()>();
+        let stream_hit_tx = std::sync::Arc::new(Mutex::new(Some(stream_hit_tx)));
+        let stall_server = tokio::spawn({
+            let stream_hit_tx = std::sync::Arc::clone(&stream_hit_tx);
+            async move {
+                let mut held_sockets = Vec::new();
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    if req.contains("\"events/stream\"") {
+                        if let Some(tx) = stream_hit_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        // Hold the socket open without writing response headers.
+                        held_sockets.push(sock);
+                        continue;
+                    }
+                    let body = if req.contains("\"server/discover\"") {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "resultType": "complete",
+                                "supportedVersions": ["2026-07-28"],
+                                "capabilities": {
+                                    "tools": {},
+                                    "extensions": { "io.modelcontextprotocol/events": {} }
+                                }
+                            }
+                        })
+                        .to_string()
+                    } else {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": { "resultType": "complete", "tools": [] }
+                        })
+                        .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let (_tmp, svc, ws) = goldens::setup().await;
+        let agent = AgentId::new();
+        goldens::seed_agent(&svc, &ws, &agent).await;
+
+        let url = format!("http://{addr}/mcp");
+        let st = svc
+            .mcp_hub()
+            .start(
+                json!({
+                    "id": "stall-srv",
+                    "name": "Stall Server",
+                    "transport": "http",
+                    "url": url,
+                    "enabled": true,
+                }),
+                true,
+            )
+            .await;
+        assert_eq!(st["state"], json!("running"), "status: {st}");
+
+        let row = McpEventSubscriptionRow {
+            subscription_id: "mcpevt-stall-test".to_string(),
+            workspace_id: ws.as_str().to_string(),
+            agent_id: agent.as_str().to_string(),
+            server_id: "stall-srv".to_string(),
+            event_name: "turn.ready".to_string(),
+            arguments_json: "{}".to_string(),
+            delivery_mode: "push".to_string(),
+            cursor: None,
+            state: "active".to_string(),
+            poll_interval_ms: 5_000,
+            max_age_ms: None,
+            coalesce_ms: 0,
+            expires_at: add_millis_rfc3339(60_000),
+            event_count: 0,
+            wake_count: 0,
+            last_event_at: None,
+            last_error: None,
+            pending_wake: None,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        };
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let svc_clone = svc.clone();
+        let runner = tokio::spawn(async move {
+            svc_clone.run_mcp_event_subscription(row, stop_rx).await;
+        });
+
+        // Wait until the runner is actively blocked inside `open_event_stream` waiting for headers.
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            stream_hit_rx,
+        )
+        .await
+        .expect("open_event_stream never reached stall server")
+        .expect("stream_hit channel closed");
+
+        // Cancelling stop_tx must abort the stalled stream open immediately (< 2s, not 30s/24h).
+        let _ = stop_tx.send(true);
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(2)),
+            runner,
+        )
+        .await
+        .expect("runner did not stop promptly while open_event_stream was stalled")
+        .expect("runner join");
+
+        svc.mcp_hub().begin_background_shutdown();
+        svc.mcp_hub().shutdown().await;
+        stall_server.abort();
     }
 }

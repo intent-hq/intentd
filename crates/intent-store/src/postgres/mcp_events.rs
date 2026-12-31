@@ -417,6 +417,51 @@ impl PgStore {
         .await
     }
 
+    pub async fn cancel_mcp_event_subscriptions_for_workspace_server(
+        &self,
+        workspace_id: &str,
+        server_id: &str,
+        updated_at: &str,
+    ) -> Result<Vec<McpEventSubscriptionRow>> {
+        let mut tx = self.begin_write().await?;
+        let rows = sqlx::query(
+            "SELECT subscription_id, workspace_id, agent_id, server_id, event_name, \
+                    arguments_json, delivery_mode, cursor, state, poll_interval_ms, \
+                    max_age_ms, coalesce_ms, expires_at, event_count, wake_count, \
+                    last_event_at, last_error, pending_wake, created_at, updated_at \
+             FROM mcp_event_subscriptions \
+             WHERE tenant_id = $1 AND workspace_id = $2 AND server_id = $3 AND state = 'active'",
+        )
+        .bind(self.tenant())
+        .bind(workspace_id)
+        .bind(server_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        let mut cancelled: Vec<McpEventSubscriptionRow> = rows.iter().map(row_from_pg).collect();
+        if !cancelled.is_empty() {
+            sqlx::query(
+                "UPDATE mcp_event_subscriptions \
+                 SET state = 'cancelled', pending_wake = NULL, updated_at = $4 \
+                 WHERE tenant_id = $1 AND workspace_id = $2 AND server_id = $3 AND state = 'active'",
+            )
+            .bind(self.tenant())
+            .bind(workspace_id)
+            .bind(server_id)
+            .bind(updated_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+            for row in &mut cancelled {
+                row.state = "cancelled".to_string();
+                row.pending_wake = None;
+                row.updated_at = updated_at.to_string();
+            }
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(cancelled)
+    }
+
     async fn cancel_mcp_event_subscriptions_with_sql(
         &self,
         select_sql: &'static str,

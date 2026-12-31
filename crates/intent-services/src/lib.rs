@@ -23327,8 +23327,13 @@ impl WorkspaceApi for Services {
                     workspace_id.clone(),
                 ))
                 .await?;
-            if !enabled && workspace_id.is_none() {
-                self.cancel_server_mcp_event_subscriptions(&server_id).await;
+            if !enabled {
+                if let Some(ws) = &workspace_id {
+                    self.cancel_workspace_server_mcp_event_subscriptions(ws, &server_id)
+                        .await;
+                } else {
+                    self.cancel_server_mcp_event_subscriptions(&server_id).await;
+                }
             }
             Ok(out)
         })

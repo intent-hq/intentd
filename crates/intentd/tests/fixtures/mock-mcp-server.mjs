@@ -665,7 +665,7 @@ function runHttp() {
         }
         const entry = { res, eventName, subId };
         eventStreams.add(entry);
-        req.on('close', () => {
+        res.on('close', () => {
           eventStreams.delete(entry);
         });
         return;
@@ -687,7 +687,7 @@ function runHttp() {
           })}\n\n`,
         );
         sseSubscribers.add(res);
-        req.on('close', () => {
+        res.on('close', () => {
           sseSubscribers.delete(res);
         });
         return;
