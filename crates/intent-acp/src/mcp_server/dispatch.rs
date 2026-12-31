@@ -1001,9 +1001,12 @@ fn make_workspace_host_with_pending(
                 (result, ..) => result,
             }
         };
+        // Box `frame` before scoping so `workspace_host_dispatch`'s state
+        // machine is never copied by value on the stack inside `TaskLocal::scope`.
+        let frame: BoxFuture<'static, std::result::Result<Value, String>> = Box::pin(frame);
         let frame: BoxFuture<'static, std::result::Result<Value, String>> = match interactive_wait {
             Some(budget) => Box::pin(intent_js::scope_interactive_wait(budget, frame)),
-            None => Box::pin(frame),
+            None => frame,
         };
         // Bind the frame's agent as its caller (multiplayer w1) around the
         // whole frame, routed or dispatched, so the identity a service sees

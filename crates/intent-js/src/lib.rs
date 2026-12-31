@@ -224,8 +224,11 @@ tokio::task_local! {
 /// Scope an [`InteractiveWaitBudget`] around an async dispatch or host frame
 /// so nested user-input waits (such as MCP 2026-07-28 MRTR elicitation) can
 /// pause the enclosing wall-clock budget only while awaiting user input.
-pub async fn scope_interactive_wait<F: Future>(budget: InteractiveWaitBudget, fut: F) -> F::Output {
-    ACTIVE_INTERACTIVE_WAIT.scope(budget, fut).await
+pub fn scope_interactive_wait<F: Future>(
+    budget: InteractiveWaitBudget,
+    fut: F,
+) -> impl Future<Output = F::Output> {
+    ACTIVE_INTERACTIVE_WAIT.scope(budget, fut)
 }
 
 /// Return the [`InteractiveWaitBudget`] scoped to the current task, if any.
