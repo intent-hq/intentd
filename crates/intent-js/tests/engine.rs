@@ -15,6 +15,7 @@ fn short_opts(ms: u64) -> EvalOptions {
     EvalOptions {
         timeout: Duration::from_millis(ms),
         memory_limit_bytes: None,
+        ..EvalOptions::default()
     }
 }
 
@@ -97,6 +98,7 @@ async fn overlarge_timeout_errors_instead_of_panicking() {
     let opts = EvalOptions {
         timeout: Duration::MAX,
         memory_limit_bytes: None,
+        ..EvalOptions::default()
     };
     let err = eval("return 1;", &opts, None)
         .await
@@ -346,6 +348,7 @@ async fn oversized_host_reply_rejects_with_bounded_error() {
     let opts = EvalOptions {
         timeout: Duration::from_secs(10),
         memory_limit_bytes: Some(4 * 1024 * 1024),
+        ..EvalOptions::default()
     };
     let out = eval(
         "try { await host(null); return 'unreachable'; } catch (e) { return String(e.message); }",
@@ -447,6 +450,7 @@ async fn deep_oversized_host_reply_rejects_with_bounded_error() {
     let opts = EvalOptions {
         timeout: Duration::from_secs(10),
         memory_limit_bytes: Some(4 * 1024 * 1024),
+        ..EvalOptions::default()
     };
     let out = eval(
         "try { await host(null); return 'unreachable'; } catch (e) { return String(e.message); }",
@@ -502,6 +506,7 @@ async fn oversized_reply_frame_ignores_inherited_then() {
     let opts = EvalOptions {
         timeout: Duration::from_secs(10),
         memory_limit_bytes: Some(4 * 1024 * 1024),
+        ..EvalOptions::default()
     };
     let out = eval(
         "Object.defineProperty(Object.prototype, 'then', { \

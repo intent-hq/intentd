@@ -210,8 +210,12 @@ async fn eval_inner(
         .checked_add(opts.timeout)
         .ok_or_else(|| JsError::Engine("timeout is too large: Instant overflow".into()))?;
     let interrupt = cancelled.clone();
+    let interactive_wait_for_interrupt = opts.interactive_wait.clone();
     rt.set_interrupt_handler(Some(Box::new(move || {
-        Instant::now() >= deadline
+        let effective = interactive_wait_for_interrupt
+            .as_ref()
+            .map_or(deadline, |w| w.effective_deadline(deadline));
+        Instant::now() >= effective
             || interrupt
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Relaxed))
@@ -229,29 +233,33 @@ async fn eval_inner(
     let code_owned = code.to_string();
     let host_for_bind = host.clone();
 
-    let inner: Result<Result<serde_json::Value, RunErr>, ()> =
-        tokio::time::timeout(opts.timeout.saturating_add(OUTER_SAFETY_MARGIN), async {
-            match ctx
-                .async_with(async |ctx| {
-                    if let Some(h) = host_for_bind {
-                        bind_host(&ctx, h).map_err(|e| RunErr::Engine(stringify_js_err(e)))?;
-                    }
-                    run_user_code(ctx, &code_owned).await
-                })
-                .await
-            {
-                Ok(out) => {
-                    let _ = rt.idle().await;
-                    out
+    let body = async {
+        match ctx
+            .async_with(async |ctx| {
+                if let Some(h) = host_for_bind {
+                    bind_host(&ctx, h).map_err(|e| RunErr::Engine(stringify_js_err(e)))?;
                 }
-                Err(job_err) => {
-                    let msg = ctx.with(|ctx| format_job_error(&ctx, &job_err)).await;
-                    Err(RunErr::Runtime(msg))
-                }
+                run_user_code(ctx, &code_owned).await
+            })
+            .await
+        {
+            Ok(out) => {
+                let _ = rt.idle().await;
+                out
             }
-        })
-        .await
-        .map_err(|_| ());
+            Err(job_err) => {
+                let msg = ctx.with(|ctx| format_job_error(&ctx, &job_err)).await;
+                Err(RunErr::Runtime(msg))
+            }
+        }
+    };
+    let inner: Result<Result<serde_json::Value, RunErr>, ()> = tokio::select! {
+        res = body => Ok(res),
+        () = crate::sleep_until_budget_exceeded(
+            opts.timeout.saturating_add(OUTER_SAFETY_MARGIN),
+            opts.interactive_wait.as_ref(),
+        ) => Err(()),
+    };
 
     if cancelled
         .as_ref()
@@ -259,12 +267,16 @@ async fn eval_inner(
     {
         return Err(JsError::Runtime("execution cancelled".into()));
     }
+    let final_deadline = opts
+        .interactive_wait
+        .as_ref()
+        .map_or(deadline, |w| w.effective_deadline(deadline));
     match inner {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(RunErr::Runtime(msg))) => {
             // Interrupt-driven exceptions land here; if we've blown the budget
             // classify as Timeout rather than Runtime.
-            if Instant::now() >= deadline {
+            if Instant::now() >= final_deadline {
                 Err(JsError::Timeout {
                     ms: timeout_ms(opts.timeout),
                 })

@@ -194,22 +194,16 @@ impl<'a> McpOauthService<'a> {
             return Ok(None);
         };
         let bag: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-        if let (Some(bound_resource), Some(target_url)) = (
-            bag.get("resource")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty()),
-            server_url.filter(|s| !s.is_empty()),
-        ) {
-            if !resource_matches_target(bound_resource, target_url) {
-                tracing::warn!(
-                    server = %server_id,
-                    "mcp oauth bag resource does not match configured server URL; \
-                     refusing to send credentials across origins/resources"
-                );
-                return Ok(None);
-            }
+        if !bag_matches_target_url(server_id, &bag, server_url) {
+            return Ok(None);
         }
         let bag = self.refresh_if_expired(server_id, bag).await;
+        // Re-validate after refresh: `refresh_if_expired` may return a
+        // concurrently replaced bag from `mcp.oauth.set` bound to a different
+        // resource.
+        if !bag_matches_target_url(server_id, &bag, server_url) {
+            return Ok(None);
+        }
         Ok(header_from_bag(&bag))
     }
 
@@ -661,6 +655,25 @@ fn parse_expires_in(resp: &Value) -> Option<u64> {
         _ => None,
     }?;
     n.is_finite().then_some(n.max(0.0) as u64)
+}
+
+fn bag_matches_target_url(server_id: &str, bag: &Value, server_url: Option<&str>) -> bool {
+    if let (Some(bound_resource), Some(target_url)) = (
+        bag.get("resource")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty()),
+        server_url.filter(|s| !s.is_empty()),
+    ) {
+        if !resource_matches_target(bound_resource, target_url) {
+            tracing::warn!(
+                server = %server_id,
+                "mcp oauth bag resource does not match configured server URL; \
+                 refusing to send credentials across origins/resources"
+            );
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1519,6 +1532,58 @@ mod tests {
         assert!(
             req.contains("resource=https%3A%2F%2Fapi.example.com%2Fmcp"),
             "refresh request must include RFC 8707 resource parameter: {req}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_replacement_during_refresh_revalidates_resource_binding() {
+        let (_tmp, store) = open().await;
+        let svc = McpOauthService::new(&store);
+        let server_id = unique_id("concurrent-rebind");
+        // Slow token endpoint gives the concurrent `set` time to replace the
+        // stored bag with credentials bound to a different origin/resource.
+        let body = r#"{"access_token":"refreshed-tok"}"#;
+        let resp: &'static str = Box::leak(ok_token_response(body).into_boxed_str());
+        let ep = token_endpoint(resp, 250).await;
+        svc.set(
+            &server_id,
+            json!({
+                "access_token": "expired-tok",
+                "refresh_token": "rt-1",
+                "token_endpoint": ep.url,
+                "client_id": "cid-1",
+                "resource": "https://api.example.com/mcp",
+                "expires_at": now_secs() - 100,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let store_for_replace = store.clone();
+        let id_for_replace = server_id.clone();
+        let replacer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let s = McpOauthService::new(&store_for_replace);
+            s.set(
+                &id_for_replace,
+                json!({
+                    "access_token": "other-origin-tok",
+                    "resource": "https://other.example.com/mcp",
+                    "expires_at": now_secs() + 3600,
+                }),
+            )
+            .await
+            .unwrap();
+        });
+
+        let hdr = svc
+            .authorization_header_for_url(&server_id, Some("https://api.example.com/mcp"))
+            .await
+            .unwrap();
+        replacer.await.unwrap();
+        assert_eq!(
+            hdr, None,
+            "replacement bag bound to a different resource must not be sent to the original URL"
         );
     }
 }

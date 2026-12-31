@@ -172,12 +172,18 @@ pub enum JsError {
 #[derive(Clone, Debug)]
 pub struct EvalOptions {
     /// Wall-clock budget, enforced by both a `QuickJS` interrupt handler and
-    /// an outer `tokio::time::timeout`.
+    /// an outer timeout.
     pub timeout: Duration,
     /// `QuickJS` memory ceiling; defaults to [`DEFAULT_MEMORY_LIMIT_BYTES`].
     /// `None` disables the cap entirely — an explicit opt-out, never the
     /// default.
     pub memory_limit_bytes: Option<usize>,
+    /// Optional shared pause budget for trusted host calls waiting on
+    /// interactive user input (for example MCP 2026-07-28 MRTR elicitation).
+    /// While a guard is held, the wall-clock deadline pauses up to the
+    /// budget's cap so a user can take longer than the normal JS eval budget
+    /// without loosening hot-loop or ordinary-eval timeouts.
+    pub interactive_wait: Option<InteractiveWaitBudget>,
 }
 
 impl Default for EvalOptions {
@@ -185,7 +191,183 @@ impl Default for EvalOptions {
         Self {
             timeout: DEFAULT_TIMEOUT,
             memory_limit_bytes: Some(DEFAULT_MEMORY_LIMIT_BYTES),
+            interactive_wait: None,
         }
+    }
+}
+
+/// Shared wall-clock pause budget for interactive host awaits.
+#[derive(Clone, Debug)]
+pub struct InteractiveWaitBudget {
+    inner: Arc<std::sync::Mutex<InteractiveWaitState>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Debug)]
+struct InteractiveWaitState {
+    active_waits: usize,
+    wait_started: Option<tokio::time::Instant>,
+    wait_started_std: Option<std::time::Instant>,
+    accumulated_pause: Duration,
+    max_pause: Duration,
+}
+
+/// RAII guard returned by [`InteractiveWaitBudget::enter`].
+/// Dropping the guard resumes the enclosing wall-clock budget.
+pub struct InteractiveWaitGuard {
+    budget: InteractiveWaitBudget,
+}
+
+impl InteractiveWaitBudget {
+    /// Create a pause budget allowing up to `max_pause` cumulative extension.
+    #[must_use]
+    pub fn new(max_pause: Duration) -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(InteractiveWaitState {
+                active_waits: 0,
+                wait_started: None,
+                wait_started_std: None,
+                accumulated_pause: Duration::ZERO,
+                max_pause,
+            })),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    /// Pause the enclosing wall-clock deadline until the returned guard drops.
+    #[must_use]
+    pub fn enter(&self) -> InteractiveWaitGuard {
+        {
+            let mut st = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.active_waits == 0 {
+                st.wait_started = Some(tokio::time::Instant::now());
+                st.wait_started_std = Some(std::time::Instant::now());
+            }
+            st.active_waits = st.active_waits.saturating_add(1);
+        }
+        self.notify.notify_waiters();
+        InteractiveWaitGuard {
+            budget: self.clone(),
+        }
+    }
+
+    /// Total paused time so far using Tokio's clock (supports paused test time),
+    /// clamped to `max_pause`.
+    #[must_use]
+    pub fn total_paused(&self) -> Duration {
+        let st = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let live = st
+            .wait_started
+            .map_or(Duration::ZERO, |started| started.elapsed());
+        st.accumulated_pause.saturating_add(live).min(st.max_pause)
+    }
+
+    /// Effective deadline using `std::time::Instant` (safe to call from
+    /// non-Tokio threads such as `QuickJS`'s interrupt handler).
+    #[must_use]
+    pub fn effective_deadline(&self, base_deadline: std::time::Instant) -> std::time::Instant {
+        let st = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let live = st
+            .wait_started_std
+            .map_or(Duration::ZERO, |started| started.elapsed());
+        let paused = st.accumulated_pause.saturating_add(live).min(st.max_pause);
+        base_deadline.checked_add(paused).unwrap_or(base_deadline)
+    }
+
+    fn effective_tokio_deadline(
+        &self,
+        base_deadline: tokio::time::Instant,
+    ) -> tokio::time::Instant {
+        let paused = self.total_paused();
+        base_deadline.checked_add(paused).unwrap_or(base_deadline)
+    }
+
+    /// Remaining pause capacity while an interactive wait is actively held,
+    /// or `None` if no wait is active or `max_pause` is already exhausted.
+    #[must_use]
+    pub fn active_remaining_capacity(&self) -> Option<Duration> {
+        let st = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.active_waits == 0 {
+            return None;
+        }
+        let live = st
+            .wait_started
+            .map_or(Duration::ZERO, |started| started.elapsed());
+        let used = st.accumulated_pause.saturating_add(live);
+        st.max_pause.checked_sub(used).filter(|d| !d.is_zero())
+    }
+
+    async fn notified(&self) {
+        self.notify.notified().await;
+    }
+}
+
+impl Drop for InteractiveWaitGuard {
+    fn drop(&mut self) {
+        {
+            let mut st = self
+                .budget
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.active_waits = st.active_waits.saturating_sub(1);
+            if st.active_waits == 0 {
+                let elapsed = st.wait_started.take().map(|started| started.elapsed());
+                st.wait_started_std = None;
+                if let Some(d) = elapsed {
+                    st.accumulated_pause = st.accumulated_pause.saturating_add(d).min(st.max_pause);
+                }
+            }
+        }
+        self.budget.notify.notify_waiters();
+    }
+}
+
+/// Sleep until `base_budget` elapses (on Tokio's clock), pausing while `wait`
+/// holds an active interactive guard (up to its `max_pause` cap).
+pub async fn sleep_until_budget_exceeded(
+    base_budget: Duration,
+    wait: Option<&InteractiveWaitBudget>,
+) {
+    let Some(base_deadline) = tokio::time::Instant::now().checked_add(base_budget) else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let Some(wait) = wait else {
+        tokio::time::sleep_until(base_deadline).await;
+        return;
+    };
+    loop {
+        let now = tokio::time::Instant::now();
+        let target = wait.effective_tokio_deadline(base_deadline);
+        if target > now {
+            let sleep_for = target.saturating_duration_since(now);
+            tokio::select! {
+                () = tokio::time::sleep(sleep_for) => {}
+                () = wait.notified() => {}
+            }
+            continue;
+        }
+        if let Some(extra) = wait.active_remaining_capacity() {
+            tokio::select! {
+                () = tokio::time::sleep(extra) => {}
+                () = wait.notified() => {}
+            }
+            continue;
+        }
+        return;
     }
 }
 

@@ -87,9 +87,15 @@ impl DispatchStage {
 struct StageSentinel(tokio::task::JoinHandle<()>);
 
 impl StageSentinel {
-    fn arm(stage: Arc<DispatchStage>, budget: Duration, summary: String) -> Self {
+    fn arm(
+        stage: Arc<DispatchStage>,
+        budget: Duration,
+        interactive_wait: Option<intent_js::InteractiveWaitBudget>,
+        summary: String,
+    ) -> Self {
         Self(tokio::spawn(async move {
-            tokio::time::sleep(budget + budget / 2).await;
+            intent_js::sleep_until_budget_exceeded(budget + budget / 2, interactive_wait.as_ref())
+                .await;
             tracing::warn!(
                 summary,
                 stage = stage.get(),
@@ -99,6 +105,31 @@ impl StageSentinel {
             );
         }))
     }
+}
+
+/// Upper bound on cumulative interactive user-input pause (5 MRTR elicitation
+/// rounds × 5-minute TTL + 30s grace).
+pub(crate) const MAX_INTERACTIVE_WAIT: Duration = Duration::from_secs(5 * 300 + 30);
+
+tokio::task_local! {
+    static ACTIVE_INTERACTIVE_WAIT: intent_js::InteractiveWaitBudget;
+}
+
+/// Scope an [`intent_js::InteractiveWaitBudget`] around a bridge dispatch
+/// future so `dispatch_workspace_api` and the bridge watchdog share the exact
+/// same interactive wait budget.
+pub(crate) async fn with_interactive_wait<F, T>(
+    budget: intent_js::InteractiveWaitBudget,
+    fut: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    ACTIVE_INTERACTIVE_WAIT.scope(budget, fut).await
+}
+
+pub(crate) fn current_interactive_wait() -> Option<intent_js::InteractiveWaitBudget> {
+    ACTIVE_INTERACTIVE_WAIT.try_with(Clone::clone).ok()
 }
 
 impl Drop for StageSentinel {
@@ -175,6 +206,8 @@ impl WorkspaceMcpServer {
             .publishes_attachments()
             .then(|| Arc::new(Mutex::new(PendingAttachmentState::default())));
         let ledger = CallLedger::default();
+        let interactive_wait = current_interactive_wait()
+            .unwrap_or_else(|| intent_js::InteractiveWaitBudget::new(MAX_INTERACTIVE_WAIT));
         let host = make_workspace_host_with_pending(
             self.api.clone(),
             self.workspace_id.clone(),
@@ -186,6 +219,7 @@ impl WorkspaceMcpServer {
             pending.clone(),
             self.frame_router.clone(),
             Some(ledger.clone()),
+            Some(interactive_wait.clone()),
             self.workspace_api_docs,
         );
         // Wrap user code so the engine sees a small `{__k, __v}` envelope,
@@ -209,6 +243,7 @@ impl WorkspaceMcpServer {
         );
         let opts = EvalOptions {
             timeout: self.workspace_api_timeout,
+            interactive_wait: Some(interactive_wait.clone()),
             ..EvalOptions::default()
         };
         // Stage breadcrumbs (monorepo#2709): trace-level markers bracket each
@@ -223,6 +258,7 @@ impl WorkspaceMcpServer {
         let _sentinel = StageSentinel::arm(
             stage.clone(),
             self.workspace_api_timeout,
+            Some(interactive_wait.clone()),
             args.get("summary")
                 .and_then(Value::as_str)
                 .unwrap_or("")
@@ -380,7 +416,11 @@ impl WorkspaceMcpServer {
         };
         let total = started.elapsed();
         let total_ms = u64::try_from(total.as_millis()).unwrap_or(u64::MAX);
-        if total > self.workspace_api_timeout {
+        if total
+            > self
+                .workspace_api_timeout
+                .saturating_add(interactive_wait.total_paused())
+        {
             // Slow-dispatch marker (monorepo#2709): the whole dispatch took
             // longer than the JS eval budget, so the post-eval awaits (or a
             // stalled eval that beat the timeout by little) ate real time.
@@ -881,6 +921,7 @@ pub fn make_workspace_host_for_bridge(
         None,
         None,
         None,
+        None,
         &super::workspace_api_docs::WORKSPACE_API_DOCS_V1,
     )
 }
@@ -908,6 +949,7 @@ fn make_workspace_host_with_pending(
     pending: Option<PendingAttachments>,
     router: Option<Arc<dyn super::HostFrameRouter>>,
     ledger: Option<CallLedger>,
+    interactive_wait: Option<intent_js::InteractiveWaitBudget>,
     docs: &'static dyn super::workspace_api_docs::WorkspaceApiDocs,
 ) -> HostFn {
     let features = Arc::new(agent_features);
@@ -920,6 +962,8 @@ fn make_workspace_host_with_pending(
         let features = features.clone();
         let pending = pending.clone();
         let router = router.clone();
+        let interactive_wait = interactive_wait.clone();
+        let allow_elicitation = interactive_wait.is_some();
         let caller_scope = caller_agent_id
             .clone()
             .map(|agent_id| intent_core::Caller::Agent { agent_id });
@@ -956,7 +1000,7 @@ fn make_workspace_host_with_pending(
                         registry,
                         &features,
                         is_sub_agent,
-                        pending.is_some(),
+                        allow_elicitation,
                         eval_budget,
                         arg,
                     )
@@ -978,6 +1022,10 @@ fn make_workspace_host_with_pending(
                 (result, ..) => result,
             }
         };
+        let frame: BoxFuture<'static, std::result::Result<Value, String>> = match interactive_wait {
+            Some(budget) => Box::pin(with_interactive_wait(budget, frame)),
+            None => Box::pin(frame),
+        };
         // Bind the frame's agent as its caller (multiplayer w1) around the
         // whole frame, routed or dispatched, so the identity a service sees
         // is the host's agent no matter which scope invoked `host()`: the
@@ -986,7 +1034,7 @@ fn make_workspace_host_with_pending(
         // different identity. Work a binding spawns inherits it.
         let frame: BoxFuture<'static, std::result::Result<Value, String>> = match caller_scope {
             Some(caller) => Box::pin(intent_core::with_caller(caller, frame)),
-            None => Box::pin(frame),
+            None => frame,
         };
         frame
     })
@@ -1292,6 +1340,146 @@ mod timeout_override_tests {
                 "raw={raw:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod interactive_wait_tests {
+    use super::*;
+    use intent_core::BoxFuture;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::oneshot;
+
+    struct DelayedMcpApi {
+        reply_rx: Mutex<Option<oneshot::Receiver<Value>>>,
+        started_tx: Mutex<Option<oneshot::Sender<()>>>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl WorkspaceApi for DelayedMcpApi {
+        fn mcp_call_tool(
+            &self,
+            _server_id: String,
+            _tool_name: String,
+            _args: Value,
+            _timeout_ms: Option<u64>,
+            _workspace_id: Option<WorkspaceId>,
+            interactive_agent_id: Option<AgentId>,
+        ) -> BoxFuture<'_, intent_core::Result<Value>> {
+            assert!(
+                interactive_agent_id.is_some(),
+                "interactive workspace_api turn must pass caller agent id for elicitation"
+            );
+            let rx = self.reply_rx.lock().unwrap().take().expect("single call");
+            let started = self.started_tx.lock().unwrap().take();
+            let dropped = self.dropped.clone();
+            Box::pin(async move {
+                let _flag = DropFlag(dropped);
+                if let Some(tx) = started {
+                    let _ = tx.send(());
+                }
+                Ok(rx.await.expect("response delivered"))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn interactive_mcp_call_tool_survives_past_js_eval_timeout() {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let (started_tx, started_rx) = oneshot::channel();
+        let api: Arc<dyn WorkspaceApi> = Arc::new(DelayedMcpApi {
+            reply_rx: Mutex::new(Some(reply_rx)),
+            started_tx: Mutex::new(Some(started_tx)),
+            dropped: Arc::new(AtomicBool::new(false)),
+        });
+        let eval_budget = Duration::from_millis(80);
+        let server = WorkspaceMcpServer::new(api, WorkspaceId::from("ws-elicit"))
+            .with_caller_agent_id(Some(AgentId::from("agent-elicit")))
+            .with_workspace_api_timeout(eval_budget);
+
+        let responder = tokio::spawn(async move {
+            started_rx.await.unwrap();
+            // Respond well after the 80ms JS eval budget + 250ms outer safety margin.
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            let _ = reply_tx.send(json!({
+                "content": [{ "type": "text", "text": "approved-after-budget" }]
+            }));
+        });
+
+        let resp = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "workspace_api",
+                    "arguments": {
+                        "summary": "Call MCP tool with slow user elicitation",
+                        "code": "return await ws.mcp.callTool('srv-1', 'confirm_action', {});"
+                    }
+                }
+            }))
+            .await
+            .expect("response");
+        responder.await.unwrap();
+
+        assert_ne!(
+            resp["result"]["isError"].as_bool(),
+            Some(true),
+            "interactive MCP callTool should not time out at JS eval budget: {resp}"
+        );
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("approved-after-budget"),
+            "expected elicitation result in tool output: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_dispatch_drops_in_flight_interactive_mcp_call() {
+        let (_reply_tx, reply_rx) = oneshot::channel();
+        let (started_tx, started_rx) = oneshot::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let api: Arc<dyn WorkspaceApi> = Arc::new(DelayedMcpApi {
+            reply_rx: Mutex::new(Some(reply_rx)),
+            started_tx: Mutex::new(Some(started_tx)),
+            dropped: dropped.clone(),
+        });
+        let server = WorkspaceMcpServer::new(api, WorkspaceId::from("ws-elicit"))
+            .with_caller_agent_id(Some(AgentId::from("agent-elicit")))
+            .with_workspace_api_timeout(Duration::from_millis(80));
+
+        let handle = tokio::spawn(async move {
+            let _ = server
+                .handle_message(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "workspace_api",
+                        "arguments": {
+                            "summary": "Aborted elicitation call",
+                            "code": "return await ws.mcp.callTool('srv-1', 'confirm_action', {});"
+                        }
+                    }
+                }))
+                .await;
+        });
+
+        started_rx.await.unwrap();
+        handle.abort();
+        let _ = handle.await;
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "aborting dispatch must drop the in-flight interactive mcp_call_tool future"
+        );
     }
 }
 

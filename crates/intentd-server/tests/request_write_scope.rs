@@ -2130,6 +2130,7 @@ const READ_ONLY_OWNER_LOCAL_READS: &[(&str, &[&str])] = &[
     ("linear.listTeams", &["secrets"]),
     ("linear.listWorkflowStates", &["secrets"]),
     ("linear.viewer", &["secrets"]),
+    ("mcp.elicitation.list", &["mcp_elicitations"]),
     (
         "mcp.servers.list",
         &["mcp_hub", "secrets", "settings_registry"],
