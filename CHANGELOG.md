@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.576] - 2026-12-31
+
+### 🚀 Features
+
+- *(mcp)* Add MCP 2026-07-28 MRTR elicitation and OAuth issuer/resource binding ([#4795](https://github.com/intent-hq/intentd/pull/4795))
+
+
 ## [0.11.575] - 2026-12-31
 
 ### 🚀 Features
