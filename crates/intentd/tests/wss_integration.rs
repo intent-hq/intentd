@@ -6559,6 +6559,7 @@ impl SystemControl for BusyDaemonControl {
             device_kind: Some("macStudio".to_string()),
             hardware_model: Some("Mac Studio".to_string()),
             cpu_percent: 42.0,
+            host_cpu_percent: Some(64.5),
             load_average: Some(intent_transport::LoadAverage {
                 one: 1.42,
                 five: 1.18,
@@ -23502,6 +23503,7 @@ impl SystemControl for WatchHealthControl {
             device_kind: None,
             hardware_model: None,
             cpu_percent: 0.0,
+            host_cpu_percent: None,
             load_average: None,
             memory_bytes: 0,
             child_processes: None,
