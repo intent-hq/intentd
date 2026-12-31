@@ -1059,12 +1059,12 @@ impl Services {
                 Ok(Ok(resp)) => {
                     error_backoff_ms = INITIAL_RECONNECT_MS * 2;
                     let now = now_iso();
-                    if let Some(c) = &resp.cursor {
-                        row.cursor = Some(c.clone());
-                    }
                     let next_poll_ms = resp.next_poll_ms.max(MIN_POLL_INTERVAL_MS);
                     row.poll_interval_ms = i64::try_from(next_poll_ms).unwrap_or(5_000);
 
+                    // Retain the prior durable cursor until EVERY event in this poll page is
+                    // recorded with its eventId and cumulative pending_wake; only advance
+                    // the cursor afterwards so a mid-page crash replays remaining events.
                     let mut fresh: Vec<EventOccurrence> = Vec::new();
                     let mut dropped = 0usize;
                     for ev in resp.events {
@@ -1076,7 +1076,7 @@ impl Services {
                                 &row.subscription_id,
                                 &ev.event_id,
                                 &now,
-                                resp.cursor.as_deref(),
+                                None,
                                 Some(&candidate_pending),
                                 &now,
                             )
@@ -1091,6 +1091,9 @@ impl Services {
                                 dropped += 1;
                             }
                         }
+                    }
+                    if let Some(c) = &resp.cursor {
+                        row.cursor = Some(c.clone());
                     }
                     let _ = self
                         .store()
@@ -2041,7 +2044,8 @@ mod tests {
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]).into_owned();
                     if req.contains("\"events/stream\"") {
-                        if let Some(tx) = stream_hit_tx.lock().unwrap().take() {
+                        let tx = stream_hit_tx.lock().unwrap().take();
+                        if let Some(tx) = tx {
                             let _ = tx.send(());
                         }
                         // Hold the socket open without writing response headers.

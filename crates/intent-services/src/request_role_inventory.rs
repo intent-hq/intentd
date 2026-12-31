@@ -180,6 +180,7 @@ const SERVICES: &[(&str, Kind)] = &[
     ("specialists_user_tier", Handle),
     ("specialists_bundled_dir", Handle),
     ("mcp_hub", Local),
+    ("mcp_events", Local),
     ("context_engine", Local),
     ("live_turns", Local),
     ("context_usages", Local),
