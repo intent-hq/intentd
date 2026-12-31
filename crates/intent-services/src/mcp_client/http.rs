@@ -11,9 +11,9 @@ use serde_json::{json, Value};
 use super::headers::{build_request_headers, filter_and_index_definitions, HeaderMapping};
 use super::protocol::{
     attach_modern_meta, build_client_capabilities, classify_modern_envelope_error,
-    extract_extensions, next_pagination_cursor, parse_cache_hints, parse_discover_result,
-    parse_insufficient_scope_challenge, parse_result_type, select_modern_version, CacheScope,
-    ModernRpcError, ResultType,
+    combine_page_cache_hints, extract_extensions, next_pagination_cursor, parse_cache_hints,
+    parse_discover_result, parse_insufficient_scope_challenge, parse_result_type,
+    select_modern_version, CacheScope, ModernRpcError, ResultType,
 };
 use super::{
     LegacyServerMeta, ModernServerMeta, ServerEra, MAX_PAGINATION_PAGES, MCP_CLIENT_NAME,
@@ -573,7 +573,10 @@ pub(crate) async fn modern_list_tools_paginated(
             None,
         )
         .await?;
-        last_meta = Some(parse_cache_hints(&page));
+        last_meta = Some(combine_page_cache_hints(
+            last_meta,
+            parse_cache_hints(&page),
+        ));
         if let Some(tools) = page.get("tools").and_then(Value::as_array) {
             all_tools.extend(tools.iter().cloned());
         }

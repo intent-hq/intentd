@@ -33,9 +33,10 @@ use crate::mcp_client::http::{
     post_test_connection, probe_http, HttpAuthFailure, HttpCallError, HttpProbeOutcome,
 };
 use crate::mcp_client::protocol::{
-    attach_modern_meta, build_client_capabilities, classify_modern_rpc_error, extract_extensions,
-    next_pagination_cursor, parse_cache_hints, parse_discover_result, parse_result_type,
-    select_modern_version, CacheScope, ModernRpcError, ResultType,
+    attach_modern_meta, build_client_capabilities, classify_modern_rpc_error,
+    combine_page_cache_hints, extract_extensions, next_pagination_cursor, parse_cache_hints,
+    parse_discover_result, parse_result_type, select_modern_version, CacheScope, ModernRpcError,
+    ResultType,
 };
 use crate::mcp_client::subscriptions::{spawn_http_listener, spawn_stdio_listener};
 use crate::mcp_client::{
@@ -699,17 +700,14 @@ impl McpHub {
                     Some(now_millis()),
                 );
                 enrich_status_metadata(&mut status, Some(&outcome.era), None);
-                if let Some(tools_result) = outcome.tools_result {
-                    self.inner.cache.put(
-                        &id,
-                        CacheKind::ToolsList,
-                        outcome.tools_cache_scope,
-                        "stdio",
-                        outcome.tools_ttl_ms,
-                        tools_result,
-                        HashMap::new(),
-                    );
-                }
+                let initial_cache = outcome.tools_result.map(|tools_result| PendingToolsCache {
+                    scope: outcome.tools_cache_scope,
+                    auth_fp: "stdio".to_string(),
+                    ttl_ms: outcome.tools_ttl_ms,
+                    tools_result,
+                    header_mappings: HashMap::new(),
+                    captured_epoch: 0,
+                });
                 let conn = Arc::new(outcome.conn);
                 let generation = self.next_generation();
                 let listener_stop = self.maybe_spawn_stdio_subscription_listener(
@@ -733,7 +731,7 @@ impl McpHub {
                     failures: 0,
                     generation,
                 };
-                self.register_runtime(id, rs).await;
+                self.register_runtime(id, rs, initial_cache).await;
                 self.publish_status(&status).await;
                 status
             }
@@ -748,7 +746,7 @@ impl McpHub {
                     failures: 0,
                     generation: self.next_generation(),
                 };
-                self.register_runtime(id, rs).await;
+                self.register_runtime(id, rs, None).await;
                 self.publish_status(&status).await;
                 status
             }
@@ -759,7 +757,7 @@ impl McpHub {
     /// failed stdio spawn, a failed probe is retried by the health sweep —
     /// there is no process to restart, only status to flip.
     async fn start_remote(&self, id: String, config: Value) -> Value {
-        let (status, era) = self.remote_probe_status(&id, &config).await;
+        let (status, era, pending_cache) = self.remote_probe_status(&id, &config).await;
         let generation = self.next_generation();
         let listener_stop = era.as_ref().and_then(|era| {
             self.maybe_spawn_http_subscription_listener(&id, generation, &config, era)
@@ -773,21 +771,54 @@ impl McpHub {
             failures: 0,
             generation,
         };
-        self.register_runtime(id, rs).await;
+        self.register_runtime(id, rs, pending_cache).await;
         self.publish_status(&status).await;
         status
     }
 
     /// A concurrent start can register during our handshake. Keep its displaced
     /// runtime owned until cleanup finishes, without holding the map lock.
-    async fn register_runtime(&self, id: String, server: RunningServer) {
-        let displaced = self.inner.servers.lock().unwrap().insert(id, server);
+    /// Invalidates prior cache entries and installs `initial_cache` atomically
+    /// under `servers.lock()` so no stale in-flight fill can overtake the new runtime.
+    async fn register_runtime(
+        &self,
+        id: String,
+        server: RunningServer,
+        initial_cache: Option<PendingToolsCache>,
+    ) {
+        let displaced = {
+            let mut map = self.inner.servers.lock().unwrap();
+            self.inner.cache.invalidate_server(&id);
+            if let Some(fill) = initial_cache {
+                let fresh_epoch = self.inner.cache.epoch(&id, CacheKind::ToolsList);
+                self.inner.cache.put_if_epoch(
+                    &id,
+                    CacheKind::ToolsList,
+                    fill.scope,
+                    &fill.auth_fp,
+                    fill.ttl_ms,
+                    fill.tools_result,
+                    fill.header_mappings,
+                    fresh_epoch,
+                );
+            }
+            map.insert(id, server)
+        };
         if let Some(mut displaced) = displaced {
             if let Some(stop) = displaced.listener_stop.take() {
                 let _ = stop.send(true);
             }
             reap(&mut displaced).await;
         }
+    }
+
+    fn is_current_generation(&self, id: &str, generation: u64) -> bool {
+        self.inner
+            .servers
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|rs| rs.generation == generation)
     }
 
     fn maybe_spawn_stdio_subscription_listener(
@@ -1009,13 +1040,25 @@ impl McpHub {
     /// `mcp.servers:status-changed` on a state transition. `startedAt` is
     /// preserved across consecutive `running` probes.
     async fn reprobe_remote(&self, id: &str, config: &Value) {
-        let (mut next, era) = self.remote_probe_status(id, config).await;
+        let (mut next, era, pending_cache) = self.remote_probe_status(id, config).await;
         let (changed, maybe_spawn) = {
             let mut map = self.inner.servers.lock().unwrap();
             // The entry may have been stopped or replaced while the probe ran.
             let Some(rs) = map.get_mut(id) else { return };
             if !matches!(rs.runtime, ServerRuntime::Remote) || rs.config != *config {
                 return;
+            }
+            if let Some(fill) = pending_cache {
+                self.inner.cache.put_if_epoch(
+                    id,
+                    CacheKind::ToolsList,
+                    fill.scope,
+                    &fill.auth_fp,
+                    fill.ttl_ms,
+                    fill.tools_result,
+                    fill.header_mappings,
+                    fill.captured_epoch,
+                );
             }
             let changed = rs.status.get("state") != next.get("state");
             if !changed {
@@ -1269,10 +1312,11 @@ impl McpHub {
                 {
                     return Ok(cached);
                 }
+                let cache_epoch = self.inner.cache.epoch(server_id, CacheKind::ToolsList);
                 let result =
                     stdio_list_tools_paginated(conn, &modern.version, &caps, timeout).await?;
                 let (ttl_ms, scope) = parse_cache_hints(&result);
-                self.inner.cache.put(
+                self.inner.cache.put_if_epoch(
                     server_id,
                     CacheKind::ToolsList,
                     scope,
@@ -1280,6 +1324,7 @@ impl McpHub {
                     ttl_ms,
                     result.clone(),
                     HashMap::new(),
+                    cache_epoch,
                 );
                 return Ok(result);
             }
@@ -1342,6 +1387,7 @@ impl McpHub {
                 {
                     return Ok(cached);
                 }
+                let cache_epoch = self.inner.cache.epoch(server_id, CacheKind::ToolsList);
                 let client = build_mcp_http_client(url, &egress_policy, timeout).await?;
                 let outcome = tokio::time::timeout(
                     timeout,
@@ -1351,16 +1397,19 @@ impl McpHub {
                 .map_err(|_| Error::Internal(format!("mcp {method} timed out")))?;
                 return match outcome {
                     Ok((result, mappings)) => {
-                        let (ttl_ms, scope) = parse_cache_hints(&result);
-                        self.inner.cache.put(
-                            server_id,
-                            CacheKind::ToolsList,
-                            scope,
-                            &auth_fp,
-                            ttl_ms,
-                            result.clone(),
-                            mappings,
-                        );
+                        if self.is_current_generation(server_id, generation) {
+                            let (ttl_ms, scope) = parse_cache_hints(&result);
+                            self.inner.cache.put_if_epoch(
+                                server_id,
+                                CacheKind::ToolsList,
+                                scope,
+                                &auth_fp,
+                                ttl_ms,
+                                result.clone(),
+                                mappings,
+                                cache_epoch,
+                            );
+                        }
                         Ok(result)
                     }
                     Err(HttpCallError::Auth(auth)) => {
@@ -1405,6 +1454,7 @@ impl McpHub {
                     self.inner
                         .cache
                         .invalidate_kind(server_id, CacheKind::ToolsList);
+                    let refresh_epoch = self.inner.cache.epoch(server_id, CacheKind::ToolsList);
                     let refreshed = tokio::time::timeout(
                         timeout,
                         modern_list_tools_paginated(&client, url, &headers, &modern.version, &caps),
@@ -1415,15 +1465,18 @@ impl McpHub {
                         Ok((list_res, map)) => {
                             let (ttl_ms, scope) = parse_cache_hints(&list_res);
                             let selected = tool_name.and_then(|n| map.get(n).cloned());
-                            self.inner.cache.put(
-                                server_id,
-                                CacheKind::ToolsList,
-                                scope,
-                                &auth_fp,
-                                ttl_ms,
-                                list_res,
-                                map,
-                            );
+                            if self.is_current_generation(server_id, generation) {
+                                self.inner.cache.put_if_epoch(
+                                    server_id,
+                                    CacheKind::ToolsList,
+                                    scope,
+                                    &auth_fp,
+                                    ttl_ms,
+                                    list_res,
+                                    map,
+                                    refresh_epoch,
+                                );
+                            }
                             selected
                         }
                         Err(HttpCallError::Auth(auth)) => {
@@ -1509,8 +1562,14 @@ impl McpHub {
         headers
     }
 
-    /// Probe a remote config and shape the result as its lifecycle status + negotiated era.
-    async fn remote_probe_status(&self, id: &str, config: &Value) -> (Value, Option<ServerEra>) {
+    /// Probe a remote config and shape the result as its lifecycle status, negotiated era,
+    /// and an optional fenced cache fill to commit once the caller verifies ownership.
+    async fn remote_probe_status(
+        &self,
+        id: &str,
+        config: &Value,
+    ) -> (Value, Option<ServerEra>, Option<PendingToolsCache>) {
+        let cache_epoch = self.inner.cache.epoch(id, CacheKind::ToolsList);
         let headers = self.remote_headers(id, config).await;
         let egress_policy = self.egress_policy();
         let auth_fp = McpCache::auth_fingerprint(&headers);
@@ -1525,34 +1584,32 @@ impl McpHub {
                     Some(now_millis()),
                 );
                 enrich_status_metadata(&mut status, Some(&outcome.era), None);
-                if let Some(tools_result) = outcome.tools_result {
-                    self.inner.cache.put(
-                        id,
-                        CacheKind::ToolsList,
-                        outcome.tools_cache_scope,
-                        &auth_fp,
-                        outcome.tools_ttl_ms,
-                        tools_result,
-                        outcome.tool_header_mappings,
-                    );
-                }
-                (status, Some(outcome.era))
+                let pending_cache = outcome.tools_result.map(|tools_result| PendingToolsCache {
+                    scope: outcome.tools_cache_scope,
+                    auth_fp,
+                    ttl_ms: outcome.tools_ttl_ms,
+                    tools_result,
+                    header_mappings: outcome.tool_header_mappings,
+                    captured_epoch: cache_epoch,
+                });
+                (status, Some(outcome.era), pending_cache)
             }
             Ok(None) => (
                 status_value(id, "running", None, None, None, Some(now_millis())),
+                None,
                 None,
             ),
             Err(HttpCallError::Auth(auth)) => {
                 let mut status = status_auth_required(id, &auth.message);
                 enrich_status_metadata(&mut status, None, auth.required_scopes.as_deref());
-                (status, None)
+                (status, None, None)
             }
             Err(err) => {
                 let e = err.into_error();
                 if is_auth_failure(&e) {
-                    (status_auth_required(id, &e.to_string()), None)
+                    (status_auth_required(id, &e.to_string()), None, None)
                 } else {
-                    (status_error(id, &e.to_string()), None)
+                    (status_error(id, &e.to_string()), None, None)
                 }
             }
         }
@@ -1596,6 +1653,15 @@ impl McpHub {
             self.publish_status(&status).await;
         }
     }
+}
+
+struct PendingToolsCache {
+    scope: CacheScope,
+    auth_fp: String,
+    ttl_ms: Option<u64>,
+    tools_result: Value,
+    header_mappings: HashMap<String, Vec<crate::mcp_client::headers::HeaderMapping>>,
+    captured_epoch: u64,
 }
 
 struct SpawnStdioOutcome {
@@ -1901,7 +1967,10 @@ async fn stdio_list_tools_paginated(
                 }
                 other => Error::Internal(format!("mcp tools/list failed: {other}")),
             })?;
-        last_meta = Some(parse_cache_hints(&page));
+        last_meta = Some(combine_page_cache_hints(
+            last_meta,
+            parse_cache_hints(&page),
+        ));
         if let Some(tools) = page.get("tools").and_then(Value::as_array) {
             all_tools.extend(tools.iter().cloned());
         }

@@ -187,6 +187,31 @@ pub(crate) fn parse_cache_hints(result: &Value) -> (Option<u64>, CacheScope) {
     (ttl_ms, scope)
 }
 
+/// Combine caching hints across all pages of a paginated list response by keeping
+/// the most restrictive scope (`Private` if any page is `Private`) and the shortest
+/// expiry (absent or `0` on any page marks the aggregated result non-cacheable).
+#[must_use]
+pub(crate) fn combine_page_cache_hints(
+    acc: Option<(Option<u64>, CacheScope)>,
+    page: (Option<u64>, CacheScope),
+) -> (Option<u64>, CacheScope) {
+    let page_ttl = page.0.filter(|&ms| ms > 0);
+    match acc {
+        None => (page_ttl, page.1),
+        Some((acc_ttl, acc_scope)) => {
+            let ttl = match (acc_ttl, page_ttl) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                _ => None,
+            };
+            let scope = match (acc_scope, page.1) {
+                (CacheScope::Public, CacheScope::Public) => CacheScope::Public,
+                _ => CacheScope::Private,
+            };
+            (ttl, scope)
+        }
+    }
+}
+
 /// Parse a `server/discover` JSON-RPC `result` into [`DiscoverInfo`].
 ///
 /// Returns `None` when `supportedVersions` is missing or empty (which catches
@@ -469,5 +494,24 @@ mod tests {
             parse_insufficient_scope_challenge(r#"Bearer error="invalid_token", scope="a""#),
             None
         );
+    }
+
+    #[test]
+    fn combine_page_cache_hints_keeps_most_restrictive_scope_and_ttl() {
+        let c1 = combine_page_cache_hints(None, (Some(0), CacheScope::Public));
+        let c1 = combine_page_cache_hints(Some(c1), (Some(60_000), CacheScope::Public));
+        assert_eq!(c1, (None, CacheScope::Public));
+
+        let c2 = combine_page_cache_hints(None, (None, CacheScope::Public));
+        let c2 = combine_page_cache_hints(Some(c2), (Some(60_000), CacheScope::Public));
+        assert_eq!(c2, (None, CacheScope::Public));
+
+        let c3 = combine_page_cache_hints(None, (Some(5_000), CacheScope::Private));
+        let c3 = combine_page_cache_hints(Some(c3), (Some(60_000), CacheScope::Public));
+        assert_eq!(c3, (Some(5_000), CacheScope::Private));
+
+        let c4 = combine_page_cache_hints(None, (Some(60_000), CacheScope::Public));
+        let c4 = combine_page_cache_hints(Some(c4), (Some(10_000), CacheScope::Public));
+        assert_eq!(c4, (Some(10_000), CacheScope::Public));
     }
 }
