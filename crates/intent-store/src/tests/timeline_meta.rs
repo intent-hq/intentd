@@ -288,3 +288,67 @@ async fn timeline_meta_lazy_backfill_version_bump_and_trigger_invalidation() {
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].seq, 0);
 }
+
+#[tokio::test]
+async fn timeline_meta_promotes_only_initial_agent_message_for_top_level_agent() {
+    let db = TempDb::new();
+    let store = Store::open(&db.path).await.unwrap();
+    let ws_id = WorkspaceId::new();
+    store
+        .insert_workspace(&sample_workspace(&ws_id, "WS", false))
+        .await
+        .unwrap();
+    let agent_id = AgentId::from("agent-02230000-0000-0000-0000-000000000099");
+    store
+        .insert_agent_session(&sample_agent_session(&agent_id, &ws_id))
+        .await
+        .unwrap();
+
+    // seq 0: initial kickoff from another agent on a parentless top-level agent
+    store
+        .append_agent_message_with_metadata(
+            &agent_id,
+            "user",
+            &json!([{"type": "text", "text": "Build Engine v1.1"}]),
+            Some(&json!({"type": "agent_message", "fromAgentId": "agent-sponsor", "fromAgentName": "Spec PM"})),
+            "2026-12-10T10:00:00Z",
+        )
+        .await
+        .unwrap();
+    // seq 1: assistant reply
+    store
+        .append_agent_message(
+            &agent_id,
+            "assistant",
+            &json!([{"type": "text", "text": "Working on Engine v1.1."}]),
+            "2026-12-10T10:00:02Z",
+        )
+        .await
+        .unwrap();
+    // seq 2: later message from the same sponsor stays an update, not a request
+    store
+        .append_agent_message_with_metadata(
+            &agent_id,
+            "user",
+            &json!([{"type": "text", "text": "Status check"}]),
+            Some(&json!({"type": "agent_message", "fromAgentId": "agent-sponsor", "fromAgentName": "Spec PM"})),
+            "2026-12-10T10:00:10Z",
+        )
+        .await
+        .unwrap();
+
+    let metas = store
+        .get_agent_timeline_meta_range(&agent_id, 0, 2)
+        .await
+        .unwrap();
+    assert_eq!(metas[0].entry_kind, TimelineEntryKind::ParentRequest);
+    assert_eq!(metas[1].entry_kind, TimelineEntryKind::Assistant);
+    assert_eq!(metas[2].entry_kind, TimelineEntryKind::AutoAgent);
+    assert_eq!(
+        store
+            .find_agent_timeline_request_seqs_before(&agent_id, 3, 10)
+            .await
+            .unwrap(),
+        vec![0]
+    );
+}

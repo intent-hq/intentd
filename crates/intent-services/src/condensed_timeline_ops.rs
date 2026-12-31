@@ -2842,7 +2842,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(page1["classifierVersion"], json!(1));
+        assert_eq!(
+            page1["classifierVersion"],
+            json!(TIMELINE_CLASSIFIER_VERSION)
+        );
         assert_eq!(page1["totalMessages"], json!(604));
         assert_eq!(page1["hasOlder"], json!(true));
         assert!(page1.get("prevToken").is_none());
@@ -3598,5 +3601,71 @@ mod tests {
         assert_eq!(res_c["omittedActivity"]["endSeq"], 70);
         assert_eq!(res_c["omittedActivity"]["messageCount"], 69);
         assert_eq!(res_c["messages"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn condensed_timeline_shows_initial_agent_message_as_request_for_top_level_agent() {
+        let (services, ws_id, agent_id, _dir) = setup_test_services().await;
+
+        let m0 = services
+            .store
+            .append_agent_message_with_metadata(
+                &agent_id,
+                "user",
+                &json!([{"type": "text", "text": "Implement Engine v1.1"}]),
+                Some(&json!({
+                    "type": "agent_message",
+                    "fromAgentId": "agent-spec-pm",
+                    "fromAgentName": "Spec PM",
+                })),
+                "2026-12-10T10:00:00Z",
+            )
+            .await
+            .unwrap();
+        services
+            .store
+            .append_agent_message(
+                &agent_id,
+                "assistant",
+                &json!([{"type": "text", "text": "Starting Engine v1.1 implementation."}]),
+                "2026-12-10T10:00:02Z",
+            )
+            .await
+            .unwrap();
+        services
+            .store
+            .append_agent_message_with_metadata(
+                &agent_id,
+                "user",
+                &json!([{"type": "text", "text": "Later peer ping"}]),
+                Some(&json!({
+                    "type": "agent_message",
+                    "fromAgentId": "agent-spec-pm",
+                    "fromAgentName": "Spec PM",
+                })),
+                "2026-12-10T10:01:00Z",
+            )
+            .await
+            .unwrap();
+
+        let page = services
+            .agent_get_condensed_timeline_op(CondensedTimelineRequest {
+                agent_id: agent_id.clone(),
+                workspace_id: Some(ws_id),
+                limit: Some(10),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["kind"], json!("request"));
+        assert_eq!(items[0]["fromAgent"], json!(true));
+        assert_eq!(items[0]["message"]["id"], json!(m0.id));
+        assert_eq!(items[1]["kind"], json!("reply"));
+        assert_eq!(items[1]["inputMessageId"], json!(m0.id));
+        assert_eq!(items[2]["kind"], json!("updates"));
+        assert_eq!(items[2]["visibleUpdateCount"], json!(1));
     }
 }
