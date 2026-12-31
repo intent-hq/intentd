@@ -2986,7 +2986,8 @@ fn helper_only(method: &str) {
     // Raised from 25_200 for `ws.file.publish` (~160 bytes, one short first
     // sentence) so remote agents can publish checkout files to durable
     // workspace assets.
-    const CONDENSED_DESCRIPTION_BUDGET: usize = 27_000;
+    // Raised from 27_000 for `ws.agent.compact` and `readAsset`'s `maxEdge`.
+    const CONDENSED_DESCRIPTION_BUDGET: usize = 27_200;
 
     /// Bytes desktop-control signatures may add on top of the rest.
     const DESKTOP_SIGNATURES_ALLOWANCE: usize = 1_500;

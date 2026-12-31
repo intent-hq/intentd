@@ -187,6 +187,90 @@ async fn a_large_context_is_compacted_between_turns_over_wss() {
     }
 }
 
+/// Give the agent a workspace made from a real repository: only there do its
+/// prompts carry repository guidance.
+async fn move_to_repository(fixture: &mut Fixture) {
+    let repository = fixture.data_dir.join("repository");
+    std::fs::create_dir_all(&repository).unwrap();
+    for args in [
+        &["init", "-q", "--initial-branch=main"][..],
+        &["config", "user.name", "Test"],
+        &["config", "user.email", "test@example.com"],
+        &["commit", "-q", "--allow-empty", "-m", "start"],
+    ] {
+        let done = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repository)
+            .status()
+            .expect("run git");
+        assert!(done.success(), "git {args:?}");
+    }
+    let params = json!({ "title": "Compaction in a repository",
+        "repositoryPath": repository.to_string_lossy() });
+    let created = wss_rpc(&mut fixture.rpc, 60, "workspace.create", params).await;
+    let id = &created["workspace"]["id"];
+    id.as_str()
+        .expect("workspace id")
+        .clone_into(&mut fixture.workspace);
+    let params = json!({ "workspaceId": id, "name": "Compactor", "provider": "mock",
+        "model": "turn-compact-claude" });
+    let created = wss_rpc(&mut fixture.rpc, 61, "agent.create", params).await;
+    let id = &created["agent"]["id"];
+    id.as_str()
+        .expect("agent id")
+        .clone_into(&mut fixture.agent);
+    // Subscribe to the new workspace.
+    fixture.restart().await;
+}
+
+/// Repository guidance is repeated every tenth prompt. When that falls on a
+/// compaction, `/compact` still goes out alone (Claude Code reads it as plain
+/// text otherwise) and the guidance comes with the next message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_compaction_carries_no_repository_guidance_over_wss() {
+    let Some(mut fixture) = start("bare compaction", &behavior(), "turn-compact-claude", &[]).await
+    else {
+        return;
+    };
+    move_to_repository(&mut fixture).await;
+    for turn in 0..9 {
+        send(&mut fixture, 70 + turn, SMALL).await;
+        fixture.until_idle().await;
+        fixture.idle_row().await;
+    }
+    send(&mut fixture, 80, WARMUP).await;
+    send(&mut fixture, 81, THEN).await;
+    timeout(common::rpc_read_timeout(), async {
+        while fixture.prompts().len() < 12 {
+            // timing-guard: poll the prompt log until the queued message ran
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the queued message is delivered");
+    fixture.idle_row().await;
+
+    let prompts = fixture.prompts();
+    let guided = |prompt: &Value| {
+        prompt["blocks"].as_array().is_some_and(|blocks| {
+            blocks.iter().any(|block| {
+                block["text"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("[Repository guidance"))
+            })
+        })
+    };
+    let blocks = &prompts[10]["blocks"];
+    assert_eq!(blocks.as_array().map(Vec::len), Some(1), "{blocks}");
+    assert_eq!(blocks[0]["text"], "/compact");
+    let due: Vec<usize> = (0..12).filter(|at| guided(&prompts[*at])).collect();
+    assert_eq!(due, [0, 11], "guidance fell due on the compaction");
+    report(
+        &json!({ "scenario": "compaction while repository guidance is due",
+        "compactPrompt": blocks, "guidanceSentWithPrompts": due }),
+    );
+}
+
 /// With the setting off, the same sizes compact nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn turn_compaction_can_be_turned_off_over_wss() {

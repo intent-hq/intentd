@@ -17784,6 +17784,14 @@ async fn run_message_worker(
                 // one-shot and an old mark cannot excuse a later
                 // provider-initiated cancel.
                 let stale_cancel = mgr.take_stale_cancel(&agent_id) && options.compaction.is_none();
+                let mut turn = turn;
+                if options.compaction.is_some() {
+                    // CLIs run `/compact` only as the whole prompt. Repository
+                    // guidance is appended later than the envelope layers, and
+                    // with it Claude Code answers the command as plain text.
+                    // Guidance that is due goes out with the next real turn.
+                    turn.prompt = None;
+                }
                 let turn_result = boxed_await(|| {
                     mgr.run_turn_owned_with(
                         &agent_id,
