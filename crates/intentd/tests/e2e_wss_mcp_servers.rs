@@ -1165,3 +1165,158 @@ where
     }
     panic!("never observed workspace:updated for {ws_id}");
 }
+
+/// Spawn the mock MCP server in `--http --modern` (2026-07-28) mode.
+async fn spawn_modern_http_fixture(script: &str) -> (tokio::process::Child, String) {
+    let mut command = tokio::process::Command::new("node");
+    command.arg(script).arg("--http").arg("--modern");
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn modern mock http mcp server");
+    let stdout = child.stdout.take().expect("fixture stdout");
+    let mut lines = BufReader::new(stdout).lines();
+    let line = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        lines.next_line(),
+    )
+    .await
+    .expect("timed out waiting for fixture PORT line")
+    .expect("read fixture stdout")
+    .expect("fixture exited before announcing PORT");
+    let port = line
+        .strip_prefix("PORT=")
+        .expect("fixture PORT line")
+        .trim()
+        .to_string();
+    (child, format!("http://127.0.0.1:{port}"))
+}
+
+/// Dual-era MCP 2026-07-28 over WSS: both modern Streamable HTTP and modern
+/// stdio servers negotiate `2026-07-28` via `server/discover`, paginate across
+/// the empty-string cursor `""`, and report `protocolVersion: "2026-07-28"`.
+#[tokio::test]
+async fn mcp_servers_modern_2026_07_28_http_and_stdio_over_wss() {
+    if !node_available() {
+        eprintln!("skipping modern MCP WSS E2E: node not on PATH");
+        return;
+    }
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/mock-mcp-server.mjs"
+    );
+    if !PathBuf::from(script).exists() {
+        eprintln!("skipping modern MCP WSS E2E: fixture not found at {script}");
+        return;
+    }
+    let (_fixture, modern_url) = spawn_modern_http_fixture(script).await;
+
+    let data_dir_guard = temp_data_dir();
+    let data_dir = data_dir_guard.path().to_path_buf();
+    let env: [(&str, &str); 1] = [("INTENTD_AUTH_TOKEN", TOKEN)];
+    let child = spawn_serve(&data_dir, &env);
+    let _daemon = Daemon { child };
+    let socket = data_dir.join("intentd.sock");
+    assert!(await_uds(&socket).await, "daemon did not start");
+    let status = common::await_wss_status(&socket).await;
+    let port =
+        u16::try_from(status["result"]["port"].as_u64().expect("port")).expect("value fits in u16");
+    let fingerprint = status["result"]["fingerprint"]
+        .as_str()
+        .expect("fingerprint")
+        .to_string();
+    let cfg = client_config(&fingerprint);
+    let mut rpc = connect_ws(port, cfg).await;
+
+    // 1. mcp.testConnection succeeds against a 2026-07-28 HTTP server.
+    let tested = wss_rpc(
+        &mut rpc,
+        1,
+        "mcp.testConnection",
+        json!({ "url": modern_url }),
+    )
+    .await;
+    assert_eq!(tested["status"], json!("connected"), "got: {tested}");
+    assert_eq!(tested["statusCode"], json!(200));
+
+    // 2. Modern HTTP server create + toggle enable → protocolVersion 2026-07-28, toolCount 2.
+    let created_http = wss_rpc(
+        &mut rpc,
+        2,
+        "mcp.servers.create",
+        json!({ "config": {
+            "name": "Modern HTTP",
+            "transport": "http",
+            "url": modern_url,
+            "enabled": false,
+        } }),
+    )
+    .await;
+    let http_id = created_http["server"]["id"]
+        .as_str()
+        .expect("http id")
+        .to_string();
+    let toggled_http = wss_rpc(
+        &mut rpc,
+        3,
+        "mcp.servers.toggle",
+        json!({ "serverId": http_id, "enabled": true }),
+    )
+    .await;
+    assert_eq!(toggled_http["status"]["state"], json!("running"));
+    assert_eq!(
+        toggled_http["status"]["protocolVersion"],
+        json!("2026-07-28")
+    );
+    assert_eq!(toggled_http["status"]["toolCount"], json!(2));
+
+    // 3. Modern stdio server create + toggle enable → protocolVersion 2026-07-28, toolCount 2.
+    let created_stdio = wss_rpc(
+        &mut rpc,
+        4,
+        "mcp.servers.create",
+        json!({ "config": {
+            "name": "Modern Stdio",
+            "transport": "stdio",
+            "command": "node",
+            "args": [script, "--modern"],
+            "enabled": false,
+        } }),
+    )
+    .await;
+    let stdio_id = created_stdio["server"]["id"]
+        .as_str()
+        .expect("stdio id")
+        .to_string();
+    let toggled_stdio = wss_rpc(
+        &mut rpc,
+        5,
+        "mcp.servers.toggle",
+        json!({ "serverId": stdio_id, "enabled": true }),
+    )
+    .await;
+    assert_eq!(toggled_stdio["status"]["state"], json!("running"));
+    assert_eq!(
+        toggled_stdio["status"]["protocolVersion"],
+        json!("2026-07-28")
+    );
+    assert_eq!(toggled_stdio["status"]["toolCount"], json!(2));
+
+    // Clean teardown.
+    let _ = wss_rpc(
+        &mut rpc,
+        6,
+        "mcp.servers.delete",
+        json!({ "serverId": http_id }),
+    )
+    .await;
+    let _ = wss_rpc(
+        &mut rpc,
+        7,
+        "mcp.servers.delete",
+        json!({ "serverId": stdio_id }),
+    )
+    .await;
+}

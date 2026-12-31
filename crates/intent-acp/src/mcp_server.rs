@@ -65,8 +65,24 @@ pub use bindings::prelude_for_workspace as bindings_prelude_for_workspace;
 pub use bindings::script::dispatch as dispatch_script_method;
 pub use dispatch::{default_workspace_api_timeout, make_workspace_host_for_bridge};
 
-/// Protocol version advertised on `initialize` (matches the TS server).
+/// Protocol version advertised on legacy `initialize` (matches the TS server).
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// Modern stateless MCP protocol version supported alongside legacy `initialize`.
+pub const MCP_MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
+
+/// All protocol versions accepted by this dual-era server (newest first).
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
+    MCP_MODERN_PROTOCOL_VERSION,
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    MCP_PROTOCOL_VERSION,
+];
+
+const UNSUPPORTED_PROTOCOL_VERSION_CODE: i32 = -32022;
+const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 
 /// Reserved MCP server name of Intent's per-agent workspace bridge.
 pub const WORKSPACE_MCP_SERVER_NAME: &str = "workspace-mcp";
@@ -583,11 +599,80 @@ impl WorkspaceMcpServer {
     }
 
     async fn handle_request(&self, id: &Value, method: &str, message: &Value) -> Value {
+        let modern_version = message
+            .get("params")
+            .and_then(|params| params.get("_meta"))
+            .and_then(|meta| meta.get(META_PROTOCOL_VERSION))
+            .and_then(Value::as_str);
+        if let Some(requested) = modern_version {
+            if !SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
+                return err_with_data(
+                    id,
+                    UNSUPPORTED_PROTOCOL_VERSION_CODE,
+                    "Unsupported protocol version",
+                    &json!({
+                        "supported": SUPPORTED_PROTOCOL_VERSIONS,
+                        "requested": requested,
+                    }),
+                );
+            }
+        }
+        let is_modern = modern_version == Some(MCP_MODERN_PROTOCOL_VERSION);
         match method {
+            "server/discover" => ok(id, self.discover_result()),
             "initialize" => ok(id, self.initialize_result()),
-            "tools/list" => ok(id, self.list_tools_result()),
-            "tools/call" => self.call_tool(id, message.get("params")).await,
+            "ping" => ok(id, json!({})),
+            "tools/list" => {
+                let mut result = self.list_tools_result();
+                if is_modern {
+                    self.stamp_modern_result(&mut result, true);
+                }
+                ok(id, result)
+            }
+            "tools/call" => {
+                let mut response = self.call_tool(id, message.get("params")).await;
+                if is_modern {
+                    if let Some(result) = response.get_mut("result") {
+                        self.stamp_modern_result(result, false);
+                    }
+                }
+                response
+            }
             other => err(id, -32601, &format!("Unknown method: {other}")),
+        }
+    }
+
+    fn discover_result(&self) -> Value {
+        json!({
+            "resultType": "complete",
+            "supportedVersions": SUPPORTED_PROTOCOL_VERSIONS,
+            "capabilities": { "tools": { "listChanged": false } },
+            "_meta": {
+                META_SERVER_INFO: { "name": self.name, "version": self.version },
+            },
+            "ttlMs": 3_600_000,
+            "cacheScope": "private",
+        })
+    }
+
+    fn stamp_modern_result(&self, result: &mut Value, cacheable: bool) {
+        let Some(obj) = result.as_object_mut() else {
+            return;
+        };
+        obj.entry("resultType".to_string())
+            .or_insert_with(|| json!("complete"));
+        let meta = obj.entry("_meta".to_string()).or_insert_with(|| json!({}));
+        if let Some(meta_obj) = meta.as_object_mut() {
+            meta_obj.insert(
+                META_SERVER_INFO.to_string(),
+                json!({ "name": self.name, "version": self.version }),
+            );
+        }
+        if cacheable {
+            obj.entry("ttlMs".to_string())
+                .or_insert_with(|| json!(3_600_000));
+            obj.entry("cacheScope".to_string())
+                .or_insert_with(|| json!("private"));
         }
     }
 
@@ -673,6 +758,10 @@ fn ok(id: &Value, result: Value) -> Value {
 
 fn err(id: &Value, code: i32, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+fn err_with_data(id: &Value, code: i32, message: &str, data: &Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message, "data": data } })
 }
 
 /// A bridge's `[agentFeatures]` with its sub-agent and Assistant gates

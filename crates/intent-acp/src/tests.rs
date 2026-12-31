@@ -5801,6 +5801,77 @@ mod _dead_dispatch_unit_tests {
         assert!(!tools.iter().any(|t| t["name"] == json!("delete_note")));
         assert!(tools.iter().any(|t| t["name"] == json!("list_notes")));
     }
+
+    #[tokio::test]
+    async fn dual_era_discover_and_stateless_2026_07_28_calls() {
+        let api = mock_api();
+        let srv = WorkspaceMcpServer::new(api, WorkspaceId::from_string("ws-1"));
+
+        let discover = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "server/discover",
+                "params": {}
+            }))
+            .await
+            .unwrap();
+        assert_eq!(discover["result"]["resultType"], json!("complete"));
+        let versions = discover["result"]["supportedVersions"].as_array().unwrap();
+        assert!(versions.iter().any(|v| v == "2026-07-28"));
+        assert!(versions.iter().any(|v| v == "2024-11-05"));
+        assert_eq!(
+            discover["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            json!("workspace-mcp")
+        );
+
+        let modern_list = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/list",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(modern_list["result"]["resultType"], json!("complete"));
+        assert_eq!(modern_list["result"]["cacheScope"], json!("private"));
+        assert!(modern_list["result"]["ttlMs"].as_u64().unwrap() > 0);
+        assert_eq!(
+            modern_list["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            json!("workspace-mcp")
+        );
+
+        let legacy_list = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/list"
+            }))
+            .await
+            .unwrap();
+        assert!(legacy_list["result"].get("resultType").is_none());
+
+        let bad_ver = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/list",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2099-01-01"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(bad_ver["error"]["code"], json!(-32022));
+        assert_eq!(bad_ver["error"]["data"]["requested"], json!("2099-01-01"));
+    }
 }
 
 /// `mcp_bridge`: real loopback TCP listener + line-framed JSON-RPC proxy.

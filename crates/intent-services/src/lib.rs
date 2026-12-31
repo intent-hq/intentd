@@ -44919,6 +44919,7 @@ pub mod event {}
 
 // Agent-Ecosystem modules (§18).
 mod instructions;
+mod mcp_client;
 mod mcp_oauth;
 mod mcp_servers;
 mod plugins;

@@ -22,12 +22,49 @@ use intent_core::BoxFuture;
 pub(super) type Forward =
     Arc<dyn Fn(&'static str, Value) -> BoxFuture<'static, Result<Value, String>> + Send + Sync>;
 
-/// The MCP protocol version the proxy answers when the provider names none.
+/// The MCP protocol version the proxy answers on legacy `initialize` when the provider names none.
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// Modern stateless MCP protocol version supported alongside legacy `initialize`.
+const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
+
+/// All protocol versions accepted by the dual-era proxy (newest first).
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
+    MODERN_PROTOCOL_VERSION,
+    "2025-11-25",
+    DEFAULT_PROTOCOL_VERSION,
+    "2025-03-26",
+    "2024-11-05",
+];
+
+const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
+const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+
+fn stamp_modern_result(proxy: &McpProxy, result: &mut Value, cacheable: bool) {
+    let Some(obj) = result.as_object_mut() else {
+        return;
+    };
+    obj.entry("resultType".to_string())
+        .or_insert_with(|| json!("complete"));
+    let meta = obj.entry("_meta".to_string()).or_insert_with(|| json!({}));
+    if let Some(meta_obj) = meta.as_object_mut() {
+        meta_obj.insert(
+            META_SERVER_INFO.to_string(),
+            json!({ "name": proxy.name, "version": env!("CARGO_PKG_VERSION") }),
+        );
+    }
+    if cacheable {
+        obj.entry("ttlMs".to_string())
+            .or_insert_with(|| json!(60_000));
+        obj.entry("cacheScope".to_string())
+            .or_insert_with(|| json!("private"));
+    }
+}
 
 /// Answer one MCP message the provider sent to `proxy`'s server; `None` for
 /// a notification.
@@ -35,7 +72,38 @@ pub(super) async fn handle(proxy: &McpProxy, forward: &Forward, message: Value) 
     let id = message.get("id").filter(|id| !id.is_null())?.clone();
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
     let params = message.get("params").cloned().unwrap_or(Value::Null);
+    let modern_version = params
+        .get("_meta")
+        .and_then(|meta| meta.get(META_PROTOCOL_VERSION))
+        .and_then(Value::as_str);
+    if let Some(requested) = modern_version {
+        if !SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": UNSUPPORTED_PROTOCOL_VERSION,
+                    "message": "Unsupported protocol version",
+                    "data": {
+                        "supported": SUPPORTED_PROTOCOL_VERSIONS,
+                        "requested": requested,
+                    },
+                },
+            }));
+        }
+    }
+    let is_modern = modern_version == Some(MODERN_PROTOCOL_VERSION);
     let outcome = match method {
+        "server/discover" => Ok(json!({
+            "resultType": "complete",
+            "supportedVersions": SUPPORTED_PROTOCOL_VERSIONS,
+            "capabilities": { "tools": {} },
+            "_meta": {
+                META_SERVER_INFO: { "name": proxy.name, "version": env!("CARGO_PKG_VERSION") },
+            },
+            "ttlMs": 60_000,
+            "cacheScope": "private",
+        })),
         "initialize" => Ok(json!({
             "protocolVersion": params
                 .get("protocolVersion")
@@ -50,6 +118,12 @@ pub(super) async fn handle(proxy: &McpProxy, forward: &Forward, message: Value) 
             json!({ "serverId": proxy.server_id }),
         )
         .await
+        .map(|mut result| {
+            if is_modern {
+                stamp_modern_result(proxy, &mut result, true);
+            }
+            result
+        })
         .map_err(|message| (INTERNAL_ERROR, message)),
         "tools/call" => match params.get("name").and_then(Value::as_str) {
             None => Err((
@@ -68,9 +142,13 @@ pub(super) async fn handle(proxy: &McpProxy, forward: &Forward, message: Value) 
                 .await;
                 // A failed call is a tool result the agent can read, as a
                 // server reports its own tool errors.
-                Ok(called.unwrap_or_else(|message| {
+                let mut result = called.unwrap_or_else(|message| {
                     json!({ "content": [{ "type": "text", "text": message }], "isError": true })
-                }))
+                });
+                if is_modern {
+                    stamp_modern_result(proxy, &mut result, false);
+                }
+                Ok(result)
             }
         },
         other => Err((
@@ -235,5 +313,56 @@ mod tests {
             assert_eq!(refused["error"]["code"], METHOD_NOT_FOUND, "{method}");
         }
         assert_eq!(sent.lock().unwrap().len(), 2, "only the two tool requests");
+    }
+
+    #[tokio::test]
+    async fn dual_era_discover_and_modern_2026_07_28_requests() {
+        let (forward, _sent) = recording(Ok(json!({ "tools": [{ "name": "echo" }] })));
+        let disc = handle(
+            &proxy(),
+            &forward,
+            json!({ "id": 1, "method": "server/discover", "params": {} }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(disc["result"]["resultType"], json!("complete"));
+        let versions = disc["result"]["supportedVersions"].as_array().unwrap();
+        assert!(versions.iter().any(|v| v == "2026-07-28"));
+        assert!(versions.iter().any(|v| v == "2025-06-18"));
+
+        let modern_list = handle(
+            &proxy(),
+            &forward,
+            json!({
+                "id": 2,
+                "method": "tools/list",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(modern_list["result"]["resultType"], json!("complete"));
+        assert!(modern_list["result"]["_meta"]["io.modelcontextprotocol/serverInfo"].is_object());
+
+        let bad_ver = handle(
+            &proxy(),
+            &forward,
+            json!({
+                "id": 3,
+                "method": "tools/list",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2099-01-01"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_ver["error"]["code"], json!(-32022));
     }
 }
