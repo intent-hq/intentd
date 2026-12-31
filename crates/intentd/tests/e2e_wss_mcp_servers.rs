@@ -1320,3 +1320,47 @@ async fn mcp_servers_modern_2026_07_28_http_and_stdio_over_wss() {
     )
     .await;
 }
+
+/// Wire `mcp.events.list` and `mcp.events.cancel` over WSS (§5.22.3).
+#[tokio::test]
+async fn mcp_events_list_and_cancel_over_wss() {
+    let data_dir_guard = temp_data_dir();
+    let data_dir = data_dir_guard.path().to_path_buf();
+    let ws_id = seed_workspace_only(&data_dir).await;
+    let env: [(&str, &str); 1] = [("INTENTD_AUTH_TOKEN", TOKEN)];
+    let child = spawn_serve(&data_dir, &env);
+    let _daemon = Daemon { child };
+    let socket = data_dir.join("intentd.sock");
+    assert!(await_uds(&socket).await, "daemon did not start");
+    let status = common::await_wss_status(&socket).await;
+    let port =
+        u16::try_from(status["result"]["port"].as_u64().expect("port")).expect("value fits in u16");
+    let fingerprint = status["result"]["fingerprint"]
+        .as_str()
+        .expect("fingerprint")
+        .to_string();
+    let cfg = client_config(&fingerprint);
+    let mut rpc = connect_ws(port, cfg).await;
+
+    let listed = wss_rpc(&mut rpc, 1, "mcp.events.list", json!({})).await;
+    assert_eq!(listed["subscriptions"], json!([]));
+
+    let scoped = wss_rpc(
+        &mut rpc,
+        2,
+        "mcp.events.list",
+        json!({ "workspaceId": ws_id, "includeInactive": true }),
+    )
+    .await;
+    assert_eq!(scoped["subscriptions"], json!([]));
+
+    let missing = wss_rpc_expect_error(
+        &mut rpc,
+        3,
+        "mcp.events.cancel",
+        json!({ "subscriptionId": "mcpevt-missing" }),
+    )
+    .await;
+    assert_eq!(missing["code"], json!(-32602));
+    assert_eq!(missing["data"]["code"], json!("not-found"));
+}

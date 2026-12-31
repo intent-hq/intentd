@@ -383,6 +383,10 @@ API:
   ws.mcp.listServers() → { servers: [{ id, name, transport, enabled, state, toolCount?, workspaceDisabled? }] }  // The user-configured external MCP servers, projected to non-sensitive fields only (`env`/`headers`/`command` never appear). `state` is the live hub state (running|stopped|auth_required|error|starting); `workspaceDisabled: true` marks a server disabled for this workspace only (still listed, like globally disabled servers with `enabled: false`).
   ws.mcp.listTools(serverId) → { tools: [...] }  // Forward `tools/list` to one enabled external MCP server; the raw MCP result. Errors when the server is disabled (globally or for this workspace) or not running.
   ws.mcp.callTool(serverId, toolName, args?, timeoutMs?) → result  // Forward `tools/call` to one enabled external MCP server and return the raw MCP result. `args` defaults to `{}`; `timeoutMs` is a per-call override the daemon caps at its own bound.
+  ws.mcp.listEvents(serverId) → { events: [...] }  // List event types advertised by an enabled MCP 2026-07-28 server supporting `io.modelcontextprotocol/events`.
+  ws.mcp.subscribeEvent({ serverId, eventName, arguments?, delivery?, ttlMs?, maxAgeMs?, coalesceMs? }) → { subscriptionId, deliveryMode, expiresAt, cursor? }  // Subscribe to an external MCP event so incoming occurrences wake this agent (prefers `push` via `events/stream` with automatic `poll` fallback; persists across restarts; payloads are delivered as untrusted data).
+  ws.mcp.listEventSubscriptions({ includeInactive? }?) → { subscriptions: [...] }  // List MCP event subscriptions owned by this agent.
+  ws.mcp.unsubscribeEvent(subscriptionId) → { subscriptionId, cancelled }  // Cancel one active MCP event subscription owned by this agent.
 
   ws.crossWorkspace.listSiblings({ includeRetired? }?) → [workspaces]  // Other workspaces sharing the same repository (repo-scoped; retired only via includeRetired). Rows include `link` and `markdownLink`; share `markdownLink` when you mention that workspace.
   ws.crossWorkspace.readNote(targetWorkspaceId, noteId, { startLine?, maxLines?, startOffset? }?) → note  // Read a note from a sibling, parent or child workspace. `listSiblings()` siblings share this repository; the parent, children and lineage siblings (`ws.workspace.details()`) may be in any repository. Use `listSiblings()` first to discover sibling workspace IDs; use noteId=`spec` for its spec. A large note returns a page with `truncated: true`; pass `nextStartLine` as `startLine` (and a non-null `nextStartOffset` as `startOffset`, which resumes a cut line) to read on.
@@ -728,6 +732,10 @@ API:
   ws.mcp.listServers() → { servers: [{ id, name, transport, enabled, state, toolCount?, workspaceDisabled? }] }  // The user-configured external MCP servers, projected to non-sensitive fields only (`env`/`headers`/`command` never appear). `state` is the live hub state (running|stopped|auth_required|error|starting); `workspaceDisabled: true` marks a server disabled for this workspace only (still listed, like globally disabled servers with `enabled: false`).
   ws.mcp.listTools(serverId) → { tools: [...] }  // Forward `tools/list` to one enabled external MCP server; the raw MCP result. Errors when the server is disabled (globally or for this workspace) or not running.
   ws.mcp.callTool(serverId, toolName, args?, timeoutMs?) → result  // Forward `tools/call` to one enabled external MCP server and return the raw MCP result. `args` defaults to `{}`; `timeoutMs` is a per-call override the daemon caps at its own bound.
+  ws.mcp.listEvents(serverId) → { events: [...] }  // List event types advertised by an enabled MCP 2026-07-28 server supporting `io.modelcontextprotocol/events`.
+  ws.mcp.subscribeEvent({ serverId, eventName, arguments?, delivery?, ttlMs?, maxAgeMs?, coalesceMs? }) → { subscriptionId, deliveryMode, expiresAt, cursor? }  // Subscribe to an external MCP event so incoming occurrences wake this agent (prefers `push` via `events/stream` with automatic `poll` fallback; persists across restarts; payloads are delivered as untrusted data).
+  ws.mcp.listEventSubscriptions({ includeInactive? }?) → { subscriptions: [...] }  // List MCP event subscriptions owned by this agent.
+  ws.mcp.unsubscribeEvent(subscriptionId) → { subscriptionId, cancelled }  // Cancel one active MCP event subscription owned by this agent.
 
   ws.crossWorkspace.listSiblings({ includeRetired? }?) → [workspaces]  // Other workspaces sharing the same repository (repo-scoped; retired only via includeRetired). Rows include `link` and `markdownLink`; share `markdownLink` when you mention that workspace.
   ws.crossWorkspace.readNote(targetWorkspaceId, noteId, { startLine?, maxLines?, startOffset? }?) → note  // Read a note from a sibling, parent or child workspace. `listSiblings()` siblings share this repository; the parent, children and lineage siblings (`ws.workspace.details()`) may be in any repository. Use `listSiblings()` first to discover sibling workspace IDs; use noteId=`spec` for its spec. A large note returns a page with `truncated: true`; pass `nextStartLine` as `startLine` (and a non-null `nextStartOffset` as `startOffset`, which resumes a cut line) to read on.
@@ -2976,7 +2984,7 @@ fn helper_only(method: &str) {
     // Raised from 25_200 for `ws.file.publish` (~160 bytes, one short first
     // sentence) so remote agents can publish checkout files to durable
     // workspace assets.
-    const CONDENSED_DESCRIPTION_BUDGET: usize = 26_200;
+    const CONDENSED_DESCRIPTION_BUDGET: usize = 27_000;
 
     /// Bytes desktop-control signatures may add on top of the rest.
     const DESKTOP_SIGNATURES_ALLOWANCE: usize = 1_500;

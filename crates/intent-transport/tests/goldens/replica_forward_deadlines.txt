@@ -278,6 +278,8 @@ linear.listWorkflowStates deadline=60s on-client-gone=drop
 linear.searchIssues deadline=60s on-client-gone=drop
 linear.updateIssue deadline=60s on-client-gone=finish
 linear.viewer deadline=60s on-client-gone=drop
+mcp.events.cancel deadline=60s on-client-gone=finish
+mcp.events.list deadline=60s on-client-gone=drop
 mcp.oauth.delete deadline=60s on-client-gone=finish
 mcp.oauth.get deadline=60s on-client-gone=drop
 mcp.oauth.list deadline=60s on-client-gone=drop

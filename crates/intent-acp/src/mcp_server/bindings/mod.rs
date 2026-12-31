@@ -300,6 +300,8 @@ pub(crate) const RETIRED_ALLOWED_METHODS: &[&str] = &[
     "git.listRoots",
     "hook.get",
     "hook.list",
+    "mcp.listEventSubscriptions",
+    "mcp.listEvents",
     "mcp.listServers",
     "mcp.listTools",
     "note.list",
@@ -593,7 +595,9 @@ async fn dispatch_binding(
             .map(Some);
     }
     if let Some(rest) = method.strip_prefix("mcp.") {
-        return mcp::dispatch(api, workspace_id, rest, args).await.map(Some);
+        return mcp::dispatch(api, workspace_id, caller_agent_id, rest, args)
+            .await
+            .map(Some);
     }
     if let Some(rest) = method.strip_prefix("file.") {
         return file::dispatch(api, workspace_id, caller_agent_id, rest, args)

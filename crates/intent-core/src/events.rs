@@ -494,6 +494,11 @@ pub(crate) const MCP_NOTIFICATION: &str = "mcp:notification";
 // (`mcp:notification`, §6.8).
 pub const MCP_SERVERS_STATUS_CHANGED: &str = "mcp.servers:status-changed";
 
+// MCP Events extension subscriptions (PROTOCOL §5.22.3/§6.5). Emitted on
+// subscribe, cancel, expiry, or server-initiated termination of an external
+// MCP event subscription.
+pub const MCP_EVENTS_SUBSCRIPTION_CHANGED: &str = "mcp.events:subscription-changed";
+
 // Settings events (new in intentd; PROTOCOL §5.12/§6.5, §9.8). Emitted after a
 // successful `settings.update`/`settings.reset`; the self-sufficient payload
 // `{ changes: [{ path, value }] }` carries the applied pairs with **sensitive**
@@ -810,6 +815,7 @@ pub const ALL_EVENT_TYPES: &[&str] = &[
     HOST_EXEC_EXIT,
     MCP_NOTIFICATION,
     MCP_SERVERS_STATUS_CHANGED,
+    MCP_EVENTS_SUBSCRIPTION_CHANGED,
     SETTINGS_CHANGED,
     STORAGE_UPDATED,
     STORAGE_CLEANUP_COMPLETED,

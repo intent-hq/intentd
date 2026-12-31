@@ -296,6 +296,8 @@ linear.listWorkflowStates
 linear.searchIssues
 linear.updateIssue
 linear.viewer
+mcp.events.cancel
+mcp.events.list
 mcp.oauth.delete
 mcp.oauth.get
 mcp.oauth.list

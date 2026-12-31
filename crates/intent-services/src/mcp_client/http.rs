@@ -46,6 +46,11 @@ pub(crate) struct HttpAuthFailure {
 pub(crate) enum HttpCallError {
     Auth(HttpAuthFailure),
     HeaderMismatch(String),
+    RpcError {
+        code: i64,
+        message: String,
+        data: Option<Value>,
+    },
     Other(Error),
 }
 
@@ -54,6 +59,9 @@ impl HttpCallError {
         match self {
             Self::Auth(a) => Error::Internal(a.message),
             Self::HeaderMismatch(msg) => Error::Internal(format!("mcp header mismatch: {msg}")),
+            Self::RpcError { code, message, .. } => {
+                Error::Internal(format!("mcp rpc error ({code}): {message}"))
+            }
             Self::Other(e) => e,
         }
     }
@@ -123,10 +131,24 @@ impl HttpSseStream {
         if !ct.starts_with("text/event-stream") {
             let text = resp.text().await.unwrap_or_default();
             if let Ok(env) = serde_json::from_str::<Value>(&text) {
+                if let Some(ModernRpcError::HeaderMismatch { message }) =
+                    classify_modern_envelope_error(&env)
+                {
+                    return Err(HttpCallError::HeaderMismatch(message));
+                }
                 if let Some(err) = env.get("error") {
-                    return Err(HttpCallError::Other(Error::Internal(format!(
-                        "mcp {method} rejected: {err}"
-                    ))));
+                    let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+                    let message = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("mcp error")
+                        .to_string();
+                    let data = err.get("data").cloned();
+                    return Err(HttpCallError::RpcError {
+                        code,
+                        message,
+                        data,
+                    });
                 }
             }
             return Err(HttpCallError::Other(Error::Internal(format!(
@@ -530,6 +552,20 @@ pub(crate) async fn modern_http_request(
     {
         return Err(HttpCallError::HeaderMismatch(message));
     }
+    if let Some(err) = envelope.get("error") {
+        let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+        let message = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("mcp error")
+            .to_string();
+        let data = err.get("data").cloned();
+        return Err(HttpCallError::RpcError {
+            code,
+            message,
+            data,
+        });
+    }
     let result = validate_rpc_result(&envelope, 1, method)
         .map_err(HttpCallError::Other)?
         .clone();
@@ -587,6 +623,62 @@ pub(crate) async fn modern_list_tools_paginated(
     let mut out = json!({
         "resultType": "complete",
         "tools": valid_tools,
+    });
+    if let Some((ttl_ms, scope)) = cache_acc.finish(Instant::now()) {
+        if let Some(ms) = ttl_ms {
+            out["ttlMs"] = json!(ms);
+        }
+        out["cacheScope"] = json!(match scope {
+            CacheScope::Public => "public",
+            CacheScope::Private => "private",
+        });
+    }
+    Ok((out, mappings))
+}
+
+/// Paginated modern `events/list` over Streamable HTTP (honoring empty-string cursors
+/// and filtering event definitions with invalid `x-mcp-header` annotations).
+pub(crate) async fn modern_list_events_paginated(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(String, String)],
+    version: &str,
+    capabilities: &Value,
+) -> std::result::Result<(Value, HashMap<String, Vec<HeaderMapping>>), HttpCallError> {
+    let mut all_events = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut cache_acc = PageCacheAccumulator::default();
+
+    for _ in 0..MAX_PAGINATION_PAGES {
+        let params = match &cursor {
+            Some(c) => json!({ "cursor": c }),
+            None => json!({}),
+        };
+        let page = modern_http_request(
+            client,
+            url,
+            headers,
+            version,
+            capabilities,
+            "events/list",
+            params,
+            None,
+        )
+        .await?;
+        cache_acc.record_page(parse_cache_hints(&page), Instant::now());
+        if let Some(events) = page.get("events").and_then(Value::as_array) {
+            all_events.extend(events.iter().cloned());
+        }
+        cursor = next_pagination_cursor(&page);
+        if cursor.is_none() {
+            break;
+        }
+    }
+
+    let (valid_events, mappings) = filter_and_index_definitions(all_events, "event");
+    let mut out = json!({
+        "resultType": "complete",
+        "events": valid_events,
     });
     if let Some((ttl_ms, scope)) = cache_acc.finish(Instant::now()) {
         if let Some(ms) = ttl_ms {
@@ -697,6 +789,24 @@ pub(crate) async fn build_mcp_http_client(
     intent_sourcecontrol::egress_http::build_pinned_client(url, egress_policy, None, timeout, None)
         .await
         .map_err(Error::Internal)
+}
+
+/// Build an egress-pinned HTTP client for long-lived POST SSE streams
+/// (`subscriptions/listen`, `events/stream`): bounded 15s connect timeout,
+/// 24h stream lifetime (liveness is enforced by the heartbeat watchdog).
+pub(crate) async fn build_mcp_http_stream_client(
+    url: &str,
+    egress_policy: &intent_core::EgressPolicy,
+) -> Result<reqwest::Client> {
+    intent_sourcecontrol::egress_http::build_pinned_client(
+        url,
+        egress_policy,
+        Some(Duration::from_secs(15)),
+        Duration::from_secs(86_400),
+        None,
+    )
+    .await
+    .map_err(Error::Internal)
 }
 
 async fn post_modern_rpc(

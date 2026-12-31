@@ -7776,6 +7776,23 @@ async fn mcp_methods(
                 Err(e) => Err(domain_to_rpc(e)),
             }
         }
+        "mcp.events.list" => {
+            let workspace_id = opt_workspace_id(params);
+            let agent_id = opt_str(params, "agentId");
+            let include_inactive = opt_bool(params, "includeInactive").unwrap_or(false);
+            api.mcp_events_list(workspace_id, agent_id, include_inactive)
+                .await
+                .map_err(domain_to_rpc)
+        }
+        "mcp.events.cancel" => {
+            let subscription_id = require_str_param(params, "subscriptionId")?;
+            match api.mcp_events_cancel(subscription_id).await {
+                Ok(v) => Ok(v),
+                Err(Error::InvalidParams(m)) => Err(invalid_params(m)),
+                Err(Error::NotFound(m)) => Err(not_found(m)),
+                Err(e) => Err(domain_to_rpc(e)),
+            }
+        }
         _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
     }
 }

@@ -13,14 +13,13 @@ use serde_json::{json, Map, Value};
 use tokio::sync::{broadcast, watch};
 
 use super::cache::{CacheKind, McpCache};
-use super::http::{build_mcp_http_client, HttpSseStream, SseFrame};
+use super::http::{build_mcp_http_stream_client, HttpSseStream, SseFrame};
 use super::protocol::{
     attach_modern_meta, build_client_capabilities, notification_subscription_id,
 };
 
 const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(60);
-const HTTP_STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// Callback invoked when `notifications/tools/list_changed` arrives so `McpHub`
 /// can refresh `toolCount` and publish `mcp.servers:status-changed`.
@@ -153,9 +152,7 @@ pub(crate) fn spawn_http_listener(
             }
             let headers = headers_fn().await;
             let egress = egress_fn();
-            let client = match build_mcp_http_client(&url, &egress, HTTP_STREAM_CONNECT_TIMEOUT)
-                .await
-            {
+            let client = match build_mcp_http_stream_client(&url, &egress).await {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::debug!(server = %server_id, error = %e, "http subscriptions/listen client build failed");

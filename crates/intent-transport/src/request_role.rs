@@ -320,6 +320,8 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("linear.searchIssues", ReadOnly),
     ("linear.updateIssue", OwnerOnly),
     ("linear.viewer", ReadOnly),
+    ("mcp.events.cancel", OwnerOnly),
+    ("mcp.events.list", ReadOnly),
     ("mcp.oauth.delete", OwnerOnly),
     ("mcp.oauth.get", ReadOnly),
     ("mcp.oauth.list", ReadOnly),

@@ -10,10 +10,10 @@
 
 use std::sync::Arc;
 
-use intent_core::{WorkspaceApi, WorkspaceId};
+use intent_core::{AgentId, WorkspaceApi, WorkspaceId};
 use serde_json::{json, Value};
 
-use super::{map_err, opt_i64, req_str};
+use super::{map_err, opt_bool, opt_i64, req_str};
 
 pub(crate) const PRELUDE: &str = r"
     globalThis.ws = globalThis.ws || {};
@@ -22,12 +22,19 @@ pub(crate) const PRELUDE: &str = r"
         listTools: (serverId) => host({ method: 'mcp.listTools', args: { serverId } }),
         callTool: (serverId, toolName, args, timeoutMs) =>
             host({ method: 'mcp.callTool', args: { serverId, toolName, args, timeoutMs } }),
+        listEvents: (serverId) => host({ method: 'mcp.listEvents', args: { serverId } }),
+        subscribeEvent: (opts) => host({ method: 'mcp.subscribeEvent', args: opts || {} }),
+        listEventSubscriptions: (opts) =>
+            host({ method: 'mcp.listEventSubscriptions', args: opts || {} }),
+        unsubscribeEvent: (subscriptionId) =>
+            host({ method: 'mcp.unsubscribeEvent', args: { subscriptionId } }),
     };
 ";
 
 pub(crate) async fn dispatch(
     api: &Arc<dyn WorkspaceApi>,
     ws: &WorkspaceId,
+    caller: Option<&AgentId>,
     method: &str,
     args: &Value,
 ) -> Result<Value, String> {
@@ -43,6 +50,38 @@ pub(crate) async fn dispatch(
                 .map_err(map_err)
         }
         "callTool" => call_tool(api, ws, args).await,
+        "listEvents" => {
+            let server_id = req_str(args, "serverId")?;
+            api.mcp_list_events(server_id, Some(ws.clone()))
+                .await
+                .map_err(map_err)
+        }
+        "subscribeEvent" => {
+            let agent_id = caller
+                .cloned()
+                .ok_or_else(|| "mcp.subscribeEvent requires an agent caller context".to_string())?;
+            api.mcp_subscribe_event(ws.clone(), agent_id, args.clone())
+                .await
+                .map_err(map_err)
+        }
+        "listEventSubscriptions" => {
+            let agent_id = caller.cloned().ok_or_else(|| {
+                "mcp.listEventSubscriptions requires an agent caller context".to_string()
+            })?;
+            let include_inactive = opt_bool(args, "includeInactive").unwrap_or(false);
+            api.mcp_list_event_subscriptions(ws.clone(), agent_id, include_inactive)
+                .await
+                .map_err(map_err)
+        }
+        "unsubscribeEvent" => {
+            let agent_id = caller.cloned().ok_or_else(|| {
+                "mcp.unsubscribeEvent requires an agent caller context".to_string()
+            })?;
+            let subscription_id = req_str(args, "subscriptionId")?;
+            api.mcp_unsubscribe_event(ws.clone(), agent_id, subscription_id)
+                .await
+                .map_err(map_err)
+        }
         other => Err(format!("host: unknown method `mcp.{other}`")),
     }
 }

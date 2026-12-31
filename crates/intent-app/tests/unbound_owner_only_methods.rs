@@ -385,6 +385,8 @@ fn minimal_params(f: &Fixture) -> Vec<(&'static str, Value)> {
         ("linear.searchIssues", json!({ "query": "q" })),
         ("linear.updateIssue", json!({ "issueId": "i" })),
         ("linear.viewer", json!({})),
+        ("mcp.events.cancel", json!({ "subscriptionId": "sub-1" })),
+        ("mcp.events.list", json!({})),
         ("mcp.oauth.delete", sid.clone()),
         ("mcp.oauth.get", sid.clone()),
         ("mcp.oauth.list", json!({})),

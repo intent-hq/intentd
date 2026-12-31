@@ -324,6 +324,8 @@ router linear.listWorkflowStates
 router linear.searchIssues
 router linear.updateIssue
 router linear.viewer
+router mcp.events.cancel
+router mcp.events.list
 router mcp.oauth.delete
 router mcp.oauth.get
 router mcp.oauth.list

@@ -25,22 +25,28 @@ use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
 
 use crate::mcp_client::cache::{CacheKind, McpCache};
+use crate::mcp_client::events::{
+    build_poll_params, build_stream_params, parse_events_list, parse_poll_response,
+    parse_stream_notification, PollResponse, StreamNotification,
+};
 #[cfg(test)]
 use crate::mcp_client::http::scrub_url;
 use crate::mcp_client::http::{
-    auth_failure_from_response, build_mcp_http_client, check_http_status, classify_send_error,
-    legacy_http_tool_session, modern_http_request, modern_list_tools_paginated,
-    post_test_connection, probe_http, HttpAuthFailure, HttpCallError, HttpProbeOutcome,
+    auth_failure_from_response, build_mcp_http_client, build_mcp_http_stream_client,
+    check_http_status, classify_send_error, legacy_http_tool_session, modern_http_request,
+    modern_list_events_paginated, modern_list_tools_paginated, post_test_connection, probe_http,
+    HttpAuthFailure, HttpCallError, HttpProbeOutcome, HttpSseStream, SseFrame,
 };
 use crate::mcp_client::protocol::{
     attach_modern_meta, build_client_capabilities, classify_modern_rpc_error, extract_extensions,
-    next_pagination_cursor, parse_cache_hints, parse_discover_result, parse_result_type,
-    select_modern_version, CacheScope, ModernRpcError, PageCacheAccumulator, ResultType,
+    next_pagination_cursor, notification_subscription_id, parse_cache_hints, parse_discover_result,
+    parse_result_type, select_modern_version, CacheScope, ModernRpcError, PageCacheAccumulator,
+    ResultType,
 };
 use crate::mcp_client::subscriptions::{spawn_http_listener, spawn_stdio_listener};
 use crate::mcp_client::{
     LegacyServerMeta, ModernServerMeta, ServerEra, MAX_PAGINATION_PAGES, MCP_CLIENT_NAME,
-    MCP_LEGACY_STDIO_VERSION, MCP_MODERN_PROTOCOL_VERSION,
+    MCP_EVENTS_EXTENSION_ID, MCP_LEGACY_STDIO_VERSION, MCP_MODERN_PROTOCOL_VERSION,
 };
 use crate::mcp_oauth::McpOauthService;
 use crate::settings::{AsyncSecretStore, REDACTED_PLACEHOLDER};
@@ -446,7 +452,6 @@ enum ServerRuntime {
         child: Box<Child>,
         pid: Option<u32>,
         conn: Arc<Connection>,
-        #[expect(dead_code, reason = "subscribed by events/stream over stdio in PR 2")]
         notifications: broadcast::Sender<IncomingNotification>,
     },
     /// A remote (`http`/`sse`) endpoint probed over the network — no process.
@@ -536,6 +541,12 @@ impl McpHub {
     #[must_use]
     pub fn background_stopping(&self) -> bool {
         *self.inner.background_stop.borrow()
+    }
+
+    /// Subscribe to the hub's background-shutdown signal (fires on daemon shutdown).
+    #[must_use]
+    pub(crate) fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.inner.background_stop.subscribe()
     }
 
     /// Refuse stdio servers from now on: definitions are rejected and a
@@ -1652,6 +1663,567 @@ impl McpHub {
             self.publish_status(&status).await;
         }
     }
+
+    // -- Events extension (`io.modelcontextprotocol/events`, SEP-3415) ------
+
+    /// Resolve a live event-capable target for `server_id`, refusing legacy
+    /// servers or modern servers that did not advertise `io.modelcontextprotocol/events`.
+    fn event_target(&self, server_id: &str) -> Result<EventTarget> {
+        let map = self.inner.servers.lock().unwrap();
+        let rs = map
+            .get(server_id)
+            .ok_or_else(|| Error::NotFound(format!("mcp server {server_id} is not running")))?;
+        let Some(ServerEra::Modern(modern)) = &rs.era else {
+            return Err(Error::Unsupported(format!(
+                "mcp server {server_id} does not support MCP 2026-07-28 or the Events extension"
+            )));
+        };
+        if !modern
+            .extensions
+            .iter()
+            .any(|e| e == MCP_EVENTS_EXTENSION_ID)
+        {
+            return Err(Error::Unsupported(format!(
+                "mcp server {server_id} does not advertise {MCP_EVENTS_EXTENSION_ID}"
+            )));
+        }
+        match &rs.runtime {
+            ServerRuntime::Stdio {
+                conn,
+                notifications,
+                ..
+            } => Ok(EventTarget::Stdio {
+                conn: Arc::clone(conn),
+                notifications: notifications.clone(),
+                version: modern.version.clone(),
+            }),
+            ServerRuntime::FailedStdio => Err(Error::NotFound(format!(
+                "mcp server {server_id} is not running (state: error)"
+            ))),
+            ServerRuntime::Remote => {
+                let transport = rs
+                    .config
+                    .get("transport")
+                    .and_then(Value::as_str)
+                    .unwrap_or("http");
+                if transport == "sse" {
+                    return Err(Error::Unsupported(
+                        "MCP Events extension is not supported over deprecated sse transport"
+                            .to_string(),
+                    ));
+                }
+                let state = rs.status.get("state").and_then(Value::as_str);
+                if state != Some("running") {
+                    return Err(Error::NotFound(format!(
+                        "mcp server {server_id} is not running (state: {})",
+                        state.unwrap_or("unknown")
+                    )));
+                }
+                let url = rs
+                    .config
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        Error::InvalidParams(format!("{transport} server requires a url"))
+                    })?
+                    .to_string();
+                Ok(EventTarget::Http {
+                    url,
+                    config: rs.config.clone(),
+                    generation: rs.generation,
+                    version: modern.version.clone(),
+                })
+            }
+        }
+    }
+
+    /// List event types advertised by `server_id` via `events/list` (paginated,
+    /// honoring `""` cursors, `ttlMs`/`cacheScope`, and `x-mcp-header` validation).
+    pub(crate) async fn list_events(&self, server_id: &str) -> Result<Value> {
+        let caps = build_client_capabilities(false);
+        match self.event_target(server_id)? {
+            EventTarget::Stdio { conn, version, .. } => {
+                if let Some((cached, _)) =
+                    self.inner
+                        .cache
+                        .get(server_id, CacheKind::EventsList, "stdio")
+                {
+                    return Ok(cached);
+                }
+                let cache_epoch = self.inner.cache.epoch(server_id, CacheKind::EventsList);
+                let raw = stdio_list_events_paginated(&conn, &version, &caps, TOOL_TIMEOUT).await?;
+                let (filtered, _, mappings) = parse_events_list(&raw);
+                let (ttl_ms, scope) = parse_cache_hints(&filtered);
+                self.inner.cache.put_if_epoch(
+                    server_id,
+                    CacheKind::EventsList,
+                    scope,
+                    "stdio",
+                    ttl_ms,
+                    filtered.clone(),
+                    mappings,
+                    cache_epoch,
+                );
+                Ok(filtered)
+            }
+            EventTarget::Http {
+                url,
+                config,
+                generation,
+                version,
+            } => {
+                let headers = self.remote_headers(server_id, &config).await;
+                let auth_fp = McpCache::auth_fingerprint(&headers);
+                if let Some((cached, _)) =
+                    self.inner
+                        .cache
+                        .get(server_id, CacheKind::EventsList, &auth_fp)
+                {
+                    return Ok(cached);
+                }
+                let cache_epoch = self.inner.cache.epoch(server_id, CacheKind::EventsList);
+                let policy = self.egress_policy();
+                let client = build_mcp_http_client(&url, &policy, TOOL_TIMEOUT).await?;
+                match modern_list_events_paginated(&client, &url, &headers, &version, &caps).await {
+                    Ok((filtered, mappings)) => {
+                        if self.is_current_generation(server_id, generation) {
+                            let (ttl_ms, scope) = parse_cache_hints(&filtered);
+                            self.inner.cache.put_if_epoch(
+                                server_id,
+                                CacheKind::EventsList,
+                                scope,
+                                &auth_fp,
+                                ttl_ms,
+                                filtered.clone(),
+                                mappings,
+                                cache_epoch,
+                            );
+                        }
+                        Ok(filtered)
+                    }
+                    Err(HttpCallError::Auth(auth)) => {
+                        self.mark_auth_required_detail(server_id, generation, &auth)
+                            .await;
+                        Err(Error::Internal(auth.message))
+                    }
+                    Err(err) => Err(err.into_error()),
+                }
+            }
+        }
+    }
+
+    /// Execute one `events/poll` request against `server_id`, with automatic
+    /// `-32020 HeaderMismatch` refresh of `events/list` + retry.
+    pub(crate) async fn poll_events(
+        &self,
+        server_id: &str,
+        event_name: &str,
+        arguments: &Value,
+        cursor: Option<&str>,
+        max_age_ms: Option<i64>,
+    ) -> std::result::Result<PollResponse, EventRpcFailure> {
+        let caps = build_client_capabilities(false);
+        let params = build_poll_params(event_name, arguments, cursor, max_age_ms);
+        match self
+            .event_target(server_id)
+            .map_err(EventRpcFailure::Other)?
+        {
+            EventTarget::Stdio { conn, version, .. } => {
+                let params_with_meta = attach_modern_meta(params, &version, &caps);
+                let result = conn
+                    .request_timeout("events/poll", params_with_meta, TOOL_TIMEOUT)
+                    .await
+                    .map_err(acp_err_to_event_failure)?;
+                Ok(parse_poll_response(&result))
+            }
+            EventTarget::Http {
+                url,
+                config,
+                generation,
+                version,
+            } => {
+                let headers = self.remote_headers(server_id, &config).await;
+                let auth_fp = McpCache::auth_fingerprint(&headers);
+                let policy = self.egress_policy();
+                let client = build_mcp_http_client(&url, &policy, TOOL_TIMEOUT)
+                    .await
+                    .map_err(EventRpcFailure::Other)?;
+                let mut mappings = self.inner.cache.header_mappings_for(
+                    server_id,
+                    CacheKind::EventsList,
+                    &auth_fp,
+                    event_name,
+                );
+                for attempt in 0..2 {
+                    match modern_http_request(
+                        &client,
+                        &url,
+                        &headers,
+                        &version,
+                        &caps,
+                        "events/poll",
+                        params.clone(),
+                        mappings.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(result) => return Ok(parse_poll_response(&result)),
+                        Err(HttpCallError::HeaderMismatch(_)) if attempt == 0 => {
+                            self.inner
+                                .cache
+                                .invalidate_kind(server_id, CacheKind::EventsList);
+                            if let Ok((_, fresh_mappings)) = modern_list_events_paginated(
+                                &client, &url, &headers, &version, &caps,
+                            )
+                            .await
+                            {
+                                mappings = fresh_mappings.get(event_name).cloned();
+                            }
+                        }
+                        Err(HttpCallError::Auth(auth)) => {
+                            self.mark_auth_required_detail(server_id, generation, &auth)
+                                .await;
+                            return Err(EventRpcFailure::Auth(auth.message));
+                        }
+                        Err(HttpCallError::RpcError {
+                            code,
+                            message,
+                            data,
+                        }) => {
+                            return Err(EventRpcFailure::Rpc {
+                                code,
+                                message,
+                                data,
+                            });
+                        }
+                        Err(err) => return Err(EventRpcFailure::Other(err.into_error())),
+                    }
+                }
+                Err(EventRpcFailure::Other(Error::Internal(
+                    "events/poll header mismatch persisted after refresh".to_string(),
+                )))
+            }
+        }
+    }
+
+    /// Open a long-lived `events/stream` push subscription against `server_id`
+    /// (HTTP POST SSE or stdio pending request), with automatic `-32020` refresh + retry.
+    pub(crate) async fn open_event_stream(
+        &self,
+        server_id: &str,
+        event_name: &str,
+        arguments: &Value,
+        cursor: Option<&str>,
+        max_age_ms: Option<i64>,
+        heartbeat_ms: u64,
+    ) -> std::result::Result<EventStreamHandle, EventRpcFailure> {
+        let caps = build_client_capabilities(false);
+        let params = build_stream_params(event_name, arguments, cursor, max_age_ms, heartbeat_ms);
+        match self
+            .event_target(server_id)
+            .map_err(EventRpcFailure::Other)?
+        {
+            EventTarget::Stdio {
+                conn,
+                notifications,
+                version,
+            } => {
+                let notif_rx = notifications.subscribe();
+                let params_with_meta = attach_modern_meta(params, &version, &caps);
+                let pending = conn
+                    .start_request("events/stream", params_with_meta)
+                    .await
+                    .map_err(acp_err_to_event_failure)?;
+                let request_id = pending.id();
+                Ok(EventStreamHandle::Stdio {
+                    conn,
+                    pending: Box::pin(pending.wait()),
+                    request_id,
+                    notif_rx,
+                })
+            }
+            EventTarget::Http {
+                url,
+                config,
+                generation,
+                version,
+            } => {
+                let headers = self.remote_headers(server_id, &config).await;
+                let auth_fp = McpCache::auth_fingerprint(&headers);
+                let policy = self.egress_policy();
+                // Per SEP-3415: do not apply default request timeout to events/stream;
+                // heartbeat watchdog governs stream liveness, while connect stays bounded.
+                let client = build_mcp_http_stream_client(&url, &policy)
+                    .await
+                    .map_err(EventRpcFailure::Other)?;
+                let mut mappings = self.inner.cache.header_mappings_for(
+                    server_id,
+                    CacheKind::EventsList,
+                    &auth_fp,
+                    event_name,
+                );
+                for attempt in 0..2 {
+                    match HttpSseStream::open(
+                        &client,
+                        &url,
+                        &headers,
+                        &version,
+                        &caps,
+                        "events/stream",
+                        params.clone(),
+                        1,
+                        mappings.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(stream) => return Ok(EventStreamHandle::Http(stream)),
+                        Err(HttpCallError::HeaderMismatch(_)) if attempt == 0 => {
+                            self.inner
+                                .cache
+                                .invalidate_kind(server_id, CacheKind::EventsList);
+                            let list_client = build_mcp_http_client(&url, &policy, TOOL_TIMEOUT)
+                                .await
+                                .map_err(EventRpcFailure::Other)?;
+                            if let Ok((_, fresh_mappings)) = modern_list_events_paginated(
+                                &list_client,
+                                &url,
+                                &headers,
+                                &version,
+                                &caps,
+                            )
+                            .await
+                            {
+                                mappings = fresh_mappings.get(event_name).cloned();
+                            }
+                        }
+                        Err(HttpCallError::Auth(auth)) => {
+                            self.mark_auth_required_detail(server_id, generation, &auth)
+                                .await;
+                            return Err(EventRpcFailure::Auth(auth.message));
+                        }
+                        Err(HttpCallError::RpcError {
+                            code,
+                            message,
+                            data,
+                        }) => {
+                            return Err(EventRpcFailure::Rpc {
+                                code,
+                                message,
+                                data,
+                            });
+                        }
+                        Err(err) => return Err(EventRpcFailure::Other(err.into_error())),
+                    }
+                }
+                Err(EventRpcFailure::Other(Error::Internal(
+                    "events/stream header mismatch persisted after refresh".to_string(),
+                )))
+            }
+        }
+    }
+}
+
+enum EventTarget {
+    Stdio {
+        conn: Arc<Connection>,
+        notifications: broadcast::Sender<IncomingNotification>,
+        version: String,
+    },
+    Http {
+        url: String,
+        config: Value,
+        generation: u64,
+        version: String,
+    },
+}
+
+/// Structured error from `events/poll` or `events/stream`.
+#[derive(Debug)]
+pub(crate) enum EventRpcFailure {
+    Auth(String),
+    Rpc {
+        code: i64,
+        message: String,
+        data: Option<Value>,
+    },
+    Other(Error),
+}
+
+fn acp_err_to_event_failure(err: intent_acp::AcpError) -> EventRpcFailure {
+    match err {
+        intent_acp::AcpError::Rpc(rpc) => EventRpcFailure::Rpc {
+            code: rpc.code,
+            message: rpc.message,
+            data: rpc.data,
+        },
+        intent_acp::AcpError::Timeout(_) => {
+            EventRpcFailure::Other(Error::Internal("mcp events request timed out".to_string()))
+        }
+        other => EventRpcFailure::Other(Error::Internal(format!("mcp events error: {other}"))),
+    }
+}
+
+/// Next item read from an open [`EventStreamHandle`].
+pub(crate) enum EventStreamItem {
+    Notification(StreamNotification),
+    /// Server gracefully ended the stream with a final JSON-RPC response.
+    ClosedGracefully,
+    /// Server rejected the stream synchronously with a JSON-RPC error (stdio).
+    Rejected(EventRpcFailure),
+    /// Stream dropped unexpectedly or errored (caller should reconnect with backoff).
+    Disconnected(String),
+}
+
+/// Open `events/stream` handle over either Streamable HTTP SSE or stdio.
+pub(crate) enum EventStreamHandle {
+    Http(HttpSseStream),
+    Stdio {
+        conn: Arc<Connection>,
+        pending: std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = std::result::Result<Value, intent_acp::AcpError>>
+                    + Send,
+            >,
+        >,
+        request_id: i64,
+        notif_rx: broadcast::Receiver<IncomingNotification>,
+    },
+}
+
+impl EventStreamHandle {
+    /// Read the next `notifications/events/*` event or stream termination signal.
+    pub(crate) async fn next_item(&mut self) -> EventStreamItem {
+        match self {
+            Self::Http(stream) => loop {
+                match stream.next_frame().await {
+                    Ok(Some(SseFrame::Notification { method, params })) => {
+                        if let Some(notif) = parse_stream_notification(&method, &params) {
+                            return EventStreamItem::Notification(notif);
+                        }
+                    }
+                    Ok(Some(SseFrame::Response(env))) => {
+                        if let Some(err) = env.get("error") {
+                            let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+                            let message = err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("events/stream rejected")
+                                .to_string();
+                            let data = err.get("data").cloned();
+                            return EventStreamItem::Rejected(EventRpcFailure::Rpc {
+                                code,
+                                message,
+                                data,
+                            });
+                        }
+                        return EventStreamItem::ClosedGracefully;
+                    }
+                    Ok(None) => {
+                        return EventStreamItem::Disconnected("SSE stream ended".to_string());
+                    }
+                    Err(e) => return EventStreamItem::Disconnected(e.to_string()),
+                }
+            },
+            Self::Stdio {
+                pending,
+                request_id,
+                notif_rx,
+                ..
+            } => {
+                let expected_id = json!(*request_id);
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = pending.as_mut() => {
+                            return match res {
+                                Ok(_) => EventStreamItem::ClosedGracefully,
+                                Err(e) => EventStreamItem::Rejected(acp_err_to_event_failure(e)),
+                            };
+                        }
+                        recv = notif_rx.recv() => {
+                            match recv {
+                                Ok(notif) => {
+                                    if notification_subscription_id(&notif.params).as_ref() != Some(&expected_id) {
+                                        continue;
+                                    }
+                                    if let Some(parsed) = parse_stream_notification(&notif.method, &notif.params) {
+                                        return EventStreamItem::Notification(parsed);
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => {
+                                    return EventStreamItem::Disconnected("stdio notification buffer lagged".to_string());
+                                }
+                                Err(broadcast::error::RecvError::Closed) => {
+                                    return EventStreamItem::Disconnected("stdio connection closed".to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cancel and release this stream cleanly (drops HTTP response stream or sends
+    /// `notifications/cancelled` on stdio).
+    pub(crate) fn cancel(self) {
+        match self {
+            Self::Http(stream) => drop(stream),
+            Self::Stdio {
+                conn, request_id, ..
+            } => {
+                let _ = conn.try_notify_if_room(
+                    "notifications/cancelled",
+                    &json!({ "requestId": request_id, "reason": "subscription stopped" }),
+                );
+            }
+        }
+    }
+}
+
+async fn stdio_list_events_paginated(
+    conn: &Connection,
+    version: &str,
+    caps: &Value,
+    timeout: Duration,
+) -> Result<Value> {
+    let mut all_events = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut cache_acc = PageCacheAccumulator::default();
+    for _ in 0..MAX_PAGINATION_PAGES {
+        let base = match &cursor {
+            Some(c) => json!({ "cursor": c }),
+            None => json!({}),
+        };
+        let params = attach_modern_meta(base, version, caps);
+        let page = conn
+            .request_timeout("events/list", params, timeout)
+            .await
+            .map_err(|e| Error::Internal(format!("mcp events/list failed: {e}")))?;
+        cache_acc.record_page(parse_cache_hints(&page), Instant::now());
+        if let Some(events) = page.get("events").and_then(Value::as_array) {
+            all_events.extend(events.iter().cloned());
+        }
+        cursor = next_pagination_cursor(&page);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let mut out = json!({
+        "resultType": "complete",
+        "events": all_events,
+    });
+    if let Some((ttl_ms, scope)) = cache_acc.finish(Instant::now()) {
+        if let Some(ms) = ttl_ms {
+            out["ttlMs"] = json!(ms);
+        }
+        out["cacheScope"] = json!(match scope {
+            CacheScope::Public => "public",
+            CacheScope::Private => "private",
+        });
+    }
+    Ok(out)
 }
 
 struct PendingToolsCache {
@@ -2953,6 +3525,26 @@ impl<'a> McpServersService<'a> {
                 timeout_ms.map(Duration::from_millis),
             )
             .await
+    }
+
+    /// `ws.mcp.listEvents`: list event types advertised by one enabled modern server.
+    pub(crate) async fn agent_list_events(
+        &self,
+        workspace_id: Option<&str>,
+        server_id: &str,
+    ) -> Result<Value> {
+        self.require_agent_server(workspace_id, server_id).await?;
+        self.hub.list_events(server_id).await
+    }
+
+    /// Validate that `server_id` is enabled and accessible to agents in `workspace_id`.
+    pub(crate) async fn check_agent_server_access(
+        &self,
+        workspace_id: Option<&str>,
+        server_id: &str,
+    ) -> Result<()> {
+        self.require_agent_server(workspace_id, server_id).await?;
+        Ok(())
     }
 }
 

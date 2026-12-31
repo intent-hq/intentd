@@ -8919,6 +8919,94 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `mcp.events.list`: list external MCP event subscriptions (owner-only, PROTOCOL §5.22.3).
+    fn mcp_events_list(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        agent_id: Option<String>,
+        include_inactive: bool,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id, include_inactive);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::mcp_events_list not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `mcp.events.cancel`: cancel an active external MCP event subscription (owner-only, PROTOCOL §5.22.3).
+    fn mcp_events_cancel(
+        &self,
+        subscription_id: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = subscription_id;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::mcp_events_cancel not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `ws.mcp.listEvents`: list event types advertised by an external MCP server
+    /// that supports `io.modelcontextprotocol/events`.
+    fn mcp_list_events(
+        &self,
+        server_id: String,
+        workspace_id: Option<WorkspaceId>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (server_id, workspace_id);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::mcp_list_events not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `ws.mcp.subscribeEvent`: subscribe the calling agent to an external MCP event.
+    fn mcp_subscribe_event(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id, params);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::mcp_subscribe_event not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `ws.mcp.listEventSubscriptions`: list MCP event subscriptions owned by the calling agent.
+    fn mcp_list_event_subscriptions(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        include_inactive: bool,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id, include_inactive);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::mcp_list_event_subscriptions not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `ws.mcp.unsubscribeEvent`: cancel one MCP event subscription owned by the calling agent.
+    fn mcp_unsubscribe_event(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        subscription_id: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id, subscription_id);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::mcp_unsubscribe_event not implemented".to_string(),
+            ))
+        })
+    }
+
     // ------------------------------------------------------------------------
     // accept-changes.* — commit→push→PR→merge orchestration (PROTOCOL §5.18).
     // ------------------------------------------------------------------------

@@ -105,6 +105,7 @@ macro_rules! for_each_agent_resource {
         EventSubscriptions.$method($svc, $arg).await;
         Hooks.$method($svc, $arg).await;
         PrMonitors.$method($svc, $arg).await;
+        McpEventSubscriptions.$method($svc, $arg).await;
         CompletionWatches.$method($svc, $arg).await;
         RuntimeMemory.$method($svc, $arg).await;
         AgentTerminals.$method($svc, $arg).await;
@@ -297,6 +298,42 @@ impl AgentResource for PrMonitors {
 
     async fn workspace_deleted(&self, _svc: &Services, _workspace: DeletedWorkspace<'_>) {
         // The monitor rows cascade with the workspace row (FK).
+    }
+}
+
+/// External MCP event subscriptions (`ws.mcp.subscribeEvent`).
+struct McpEventSubscriptions;
+
+impl AgentResource for McpEventSubscriptions {
+    async fn agent_deleted(&self, svc: &Services, agent: DeletedAgent<'_>) {
+        svc.cancel_agent_mcp_event_subscriptions(agent.agent_id)
+            .await;
+    }
+
+    async fn agent_retired(&self, svc: &Services, agent_id: &AgentId) {
+        svc.cancel_agent_mcp_event_subscriptions(agent_id).await;
+    }
+
+    async fn agent_restored(&self, _svc: &Services, _agent_id: &AgentId) {}
+
+    async fn workspace_archived(&self, svc: &Services, sweep: &mut ArchiveSweep) {
+        let _ = svc
+            .cancel_workspace_mcp_event_subscriptions(&sweep.workspace_id)
+            .await;
+    }
+
+    async fn workspace_unarchived(&self, _svc: &Services, _workspace_id: &WorkspaceId) {}
+
+    async fn workspace_retired(&self, svc: &Services, workspace_id: &WorkspaceId) {
+        let _ = svc
+            .cancel_workspace_mcp_event_subscriptions(workspace_id)
+            .await;
+    }
+
+    async fn workspace_deleted(&self, svc: &Services, workspace: DeletedWorkspace<'_>) {
+        let _ = svc
+            .cancel_workspace_mcp_event_subscriptions(workspace.workspace_id)
+            .await;
     }
 }
 
