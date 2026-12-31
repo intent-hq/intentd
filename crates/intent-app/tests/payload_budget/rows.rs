@@ -1478,6 +1478,18 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
             vec![v("default", json!({}), Items("/tokens", seed::OAUTH_TOKENS))],
         ),
         fixed(
+            "mcp.events.list",
+            "Active MCP event subscriptions (capped at 25 per workspace).",
+            vec![
+                v("default", json!({}), Fixed("")),
+                v(
+                    "filtered",
+                    json!({ "workspaceId": ws, "agentId": agent, "includeInactive": true }),
+                    Fixed(""),
+                ),
+            ],
+        ),
+        fixed(
             "mcp.servers.getStatus",
             "One server's status.",
             vec![v("default", json!({ "serverId": s.mcp_server }), Fixed(""))],

@@ -126,6 +126,7 @@ mod keyed_jobs;
 mod lease;
 mod leases;
 mod lifecycle_leases;
+mod mcp_events;
 mod mcp_oauth;
 mod neki_topology;
 mod nodes;

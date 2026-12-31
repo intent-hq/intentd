@@ -12,6 +12,7 @@
 //!   notifications over HTTP SSE and stdio.
 
 pub(crate) mod cache;
+pub(crate) mod events;
 pub(crate) mod headers;
 pub(crate) mod http;
 pub(crate) mod protocol;

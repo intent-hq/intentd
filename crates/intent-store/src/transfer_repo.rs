@@ -191,6 +191,15 @@ pub(crate) const TRANSFER_EXCLUDED_TABLES: &[(&str, &str)] = &[
         "per-daemon OAuth secrets; credentials never leave the source machine",
     ),
     (
+        "mcp_event_subscriptions",
+        "rows bind agents to daemon-local MCP server configs and live cursors; \
+         the mcp.servers setting never transfers, so subscriptions cannot transfer",
+    ),
+    (
+        "mcp_event_seen_ids",
+        "deduplication receipts for daemon-local MCP event subscriptions",
+    ),
+    (
         "intent_app",
         "daemon-global app library (PROTOCOL §5.60), not workspace-scoped",
     ),

@@ -1363,6 +1363,48 @@ CREATE TABLE IF NOT EXISTS mcp_oauth_tokens (
     PRIMARY KEY (tenant_id, server_id)
 );
 
+-- sqlite: 0230_mcp_event_subscriptions.sql
+CREATE TABLE IF NOT EXISTS mcp_event_subscriptions (
+    tenant_id text NOT NULL,
+    subscription_id text NOT NULL,
+    workspace_id text NOT NULL,
+    agent_id text NOT NULL,
+    server_id text NOT NULL,
+    event_name text NOT NULL,
+    arguments_json text NOT NULL,
+    delivery_mode text NOT NULL,
+    cursor text,
+    state text NOT NULL,
+    poll_interval_ms bigint NOT NULL DEFAULT 5000,
+    max_age_ms bigint,
+    coalesce_ms bigint NOT NULL DEFAULT 2000,
+    expires_at text NOT NULL,
+    event_count bigint NOT NULL DEFAULT 0,
+    wake_count bigint NOT NULL DEFAULT 0,
+    last_event_at text,
+    last_error text,
+    pending_wake text,
+    created_at text NOT NULL,
+    updated_at text NOT NULL,
+    row_seq bigint NOT NULL,
+    PRIMARY KEY (tenant_id, subscription_id)
+);
+
+CREATE TABLE IF NOT EXISTS mcp_event_seen_ids (
+    tenant_id text NOT NULL,
+    subscription_id text NOT NULL,
+    event_id text NOT NULL,
+    seen_at text NOT NULL,
+    row_seq bigint NOT NULL,
+    PRIMARY KEY (tenant_id, subscription_id, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_mcp_event_sub_active ON mcp_event_subscriptions (tenant_id, state);
+CREATE INDEX IF NOT EXISTS idx_mcp_event_sub_workspace ON mcp_event_subscriptions (tenant_id, workspace_id, state);
+CREATE INDEX IF NOT EXISTS idx_mcp_event_sub_agent ON mcp_event_subscriptions (tenant_id, agent_id, state);
+CREATE INDEX IF NOT EXISTS idx_mcp_event_sub_server ON mcp_event_subscriptions (tenant_id, server_id, state);
+CREATE INDEX IF NOT EXISTS idx_mcp_event_seen_at ON mcp_event_seen_ids (tenant_id, subscription_id, seen_at);
+
 CREATE TABLE IF NOT EXISTS node_assignment (
     tenant_id text NOT NULL,
     agent_id text NOT NULL,
@@ -4395,6 +4437,17 @@ CREATE OR REPLACE TRIGGER row_seq_from_tenant_counter BEFORE INSERT ON mcp_oauth
     FOR EACH ROW EXECUTE FUNCTION trg_row_seq_from_tenant_counter();
 CREATE OR REPLACE TRIGGER row_seq_save AFTER INSERT ON mcp_oauth_tokens
     FOR EACH STATEMENT EXECUTE FUNCTION trg_row_seq_save();
+CREATE OR REPLACE TRIGGER row_seq_from_tenant_counter BEFORE INSERT ON mcp_event_subscriptions
+    FOR EACH ROW EXECUTE FUNCTION trg_row_seq_from_tenant_counter();
+CREATE OR REPLACE TRIGGER row_seq_save AFTER INSERT ON mcp_event_subscriptions
+    FOR EACH STATEMENT EXECUTE FUNCTION trg_row_seq_save();
+CREATE OR REPLACE TRIGGER row_seq_from_tenant_counter BEFORE INSERT ON mcp_event_seen_ids
+    FOR EACH ROW EXECUTE FUNCTION trg_row_seq_from_tenant_counter();
+CREATE OR REPLACE TRIGGER row_seq_save AFTER INSERT ON mcp_event_seen_ids
+    FOR EACH STATEMENT EXECUTE FUNCTION trg_row_seq_save();
+ALTER TABLE mcp_event_subscriptions DROP CONSTRAINT IF EXISTS mcp_event_subscriptions_workspace_id_fkey, ADD CONSTRAINT mcp_event_subscriptions_workspace_id_fkey FOREIGN KEY (tenant_id, workspace_id) REFERENCES workspace (tenant_id, id) ON DELETE CASCADE;
+ALTER TABLE mcp_event_subscriptions DROP CONSTRAINT IF EXISTS mcp_event_subscriptions_agent_id_fkey, ADD CONSTRAINT mcp_event_subscriptions_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES agent_session (tenant_id, id) ON DELETE CASCADE;
+ALTER TABLE mcp_event_seen_ids DROP CONSTRAINT IF EXISTS mcp_event_seen_ids_subscription_id_fkey, ADD CONSTRAINT mcp_event_seen_ids_subscription_id_fkey FOREIGN KEY (tenant_id, subscription_id) REFERENCES mcp_event_subscriptions (tenant_id, subscription_id) ON DELETE CASCADE;
 CREATE OR REPLACE TRIGGER row_seq_from_tenant_counter BEFORE INSERT ON node_assignment
     FOR EACH ROW EXECUTE FUNCTION trg_row_seq_from_tenant_counter();
 CREATE OR REPLACE TRIGGER row_seq_save AFTER INSERT ON node_assignment

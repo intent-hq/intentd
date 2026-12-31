@@ -114,6 +114,7 @@
     "host:members-changed",
     "identity:auth-changed",
     "line-attribution:updated",
+    "mcp.events:subscription-changed",
     "mcp.servers:status-changed",
     "mcp:notification",
     "note:created",

@@ -299,6 +299,8 @@ read linear.listWorkflowStates
 read linear.searchIssues
 mutating linear.updateIssue
 read linear.viewer
+mutating mcp.events.cancel
+read mcp.events.list
 forbidden-to-agent mcp.oauth.delete
 forbidden-to-agent mcp.oauth.get
 forbidden-to-agent mcp.oauth.list

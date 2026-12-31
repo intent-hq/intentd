@@ -174,6 +174,8 @@ pub use keyed_job_repo::{
 mod identity_transition_repo;
 pub use idempotency_repo::{IdempotencyClaim, IdempotencyReservation, IDEMPOTENCY_CLAIM_TTL};
 mod known_repo_repo;
+mod mcp_events_repo;
+pub use mcp_events_repo::{McpEventSubscriptionRow, MAX_SEEN_EVENT_IDS_PER_SUBSCRIPTION};
 mod mcp_oauth_repo;
 mod message_payload;
 mod message_thumbnails;

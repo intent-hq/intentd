@@ -42,9 +42,93 @@ import { createInterface } from 'node:readline';
 import { createServer } from 'node:http';
 
 const MODERN_MODE = process.argv.includes('--modern');
+const EVENTS_MODE = process.argv.includes('--events');
 const MODERN_VERSION = '2026-07-28';
 const META_PROTOCOL_VERSION = 'io.modelcontextprotocol/protocolVersion';
 const META_SERVER_INFO = 'io.modelcontextprotocol/serverInfo';
+const META_SUBSCRIPTION_ID = 'io.modelcontextprotocol/subscriptionId';
+const EVENTS_EXT_ID = 'io.modelcontextprotocol/events';
+
+const MODERN_EVENTS = [
+  {
+    name: 'turn.ready',
+    title: 'Turn Ready',
+    description: 'Fires when a turn is ready',
+    delivery: ['push', 'poll'],
+    inputSchema: {
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      type: 'object',
+      properties: {
+        room_id: { type: 'string', 'x-mcp-header': 'Room' },
+      },
+    },
+    payloadSchema: {
+      type: 'object',
+      properties: { message: { type: 'string' } },
+    },
+  },
+  {
+    name: 'poll.only',
+    title: 'Poll Only Event',
+    description: 'Event supporting poll delivery only',
+    delivery: ['poll'],
+    inputSchema: {
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      type: 'object',
+      properties: {
+        topic: { type: 'string' },
+      },
+    },
+    payloadSchema: {
+      type: 'object',
+      properties: { note: { type: 'string' } },
+    },
+  },
+];
+
+let eventSeq = 0;
+const eventLog = [];
+let accessRevoked = false;
+const eventStreams = new Set(); // { res, eventName, subId }
+
+function pushEventToStreams(occurrence) {
+  for (const stream of eventStreams) {
+    if (stream.eventName !== occurrence.name) continue;
+    const note = {
+      jsonrpc: '2.0',
+      method: 'notifications/events/event',
+      params: {
+        ...occurrence,
+        _meta: { [META_SUBSCRIPTION_ID]: stream.subId },
+      },
+    };
+    try {
+      stream.res.write(`data: ${JSON.stringify(note)}\n\n`);
+    } catch {
+      eventStreams.delete(stream);
+    }
+  }
+}
+
+function terminateAllEventStreams() {
+  for (const stream of eventStreams) {
+    const note = {
+      jsonrpc: '2.0',
+      method: 'notifications/events/terminated',
+      params: {
+        error: { code: -32024, message: 'Forbidden', data: { reason: 'Access revoked' } },
+        _meta: { [META_SUBSCRIPTION_ID]: stream.subId },
+      },
+    };
+    try {
+      stream.res.write(`data: ${JSON.stringify(note)}\n\n`);
+      stream.res.end();
+    } catch {
+      // ignore
+    }
+  }
+  eventStreams.clear();
+}
 
 const TOOLS = [
   { name: 'echo', description: 'Echo back input', inputSchema: { type: 'object' } },
@@ -122,19 +206,95 @@ function respondModern(msg, headers = null) {
     };
   }
   switch (msg.method) {
-    case 'server/discover':
+    case 'server/discover': {
+      const capabilities = { tools: { listChanged: true } };
+      if (EVENTS_MODE) {
+        capabilities.extensions = { [EVENTS_EXT_ID]: { listChanged: true } };
+      }
       return {
         jsonrpc: '2.0',
         id: msg.id,
         result: {
           resultType: 'complete',
           supportedVersions: [MODERN_VERSION],
-          capabilities: { tools: { listChanged: true } },
+          capabilities,
           _meta: modernMeta(),
           ttlMs: 60000,
           cacheScope: 'public',
         },
       };
+    }
+    case 'events/list': {
+      if (!EVENTS_MODE) {
+        return {
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32601, message: 'Events extension not enabled' },
+        };
+      }
+      if (headers && headers['mcp-method'] !== 'events/list') {
+        return {
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32020, message: 'Missing Mcp-Method header' },
+        };
+      }
+      return {
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          resultType: 'complete',
+          events: MODERN_EVENTS,
+          _meta: modernMeta(),
+          ttlMs: 60000,
+          cacheScope: 'public',
+        },
+      };
+    }
+    case 'events/poll': {
+      if (!EVENTS_MODE) {
+        return {
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32601, message: 'Events extension not enabled' },
+        };
+      }
+      if (accessRevoked) {
+        return {
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32024, message: 'Forbidden', data: { reason: 'Access revoked' } },
+        };
+      }
+      const eventName = msg.params?.name ?? '';
+      if (headers && (headers['mcp-method'] !== 'events/poll' || headers['mcp-name'] !== eventName)) {
+        return {
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32020, message: 'Header mismatch for events/poll' },
+        };
+      }
+      const reqCursor = msg.params?.cursor ?? null;
+      const afterSeq = reqCursor && reqCursor.startsWith('c-') ? Number(reqCursor.slice(2)) : null;
+      const matched =
+        afterSeq === null
+          ? []
+          : eventLog.filter((e) => e.name === eventName && e.seq > afterSeq);
+      const nextCursor = `c-${eventSeq}`;
+      return {
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          resultType: 'complete',
+          events: matched.map(({ seq: _seq, ...occ }) => occ),
+          cursor: nextCursor,
+          truncated: false,
+          hasMore: false,
+          nextPollMs: 1000,
+          _meta: modernMeta(),
+        },
+      };
+    }
     case 'tools/list': {
       if (headers && headers['mcp-method'] !== 'tools/list') {
         return {
@@ -188,6 +348,43 @@ function respondModern(msg, headers = null) {
             error: { code: -32020, message: 'Header mismatch for tools/call' },
           };
         }
+      }
+      if (name === 'emit_event' && EVENTS_MODE) {
+        eventSeq += 1;
+        const evName = msg.params?.arguments?.eventName ?? 'turn.ready';
+        const evId = msg.params?.arguments?.eventId ?? `evt-${eventSeq}`;
+        const evData = msg.params?.arguments?.data ?? {};
+        const occurrence = {
+          eventId: evId,
+          name: evName,
+          timestamp: new Date().toISOString(),
+          data: evData,
+          cursor: `c-${eventSeq}`,
+        };
+        eventLog.push({ seq: eventSeq, ...occurrence });
+        pushEventToStreams(occurrence);
+        return {
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            resultType: 'complete',
+            content: [{ type: 'text', text: `emitted:${evId}` }],
+            _meta: modernMeta(),
+          },
+        };
+      }
+      if (name === 'revoke_access' && EVENTS_MODE) {
+        accessRevoked = true;
+        terminateAllEventStreams();
+        return {
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            resultType: 'complete',
+            content: [{ type: 'text', text: 'revoked' }],
+            _meta: modernMeta(),
+          },
+        };
       }
       if (name === 'add_tool') {
         extraToolAdded = true;
@@ -385,6 +582,94 @@ function runHttp() {
         res.writeHead(400).end();
         return;
       }
+      if (MODERN_MODE && EVENTS_MODE && msg.method === 'events/stream') {
+        const eventName = msg.params?.name ?? '';
+        const subId = msg.id ?? 1;
+        if (accessRevoked) {
+          res
+            .writeHead(200, { 'content-type': 'application/json' })
+            .end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: subId,
+                error: { code: -32024, message: 'Forbidden', data: { reason: 'Access revoked' } },
+              }),
+            );
+          return;
+        }
+        if (
+          req.headers['mcp-method'] !== 'events/stream' ||
+          req.headers['mcp-name'] !== eventName
+        ) {
+          res
+            .writeHead(400, { 'content-type': 'application/json' })
+            .end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: subId,
+                error: { code: -32020, message: 'Header mismatch for events/stream' },
+              }),
+            );
+          return;
+        }
+        const roomId = msg.params?.arguments?.room_id;
+        if (eventName === 'turn.ready' && roomId !== undefined && req.headers['mcp-param-room'] !== roomId) {
+          res
+            .writeHead(400, { 'content-type': 'application/json' })
+            .end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: subId,
+                error: { code: -32020, message: 'Missing or invalid Mcp-Param-Room header' },
+              }),
+            );
+          return;
+        }
+        res.writeHead(200, {
+          'content-type': 'text/event-stream',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive',
+        });
+        const reqCursor = msg.params?.cursor ?? null;
+        const afterSeq = reqCursor && reqCursor.startsWith('c-') ? Number(reqCursor.slice(2)) : null;
+        const startCursor = afterSeq === null ? `c-${eventSeq}` : reqCursor;
+        res.write(
+          `data: ${JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'notifications/events/active',
+            params: {
+              cursor: startCursor,
+              truncated: false,
+              heartbeatMs: 5000,
+              _meta: { [META_SUBSCRIPTION_ID]: subId },
+            },
+          })}\n\n`,
+        );
+        if (afterSeq !== null) {
+          // Replay events >= afterSeq so reconnect/dedup tests verify duplicate suppression AND new delivery!
+          for (const entry of eventLog) {
+            if (entry.name === eventName && entry.seq >= afterSeq) {
+              const { seq: _seq, ...occ } = entry;
+              res.write(
+                `data: ${JSON.stringify({
+                  jsonrpc: '2.0',
+                  method: 'notifications/events/event',
+                  params: {
+                    ...occ,
+                    _meta: { [META_SUBSCRIPTION_ID]: subId },
+                  },
+                })}\n\n`,
+              );
+            }
+          }
+        }
+        const entry = { res, eventName, subId };
+        eventStreams.add(entry);
+        res.on('close', () => {
+          eventStreams.delete(entry);
+        });
+        return;
+      }
       if (MODERN_MODE && msg.method === 'subscriptions/listen') {
         res.writeHead(200, {
           'content-type': 'text/event-stream',
@@ -402,7 +687,7 @@ function runHttp() {
           })}\n\n`,
         );
         sseSubscribers.add(res);
-        req.on('close', () => {
+        res.on('close', () => {
           sseSubscribers.delete(res);
         });
         return;

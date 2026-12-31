@@ -309,6 +309,8 @@ linear.listWorkflowStates served
 linear.searchIssues served
 linear.updateIssue served
 linear.viewer served
+mcp.events.cancel served
+mcp.events.list served
 mcp.oauth.delete served
 mcp.oauth.get served
 mcp.oauth.list served

@@ -1369,6 +1369,7 @@ pub struct Services {
     /// `mcp.servers:status-changed`. Shared across clones (and with the
     /// composition root, which spawns the monitor + reaps on shutdown).
     mcp_hub: ProcessLocal<Arc<McpHub>>,
+    mcp_events: ProcessLocal<Arc<mcp_events::McpEventsManager>>,
     /// Context engine backing `search.codebase` retrieval (§8). Defaults to the
     /// `auggie`-backed engine; `search.codebase` falls back to the ripgrep/symbol
     /// path when the engine is `Unavailable` (§8.3). Shared across clones.
@@ -2434,6 +2435,10 @@ impl Services {
             specialists_user_tier: SpecialistsUserConfig::Default,
             specialists_bundled_dir: None,
             mcp_hub: ProcessLocal::new("mcp_hub", mcp_hub),
+            mcp_events: ProcessLocal::new(
+                "mcp_events",
+                Arc::new(mcp_events::McpEventsManager::new()),
+            ),
             context_engine: ProcessLocal::new(
                 "context_engine",
                 Arc::new(intent_context::AuggieContextEngine::new()),
@@ -7546,10 +7551,16 @@ impl Services {
         (*self.mcp_hub).clone()
     }
 
+    #[must_use]
+    pub(crate) fn mcp_events(&self) -> Arc<mcp_events::McpEventsManager> {
+        (*self.mcp_events).clone()
+    }
+
     /// Start every enabled, non-disabled external MCP server on daemon boot
-    /// (§18.3). Best-effort; a failed spawn surfaces as an `error` status event.
+    /// (§18.3) and resume persisted active MCP event subscriptions.
     pub async fn start_enabled_mcp_servers(&self) {
         self.mcp_servers_service().start_enabled().await;
+        self.resume_mcp_event_subscriptions().await;
     }
 
     /// The user MCP servers a remote agent of `workspace_id` gets proxied to
@@ -23286,8 +23297,13 @@ impl WorkspaceApi for Services {
     fn mcp_servers_delete(&self, server_id: String) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             Self::require_administrator("mcp.serversDelete")?;
-            self.owned_direct_secret_mutation(direct_secret_ops::Mutation::McpDelete(server_id))
-                .await
+            let out = self
+                .owned_direct_secret_mutation(direct_secret_ops::Mutation::McpDelete(
+                    server_id.clone(),
+                ))
+                .await?;
+            self.cancel_server_mcp_event_subscriptions(&server_id).await;
+            Ok(out)
         })
     }
 
@@ -23304,12 +23320,22 @@ impl WorkspaceApi for Services {
             } else {
                 Self::require_administrator("mcp.serversToggle")?;
             }
-            self.owned_direct_secret_mutation(direct_secret_ops::Mutation::McpToggle(
-                server_id,
-                enabled,
-                workspace_id,
-            ))
-            .await
+            let out = self
+                .owned_direct_secret_mutation(direct_secret_ops::Mutation::McpToggle(
+                    server_id.clone(),
+                    enabled,
+                    workspace_id.clone(),
+                ))
+                .await?;
+            if !enabled {
+                if let Some(ws) = &workspace_id {
+                    self.cancel_workspace_server_mcp_event_subscriptions(ws, &server_id)
+                        .await;
+                } else {
+                    self.cancel_server_mcp_event_subscriptions(&server_id).await;
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -23514,6 +23540,97 @@ impl WorkspaceApi for Services {
                     args,
                     timeout_ms,
                 )
+                .await
+        })
+    }
+
+    fn mcp_events_list(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        agent_id: Option<String>,
+        include_inactive: bool,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            Self::require_administrator("mcp.events.list")?;
+            self.list_mcp_event_subscriptions_json(
+                workspace_id.as_ref().map(WorkspaceId::as_str),
+                agent_id.as_deref(),
+                include_inactive,
+            )
+            .await
+        })
+    }
+
+    fn mcp_events_cancel(
+        &self,
+        subscription_id: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            Self::require_administrator("mcp.events.cancel")?;
+            self.cancel_mcp_event_subscription(&subscription_id, None)
+                .await
+        })
+    }
+
+    fn mcp_list_events(
+        &self,
+        server_id: String,
+        workspace_id: Option<WorkspaceId>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_host_execution("mcp.listEvents").await?;
+            if let Some(ws) = workspace_id.as_ref() {
+                self.require_member(ws).await?;
+            }
+            self.mcp_servers_service()
+                .agent_list_events(workspace_id.as_ref().map(WorkspaceId::as_str), &server_id)
+                .await
+        })
+    }
+
+    fn mcp_subscribe_event(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_host_execution("mcp.subscribeEvent").await?;
+            self.require_member(&workspace_id).await?;
+            self.subscribe_mcp_event(&workspace_id, &agent_id, params)
+                .await
+        })
+    }
+
+    fn mcp_list_event_subscriptions(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        include_inactive: bool,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_host_execution("mcp.listEventSubscriptions")
+                .await?;
+            self.require_member(&workspace_id).await?;
+            self.list_mcp_event_subscriptions_json(
+                Some(workspace_id.as_str()),
+                Some(agent_id.as_str()),
+                include_inactive,
+            )
+            .await
+        })
+    }
+
+    fn mcp_unsubscribe_event(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        subscription_id: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_host_execution("mcp.unsubscribeEvent").await?;
+            self.require_member(&workspace_id).await?;
+            self.cancel_mcp_event_subscription(&subscription_id, Some((&workspace_id, &agent_id)))
                 .await
         })
     }
@@ -44920,6 +45037,7 @@ pub mod event {}
 // Agent-Ecosystem modules (§18).
 mod instructions;
 mod mcp_client;
+pub mod mcp_events;
 mod mcp_oauth;
 mod mcp_servers;
 mod plugins;
