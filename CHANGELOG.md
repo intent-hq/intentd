@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.574] - 2026-12-31
+
+### 🚀 Features
+
+- *(mcp)* Upgrade MCP client and built-in servers to 2026-07-28 ([#4789](https://github.com/intent-hq/intentd/pull/4789))
+
+### 🐛 Bug Fixes
+
+- Classify initial agent message as request in condensed timeline ([#4786](https://github.com/intent-hq/intentd/pull/4786))
+
+
 ## [0.11.573] - 2026-12-30
 
 ### 🐛 Bug Fixes
