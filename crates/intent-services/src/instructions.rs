@@ -103,7 +103,35 @@ pub(crate) struct InstructionSet {
     /// on the latest harness set: older stamped sessions keep their exact
     /// text, and `None` leaves every prompt untouched.
     pub plain_folder: Option<&'static PlainFolderDoctrine>,
+    /// What a delegated or background agent's prompt leaves out. `None` on
+    /// older sets, whose sessions keep their exact text.
+    pub delegated: Option<&'static DelegatedDoctrine>,
 }
+
+/// The prompt of an agent that works for another agent: guidance about the
+/// user's chat and the workspace card belongs to the lead agent only.
+pub(crate) struct DelegatedDoctrine {
+    /// `## ` sections left out of the bundled bodies.
+    pub omitted_sections: &'static [&'static str],
+    /// Added after `common`: who reads the result, and the link syntax that
+    /// still applies to notes.
+    pub note: &'static str,
+}
+
+static DELEGATED_V3_25: DelegatedDoctrine = DelegatedDoctrine {
+    omitted_sections: &[
+        "Follow-up Workspaces",
+        "Open workspace files in the app",
+        "Link other workspaces",
+        "Link other agents",
+        "Show media",
+        "Response Organization",
+        "Rich Chat Rendering",
+        "Workspace Status Message",
+        "Workspace Title",
+    ],
+    note: instr!("v3.25", "delegated"),
+};
 
 /// The plain-folder replacements for one harness set's git and forge text.
 pub(crate) struct PlainFolderDoctrine {
@@ -175,6 +203,7 @@ pub(crate) static V1: InstructionSet = InstructionSet {
     pr_description: PR_DESCRIPTION,
     single_workspace_fallback: false,
     plain_folder: None,
+    delegated: None,
 };
 
 /// The v1.1 instruction set (`resources/agent-instructions/v1.1/`): a
@@ -203,6 +232,7 @@ pub(crate) static V1_1: InstructionSet = InstructionSet {
     pr_description: instr!("v1.1", "pr-description"),
     single_workspace_fallback: false,
     plain_folder: None,
+    delegated: None,
 };
 
 /// Harness v2 keeps every v1.1 instruction body except the common guidance,
@@ -265,6 +295,7 @@ pub(crate) static V3_4: InstructionSet = InstructionSet {
 pub(crate) static V3_5: InstructionSet = InstructionSet {
     common: instr!("v3.5", "common"),
     plain_folder: Some(&PLAIN_FOLDER_V3_5),
+    delegated: None,
     ..V3_4
 };
 
@@ -341,6 +372,13 @@ pub(crate) static V3_20: InstructionSet = InstructionSet {
 pub(crate) static V3_22: InstructionSet = InstructionSet {
     common: instr!("v3.22", "common"),
     ..V3_20
+};
+
+/// Harness 3.25 keeps 3.22's bodies and leaves the user-chat and
+/// workspace-card sections out of delegated agents' prompts.
+pub(crate) static V3_25: InstructionSet = InstructionSet {
+    delegated: Some(&DELEGATED_V3_25),
+    ..V3_22
 };
 
 /// Utility agents that don't get the workspace instruction layer (port of
@@ -670,20 +708,39 @@ pub(crate) fn get_instruction_with_common_for(
     agent_type: &str,
     features: &AgentFeaturesSettings,
 ) -> String {
-    get_instruction_with_common_in(set, agent_type, features, false)
+    get_instruction_with_common_in(set, agent_type, features, false, false)
 }
 
 /// [`get_instruction_with_common_for`] for a workspace that may be a plain
 /// folder: when `plain_folder` is true (see [`plain_folder_gated`]) the
-/// `common` layer goes through [`plain_folder_common`].
+/// `common` layer goes through [`plain_folder_common`]. `delegated` leaves
+/// out what only a lead agent needs ([`InstructionSet::delegated`]).
 pub(crate) fn get_instruction_with_common_in(
     set: &'static InstructionSet,
     agent_type: &str,
     features: &AgentFeaturesSettings,
     plain_folder: bool,
+    delegated: bool,
 ) -> String {
-    let composed = compose(set, agent_type, features, plain_folder);
+    let composed = compose(set, agent_type, features, plain_folder, delegated);
     plain_folder_rewrite(set, composed, plain_folder)
+}
+
+/// `body` without the sections a delegated agent has no use for.
+fn without_lead_sections(
+    doctrine: Option<&DelegatedDoctrine>,
+    body: Cow<'static, str>,
+) -> Cow<'static, str> {
+    let Some(doctrine) = doctrine else {
+        return body;
+    };
+    let trimmed = doctrine
+        .omitted_sections
+        .iter()
+        .fold(body.into_owned(), |text, heading| {
+            remove_section(&text, heading)
+        });
+    Cow::Owned(trimmed.trim_end().to_string())
 }
 
 fn compose(
@@ -691,7 +748,9 @@ fn compose(
     agent_type: &str,
     features: &AgentFeaturesSettings,
     plain_folder: bool,
+    delegated: bool,
 ) -> String {
+    let doctrine = set.delegated.filter(|_| delegated);
     let specific: Cow<'static, str> = if agent_type == "workspace-agent" {
         gated_workspace_agent(set, features)
     } else if agent_type == "task-breakdown" {
@@ -699,7 +758,14 @@ fn compose(
     } else {
         Cow::Borrowed(get_instruction_by_id(set, agent_type, true).unwrap_or(set.workspace))
     };
-    let common = plain_folder_common(set, gated_common(set, features), plain_folder);
+    let specific = without_lead_sections(doctrine, specific);
+    let mut common = without_lead_sections(
+        doctrine,
+        plain_folder_common(set, gated_common(set, features), plain_folder),
+    );
+    if let Some(doctrine) = doctrine {
+        common = Cow::Owned(format!("{common}\n\n{}", doctrine.note));
+    }
     if agent_type == "common" {
         return common.into_owned();
     }
@@ -715,7 +781,7 @@ fn compose(
     if set.single_workspace_fallback && get_instruction_by_id(set, agent_type, false).is_none() {
         return format!("{common}\n\n---\n\n{specific}");
     }
-    let workspace = set.workspace;
+    let workspace = without_lead_sections(doctrine, Cow::Borrowed(set.workspace));
     format!("{common}\n\n---\n\n{workspace}\n\n---\n\n{specific}")
 }
 
@@ -774,7 +840,7 @@ mod tests {
             "ws.agent.reportBlocker(reason)",
         ];
         let latest = crate::harness::latest_entry().doctrine.instructions;
-        assert!(std::ptr::eq(latest, &raw const V3_22));
+        assert!(std::ptr::eq(latest, &raw const V3_25));
         for (set, guidance_list, waiting) in [
             (&V3_8, V3_8_GUIDANCE, true),
             (latest, V3_10_GUIDANCE, false),
@@ -1473,7 +1539,7 @@ mod tests {
             assert!(!plain_folder_gated(set, Some(&plain)), "harness {version}");
             // Even a forced flag cannot change an older set's text.
             assert_eq!(
-                get_instruction_with_common_in(set, "interactive", &all_on(), true),
+                get_instruction_with_common_in(set, "interactive", &all_on(), true, false),
                 get_instruction_with_common_for(set, "interactive", &all_on()),
                 "harness {version}"
             );
@@ -1489,9 +1555,9 @@ mod tests {
             .note;
         {
             let features = all_on();
-            let git = get_instruction_with_common_in(set, "common", &features, false);
+            let git = get_instruction_with_common_in(set, "common", &features, false, false);
             assert_eq!(git, gated_common(set, &features).as_ref());
-            let plain = get_instruction_with_common_in(set, "common", &features, true);
+            let plain = get_instruction_with_common_in(set, "common", &features, true, false);
             for heading in PLAIN_FOLDER_COMMON_SECTIONS {
                 // Every removed heading exists in the git body (no stale
                 // marker), except the section 3.10 dropped; 3.8 still has it.
@@ -1521,7 +1587,7 @@ mod tests {
         }
         // Background one-shots carry no common layer, so nothing changes.
         assert_eq!(
-            get_instruction_with_common_in(set, "commit-message", &all_on(), true),
+            get_instruction_with_common_in(set, "commit-message", &all_on(), true, false),
             get_instruction_with_common_for(set, "commit-message", &all_on())
         );
     }
@@ -1553,7 +1619,7 @@ mod tests {
             "task-breakdown",
         ] {
             let git = get_instruction_with_common_for(set, agent_type, &all_on());
-            let plain = get_instruction_with_common_in(set, agent_type, &all_on(), true);
+            let plain = get_instruction_with_common_in(set, agent_type, &all_on(), true, false);
             for (from, to) in doctrine.rewrites {
                 assert!(!plain.contains(from), "{agent_type}: {from}");
                 if git.contains(from) {

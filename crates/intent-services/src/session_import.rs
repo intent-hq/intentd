@@ -86,12 +86,12 @@ pub struct ImportSessionParams {
 /// The session store layout a provider keeps on disk, when Intent relocates
 /// sessions itself instead of asking the adapter to fork.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StoreLayout {
+pub(crate) enum StoreLayout {
     /// `<claude config dir>/projects/<slug(cwd)>/<sessionId>.jsonl`.
     Claude,
 }
 
-fn store_layout(provider_id: &str) -> Option<StoreLayout> {
+pub(crate) fn store_layout(provider_id: &str) -> Option<StoreLayout> {
     if provider_id == "claude-code" {
         return Some(StoreLayout::Claude);
     }
@@ -153,7 +153,7 @@ fn base36(mut n: u32) -> String {
 }
 
 /// A provider session id that is safe as a file name.
-fn safe_session_id(id: &str) -> bool {
+pub(crate) fn safe_session_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 200
         && id
@@ -162,7 +162,7 @@ fn safe_session_id(id: &str) -> bool {
 }
 
 /// Find `<projects>/*/<session_id>.jsonl`.
-fn find_claude_session(projects: &Path, session_id: &str) -> Option<PathBuf> {
+pub(crate) fn find_claude_session(projects: &Path, session_id: &str) -> Option<PathBuf> {
     let file = format!("{session_id}.jsonl");
     std::fs::read_dir(projects)
         .ok()?
@@ -937,25 +937,35 @@ fn session_error(session_id: &str, message: &str) -> Error {
 
 /// The Claude config folder of a launch: the overlay's `CLAUDE_CONFIG_DIR`,
 /// else the daemon's, else `~/.claude`.
-fn claude_config_dir(overlay: Option<&intent_acp::ProfileEnv>) -> PathBuf {
+pub(crate) fn claude_config_dir(overlay: Option<&intent_acp::ProfileEnv>) -> PathBuf {
+    env_dir(overlay, "CLAUDE_CONFIG_DIR", ".claude")
+}
+
+/// A provider's home folder for a launch: the overlay's `variable`, else the
+/// daemon's, else `<home>/<fallback>`.
+pub(crate) fn env_dir(
+    overlay: Option<&intent_acp::ProfileEnv>,
+    variable: &str,
+    fallback: &str,
+) -> PathBuf {
     if let Some(overlay) = overlay {
         for (key, value) in overlay.entries() {
-            if key == "CLAUDE_CONFIG_DIR" {
+            if key == variable {
                 if let Some(value) = value.filter(|v| !v.is_empty()) {
                     return PathBuf::from(value);
                 }
             }
         }
     }
-    std::env::var_os("CLAUDE_CONFIG_DIR")
+    std::env::var_os(variable)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME")
                 .filter(|v| !v.is_empty())
-                .map(|home| PathBuf::from(home).join(".claude"))
+                .map(|home| PathBuf::from(home).join(fallback))
         })
-        .unwrap_or_else(|| PathBuf::from(".claude"))
+        .unwrap_or_else(|| PathBuf::from(fallback))
 }
 
 /// How one provider's paging ended.

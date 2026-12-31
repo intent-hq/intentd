@@ -341,6 +341,38 @@ async fn read_overrides(store: &Store) -> Map<String, Value> {
     }
 }
 
+/// Start of the block the app writes into the user's rules to teach the lead
+/// agent to keep the workspace's Overview, e.g. `<!-- intent-overview v4 -->`.
+const OVERVIEW_BLOCK_START: &str = "<!-- intent-overview ";
+const OVERVIEW_BLOCK_END: &str = "<!-- /intent-overview ";
+
+/// Drop the Overview block from every override: only the lead agent keeps
+/// the Overview. An unclosed block stays.
+fn without_overview_block(overrides: &mut Map<String, Value>) {
+    for rule in overrides.values_mut() {
+        let Some(content) = rule.get_mut("content") else {
+            continue;
+        };
+        let Some(text) = content.as_str() else {
+            continue;
+        };
+        let Some((before, rest)) = text.split_once(OVERVIEW_BLOCK_START) else {
+            continue;
+        };
+        let Some((_, end)) = rest.split_once(OVERVIEW_BLOCK_END) else {
+            continue;
+        };
+        let Some((_, after)) = end.split_once("-->") else {
+            continue;
+        };
+        *content = Value::String(
+            format!("{}\n\n{}", before.trim_end(), after.trim_start())
+                .trim()
+                .to_string(),
+        );
+    }
+}
+
 /// The enabled, non-empty override body for `rule_type`, if any.
 fn enabled_override(overrides: &Map<String, Value>, rule_type: &str) -> Option<String> {
     let cfg = overrides.get(rule_type)?;
@@ -392,6 +424,7 @@ pub(crate) async fn get_specialization_rules(
         agent_type,
         agent_features,
         false,
+        false,
     )
     .await
     .0
@@ -429,7 +462,8 @@ impl SpecializationSource {
 /// (H2): tier 1/2 user-supplied content is unversioned, only the bundled
 /// built-in comes from `set`. `plain_folder` (from
 /// [`crate::instructions::plain_folder_gated`]) swaps the bundled git and
-/// forge guidance for the plain-folder note.
+/// forge guidance for the plain-folder note, and `delegated` leaves out the
+/// bundled guidance only a lead agent needs.
 ///
 /// Returns the text with the tier that supplied it.
 pub(crate) async fn get_specialization_rules_sourced(
@@ -439,6 +473,7 @@ pub(crate) async fn get_specialization_rules_sourced(
     agent_type: &str,
     agent_features: &intent_core::settings_file::AgentFeaturesSettings,
     plain_folder: bool,
+    delegated: bool,
 ) -> (String, SpecializationSource) {
     // 1. User-settings override (highest precedence — settings win over file/bundled).
     let overrides = read_overrides(store).await;
@@ -465,6 +500,7 @@ pub(crate) async fn get_specialization_rules_sourced(
             agent_type,
             agent_features,
             plain_folder,
+            delegated,
         ),
         SpecializationSource::Bundled,
     )
@@ -771,7 +807,10 @@ async fn assemble_system_prompt_layers(
     // plain-folder note (latest harness only).
     let plain_folder =
         crate::instructions::plain_folder_gated(entry.doctrine.instructions, workspace);
-    let overrides = read_overrides(store).await;
+    let mut overrides = read_overrides(store).await;
+    if is_sub_agent && entry.doctrine.instructions.delegated.is_some() {
+        without_overview_block(&mut overrides);
+    }
     let mut parts: Vec<(LayerTag, String)> = Vec::new();
     let mut hidden_skills = Vec::new();
     let mut provider_sections = Vec::new();
@@ -791,6 +830,7 @@ async fn assemble_system_prompt_layers(
             agent_type,
             agent_features,
             plain_folder,
+            is_sub_agent,
         )
         .await;
         if !specialization.trim().is_empty() {

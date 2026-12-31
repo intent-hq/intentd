@@ -8236,6 +8236,7 @@ impl AgentManager {
         // inherit the old count and hit the cap early.
         self.services.take_truncation_redrive(agent_id);
         self.services.take_background_job_reminder(agent_id);
+        self.services.take_self_compaction(agent_id);
         self.services.clear_truncation_redrives(agent_id);
         // The aborted worker's quota failover chain (PROTOCOL §5.54) belongs
         // to the aborted turn; the next worker re-arms its own.
@@ -8467,6 +8468,7 @@ impl AgentManager {
         // inherit the old count and hit the cap early.
         self.services.take_truncation_redrive(agent_id);
         self.services.take_background_job_reminder(agent_id);
+        self.services.take_self_compaction(agent_id);
         self.services.clear_truncation_redrives(agent_id);
         // Persist the streamed-so-far assistant content as an interrupted
         // assistant row, stamped with the interruption reason (+ sender
@@ -12772,6 +12774,7 @@ impl AgentManager {
         self.services.clear_truncation_redrives(agent_id);
         self.services.take_truncation_redrive(agent_id);
         self.services.take_background_job_reminder(agent_id);
+        self.services.take_self_compaction(agent_id);
         if let Some(turn) = failed_turn {
             self.release_in_flight_slot(agent_id, turn);
         }
@@ -14226,6 +14229,22 @@ impl AgentManager {
             false
         };
         if !self.contains(agent_id) {
+            // No process holds the saved session now, so its old tool images
+            // can go before the new one loads it.
+            if let Some(session_id) = &session.acp_session_id {
+                boxed_await(|| {
+                    crate::session_images::prune_before_reopen(
+                        crate::session_images::ReopenedSession {
+                            provider: resolved.provider.id,
+                            model: session.model.as_deref(),
+                            session_id,
+                            overlay: opts.profile_env,
+                            keep_turns: settings.agents.image_retention_turns,
+                        },
+                    )
+                })
+                .await;
+            }
             // Derive the agent type from the session's specialist `agentType`
             // frontmatter (SP-B); falls back to the default interactive type so
             // plain agents and specialists without `agentType` are unchanged.
@@ -17438,20 +17457,28 @@ async fn run_message_worker(
     // than starting a new one (an idle-timeout warning turn, a truncation
     // nudge, a stale or requeued redelivery): no timed return home there.
     let mut continuation_turn = false;
-    // A compaction turn (intent-hq/intent#10787) is only ever the worker's
-    // first turn. The guard settles it as cancelled if the worker is aborted
-    // before the turn ends; every other exit settles it explicitly.
+    // A compaction turn (intent-hq/intent#10787) is the worker's first turn,
+    // or runs between two turns (`compaction::plan_turn_boundary`). The guard
+    // settles it as cancelled if the worker is aborted before the turn ends;
+    // every other exit settles it explicitly.
     let mut compaction_guard = options.compaction.as_ref().map(|turn| {
         tracing::debug!(agent = %agent_id, compaction = %turn.id, "compaction turn starting");
         compaction::CompactionGuard::new(&mgr.services, &agent_id)
     });
-    // Whether the worker's latest turn was a compaction: a compaction-only
-    // worker (`agent.compact` with no `thenMessage`, every auto-compaction)
-    // gives the user nothing new to read, so it raises no Unread mark at the
-    // end (PROTOCOL §5.5). A later real turn from the drain clears it.
-    let mut last_turn_was_compaction: bool;
+    // Whether the worker ran a turn that was not a compaction: a
+    // compaction-only worker (`agent.compact` with no `thenMessage`, every
+    // idle auto-compaction) gives the user nothing new to read, so it raises
+    // no Unread mark at the end (PROTOCOL §5.5).
+    let mut ran_real_turn = false;
+    // The agent asked for the compaction now running (`ws.agent.compact`):
+    // continue its work once it ends.
+    let mut resume_after_compaction = false;
     'outer: loop {
-        last_turn_was_compaction = options.compaction.is_some();
+        ran_real_turn |= options.compaction.is_none();
+        // A system turn to inject before the queue drains, with its
+        // `metadata.type`, and whether this pass completed a turn normally.
+        let mut system_turn: Option<(String, &'static str)> = None;
+        let mut turn_completed = false;
         mgr.track_discussion_turn(&agent_id, &options);
         if crate::discussion_activity::is_discussion(options.message_metadata.as_ref()) {
             let turn = options.turn_id.as_deref().expect("discussion turn id");
@@ -17874,7 +17901,7 @@ async fn run_message_worker(
                         // stays attributable. An unwatched background job
                         // reminder armed by `run_prompt_turn` takes the same
                         // path, tagged `{"type": "background_job_reminder"}`.
-                        let redrive = if mgr.services.take_truncation_redrive(&agent_id) {
+                        system_turn = if mgr.services.take_truncation_redrive(&agent_id) {
                             tracing::warn!(
                                 agent = %agent_id,
                                 "suspected-truncated turn — injecting the auto-redrive nudge (monorepo#2863)"
@@ -17891,51 +17918,7 @@ async fn run_message_worker(
                                     (reminder, "background_job_reminder")
                                 })
                         };
-                        if let Some((nudge, nudge_type)) = redrive {
-                            let nudge_turn_id = new_message_id();
-                            let nudge_metadata = json!({ "type": nudge_type });
-                            user_persisted = boxed_await(|| {
-                                persist_user(
-                                    &mgr,
-                                    &agent_id,
-                                    &workspace_id,
-                                    &nudge,
-                                    None,
-                                    None,
-                                    Some(&nudge_metadata),
-                                    Some(&nudge_turn_id),
-                                    false,
-                                )
-                            })
-                            .await;
-                            content = nudge;
-                            continuation_turn = true;
-                            options = TurnOptions {
-                                turn_id: Some(nudge_turn_id),
-                                message_metadata: Some(nudge_metadata),
-                                ..TurnOptions::default()
-                            };
-                            // New message → fresh silent-redrive budget
-                            // (monorepo#764).
-                            silent_redrive_used = false;
-                            // Fail closed (#547): a nudge row that never
-                            // reached the transcript must not drive a turn.
-                            if !user_persisted {
-                                boxed_await(|| {
-                                    handle_drain_persist_failure(
-                                        &mgr,
-                                        &agent_id,
-                                        &workspace_id,
-                                        &content,
-                                        &options,
-                                    )
-                                })
-                                .await;
-                                mgr.release_in_flight_slot(&agent_id, admission);
-                                break 'outer;
-                            }
-                            continue 'outer;
-                        }
+                        turn_completed = stop_reason != StopReason::Cancelled;
                     }
                     Some(Err(e)) => {
                         if spurious_cancel_error(&e) {
@@ -18519,6 +18502,90 @@ async fn run_message_worker(
                 }
             }
         }
+        // Turn boundary: the slot is still held and nothing is dequeued yet.
+        // A turn that ended normally may be followed by a compaction, and a
+        // compaction the agent asked for by the turn that continues its work.
+        if system_turn.is_none() {
+            let boundary = if turn_completed {
+                boxed_await(|| compaction::plan_turn_boundary(&mgr, &agent_id, &workspace_id)).await
+            } else if std::mem::take(&mut resume_after_compaction) {
+                if mgr.services.compaction_was_cancelled(&agent_id) {
+                    // The user stopped the agent. Its completion was held
+                    // back for the continuation, so publish it now.
+                    boxed_await(|| {
+                        mgr.services
+                            .publish_held_back_idle(&agent_id, &workspace_id)
+                    })
+                    .await;
+                    compaction::TurnBoundary::Drain
+                } else {
+                    compaction::TurnBoundary::Resume
+                }
+            } else {
+                compaction::TurnBoundary::Drain
+            };
+            match boundary {
+                compaction::TurnBoundary::Drain => {}
+                compaction::TurnBoundary::Compact {
+                    prompt,
+                    options: compaction_options,
+                    resume,
+                } => {
+                    compaction_guard =
+                        Some(compaction::CompactionGuard::new(&mgr.services, &agent_id));
+                    resume_after_compaction = resume;
+                    content = prompt;
+                    options = *compaction_options;
+                    user_persisted = true;
+                    silent_redrive_used = false;
+                    continue 'outer;
+                }
+                compaction::TurnBoundary::Resume => {
+                    system_turn = Some((
+                        crate::harness::latest().self_compaction_continuation(),
+                        "self_compaction",
+                    ));
+                }
+            }
+        }
+        if let Some((nudge, nudge_type)) = system_turn {
+            let nudge_turn_id = new_message_id();
+            let nudge_metadata = json!({ "type": nudge_type });
+            user_persisted = boxed_await(|| {
+                persist_user(
+                    &mgr,
+                    &agent_id,
+                    &workspace_id,
+                    &nudge,
+                    None,
+                    None,
+                    Some(&nudge_metadata),
+                    Some(&nudge_turn_id),
+                    false,
+                )
+            })
+            .await;
+            content = nudge;
+            continuation_turn = true;
+            options = TurnOptions {
+                turn_id: Some(nudge_turn_id),
+                message_metadata: Some(nudge_metadata),
+                ..TurnOptions::default()
+            };
+            // New message → fresh silent-redrive budget (monorepo#764).
+            silent_redrive_used = false;
+            // Fail closed (#547): a nudge row that never reached the
+            // transcript must not drive a turn.
+            if !user_persisted {
+                boxed_await(|| {
+                    handle_drain_persist_failure(&mgr, &agent_id, &workspace_id, &content, &options)
+                })
+                .await;
+                mgr.release_in_flight_slot(&agent_id, admission);
+                break 'outer;
+            }
+            continue 'outer;
+        }
         // Archived-workspace gate (intent-hq/monorepo#2513): the archive
         // sweep keeps pending queues persisted and the enqueue paths
         // (`try_drain_queue` / `deliver_wake_message`) park messages while
@@ -19061,8 +19128,7 @@ async fn run_message_worker(
     // but only for TOP-LEVEL FOREGROUND agents (monorepo#1781): a delegated
     // child or background agent's completion is surfaced to its
     // parent/coordinator, not the user.
-    if !last_turn_was_compaction
-        && boxed_await(|| should_raise_turn_end_unread(&mgr.services, &agent_id)).await
+    if ran_real_turn && boxed_await(|| should_raise_turn_end_unread(&mgr.services, &agent_id)).await
     {
         if let Err(e) = boxed_await(|| {
             mgr.services

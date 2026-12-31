@@ -58,7 +58,7 @@ mod tests {
         );
 
         let defaults = AgentFeaturesSettings::default();
-        let plain = get_instruction_with_common_in(&V3_20, "interactive", &defaults, true);
+        let plain = get_instruction_with_common_in(&V3_20, "interactive", &defaults, true, false);
         assert!(!plain.contains("## Link other workspaces"));
         assert!(plain.contains("## Link other agents"));
     }

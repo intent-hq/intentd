@@ -111,10 +111,25 @@ pub const TOOL_PAYLOAD_RETENTION_DAYS_MAX: u32 = 3650;
 /// auto-compaction.
 pub const DEFAULT_CONTEXT_THRESHOLD_TOKENS: u32 = 200_000;
 
-/// Lower bound accepted for the two context-size thresholds.
+/// Default `agents.turnCompactClaudeThresholdTokens`: below Claude's
+/// 200,000-token long-context boundary, with room for one large turn.
+pub const DEFAULT_TURN_COMPACT_CLAUDE_THRESHOLD_TOKENS: u32 = 165_000;
+
+/// Default `agents.turnCompactCodexThresholdTokens`.
+pub const DEFAULT_TURN_COMPACT_CODEX_THRESHOLD_TOKENS: u32 = 200_000;
+
+/// Default `agents.imageRetentionTurns`: how many of the newest user turns
+/// keep their tool images when a session whose prompt cache expired is
+/// resumed. `0` keeps every image.
+pub const DEFAULT_IMAGE_RETENTION_TURNS: u32 = 5;
+
+/// Upper bound accepted for `agents.imageRetentionTurns`.
+pub const IMAGE_RETENTION_TURNS_MAX: u32 = 1_000;
+
+/// Lower bound accepted for the context-size thresholds.
 pub const CONTEXT_THRESHOLD_TOKENS_MIN: u32 = 10_000;
 
-/// Upper bound accepted for the two context-size thresholds.
+/// Upper bound accepted for the context-size thresholds.
 pub const CONTEXT_THRESHOLD_TOKENS_MAX: u32 = 10_000_000;
 
 /// Default ephemeral-event retention TTL in hours (`events.streamRetentionHours`,
@@ -151,7 +166,7 @@ pub const SCRIPT_OUTPUT_MAX_BYTES_PER_RUN_MAX: u64 = 1_073_741_824;
 /// Default max characters of one `workspace_api` tool result before the
 /// output is redirected to a file (`workspaceApi.maxOutputChars`); `0` means
 /// unlimited (never redirect).
-pub(crate) const DEFAULT_WORKSPACE_API_MAX_OUTPUT_CHARS: u32 = 100_000;
+pub(crate) const DEFAULT_WORKSPACE_API_MAX_OUTPUT_CHARS: u32 = 25_000;
 
 /// Default for `workspaceApi.toonOutput` — whether `workspace_api` tool
 /// results are TOON-encoded (token-efficient) instead of plain JSON.

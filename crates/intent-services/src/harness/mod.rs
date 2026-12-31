@@ -69,6 +69,7 @@ pub(crate) mod v3_21;
 pub(crate) mod v3_22;
 pub(crate) mod v3_23;
 pub(crate) mod v3_24;
+pub(crate) mod v3_25;
 pub(crate) mod v3_3;
 pub(crate) mod v3_4;
 pub(crate) mod v3_5;
@@ -271,6 +272,14 @@ pub(crate) trait Harness: Send + Sync {
     fn background_job_reminder(&self, jobs: &[(&str, Option<&str>)]) -> Option<String> {
         let _ = jobs;
         None
+    }
+    /// The turn that continues an agent's work after the compaction it asked
+    /// for with `ws.agent.compact`; the daemon renders it with [`latest`].
+    fn self_compaction_continuation(&self) -> String {
+        "[SYSTEM NOTE] This turn follows the context compaction you asked for with \
+         ws.agent.compact. Continue where you left off. If nothing is left to do, give your \
+         result and end your turn."
+            .to_string()
     }
     /// `[System: workspace setup is still running …]` notice for a turn that
     /// starts while the workspace's setup script is `pending` / `running`:
@@ -787,6 +796,7 @@ static REGISTRY: &[&HarnessEntry] = &[
     &v3_22::ENTRY,
     &v3_23::ENTRY,
     &v3_24::ENTRY,
+    &v3_25::ENTRY,
 ];
 
 /// The registry row for [`LATEST_VERSION`]. A unit test pins that the row

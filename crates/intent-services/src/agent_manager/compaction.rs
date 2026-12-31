@@ -19,6 +19,12 @@
 //! delivers it exactly once after the compaction ends, on every outcome. Its
 //! prompt hints (`noteIds`, `contextReferences`) cannot ride a queue entry,
 //! so they wait in memory and are applied when the worker runs that entry.
+//!
+//! The worker also compacts at a turn boundary, holding its slot
+//! ([`plan_turn_boundary`]): when a finished turn left a Claude Code or Codex
+//! agent at or above `agents.turnCompact*ThresholdTokens`, and when the agent
+//! asked for it (`ws.agent.compact`). Both run the same turn as above before
+//! the queue drains. An agent that asked continues its work afterwards.
 
 use std::sync::Arc;
 
@@ -44,13 +50,19 @@ pub(crate) enum CompactionTrigger {
     User,
     /// Idle auto-compaction.
     Auto,
+    /// The context crossed the provider's threshold in the turn that just
+    /// ended.
+    Turn,
+    /// `ws.agent.compact`: the agent asked for it.
+    Agent,
 }
 
 impl CompactionTrigger {
     fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",
-            Self::Auto => "auto",
+            Self::Auto | Self::Turn => "auto",
+            Self::Agent => "agent",
         }
     }
 }
@@ -99,6 +111,70 @@ pub(crate) enum TurnEnd {
 #[derive(Debug)]
 pub(crate) struct CompactionTurn {
     pub(crate) id: String,
+}
+
+/// A pending `ws.agent.compact` request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SelfCompaction {
+    /// What the summary should keep; Codex ignores it.
+    instructions: Option<String>,
+}
+
+impl SelfCompaction {
+    /// The prompt: the command, then the instructions on the same line (both
+    /// CLIs read the command from the first line).
+    fn prompt(&self) -> String {
+        match self.instructions.as_deref() {
+            Some(instructions) => format!("{COMPACT_PROMPT} {instructions}"),
+            None => COMPACT_PROMPT.to_string(),
+        }
+    }
+}
+
+/// The longest `ws.agent.compact` instructions, in characters.
+const MAX_INSTRUCTION_CHARS: usize = 4_000;
+
+/// After a compaction that did not bring the context below the threshold,
+/// the context must grow by this fraction of the threshold before the next
+/// turn-boundary compaction, so a failing or useless one does not repeat
+/// after every turn.
+const RETRY_GROWTH_DIVISOR: u64 = 4;
+
+/// The turn-boundary rule: `used` is at or above `threshold`, and has grown
+/// enough since a `last` compaction that left it there.
+pub(crate) fn turn_compact_due(
+    used: u64,
+    threshold: u64,
+    last: Option<&CompactionTracker>,
+) -> bool {
+    if used < threshold {
+        return false;
+    }
+    let Some(last) = last else {
+        return true;
+    };
+    let left_at = last.used_after.or(last.used_before).unwrap_or(0);
+    let succeeded = last.status == CompactionStatus::Completed;
+    if succeeded && left_at < threshold {
+        return true;
+    }
+    let base = left_at.max(last.used_before.unwrap_or(0));
+    used >= base.saturating_add(threshold / RETRY_GROWTH_DIVISOR)
+}
+
+/// What the worker does after a finished turn, before it drains the queue.
+pub(super) enum TurnBoundary {
+    /// Nothing: drain the queue.
+    Drain,
+    /// Run this compaction turn. `resume` continues the agent's work after it.
+    Compact {
+        prompt: String,
+        options: Box<TurnOptions>,
+        resume: bool,
+    },
+    /// Continue the agent's work now: it asked for a compaction that cannot
+    /// run.
+    Resume,
 }
 
 /// Prompt hints of a queued `thenMessage`, applied when it is delivered.
@@ -330,6 +406,129 @@ impl Services {
                 tracker.observe(update);
             }
         }
+    }
+
+    /// `ws.agent.compact(instructions?)`: compact the calling agent when its
+    /// current turn ends, then continue its work.
+    pub(crate) async fn agent_compact_self_op(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        instructions: Option<String>,
+    ) -> Result<Value> {
+        let session = self.store.get_agent_session_summary(&agent_id).await?;
+        if session.workspace_id != workspace_id {
+            return Err(Error::NotFound(format!("agent session {agent_id}")));
+        }
+        self.refuse_in_node_mode("compacting a local agent")?;
+        if !self.compactable_for(&agent_id) {
+            return Err(no_compact_command());
+        }
+        // One line: a CLI reads the command from the prompt's first line.
+        let instructions = instructions
+            .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|text| !text.is_empty());
+        if instructions
+            .as_ref()
+            .is_some_and(|text| text.chars().count() > MAX_INSTRUCTION_CHARS)
+        {
+            return Err(Error::InvalidParams(format!(
+                "instructions must be at most {MAX_INSTRUCTION_CHARS} characters"
+            )));
+        }
+        if let Ok(mut states) = self.context_usages.lock() {
+            states.entry(agent_id.clone()).or_default().self_compaction =
+                Some(SelfCompaction { instructions });
+        }
+        let mut result = json!({ "ok": true, "runs": "after this turn" });
+        if let Some(context) = self.context_size_for(&agent_id) {
+            result["context"] = context;
+        }
+        Ok(result)
+    }
+
+    /// The agent's context size as `{ used, size, pct }` (`pct` is `used` in
+    /// percent of `size`, one decimal), or `None` before its first usage report.
+    pub(crate) fn context_size_for(&self, agent_id: &AgentId) -> Option<Value> {
+        let usage = self.context_usage_for(agent_id)?;
+        let mut context = json!({ "used": usage.used, "size": usage.size });
+        if usage.size > 0 {
+            let tenths = u128::from(usage.used) * 1_000 / u128::from(usage.size);
+            context["pct"] = json!(f64::from(u32::try_from(tenths).unwrap_or(u32::MAX)) / 10.0);
+        }
+        Some(context)
+    }
+
+    pub(crate) fn self_compaction_requested(&self, agent_id: &AgentId) -> bool {
+        self.context_usages.lock().is_ok_and(|states| {
+            states
+                .get(agent_id)
+                .is_some_and(|state| state.self_compaction.is_some())
+        })
+    }
+
+    /// Take the pending `ws.agent.compact` request, if any. Worker-abort
+    /// paths also call this to drop the aborted turn's request.
+    pub(crate) fn take_self_compaction(&self, agent_id: &AgentId) -> Option<SelfCompaction> {
+        self.context_usages
+            .lock()
+            .ok()?
+            .get_mut(agent_id)?
+            .self_compaction
+            .take()
+    }
+
+    /// Whether the turn that just ended left the agent due for a
+    /// turn-boundary compaction. A delegated agent that nothing will wake is
+    /// done: compacting it would be a wasted turn.
+    async fn turn_compaction_due(&self, agent_id: &AgentId) -> bool {
+        let Some(usage) = self.context_usage_for(agent_id) else {
+            return false;
+        };
+        let Ok(session) = self.store.get_agent_session_summary(agent_id).await else {
+            return false;
+        };
+        let Some(threshold) = crate::settings::turn_compact_threshold(
+            &self.effective_settings(),
+            session.provider.as_deref().unwrap_or_default(),
+            session.model.as_deref(),
+        ) else {
+            return false;
+        };
+        let last = self
+            .with_compaction(agent_id, |slot| slot.clone())
+            .flatten();
+        if !turn_compact_due(usage.used, threshold, last.as_ref())
+            || !self.compactable_for(agent_id)
+            || session.retired_at.is_some()
+        {
+            return false;
+        }
+        // A compaction while the user is being asked something would sit
+        // between the question and its answer; the next boundary retries.
+        if !matches!(self.try_pending_question_count(agent_id).await, Ok(0)) {
+            return false;
+        }
+        if session.parent_agent_id.is_some() && !self.has_ready_to_send(agent_id) {
+            use crate::waiting_reasons::{WaitPolicy, WaitingProbe};
+            return self
+                .agent_waiting_reasons(
+                    WaitingProbe::session(&session),
+                    WaitPolicy::BackgroundJobReminder,
+                )
+                .await
+                .is_waiting();
+        }
+        true
+    }
+
+    /// Whether the agent's latest compaction was cancelled (`agent.stop`).
+    pub(crate) fn compaction_was_cancelled(&self, agent_id: &AgentId) -> bool {
+        self.with_compaction(agent_id, |slot| {
+            slot.as_ref()
+                .is_some_and(|c| c.status == CompactionStatus::Cancelled)
+        })
+        .unwrap_or(false)
     }
 
     /// Start tracking a compaction and persist its `running` notice row.
@@ -613,6 +812,78 @@ pub(super) async fn finish_compaction_turn(
     mgr.services.finish_compaction(agent_id, end).await;
 }
 
+/// Decide what follows a turn that ended normally, before the worker drains
+/// the queue, and start the compaction it returns: its `running` notice is
+/// written, and the caller runs the turn on the slot it already holds.
+pub(super) async fn plan_turn_boundary(
+    mgr: &AgentManager,
+    agent_id: &AgentId,
+    workspace_id: &WorkspaceId,
+) -> TurnBoundary {
+    let services = &mgr.services;
+    let request = services.take_self_compaction(agent_id);
+    // A question the turn asked waits for its answer, not for a continuation.
+    let resume = request.is_some() && !services.questions_pending(agent_id).await;
+    let blocked = if resume {
+        TurnBoundary::Resume
+    } else {
+        TurnBoundary::Drain
+    };
+    let (prompt, trigger) = match &request {
+        Some(request) => (request.prompt(), CompactionTrigger::Agent),
+        None if services.turn_compaction_due(agent_id).await => {
+            (COMPACT_PROMPT.to_string(), CompactionTrigger::Turn)
+        }
+        None => return TurnBoundary::Drain,
+    };
+    if services
+        .refuse_in_node_mode("compacting a local agent")
+        .is_err()
+        || !services.compactable_for(agent_id)
+        || services
+            .parked_for_auto_compact(workspace_id, agent_id)
+            .await
+    {
+        return blocked;
+    }
+    match services
+        .begin_compaction(workspace_id, agent_id, trigger)
+        .await
+    {
+        Ok(tracker) => {
+            tracing::info!(
+                agent = %agent_id,
+                trigger = ?trigger,
+                used = ?tracker.used_before,
+                "compacting an agent between turns"
+            );
+            TurnBoundary::Compact {
+                prompt,
+                options: Box::new(compaction_options(&tracker)),
+                resume,
+            }
+        }
+        Err(e) => {
+            tracing::warn!(agent = %agent_id, error = %e, "between-turn compaction failed to start");
+            blocked
+        }
+    }
+}
+
+/// The worker options of a compaction turn. Not a new turn of work: keep a
+/// delegated agent's completion report, and start no timed return to the
+/// home provider.
+fn compaction_options(tracker: &CompactionTracker) -> TurnOptions {
+    TurnOptions {
+        compaction: Some(Arc::new(CompactionTurn {
+            id: tracker.id.clone(),
+        })),
+        suppress_report_clear: true,
+        replay: true,
+        ..TurnOptions::default()
+    }
+}
+
 /// Concatenate two optional JSON arrays (a non-array value is kept whole).
 fn merge_arrays(a: Option<Value>, b: Option<Value>) -> Option<Value> {
     match (a, b) {
@@ -738,7 +1009,7 @@ impl AgentManager {
             // while holding the slot, as the worker's raced re-claim does
             // (monorepo#2513). The sweep checked it already; this closes the
             // window between that read and the claim.
-            CompactionTrigger::Auto => {
+            CompactionTrigger::Auto | CompactionTrigger::Turn | CompactionTrigger::Agent => {
                 match self
                     .try_begin_outcome(&agent_id, &workspace_id, false)
                     .await
@@ -818,16 +1089,7 @@ impl AgentManager {
                 }
             }
         }
-        let options = TurnOptions {
-            compaction: Some(Arc::new(CompactionTurn {
-                id: tracker.id.clone(),
-            })),
-            // Not a new turn of work: keep a delegated agent's completion
-            // report, and start no timed return to the home provider.
-            suppress_report_clear: true,
-            replay: true,
-            ..TurnOptions::default()
-        };
+        let options = compaction_options(&tracker);
         self.spawn_worker(
             agent_id,
             workspace_id,

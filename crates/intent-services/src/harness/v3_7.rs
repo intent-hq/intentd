@@ -81,7 +81,7 @@ put scratch files (drafts, patches, logs) there or use `mktemp`, never a fixed \
         let features = AgentFeaturesSettings::default();
         for agent_type in ["interactive", "workspace", "workspace-agent", "task-loop"] {
             let plain = crate::instructions::get_instruction_with_common_in(
-                set, agent_type, &features, true,
+                set, agent_type, &features, true, false,
             );
             assert!(plain.contains("## Plain folder workspace"), "{agent_type}");
             assert!(

@@ -571,6 +571,10 @@ pub(crate) struct AgentSnapshot {
     pub(crate) desktop_control: intent_core::desktop::DesktopState,
     /// Current UTC timestamp (whole-second RFC-3339).
     pub(crate) time: String,
+    /// The agent's own context size, `{ used, size, pct }`; omitted before
+    /// its provider reports one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) context: Option<Value>,
     /// Active (scheduled/running) background hooks owned by this agent.
     #[serde(skip_serializing_if = "is_zero")]
     pub(crate) hooks: usize,
@@ -820,8 +824,8 @@ fn is_zero(n: &usize) -> bool {
 }
 
 impl AgentSnapshot {
-    /// `true` when every field other than `time` is zero/absent — the
-    /// injection-skip condition (`time` alone never forces an injection).
+    /// `true` when every field other than `time` and `context` is zero/absent
+    /// — the injection-skip condition (neither forces an injection).
     pub(crate) fn is_trivial(&self) -> bool {
         matches!(
             self.desktop_control,
@@ -18273,6 +18277,7 @@ impl Services {
         Ok(AgentSnapshot {
             desktop_control: self.desktop_current_state(agent_id).await,
             time,
+            context: self.context_size_for(agent_id),
             hooks,
             agent_watches,
             queued_messages,

@@ -21,6 +21,11 @@ const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
 const MAX_EDGE: u32 = 2000;
 const RESIZE_ATTEMPTS: usize = 6;
 
+/// JPEG quality of an image a tool result shows the model.
+const MODEL_IMAGE_QUALITY: u8 = 75;
+/// A tool-result image within the edge limit and this size is sent as it is.
+const MODEL_IMAGE_KEEP_BYTES: usize = 200 * 1024;
+
 static IMAGE_WORKERS: Semaphore = Semaphore::const_new(2);
 
 /// An outbound copy whose images have all passed provider preparation.
@@ -88,6 +93,82 @@ pub(crate) async fn prepare_prompt_images(prompt: Vec<ContentBlock>) -> Result<V
     .map_err(|_| Error::Internal("Image preparation failed; please retry with PNG/JPEG.".into()))?
 }
 
+/// The copy of a tool-result image to show the model: at most `max_edge`
+/// pixels on its long edge, as JPEG. `None` keeps the original: it is already
+/// small, or it cannot be decoded (the caller then sends what it has).
+pub(crate) async fn shrink_for_model(
+    data: String,
+    mime_type: String,
+    max_edge: u32,
+) -> Option<intent_core::ModelImage> {
+    let permit = IMAGE_WORKERS.acquire().await.ok()?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        shrink_image(&data, &mime_type, max_edge)
+            .inspect_err(|error| tracing::debug!(%error, "tool image kept at full size"))
+            .ok()
+            .flatten()
+    })
+    .await
+    .ok()?
+}
+
+fn shrink_image(
+    data: &str,
+    mime_type: &str,
+    max_edge: u32,
+) -> Result<Option<intent_core::ModelImage>> {
+    let (bytes, format) = decode_base64_image(data, mime_type, 1)?;
+    let mut decoder = open_image(&bytes, format, 1)?;
+    let (width, height) = decoder.dimensions();
+    let too_wide = width.max(height) > max_edge;
+    if !too_wide && bytes.len() <= MODEL_IMAGE_KEEP_BYTES {
+        return Ok(None);
+    }
+    let orientation = decoder
+        .orientation()
+        .map_err(|error| decode_error(1, &error))?;
+    let source = DynamicImage::from_decoder(decoder).map_err(|error| decode_error(1, &error))?;
+    let mut image = if too_wide {
+        source.thumbnail(max_edge, max_edge)
+    } else {
+        source
+    };
+    image.apply_orientation(orientation);
+    let rgb = flatten_on_white(&image);
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, MODEL_IMAGE_QUALITY)
+        .encode_image(&rgb)
+        .map_err(|_| invalid_image(1, "the image could not be encoded as JPEG"))?;
+    if !too_wide && jpeg.len() >= bytes.len() {
+        return Ok(None);
+    }
+    Ok(Some(intent_core::ModelImage {
+        data: general_purpose::STANDARD.encode(jpeg),
+        mime_type: "image/jpeg".into(),
+        width: rgb.width(),
+        height: rgb.height(),
+        original_width: width,
+        original_height: height,
+    }))
+}
+
+/// JPEG has no alpha: show transparent pixels over white, as a page would.
+fn flatten_on_white(image: &DynamicImage) -> image::RgbImage {
+    if !image.has_alpha() {
+        return image.to_rgb8();
+    }
+    let rgba = image.to_rgba8();
+    image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let image::Rgba([red, green, blue, alpha]) = *rgba.get_pixel(x, y);
+        let alpha = u32::from(alpha);
+        image::Rgb([red, green, blue].map(|channel| {
+            let over_white = u32::from(channel) * alpha + 255 * (255 - alpha);
+            u8::try_from(over_white / 255).unwrap_or(u8::MAX)
+        }))
+    })
+}
+
 fn prepare_images(mut prompt: Vec<ContentBlock>) -> Result<Vec<ContentBlock>> {
     let mut image_index = 0;
     let mut base64_bytes = 0;
@@ -113,11 +194,13 @@ fn prepare_images(mut prompt: Vec<ContentBlock>) -> Result<Vec<ContentBlock>> {
     Ok(prompt)
 }
 
-fn prepare_image(
+/// Decode and identify an image: base64, a supported format, and a MIME type
+/// that matches it.
+fn decode_base64_image(
     data: &str,
     mime_type: &str,
     index: usize,
-) -> Result<Option<(String, &'static str)>> {
+) -> Result<(Vec<u8>, ImageFormat)> {
     if data.len() > MAX_INPUT_BASE64 {
         return Err(invalid_image(
             index,
@@ -152,12 +235,16 @@ fn prepare_image(
             "the MIME type does not match the image data",
         ));
     }
+    Ok((bytes, format))
+}
 
+/// A decoder for `bytes` with the pixel and allocation limits applied.
+fn open_image(bytes: &[u8], format: ImageFormat, index: usize) -> Result<impl ImageDecoder + '_> {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_PIXELS);
     limits.max_image_height = Some(MAX_PIXELS);
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
-    let mut reader = ImageReader::with_format(Cursor::new(&bytes), format);
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     // In particular, PNG needs its allocation limit before decoder construction.
     reader.limits(limits.clone());
     let mut decoder = reader
@@ -181,6 +268,17 @@ fn prepare_image(
     decoder
         .set_limits(limits)
         .map_err(|error| decode_error(index, &error))?;
+    Ok(decoder)
+}
+
+fn prepare_image(
+    data: &str,
+    mime_type: &str,
+    index: usize,
+) -> Result<Option<(String, &'static str)>> {
+    let (bytes, format) = decode_base64_image(data, mime_type, index)?;
+    let mut decoder = open_image(&bytes, format, index)?;
+    let (width, height) = decoder.dimensions();
     let oversized = bytes.len() > MAX_IMAGE_BYTES || width > MAX_EDGE || height > MAX_EDGE;
     let orientation = if oversized {
         Some(

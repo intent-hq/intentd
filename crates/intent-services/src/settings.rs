@@ -3167,6 +3167,42 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             Some(f64::from(intent_core::config::CONTEXT_THRESHOLD_TOKENS_MAX)),
             f64::from(intent_core::config::DEFAULT_CONTEXT_THRESHOLD_TOKENS),
         ),
+        boolean(
+            "agents.turnCompactEnabled",
+            "Compact large agents between turns",
+            "Compact a Claude Code or Codex agent's conversation at the end of a turn that left \
+             it at or above the threshold for its provider, so later turns re-send less \
+             (applies live, no restart required)",
+            "agents",
+            true,
+        ),
+        number(
+            "agents.turnCompactClaudeThresholdTokens",
+            "Between-turn compaction threshold for Claude Code (tokens)",
+            "Context size in tokens at which a Claude Code agent is compacted between turns (10000-10000000; applies live, no restart required)",
+            "agents",
+            Some(f64::from(intent_core::config::CONTEXT_THRESHOLD_TOKENS_MIN)),
+            Some(f64::from(intent_core::config::CONTEXT_THRESHOLD_TOKENS_MAX)),
+            f64::from(intent_core::config::DEFAULT_TURN_COMPACT_CLAUDE_THRESHOLD_TOKENS),
+        ),
+        number(
+            "agents.turnCompactCodexThresholdTokens",
+            "Between-turn compaction threshold for Codex (tokens)",
+            "Context size in tokens at which a Codex agent is compacted between turns (10000-10000000; applies live, no restart required)",
+            "agents",
+            Some(f64::from(intent_core::config::CONTEXT_THRESHOLD_TOKENS_MIN)),
+            Some(f64::from(intent_core::config::CONTEXT_THRESHOLD_TOKENS_MAX)),
+            f64::from(intent_core::config::DEFAULT_TURN_COMPACT_CODEX_THRESHOLD_TOKENS),
+        ),
+        number(
+            "agents.imageRetentionTurns",
+            "Image retention (turns)",
+            "When a session whose prompt cache has expired is resumed, tool images older than this many user turns are replaced with a short note (0 keeps every image; max 1000)",
+            "agents",
+            Some(0.0),
+            Some(f64::from(intent_core::config::IMAGE_RETENTION_TURNS_MAX)),
+            f64::from(intent_core::config::DEFAULT_IMAGE_RETENTION_TURNS),
+        ),
         number(
             "events.streamRetentionHours",
             "Event stream retention hours",
@@ -3207,7 +3243,7 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "workspaceApi",
             Some(0.0),
             Some(10_000_000.0),
-            100_000.0,
+            25_000.0,
         ),
         boolean(
             "workspaceApi.toonOutput",
@@ -3716,6 +3752,80 @@ pub fn auto_compact_threshold(settings: &SettingsFile) -> Option<u64> {
         .agents
         .auto_compact_enabled
         .then(|| u64::from(settings.agents.auto_compact_threshold_tokens))
+}
+
+/// The context size at which `provider` / `model` is compacted between turns
+/// (`agents.turnCompactEnabled` and the threshold of the provider's family),
+/// or `None` when the setting is off or the provider is not Claude Code or
+/// Codex. Read live at each turn boundary.
+#[must_use]
+pub fn turn_compact_threshold(
+    settings: &SettingsFile,
+    provider: &str,
+    model: Option<&str>,
+) -> Option<u64> {
+    let agents = &settings.agents;
+    if !agents.turn_compact_enabled {
+        return None;
+    }
+    intent_providers::turn_compact_family(provider, model).map(|family| {
+        u64::from(match family {
+            intent_providers::TurnCompactFamily::Claude => {
+                agents.turn_compact_claude_threshold_tokens
+            }
+            intent_providers::TurnCompactFamily::Codex => {
+                agents.turn_compact_codex_threshold_tokens
+            }
+        })
+    })
+}
+
+/// The retired `workspaceApi.maxOutputChars` default. The generated
+/// `config.toml` spelled it out, so an install that never chose a value still
+/// has it on disk.
+const RETIRED_MAX_OUTPUT_CHARS_DEFAULT: u32 = 100_000;
+
+/// Marks [`migrate_max_output_chars_default`] as done in the `settings` table.
+const MAX_OUTPUT_CHARS_MIGRATED_KEY: &str = "migrations.workspaceApiMaxOutputCharsDefault";
+
+/// One-time boot migration for the lower `workspaceApi.maxOutputChars`
+/// default: a `config.toml` that still holds the retired default is unset, so
+/// the current one applies. It runs once per store, so a person who later
+/// sets the old value keeps it.
+///
+/// # Errors
+///
+/// Returns the store error of the marker read or write.
+pub async fn migrate_max_output_chars_default(
+    registry: &SettingsRegistry,
+    store: &Store,
+) -> Result<()> {
+    const PATH: &str = "workspaceApi.maxOutputChars";
+    if store
+        .get_setting(MAX_OUTPUT_CHARS_MIGRATED_KEY)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let snapshot = registry.snapshot();
+    if registry.origin(PATH) == Some(crate::settings_registry::SettingOrigin::File)
+        && snapshot.effective.workspace_api.max_output_chars == RETIRED_MAX_OUTPUT_CHARS_DEFAULT
+    {
+        if let Err(e) = registry.apply(&[(PATH.to_string(), Value::Null)]) {
+            tracing::warn!(
+                error = %e,
+                "failed to lower the retired workspaceApi.maxOutputChars default; continuing (next boot retries)"
+            );
+            return Ok(());
+        }
+        tracing::info!(
+            "workspaceApi.maxOutputChars held the retired default; the new default applies"
+        );
+    }
+    store
+        .set_setting(MAX_OUTPUT_CHARS_MIGRATED_KEY, "true")
+        .await
 }
 
 /// The effective `agents.toolPayloadRetentionDays` setting: `Some(days)` when
@@ -5613,6 +5723,10 @@ mod tests {
             "agents.resumePromptThresholdTokens",
             "agents.autoCompactEnabled",
             "agents.autoCompactThresholdTokens",
+            "agents.turnCompactEnabled",
+            "agents.turnCompactClaudeThresholdTokens",
+            "agents.turnCompactCodexThresholdTokens",
+            "agents.imageRetentionTurns",
             "events.streamRetentionHours",
             "scripts.outputRetentionHours",
             "scripts.outputMaxBytesPerRun",
@@ -9091,7 +9205,7 @@ mod tests {
 
     /// `workspaceApi.*` are non-secret TOML-backed catalog entries:
     /// `maxOutputChars` is a bounded number (0 = unlimited, max 10M, default
-    /// 100k) and `toonOutput` a boolean defaulting to `true`.
+    /// 25k) and `toonOutput` a boolean defaulting to `true`.
     #[test]
     fn workspace_api_catalog_entries_are_toml_backed() {
         let def = find_definition("workspaceApi.maxOutputChars")
@@ -9106,7 +9220,7 @@ mod tests {
                 max: Some(10_000_000.0)
             }
         ));
-        assert_eq!(def.default_value, Some(json!(100_000.0)));
+        assert_eq!(def.default_value, Some(json!(25_000.0)));
         assert!(KNOWN_PATHS.contains(&"workspaceApi.maxOutputChars"));
 
         let def =
@@ -9138,7 +9252,7 @@ mod tests {
 
         // Defaults with `default` origin.
         let got = svc.get("workspaceApi.maxOutputChars").await.expect("get");
-        assert_eq!(got["value"], json!(100_000.0));
+        assert_eq!(got["value"], json!(25_000.0));
         assert_eq!(got["origin"], json!("default"));
         let got = svc.get("workspaceApi.toonOutput").await.expect("get");
         assert_eq!(got["value"], json!(true));
@@ -9193,7 +9307,7 @@ mod tests {
             .reset("workspaceApi.maxOutputChars")
             .await
             .expect("reset");
-        assert_eq!(reset["value"], json!(100_000.0));
+        assert_eq!(reset["value"], json!(25_000.0));
         let reset = svc.reset("workspaceApi.toonOutput").await.expect("reset");
         assert_eq!(reset["value"], json!(true));
         let got = svc.get("workspaceApi.maxOutputChars").await.expect("get");

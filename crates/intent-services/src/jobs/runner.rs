@@ -282,6 +282,11 @@ impl JobRunner {
 
     pub(super) async fn pass(&mut self) -> Pass {
         self.runs.0.retain(|run| !run.is_finished());
+        // An abandoned sandbox starts no more background work (hooks, pull
+        // request polls, agent wakes); its shutdown follows.
+        if intent_core::sandbox_idle::expired() {
+            return Pass::Sleep(self.limits.poll_max);
+        }
         match self.pass_inner().await {
             Pass::NotOpen => {
                 if !self.closed {

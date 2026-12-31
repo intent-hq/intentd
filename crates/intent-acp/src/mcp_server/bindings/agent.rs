@@ -220,6 +220,7 @@ pub(crate) const PRELUDE: &str = r"
         diagnostics: (opts) =>
             host({ method: 'agent.diagnostics', args: { ...(opts || {}) } }),
         snapshot: () => host({ method: 'agent.snapshot', args: {} }),
+        compact: (instructions) => host({ method: 'agent.compact', args: { instructions } }),
         wakeOrCreate: (taskNoteId, contextMessage, model, messageMetadata, reasoningEffort, options) =>
             host({ method: 'agent.wakeOrCreate', args: { taskNoteId, contextMessage, model, messageMetadata, reasoningEffort, options } }),
         readConversation: (agentId, opts) =>
@@ -336,6 +337,7 @@ async fn dispatch_inner(
         "removeQueuedMessage" => remove_queued_message(api, ws, caller, args).await,
         "diagnostics" => diagnostics(api, ws, args).await,
         "snapshot" => snapshot(api, ws, caller).await,
+        "compact" => compact(api, ws, caller, args).await,
         "wakeOrCreate" => wake_or_create(api, ws, caller, args).await,
         "readConversation" => read_conversation(api, ws, args).await,
         "getMessageBlock" => get_message_block(api, ws, args).await,
@@ -1779,6 +1781,25 @@ async fn snapshot(
 ) -> Result<Value, String> {
     let caller = caller.ok_or_else(|| "snapshot requires an agent caller identity".to_string())?;
     api.agent_snapshot(ws.clone(), caller.clone())
+        .await
+        .map_err(map_err)
+}
+
+/// `ws.agent.compact(instructions?)` — compact the CALLER's own context when
+/// its current turn ends (no target argument; always self-scoped).
+async fn compact(
+    api: &Arc<dyn WorkspaceApi>,
+    ws: &WorkspaceId,
+    caller: Option<&AgentId>,
+    args: &Value,
+) -> Result<Value, String> {
+    let caller = caller.ok_or_else(|| "compact requires an agent caller identity".to_string())?;
+    let instructions = match args.get("instructions") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => return Err("instructions must be a string".to_string()),
+    };
+    api.agent_compact_self(ws.clone(), caller.clone(), instructions)
         .await
         .map_err(map_err)
 }

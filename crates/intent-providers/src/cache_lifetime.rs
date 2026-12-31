@@ -15,6 +15,33 @@ use crate::config::base_provider_id;
 /// 5-minute test cache.
 pub const MOCK_LONG_CACHE_MODEL: &str = "long-cache";
 
+/// Mock models (end-to-end tests only) compacted between turns with the
+/// Claude and the Codex threshold; no other mock model is.
+pub const MOCK_TURN_COMPACT_CLAUDE_MODEL: &str = "turn-compact-claude";
+pub const MOCK_TURN_COMPACT_CODEX_MODEL: &str = "turn-compact-codex";
+
+/// Which between-turn compaction threshold a provider uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnCompactFamily {
+    Claude,
+    Codex,
+}
+
+/// The between-turn compaction family of `provider` / `model`, or `None` for
+/// a provider the daemon does not compact between turns.
+#[must_use]
+pub fn turn_compact_family(provider: &str, model: Option<&str>) -> Option<TurnCompactFamily> {
+    match (base_provider_id(provider), model) {
+        ("claude-code", _) | ("mock", Some(MOCK_TURN_COMPACT_CLAUDE_MODEL)) => {
+            Some(TurnCompactFamily::Claude)
+        }
+        ("codex", _) | ("mock", Some(MOCK_TURN_COMPACT_CODEX_MODEL)) => {
+            Some(TurnCompactFamily::Codex)
+        }
+        _ => None,
+    }
+}
+
 /// Auto-compaction runs only for known lifetimes of at least this long: with a
 /// short cache, "shortly before expiry" means right after every turn.
 pub const AUTO_COMPACT_MIN_LIFETIME: Duration = Duration::from_secs(30 * 60);

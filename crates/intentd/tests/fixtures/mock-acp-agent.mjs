@@ -1141,6 +1141,10 @@ async function handlePrompt(id, params) {
         }
       }
       const res = await callWorkspaceTool(toolCall);
+      // One JSON line per MCP result, exactly as the model would receive it.
+      if (process.env.MOCK_AGENT_TOOL_RESULT_LOG) {
+        fs.appendFileSync(process.env.MOCK_AGENT_TOOL_RESULT_LOG, JSON.stringify(res) + '\n');
+      }
       if (earlyToolCallId) {
         note('session/update', {
           sessionId: SESSION_ID,

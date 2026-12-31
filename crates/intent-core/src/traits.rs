@@ -1839,6 +1839,19 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// The copy of a tool-result image to show a model: at most `max_edge`
+    /// pixels on its long edge. `None` keeps the original (already small, or
+    /// not decodable).
+    fn shrink_model_image(
+        &self,
+        data: String,
+        mime_type: String,
+        max_edge: u32,
+    ) -> BoxFuture<'_, Option<crate::ModelImage>> {
+        let _ = (data, mime_type, max_edge);
+        Box::pin(async { None })
+    }
+
     /// `note.readAssetChunk`: one offset window of an asset's raw bytes as
     /// `{ assetId, mimeType, content (base64), bytesRead, size }` (`size` =
     /// whole asset byte length). Same asset resolution as
@@ -3975,6 +3988,23 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::agent_snapshot not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `ws.agent.compact` (MCP-only, PROTOCOL §7.1): compact the calling
+    /// agent's own context when its current turn ends, then continue its work
+    /// in a new turn. `instructions` say what the summary should keep.
+    fn agent_compact_self(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        instructions: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id, instructions);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_compact_self not implemented".to_string(),
             ))
         })
     }

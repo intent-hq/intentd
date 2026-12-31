@@ -39,6 +39,7 @@ mod e2e_wss_agent_set_model;
 mod e2e_wss_agent_spawn_retry;
 mod e2e_wss_agent_state_snapshot;
 mod e2e_wss_agent_steer;
+mod e2e_wss_agent_token_efficiency;
 mod e2e_wss_agent_turn_correlation;
 mod e2e_wss_agent_watch;
 mod e2e_wss_agent_workers;
