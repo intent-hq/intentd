@@ -125,7 +125,7 @@ zbus = { version = "5.19", default-features = false, features = ["tokio"], optio
 # Already in the graph (through other crates); the drive-letter form of a
 # canonical path for app.fs (§5.60 "Windows paths").
 dunce = { workspace = true }
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
