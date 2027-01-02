@@ -3888,7 +3888,9 @@ pub(crate) fn is_steer_priority(priority: Option<&str>) -> bool {
 }
 
 /// A2A sender-attribution header (intent-hq/intent#3721, monorepo#1015): prepends
-/// [`crate::harness::Harness::a2a_sender_note`] (+ blank line) to an
+/// [`crate::harness::Harness::a2a_sender_note`] — or
+/// [`crate::harness::Harness::chief_sender_note`] for daemon-composed
+/// `chief_message` rows from the Assistant workspace — (+ blank line) to an
 /// agent-origin send's content when `message_metadata` is an object carrying
 /// a string `fromAgentId` — daemon-stamped by the MCP bindings, never
 /// caller-controlled (the wire front doors strip caller-supplied attribution
@@ -3916,10 +3918,22 @@ pub(crate) fn annotate_sender_attribution(content: &mut String, message_metadata
     else {
         return;
     };
-    let name = message_metadata
-        .and_then(|md| md.get("fromAgentName"))
-        .and_then(Value::as_str);
-    let note = crate::harness::latest().a2a_sender_note(name, from_agent_id);
+    let is_chief = message_metadata
+        .and_then(|md| md.get("type"))
+        .and_then(Value::as_str)
+        == Some("chief_message")
+        && message_metadata
+            .and_then(|md| md.get("fromWorkspaceId"))
+            .and_then(Value::as_str)
+            == Some(intent_core::CHIEF_WORKSPACE_ID);
+    let note = if is_chief {
+        crate::harness::latest().chief_sender_note(from_agent_id)
+    } else {
+        let name = message_metadata
+            .and_then(|md| md.get("fromAgentName"))
+            .and_then(Value::as_str);
+        crate::harness::latest().a2a_sender_note(name, from_agent_id)
+    };
     let annotated_head = format!("{note}\n\n");
     if content.starts_with(&annotated_head) {
         return;
