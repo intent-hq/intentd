@@ -3317,6 +3317,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "intentd-acp"
+version = "0.1.0"
+dependencies = [
+ "agent-client-protocol",
+ "anyhow",
+ "clap",
+ "futures-util",
+ "intent-core",
+ "intent-node-link",
+ "intent-transport",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "intentd-repos"
 version = "0.0.0"
 dependencies = [

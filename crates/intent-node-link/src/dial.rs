@@ -222,6 +222,56 @@ impl WssRpcClient {
         .await
         .map_err(|_| Error::Internal(format!("{}: request timed out", codes::TIMEOUT)))?
     }
+
+    /// Split into a full-duplex pair of async channels carrying JSON-RPC text
+    /// frames over the established `/ws` connection.
+    ///
+    /// A background driver forwards outbound text frames, answers incoming
+    /// WebSocket pings automatically, and emits each inbound text frame until
+    /// the peer closes or the outbound sender drops.
+    #[must_use]
+    pub fn into_text_channels(
+        self,
+    ) -> (
+        tokio::sync::mpsc::UnboundedSender<String>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let mut socket = self.socket;
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    outbound = out_rx.recv() => {
+                        let Some(text) = outbound else {
+                            let _ = socket.close(None).await;
+                            break;
+                        };
+                        if socket.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    inbound = socket.next() => {
+                        match inbound {
+                            Some(Ok(Message::Text(body))) => {
+                                if in_tx.send(body.to_string()).is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Ping(payload))) => {
+                                if socket.send(Message::Pong(payload)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Pong(_) | Message::Binary(_) | Message::Frame(_))) => {}
+                            Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                        }
+                    }
+                }
+            }
+        });
+        (out_tx, in_rx)
+    }
 }
 
 /// Dial the control/journal/RPC connection and bind with `hello`. Head must

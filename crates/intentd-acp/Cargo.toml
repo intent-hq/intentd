@@ -1,0 +1,38 @@
+[package]
+name = "intentd-acp"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "ACP v1 coding-agent adapter exposing a running intentd daemon over stdio"
+publish = false
+
+[package.metadata.dist]
+dist = false
+
+[[bin]]
+name = "intentd-acp"
+path = "src/main.rs"
+
+[dependencies]
+agent-client-protocol = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+intent-core = { workspace = true }
+intent-node-link = { workspace = true }
+intent-transport = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
