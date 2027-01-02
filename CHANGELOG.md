@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.577] - 2027-01-02
+
+### 🐛 Bug Fixes
+
+- *(agents)* Clarify Assistant sender header on chief messages ([#4798](https://github.com/intent-hq/intentd/pull/4798))
+
+
 ## [0.11.576] - 2026-12-31
 
 ### 🚀 Features
