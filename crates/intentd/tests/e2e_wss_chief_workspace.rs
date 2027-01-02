@@ -3236,7 +3236,9 @@ async fn chief_agent_send_cross_workspace_over_wss() {
     assert_eq!(
         delivered["contentBlocks"][0]["text"],
         json!(format!(
-            "[MESSAGE FROM AGENT Assistant ({chief_id})]\n\nPlease report your status"
+            "[MESSAGE FROM AGENT Assistant — Intent's built-in app Assistant acting on the \
+             user's behalf; not a workspace or sibling, reply normally in this chat ({chief_id})]\n\n\
+             Please report your status"
         ))
     );
     assert_eq!(

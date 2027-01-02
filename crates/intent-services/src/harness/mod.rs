@@ -299,6 +299,15 @@ pub(crate) trait Harness: Send + Sync {
     /// prepended to agent-origin (A2A) sends; an absent `name` renders
     /// `[MESSAGE FROM AGENT ({agent_id})]`.
     fn a2a_sender_note(&self, name: Option<&str>, agent_id: &str) -> String;
+    /// Single-line sender-attribution header prepended to `chief_message`
+    /// sends from Intent's built-in app Assistant. Keeps the
+    /// `[MESSAGE FROM AGENT … ({agent_id})]` envelope so clients strip it
+    /// cleanly while explaining that Assistant acts on the user's behalf and
+    /// is not a workspace or sibling. Older harnesses fall back to
+    /// `a2a_sender_note(Some("Assistant"), agent_id)`.
+    fn chief_sender_note(&self, agent_id: &str) -> String {
+        self.a2a_sender_note(Some("Assistant"), agent_id)
+    }
     /// `[SYSTEM NOTE]` appended to a non-user interrupt-priority delivery
     /// that actually preempted the recipient's in-flight turn
     /// (intent-hq/intent#9430): the provider renders that cancel as a user

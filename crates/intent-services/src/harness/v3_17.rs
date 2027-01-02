@@ -254,6 +254,13 @@ impl Harness for V3_17 {
         PREVIOUS.a2a_sender_note(name, agent_id)
     }
 
+    fn chief_sender_note(&self, agent_id: &str) -> String {
+        format!(
+            "[MESSAGE FROM AGENT Assistant — Intent's built-in app Assistant acting on the \
+             user's behalf; not a workspace or sibling, reply normally in this chat ({agent_id})]"
+        )
+    }
+
     fn preemption_attribution_note(&self) -> String {
         PREVIOUS.preemption_attribution_note()
     }
@@ -657,6 +664,26 @@ mod tests {
                 super::super::v3_16::ENTRY.harness.compose_turn_prompt(&p)
             );
         }
+    }
+
+    #[test]
+    fn chief_sender_note_explains_assistant_on_one_line() {
+        let note = V3_17.chief_sender_note("agent-1234");
+        assert!(
+            note.starts_with(super::super::v1::A2A_SENDER_NOTE_PREFIX),
+            "{note}"
+        );
+        assert!(note.ends_with(" (agent-1234)]"), "{note}");
+        assert!(!note.contains('\n') && !note.contains('\r'), "{note}");
+        assert_eq!(note.matches(']').count(), 1, "{note}");
+        assert!(note.contains("built-in app Assistant"), "{note}");
+        assert!(note.contains("not a workspace"), "{note}");
+        assert_eq!(
+            super::super::v3_16::ENTRY
+                .harness
+                .chief_sender_note("agent-1234"),
+            "[MESSAGE FROM AGENT Assistant (agent-1234)]"
+        );
     }
 
     #[test]
