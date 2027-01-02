@@ -3,22 +3,33 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use agent_client_protocol::schema::v1::{
     AvailableCommand, AvailableCommandInput, Content, ContentBlock, ContentChunk, SessionConfigId,
     SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOption, SessionInfo, SessionMode, SessionModeState, SessionUpdate,
-    TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
-    ToolCallUpdateFields, ToolKind, UnstructuredCommandInput,
+    SessionConfigSelectGroup, SessionConfigSelectOption, SessionConfigSelectOptions, SessionInfo,
+    SessionMode, SessionModeState, SessionUpdate, TextContent, ToolCall, ToolCallContent,
+    ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    UnstructuredCommandInput,
 };
 use anyhow::{bail, Context, Result};
 use clap::Args;
+use futures_util::future::join_all;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
 use crate::daemon::DaemonClient;
+
+/// How long provider and model catalog responses are cached on one `intentd-acp`
+/// connection so ACP client model-discovery probe loops stay fast.
+const CATALOG_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Per-provider timeout when querying `models.list` so one slow provider never
+/// stalls `session/new` or model discovery.
+const MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// CLI / environment defaults for newly created `intentd` agents.
 #[derive(Debug, Clone, Default, Args)]
@@ -69,6 +80,8 @@ pub struct SessionState {
     pub effort_levels: Vec<String>,
     pub turn_lock: Arc<Mutex<()>>,
     pub cancel_flag: Arc<AtomicBool>,
+    pub created_here: bool,
+    pub has_prompted: Arc<AtomicBool>,
 }
 
 /// Result of creating or loading an ACP session.
@@ -79,10 +92,17 @@ pub struct OpenedSession {
     pub replay_updates: Vec<SessionUpdate>,
 }
 
+#[derive(Default)]
+struct CatalogCache {
+    providers: Option<(Instant, Vec<ProviderSummary>)>,
+    models: HashMap<String, (Instant, Vec<ModelSummary>)>,
+}
+
 /// Thread-safe registry of ACP sessions active on this connection.
 pub struct SessionStore {
     sessions: Mutex<HashMap<String, SessionState>>,
     claimed_initial_agent: AtomicBool,
+    catalog: Mutex<CatalogCache>,
 }
 
 impl SessionStore {
@@ -91,6 +111,7 @@ impl SessionStore {
         Self {
             sessions: Mutex::new(HashMap::new()),
             claimed_initial_agent: AtomicBool::new(false),
+            catalog: Mutex::new(CatalogCache::default()),
         }
     }
 
@@ -112,12 +133,21 @@ impl SessionStore {
             .insert(state.session_id.clone(), state);
     }
 
+    /// Return `(agent_id, workspace_id)` for every session created via
+    /// `session/new` on this connection that never received a prompt.
+    pub async fn unprompted_sessions(&self) -> Vec<(String, String)> {
+        self.sessions
+            .lock()
+            .await
+            .values()
+            .filter(|s| s.created_here && !s.has_prompted.load(Ordering::SeqCst))
+            .map(|s| (s.session_id.clone(), s.workspace_id.clone()))
+            .collect()
+    }
+
     fn take_initial_agent<'a>(&self, defaults: &'a AgentDefaults) -> Option<&'a str> {
         let agent = non_empty(defaults.agent.as_deref())?;
-        if self
-            .claimed_initial_agent
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
+        if self.claimed_initial_agent.swap(true, Ordering::SeqCst) {
             None
         } else {
             Some(agent)
@@ -199,7 +229,7 @@ pub async fn create_session(
     defaults: &AgentDefaults,
 ) -> Result<OpenedSession> {
     if let Some(agent_id) = store.take_initial_agent(defaults) {
-        return load_session(daemon, store, agent_id, Some(cwd), false).await;
+        return load_session(daemon, store, agent_id, Some(cwd), false, defaults).await;
     }
 
     let workspace_id =
@@ -264,11 +294,11 @@ pub async fn create_session(
         }
     }
 
-    let state = session_from_agent(&agent, workspace_id, cwd.to_path_buf());
+    let state = session_from_agent(&agent, workspace_id, cwd.to_path_buf(), true);
     store.insert(state.clone()).await;
 
     let modes = build_mode_state(&state.permission_policy);
-    let config_options = build_config_options(daemon, &state).await;
+    let config_options = build_config_options(daemon, store, &state, defaults).await;
 
     Ok(OpenedSession {
         state,
@@ -290,6 +320,7 @@ pub async fn load_session(
     session_id: &str,
     fallback_cwd: Option<&Path>,
     replay_history: bool,
+    defaults: &AgentDefaults,
 ) -> Result<OpenedSession> {
     let fetched = daemon
         .call("agent.get", json!({ "agentId": session_id }))
@@ -309,7 +340,7 @@ pub async fn load_session(
         .or_else(|| fallback_cwd.map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let state = session_from_agent(agent, workspace_id.clone(), cwd);
+    let state = session_from_agent(agent, workspace_id.clone(), cwd, false);
     store.insert(state.clone()).await;
 
     let replay_updates = if replay_history {
@@ -319,7 +350,7 @@ pub async fn load_session(
     };
 
     let modes = build_mode_state(&state.permission_policy);
-    let config_options = build_config_options(daemon, &state).await;
+    let config_options = build_config_options(daemon, store, &state, defaults).await;
 
     Ok(OpenedSession {
         state,
@@ -404,9 +435,10 @@ pub async fn set_mode(
     store: &SessionStore,
     session_id: &str,
     mode_id: &str,
+    defaults: &AgentDefaults,
 ) -> Result<(SessionState, Vec<SessionConfigOption>)> {
     let policy = validate_policy(mode_id)?;
-    let mut session = ensure_session(daemon, store, session_id).await?;
+    let mut session = ensure_session(daemon, store, session_id, defaults).await?;
     daemon
         .call(
             "agent.update",
@@ -420,7 +452,7 @@ pub async fn set_mode(
         .context("agent.update(permissionPolicy) failed")?;
     session.permission_policy = policy.to_owned();
     store.update(session.clone()).await;
-    let config_options = build_config_options(daemon, &session).await;
+    let config_options = build_config_options(daemon, store, &session, defaults).await;
     Ok((session, config_options))
 }
 
@@ -439,6 +471,7 @@ pub async fn set_config_option(
     session_id: &str,
     config_id: &str,
     value: &SessionConfigOptionValue,
+    defaults: &AgentDefaults,
 ) -> Result<(SessionState, Vec<SessionConfigOption>, Option<String>)> {
     let raw_val = value
         .as_value_id()
@@ -447,17 +480,17 @@ pub async fn set_config_option(
 
     match config_id {
         "mode" => {
-            let (state, opts) = set_mode(daemon, store, session_id, raw_val).await?;
+            let (state, opts) = set_mode(daemon, store, session_id, raw_val, defaults).await?;
             let mode = state.permission_policy.clone();
             Ok((state, opts, Some(mode)))
         }
         "provider" => {
-            let mut session = ensure_session(daemon, store, session_id).await?;
+            let mut session = ensure_session(daemon, store, session_id, defaults).await?;
             let provider_id = raw_val.trim();
             if provider_id.is_empty() {
                 bail!("provider value cannot be empty");
             }
-            let models = fetch_models_for_provider(daemon, provider_id).await;
+            let models = fetch_models_for_provider(daemon, store, provider_id).await;
             let chosen_model = models
                 .iter()
                 .find(|m| m.is_default)
@@ -480,15 +513,15 @@ pub async fn set_config_option(
                 session.provider = Some(provider_id.to_owned());
             }
             store.update(session.clone()).await;
-            let opts = build_config_options(daemon, &session).await;
+            let opts = build_config_options(daemon, store, &session, defaults).await;
             Ok((session, opts, None))
         }
         "model" => {
-            let (state, opts) = set_model(daemon, store, session_id, raw_val).await?;
+            let (state, opts) = set_model(daemon, store, session_id, raw_val, defaults).await?;
             Ok((state, opts, None))
         }
         "thought_level" => {
-            let mut session = ensure_session(daemon, store, session_id).await?;
+            let mut session = ensure_session(daemon, store, session_id, defaults).await?;
             let effort_value = if raw_val.eq_ignore_ascii_case("default") || raw_val.is_empty() {
                 Value::Null
             } else {
@@ -507,7 +540,7 @@ pub async fn set_config_option(
                 .context("agent.update(reasoningEffort) failed")?;
             refresh_session_from_daemon(daemon, &mut session).await;
             store.update(session.clone()).await;
-            let opts = build_config_options(daemon, &session).await;
+            let opts = build_config_options(daemon, store, &session, defaults).await;
             Ok((session, opts, None))
         }
         other => bail!("unknown session config option `{other}`"),
@@ -526,16 +559,24 @@ pub async fn set_model(
     store: &SessionStore,
     session_id: &str,
     model_spec: &str,
+    defaults: &AgentDefaults,
 ) -> Result<(SessionState, Vec<SessionConfigOption>)> {
-    let mut session = ensure_session(daemon, store, session_id).await?;
+    let mut session = ensure_session(daemon, store, session_id, defaults).await?;
     let trimmed = model_spec.trim();
     if trimmed.is_empty() {
         bail!("modelId cannot be empty");
     }
 
+    let providers = fetch_visible_providers(daemon, store).await;
     let (provider_id, model_id) = match trimmed.split_once(':') {
-        Some((prov, model)) if !prov.is_empty() && !model.is_empty() => {
-            (Some(prov.to_owned()), model.to_owned())
+        Some((prefix, rest))
+            if !prefix.is_empty()
+                && !rest.is_empty()
+                && (providers.iter().any(|p| p.id == prefix)
+                    || session.provider.as_deref() == Some(prefix)
+                    || prefix == "mock") =>
+        {
+            (Some(prefix.to_owned()), rest.to_owned())
         }
         _ => (session.provider.clone(), trimmed.to_owned()),
     };
@@ -555,7 +596,7 @@ pub async fn set_model(
         .with_context(|| format!("agent.setModel failed for `{trimmed}`"))?;
     refresh_session_from_daemon(daemon, &mut session).await;
     store.update(session.clone()).await;
-    let opts = build_config_options(daemon, &session).await;
+    let opts = build_config_options(daemon, store, &session, defaults).await;
     Ok((session, opts))
 }
 
@@ -569,11 +610,12 @@ pub async fn ensure_session(
     daemon: &DaemonClient,
     store: &SessionStore,
     session_id: &str,
+    defaults: &AgentDefaults,
 ) -> Result<SessionState> {
     if let Some(existing) = store.get(session_id).await {
         return Ok(existing);
     }
-    let opened = load_session(daemon, store, session_id, None, false).await?;
+    let opened = load_session(daemon, store, session_id, None, false, defaults).await?;
     Ok(opened.state)
 }
 
@@ -581,7 +623,9 @@ pub async fn ensure_session(
 /// `mode`, `provider`, `model`, and (when available) `thought_level`.
 pub async fn build_config_options(
     daemon: &DaemonClient,
+    store: &SessionStore,
     session: &SessionState,
+    defaults: &AgentDefaults,
 ) -> Vec<SessionConfigOption> {
     let mut options = Vec::new();
 
@@ -604,7 +648,7 @@ pub async fn build_config_options(
     );
 
     // 2. Provider selector
-    let providers = fetch_visible_providers(daemon).await;
+    let providers = fetch_visible_providers(daemon, store).await;
     let current_provider = session
         .provider
         .clone()
@@ -636,54 +680,19 @@ pub async fn build_config_options(
         );
     }
 
-    // 3. Model selector for the active provider
-    let models = match current_provider.as_deref() {
-        Some(prov) => fetch_models_for_provider(daemon, prov).await,
-        None => Vec::new(),
-    };
-    let mut active_effort_levels = session.effort_levels.clone();
-    if !models.is_empty() || session.model.is_some() {
-        let mut selectable_models: Vec<SessionConfigSelectOption> = models
-            .iter()
-            .map(|m| {
-                let mut opt = SessionConfigSelectOption::new(m.id.clone(), m.name.clone());
-                if let Some(ref desc) = m.description {
-                    opt = opt.description(desc.clone());
-                }
-                opt
-            })
-            .collect();
-        let current_model = session
-            .model
-            .clone()
-            .or_else(|| models.iter().find(|m| m.is_default).map(|m| m.id.clone()))
-            .or_else(|| models.first().map(|m| m.id.clone()))
-            .unwrap_or_else(|| "default".to_owned());
-        if !selectable_models
-            .iter()
-            .any(|o| o.value.0.as_ref() == current_model)
-        {
-            selectable_models.insert(
-                0,
-                SessionConfigSelectOption::new(current_model.clone(), current_model.clone()),
-            );
-        }
-        if active_effort_levels.is_empty() {
-            if let Some(found) = models.iter().find(|m| m.id == current_model) {
-                active_effort_levels.clone_from(&found.effort_levels);
-            }
-        }
-        options.push(
-            SessionConfigOption::select(
-                SessionConfigId::new("model"),
-                "Model",
-                current_model,
-                selectable_models,
-            )
-            .category(SessionConfigOptionCategory::Model)
-            .description("Model used by the Intent agent".to_owned()),
-        );
-    }
+    // 3. Model selector (grouped across providers when --provider is unpinned so
+    // ACP clients like Pi expose every configured intentd provider in `/model`).
+    let pinned_provider = non_empty(defaults.provider.as_deref()).is_some();
+    let (model_option, active_effort_levels) = build_model_config_option(
+        daemon,
+        store,
+        session,
+        &providers,
+        current_provider.as_deref(),
+        pinned_provider,
+    )
+    .await;
+    options.push(model_option);
 
     // 4. Reasoning effort / thought level selector
     if !active_effort_levels.is_empty() || session.reasoning_effort.is_some() {
@@ -725,11 +734,190 @@ pub async fn build_config_options(
     options
 }
 
+async fn build_model_config_option(
+    daemon: &DaemonClient,
+    store: &SessionStore,
+    session: &SessionState,
+    providers: &[ProviderSummary],
+    current_provider: Option<&str>,
+    pinned_provider: bool,
+) -> (SessionConfigOption, Vec<String>) {
+    let mut active_effort_levels = session.effort_levels.clone();
+
+    if !pinned_provider && providers.len() > 1 {
+        let mut targets: Vec<ProviderSummary> = providers.to_vec();
+        if let Some(cur) = current_provider {
+            if !targets.iter().any(|p| p.id == cur) {
+                targets.push(ProviderSummary {
+                    id: cur.to_owned(),
+                    display_name: cur.to_owned(),
+                });
+            }
+        }
+
+        let fetched = join_all(targets.iter().map(|p| async move {
+            let list = fetch_models_for_provider(daemon, store, &p.id).await;
+            (p.clone(), list)
+        }))
+        .await;
+
+        let non_empty_count = fetched.iter().filter(|(_, m)| !m.is_empty()).count();
+        if non_empty_count > 1
+            || (non_empty_count == 1
+                && fetched
+                    .iter()
+                    .any(|(p, m)| !m.is_empty() && Some(p.id.as_str()) != current_provider))
+        {
+            let cur_prov = current_provider
+                .map(str::to_owned)
+                .or_else(|| {
+                    fetched
+                        .iter()
+                        .find(|(_, m)| !m.is_empty())
+                        .map(|(p, _)| p.id.clone())
+                })
+                .unwrap_or_else(|| "default".to_owned());
+
+            let cur_prov_models = fetched
+                .iter()
+                .find(|(p, _)| p.id == cur_prov)
+                .map_or(&[][..], |(_, m)| m.as_slice());
+
+            let cur_model = session
+                .model
+                .clone()
+                .or_else(|| {
+                    cur_prov_models
+                        .iter()
+                        .find(|m| m.is_default)
+                        .map(|m| m.id.clone())
+                })
+                .or_else(|| cur_prov_models.first().map(|m| m.id.clone()))
+                .unwrap_or_else(|| "default".to_owned());
+
+            if active_effort_levels.is_empty() {
+                if let Some(found) = cur_prov_models.iter().find(|m| m.id == cur_model) {
+                    active_effort_levels.clone_from(&found.effort_levels);
+                }
+            }
+
+            let current_qualified = format!("{cur_prov}:{cur_model}");
+            let mut groups: Vec<SessionConfigSelectGroup> = Vec::new();
+            let mut has_current = false;
+
+            for (prov, list) in fetched {
+                if list.is_empty() {
+                    continue;
+                }
+                let mut group_opts: Vec<SessionConfigSelectOption> = list
+                    .into_iter()
+                    .map(|m| {
+                        let qualified = format!("{}:{}", prov.id, m.id);
+                        if qualified == current_qualified {
+                            has_current = true;
+                        }
+                        let mut opt = SessionConfigSelectOption::new(qualified, m.name);
+                        if let Some(desc) = m.description {
+                            opt = opt.description(desc);
+                        }
+                        opt
+                    })
+                    .collect();
+                if prov.id == cur_prov && !has_current {
+                    group_opts.insert(
+                        0,
+                        SessionConfigSelectOption::new(
+                            current_qualified.clone(),
+                            cur_model.clone(),
+                        ),
+                    );
+                    has_current = true;
+                }
+                groups.push(SessionConfigSelectGroup::new(
+                    prov.id,
+                    prov.display_name,
+                    group_opts,
+                ));
+            }
+
+            if !has_current {
+                groups.insert(
+                    0,
+                    SessionConfigSelectGroup::new(
+                        cur_prov.clone(),
+                        cur_prov,
+                        vec![SessionConfigSelectOption::new(
+                            current_qualified.clone(),
+                            cur_model,
+                        )],
+                    ),
+                );
+            }
+
+            let option = SessionConfigOption::select(
+                SessionConfigId::new("model"),
+                "Model",
+                current_qualified,
+                SessionConfigSelectOptions::Grouped(groups),
+            )
+            .category(SessionConfigOptionCategory::Model)
+            .description("Model used by the Intent agent".to_owned());
+            return (option, active_effort_levels);
+        }
+    }
+
+    let models = match current_provider {
+        Some(prov) => fetch_models_for_provider(daemon, store, prov).await,
+        None => Vec::new(),
+    };
+    let mut selectable_models: Vec<SessionConfigSelectOption> = models
+        .iter()
+        .map(|m| {
+            let mut opt = SessionConfigSelectOption::new(m.id.clone(), m.name.clone());
+            if let Some(ref desc) = m.description {
+                opt = opt.description(desc.clone());
+            }
+            opt
+        })
+        .collect();
+    let current_model = session
+        .model
+        .clone()
+        .or_else(|| models.iter().find(|m| m.is_default).map(|m| m.id.clone()))
+        .or_else(|| models.first().map(|m| m.id.clone()))
+        .unwrap_or_else(|| "default".to_owned());
+    if !selectable_models
+        .iter()
+        .any(|o| o.value.0.as_ref() == current_model)
+    {
+        selectable_models.insert(
+            0,
+            SessionConfigSelectOption::new(current_model.clone(), current_model.clone()),
+        );
+    }
+    if active_effort_levels.is_empty() {
+        if let Some(found) = models.iter().find(|m| m.id == current_model) {
+            active_effort_levels.clone_from(&found.effort_levels);
+        }
+    }
+    let option = SessionConfigOption::select(
+        SessionConfigId::new("model"),
+        "Model",
+        current_model,
+        selectable_models,
+    )
+    .category(SessionConfigOptionCategory::Model)
+    .description("Model used by the Intent agent".to_owned());
+    (option, active_effort_levels)
+}
+
+#[derive(Clone)]
 struct ProviderSummary {
     id: String,
     display_name: String,
 }
 
+#[derive(Clone)]
 struct ModelSummary {
     id: String,
     name: String,
@@ -738,14 +926,30 @@ struct ModelSummary {
     is_default: bool,
 }
 
-async fn fetch_visible_providers(daemon: &DaemonClient) -> Vec<ProviderSummary> {
-    let Ok(res) = daemon.call("providers.catalog", json!({})).await else {
+async fn fetch_visible_providers(
+    daemon: &DaemonClient,
+    store: &SessionStore,
+) -> Vec<ProviderSummary> {
+    {
+        let cache = store.catalog.lock().await;
+        if let Some((fetched_at, ref cached)) = cache.providers {
+            if fetched_at.elapsed() < CATALOG_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    let Ok(res) = daemon
+        .call_with_timeout("providers.catalog", json!({}), MODEL_LIST_TIMEOUT)
+        .await
+    else {
         return Vec::new();
     };
     let Some(arr) = res["providers"].as_array() else {
         return Vec::new();
     };
-    arr.iter()
+    let list: Vec<ProviderSummary> = arr
+        .iter()
         .filter(|p| p["visible"].as_bool().unwrap_or(false))
         .filter_map(|p| {
             let id = p["id"].as_str()?.to_owned();
@@ -756,14 +960,31 @@ async fn fetch_visible_providers(daemon: &DaemonClient) -> Vec<ProviderSummary> 
                 .to_owned();
             Some(ProviderSummary { id, display_name })
         })
-        .collect()
+        .collect();
+
+    store.catalog.lock().await.providers = Some((Instant::now(), list.clone()));
+    list
 }
 
-async fn fetch_models_for_provider(daemon: &DaemonClient, provider_id: &str) -> Vec<ModelSummary> {
+async fn fetch_models_for_provider(
+    daemon: &DaemonClient,
+    store: &SessionStore,
+    provider_id: &str,
+) -> Vec<ModelSummary> {
+    {
+        let cache = store.catalog.lock().await;
+        if let Some((fetched_at, cached)) = cache.models.get(provider_id) {
+            if fetched_at.elapsed() < CATALOG_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
     let Ok(res) = daemon
-        .call(
+        .call_with_timeout(
             "models.list",
             json!({ "providerId": provider_id, "forceRefresh": false }),
+            MODEL_LIST_TIMEOUT,
         )
         .await
     else {
@@ -772,7 +993,8 @@ async fn fetch_models_for_provider(daemon: &DaemonClient, provider_id: &str) -> 
     let Some(arr) = res["models"].as_array() else {
         return Vec::new();
     };
-    arr.iter()
+    let list: Vec<ModelSummary> = arr
+        .iter()
         .filter_map(|m| {
             let id = m["id"].as_str()?.to_owned();
             let name = m["name"].as_str().unwrap_or(&id).to_owned();
@@ -795,7 +1017,15 @@ async fn fetch_models_for_provider(daemon: &DaemonClient, provider_id: &str) -> 
                 is_default,
             })
         })
-        .collect()
+        .collect();
+
+    store
+        .catalog
+        .lock()
+        .await
+        .models
+        .insert(provider_id.to_owned(), (Instant::now(), list.clone()));
+    list
 }
 
 async fn resolve_or_create_workspace(
@@ -920,7 +1150,12 @@ pub fn normalize_path(path: &Path) -> String {
     }
 }
 
-fn session_from_agent(agent: &Value, workspace_id: String, cwd: PathBuf) -> SessionState {
+fn session_from_agent(
+    agent: &Value,
+    workspace_id: String,
+    cwd: PathBuf,
+    created_here: bool,
+) -> SessionState {
     let session_id = agent["id"].as_str().unwrap_or_default().to_owned();
     let provider = agent["provider"]
         .as_str()
@@ -962,6 +1197,8 @@ fn session_from_agent(agent: &Value, workspace_id: String, cwd: PathBuf) -> Sess
         effort_levels,
         turn_lock: Arc::new(Mutex::new(())),
         cancel_flag: Arc::new(AtomicBool::new(false)),
+        created_here,
+        has_prompted: Arc::new(AtomicBool::new(false)),
     }
 }
 
@@ -981,7 +1218,12 @@ async fn refresh_session_from_daemon(daemon: &DaemonClient, session: &mut Sessio
     let Some(agent) = res.get("agent") else {
         return;
     };
-    let updated = session_from_agent(agent, session.workspace_id.clone(), session.cwd.clone());
+    let updated = session_from_agent(
+        agent,
+        session.workspace_id.clone(),
+        session.cwd.clone(),
+        session.created_here,
+    );
     session.provider = updated.provider;
     session.model = updated.model;
     session.reasoning_effort = updated.reasoning_effort;
@@ -1068,6 +1310,17 @@ async fn load_conversation_replay(
     updates
 }
 
+/// Strip `intentd`'s internal `_acpTitle` metadata key from a tool input object
+/// before forwarding `rawInput` to ACP clients.
+#[must_use]
+pub fn sanitize_tool_input(input: Option<&Value>) -> Option<Value> {
+    let mut val = input?.clone();
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("_acpTitle");
+    }
+    Some(val)
+}
+
 /// Convert a daemon `tool_use` content block to an ACP [`ToolCall`].
 #[must_use]
 pub fn tool_call_from_block(block: &Value) -> ToolCall {
@@ -1080,11 +1333,16 @@ pub fn tool_call_from_block(block: &Value) -> ToolCall {
         .and_then(Value::as_str)
         .or_else(|| block["name"].as_str())
         .unwrap_or("Tool call");
+    let name = block["name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let kind = map_tool_kind(block.pointer("/metadata/toolKind").and_then(Value::as_str));
     let status = map_tool_status(block.pointer("/metadata/status").and_then(Value::as_str));
-    let raw_input = block.get("input").cloned();
+    let raw_input = sanitize_tool_input(block.get("input"));
 
     ToolCall::new(ToolCallId::new(call_id.to_owned()), title.to_owned())
+        .name(name)
         .kind(kind)
         .status(status)
         .raw_input(raw_input)

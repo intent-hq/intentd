@@ -273,6 +273,20 @@ where
     }
 
     peer.fail_all_pending();
+
+    // Clean up any ephemeral discovery sessions created via `session/new` on
+    // this connection that never received a prompt (e.g. Pi's model-discovery
+    // probe session) so empty agents do not accumulate in Intent.
+    for (agent_id, workspace_id) in store.unprompted_sessions().await {
+        let _ = daemon
+            .call_with_timeout(
+                "agent.delete",
+                json!({ "agentId": agent_id, "workspaceId": workspace_id }),
+                Duration::from_secs(5),
+            )
+            .await;
+    }
+
     drop(peer);
     let _ = writer_task.await;
     Ok(())
@@ -382,7 +396,7 @@ async fn handle_request(
                 }
             };
             let sid = req.session_id.0.as_ref();
-            match load_session(daemon, store, sid, Some(&req.cwd), true).await {
+            match load_session(daemon, store, sid, Some(&req.cwd), true, defaults).await {
                 Ok(opened) => {
                     // Per ACP spec: replay historical updates before returning LoadSessionResponse.
                     for update in opened.replay_updates {
@@ -434,7 +448,7 @@ async fn handle_request(
             };
             let sid = req.session_id.0.as_ref();
             let mode_id = req.mode_id.0.as_ref();
-            match set_mode(daemon, store, sid, mode_id).await {
+            match set_mode(daemon, store, sid, mode_id, defaults).await {
                 Ok((state, config_options)) => {
                     peer.send_result(id, &SetSessionModeResponse::new());
                     peer.send_session_update(
@@ -467,7 +481,7 @@ async fn handle_request(
             };
             let sid = req.session_id.0.as_ref();
             let config_id = req.config_id.0.as_ref();
-            match set_config_option(daemon, store, sid, config_id, &req.value).await {
+            match set_config_option(daemon, store, sid, config_id, &req.value, defaults).await {
                 Ok((state, config_options, new_mode)) => {
                     peer.send_result(
                         id,
@@ -498,7 +512,7 @@ async fn handle_request(
                 peer.send_error(id, JSONRPC_INVALID_PARAMS, "missing modelId");
                 return;
             };
-            match set_model(daemon, store, sid, model_id).await {
+            match set_model(daemon, store, sid, model_id, defaults).await {
                 Ok((state, config_options)) => {
                     peer.send_result(id, &json!({}));
                     peer.send_session_update(
@@ -524,7 +538,7 @@ async fn handle_request(
                 }
             };
             let sid = req.session_id.0.as_ref();
-            let session = match ensure_session(daemon, store, sid).await {
+            let session = match ensure_session(daemon, store, sid, defaults).await {
                 Ok(s) => s,
                 Err(err) => {
                     peer.send_error(id, JSONRPC_INVALID_PARAMS, format!("{err:#}"));

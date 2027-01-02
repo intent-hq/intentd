@@ -133,7 +133,7 @@ async fn spawn_test_daemon(behavior: &Value) -> Option<TestDaemon> {
 
 struct AcpTestClient {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
 }
@@ -153,7 +153,7 @@ impl AcpTestClient {
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
         let mut child = cmd.spawn().expect("spawn intentd-acp");
-        let stdin = child.stdin.take().expect("stdin");
+        let stdin = child.stdin.take();
         let stdout = BufReader::new(child.stdout.take().expect("stdout"));
         Self {
             child,
@@ -166,11 +166,17 @@ impl AcpTestClient {
     async fn send_frame(&mut self, value: &Value) {
         let mut line = serde_json::to_string(value).expect("encode JSON");
         line.push('\n');
-        self.stdin
-            .write_all(line.as_bytes())
+        let stdin = self.stdin.as_mut().expect("stdin still open");
+        stdin.write_all(line.as_bytes()).await.expect("write frame");
+        stdin.flush().await.expect("flush frame");
+    }
+
+    async fn close_stdin_and_wait(&mut self) -> std::process::ExitStatus {
+        self.stdin.take();
+        tokio::time::timeout(Duration::from_secs(10), self.child.wait())
             .await
-            .expect("write frame");
-        self.stdin.flush().await.expect("flush frame");
+            .expect("intentd-acp exit after EOF")
+            .expect("wait status")
     }
 
     async fn read_frame(&mut self, timeout_secs: u64) -> Value {
@@ -282,6 +288,13 @@ async fn e2e_local_uds_lifecycle_streaming_permissions_cancel_and_load() {
                         "rawOutput": "README contents ok"
                     }
                 ],
+                "usage": {
+                    "inputTokens": 120,
+                    "outputTokens": 45,
+                    "cachedReadTokens": 10,
+                    "cachedWriteTokens": 5,
+                    "totalTokens": 180
+                },
                 "response": "Rich streaming answer complete."
             }
         ],
@@ -335,6 +348,7 @@ async fn e2e_local_uds_lifecycle_streaming_permissions_cancel_and_load() {
         .filter_map(|o| o["id"].as_str())
         .collect();
     assert!(cfg_ids.contains(&"mode"), "configOptions={new1}");
+    assert!(cfg_ids.contains(&"model"), "configOptions={new1}");
 
     // Drain available_commands_update emitted right after session/new
     let cmd_frame = acp.read_frame(10).await;
@@ -382,6 +396,14 @@ async fn e2e_local_uds_lifecycle_streaming_permissions_cancel_and_load() {
         )
         .await;
     assert_eq!(prompt_res["stopReason"], "end_turn");
+    assert_eq!(
+        prompt_res["usage"]["inputTokens"], 120,
+        "expected per-turn usage on PromptResponse: {prompt_res}"
+    );
+    assert_eq!(prompt_res["usage"]["outputTokens"], 45);
+    assert_eq!(prompt_res["usage"]["cachedReadTokens"], 10);
+    assert_eq!(prompt_res["usage"]["cachedWriteTokens"], 5);
+    assert_eq!(prompt_res["usage"]["totalTokens"], 180);
 
     let mut thought_text = String::new();
     let mut assistant_text = String::new();
@@ -398,6 +420,16 @@ async fn e2e_local_uds_lifecycle_streaming_permissions_cancel_and_load() {
             }
             Some("tool_call") => {
                 saw_tool_call = true;
+                assert_eq!(upd["title"], "Read README.md");
+                assert!(
+                    upd["name"].as_str().is_some_and(|n| !n.is_empty()),
+                    "tool_call must carry programmatic name: {upd}"
+                );
+                assert!(
+                    upd["rawInput"].get("_acpTitle").is_none(),
+                    "internal _acpTitle must be stripped from rawInput: {upd}"
+                );
+                assert_eq!(upd["rawInput"]["path"], "README.md");
             }
             Some("tool_call_update") if upd["status"].as_str() == Some("completed") => {
                 saw_tool_completed = true;
@@ -601,6 +633,50 @@ async fn e2e_local_uds_lifecycle_streaming_permissions_cancel_and_load() {
     assert!(
         saw_replayed_assistant,
         "expected assistant replay: {replay:?}"
+    );
+
+    // 10. Unprompted discovery session created via session/new is cleaned up on
+    // clean EOF so Pi model discovery does not leave ghost empty agents behind.
+    let mut acp_disc = AcpTestClient::spawn(&["--socket", &socket_str, "--provider", "mock"]);
+    let (_, _) = acp_disc
+        .request(
+            "initialize",
+            json!({ "protocolVersion": 1, "clientCapabilities": {} }),
+        )
+        .await;
+    let (disc_sess, _) = acp_disc
+        .request(
+            "session/new",
+            json!({ "cwd": project_path, "mcpServers": [] }),
+        )
+        .await;
+    let disc_id = disc_sess["sessionId"].as_str().expect("disc_id").to_owned();
+    let _ = acp_disc.read_frame(10).await; // available_commands_update
+                                           // Close stdin cleanly and wait for intentd-acp to exit.
+    let status = acp_disc.close_stdin_and_wait().await;
+    assert!(
+        status.success(),
+        "intentd-acp should exit cleanly: {status}"
+    );
+
+    let ws_id = ws_list["workspaces"][0]["id"].as_str().expect("ws id");
+    let agents_after = direct_daemon
+        .call("agent.list", json!({ "workspaceId": ws_id }))
+        .await
+        .expect("agent.list after discovery cleanup");
+    let remaining_ids: Vec<&str> = agents_after["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .filter_map(|a| a["id"].as_str())
+        .collect();
+    assert!(
+        !remaining_ids.contains(&disc_id.as_str()),
+        "unprompted discovery session {disc_id} should be deleted on EOF: {agents_after}"
+    );
+    assert!(
+        remaining_ids.contains(&session_id.as_str()),
+        "prompted session {session_id} must remain: {agents_after}"
     );
 }
 

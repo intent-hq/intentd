@@ -9,7 +9,7 @@ use agent_client_protocol::schema::v1::{
     ContentBlock, ContentChunk, EmbeddedResourceResource, PermissionOption, PermissionOptionId,
     PermissionOptionKind, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
     SessionUpdate, StopReason, TextContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
-    ToolCallUpdateFields,
+    ToolCallUpdateFields, Usage,
 };
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -18,13 +18,17 @@ use tokio::sync::mpsc;
 use crate::acp::AcpPeer;
 use crate::daemon::DaemonClient;
 use crate::session::{
-    map_tool_kind, map_tool_status, tool_call_from_block, tool_result_update_from_block,
-    SessionState,
+    map_tool_kind, map_tool_status, sanitize_tool_input, tool_call_from_block,
+    tool_result_update_from_block, SessionState,
 };
 
 /// Drain window after `agent:stream:end` so final `chat.subscribe` deltas arrive
 /// before `session/prompt` resolves.
 const POST_END_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Short bounded window after `agent:stream:end` to catch `intentd`'s async
+/// `workspace:tokenUsage-changed` event before resolving `session/prompt`.
+const POST_END_USAGE_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Extract text prompt and image blocks from an ACP `session/prompt` payload.
 #[must_use]
@@ -92,6 +96,8 @@ pub async fn run_prompt_turn(
     session: &SessionState,
     blocks: &[ContentBlock],
 ) -> Result<PromptResponse> {
+    session.has_prompted.store(true, Ordering::SeqCst);
+
     let (content, image_blocks) = extract_prompt_payload(blocks);
     let trimmed = content.trim();
 
@@ -120,6 +126,7 @@ pub async fn run_prompt_turn(
                 "agent:idle",
                 "agent:permission:request",
                 "agent:permission:resolved",
+                "workspace:tokenUsage-changed",
             ],
             Some(&session.workspace_id),
         )
@@ -341,6 +348,10 @@ impl StreamReducer {
                         .and_then(Value::as_str)
                         .or_else(|| block["name"].as_str())
                         .map(str::to_owned);
+                    let name = block["name"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
                     let kind = block
                         .pointer("/metadata/toolKind")
                         .and_then(Value::as_str)
@@ -351,9 +362,10 @@ impl StreamReducer {
                         .map(|s| map_tool_status(Some(s)));
                     let fields = ToolCallUpdateFields::new()
                         .title(title)
+                        .name(name)
                         .kind(kind)
                         .status(status)
-                        .raw_input(block.get("input").cloned());
+                        .raw_input(sanitize_tool_input(block.get("input")));
                     peer.send_session_update(
                         session_id,
                         SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
@@ -424,6 +436,13 @@ async fn run_subscribed_turn(
         }
     }
 
+    // Capture cumulative token usage before sending so we can report the
+    // per-turn delta on `PromptResponse.usage`.
+    let before_usage = fetch_agent_token_usage(daemon, &session.workspace_id, &session.session_id)
+        .await
+        .unwrap_or_default();
+    let mut after_usage: Option<AgentTokenSnapshot> = None;
+
     // Bridge any permission requests that were already pending before we subscribed.
     bridge_existing_pending_permissions(daemon, peer, session, &mut bridged_permissions).await;
 
@@ -490,6 +509,13 @@ async fn run_subscribed_turn(
                             );
                         }
                     }
+                    "workspace:tokenUsage-changed" => {
+                        if let Some(snap) =
+                            parse_agent_token_usage(&data["tokenUsage"], &session.session_id)
+                        {
+                            after_usage = Some(snap);
+                        }
+                    }
                     "agent:stream:end" => {
                         if data["agentId"].as_str() != Some(session.session_id.as_str()) {
                             continue;
@@ -552,14 +578,63 @@ async fn run_subscribed_turn(
     while let Ok(frame) = chat_frames.try_recv() {
         handle_chat_frame(&frame, &mut reducer, peer, &session.session_id);
     }
+    while let Ok(frame) = event_frames.try_recv() {
+        if frame.pointer("/params/event/type").and_then(Value::as_str)
+            == Some("workspace:tokenUsage-changed")
+        {
+            if let Some(usage) = frame.pointer("/params/event/data/tokenUsage") {
+                if let Some(snap) = parse_agent_token_usage(usage, &session.session_id) {
+                    after_usage = Some(snap);
+                }
+            }
+        }
+    }
 
     if let Some(err_msg) = terminal_error {
         bail!("{err_msg}");
     }
 
-    Ok(PromptResponse::new(
-        terminal_stop.unwrap_or(StopReason::EndTurn),
-    ))
+    let stop_reason = terminal_stop.unwrap_or(StopReason::EndTurn);
+    if stop_reason != StopReason::Cancelled
+        && (after_usage.is_none() || after_usage == Some(before_usage))
+    {
+        let usage_deadline = tokio::time::Instant::now() + POST_END_USAGE_TIMEOUT;
+        while after_usage.is_none() || after_usage == Some(before_usage) {
+            let remaining = usage_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, event_frames.recv()).await {
+                Ok(Some(frame)) => {
+                    if frame.pointer("/params/event/type").and_then(Value::as_str)
+                        == Some("workspace:tokenUsage-changed")
+                    {
+                        if let Some(usage) = frame.pointer("/params/event/data/tokenUsage") {
+                            if let Some(snap) = parse_agent_token_usage(usage, &session.session_id)
+                            {
+                                after_usage = Some(snap);
+                            }
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    if after_usage.is_none() || after_usage == Some(before_usage) {
+        if let Some(snap) =
+            fetch_agent_token_usage(daemon, &session.workspace_id, &session.session_id).await
+        {
+            after_usage = Some(snap);
+        }
+    }
+
+    let mut response = PromptResponse::new(stop_reason);
+    if let Some(usage) = compute_turn_usage(before_usage, after_usage) {
+        response = response.usage(usage);
+    }
+    Ok(response)
 }
 
 fn handle_chat_frame(frame: &Value, reducer: &mut StreamReducer, peer: &AcpPeer, session_id: &str) {
@@ -769,6 +844,73 @@ fn build_acp_permission_request(
     }
 
     RequestPermissionRequest::new(session_id.to_owned(), tool_call, options)
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct AgentTokenSnapshot {
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    thought: u64,
+}
+
+async fn fetch_agent_token_usage(
+    daemon: &DaemonClient,
+    workspace_id: &str,
+    agent_id: &str,
+) -> Option<AgentTokenSnapshot> {
+    let res = daemon
+        .call_with_timeout(
+            "workspace.getTokenUsage",
+            json!({ "workspaceId": workspace_id }),
+            Duration::from_secs(3),
+        )
+        .await
+        .ok()?;
+    parse_agent_token_usage(&res["tokenUsage"], agent_id)
+}
+
+fn parse_agent_token_usage(token_usage: &Value, agent_id: &str) -> Option<AgentTokenSnapshot> {
+    let row = token_usage.get("byAgentId")?.get(agent_id)?;
+    Some(AgentTokenSnapshot {
+        input: row["inputTokens"].as_u64().unwrap_or(0),
+        output: row["outputTokens"].as_u64().unwrap_or(0),
+        cache_read: row["cacheReadTokens"].as_u64().unwrap_or(0),
+        cache_write: row["cacheCreationTokens"].as_u64().unwrap_or(0),
+        thought: row["thoughtTokens"].as_u64().unwrap_or(0),
+    })
+}
+
+fn compute_turn_usage(
+    before: AgentTokenSnapshot,
+    after: Option<AgentTokenSnapshot>,
+) -> Option<Usage> {
+    let after = after?;
+    let input = after.input.saturating_sub(before.input);
+    let output = after.output.saturating_sub(before.output);
+    let cache_read = after.cache_read.saturating_sub(before.cache_read);
+    let cache_write = after.cache_write.saturating_sub(before.cache_write);
+    let thought = after.thought.saturating_sub(before.thought);
+    let total = input
+        .saturating_add(output)
+        .saturating_add(cache_read)
+        .saturating_add(cache_write)
+        .saturating_add(thought);
+    if total == 0 {
+        return None;
+    }
+    let mut usage = Usage::new(total, input, output);
+    if cache_read > 0 {
+        usage = usage.cached_read_tokens(cache_read);
+    }
+    if cache_write > 0 {
+        usage = usage.cached_write_tokens(cache_write);
+    }
+    if thought > 0 {
+        usage = usage.thought_tokens(thought);
+    }
+    Some(usage)
 }
 
 fn format_goal_command_result(cmd: &Value) -> String {

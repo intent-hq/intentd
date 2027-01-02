@@ -31,6 +31,13 @@ use crate::connection::{ConnectionTarget, RemoteWssTarget};
 /// Default timeout for a single daemon JSON-RPC request.
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Total wait budget when `intentd` answers `client.hello` with `-32012`
+/// (`daemon-not-ready`, `retryable: true`) during startup indexing.
+const STARTUP_RETRY_BUDGET: Duration = Duration::from_secs(20);
+
+/// JSON-RPC error code returned by `intentd` while still starting up.
+const DAEMON_NOT_READY_CODE: i64 = -32012;
+
 /// Maximum number of buffered push frames retained per unclaimed subscription.
 const MAX_EARLY_FRAMES_PER_SUB: usize = 256;
 
@@ -136,11 +143,40 @@ pub struct DaemonClient {
 impl DaemonClient {
     /// Connect to `target` and complete the `client.hello` handshake.
     ///
+    /// Automatically retries with fresh connections when `intentd` replies
+    /// with `-32012` (`daemon-not-ready`, `retryable: true`) during daemon
+    /// startup.
+    ///
     /// # Errors
     ///
     /// Returns an error if the transport cannot connect, TLS pin/auth fails,
     /// saved host lookup fails, or `client.hello` fails.
     pub async fn connect(target: &ConnectionTarget) -> Result<Self> {
+        let deadline = tokio::time::Instant::now() + STARTUP_RETRY_BUDGET;
+        loop {
+            match Self::connect_once(target).await {
+                Ok(client) => return Ok(client),
+                Err(err) => {
+                    let retry_ms = retryable_not_ready_ms(&err);
+                    let Some(wait_ms) = retry_ms else {
+                        return Err(err);
+                    };
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(err);
+                    }
+                    let sleep_for = Duration::from_millis(wait_ms.clamp(100, 2000)).min(remaining);
+                    tracing::debug!(
+                        wait_ms = sleep_for.as_millis(),
+                        "intentd not ready yet (-32012); retrying connect"
+                    );
+                    tokio::time::sleep(sleep_for).await;
+                }
+            }
+        }
+    }
+
+    async fn connect_once(target: &ConnectionTarget) -> Result<Self> {
         match target {
             ConnectionTarget::Local { socket_path } => Self::connect_local(socket_path).await,
             ConnectionTarget::RemoteWss(remote) => Self::connect_remote_wss(remote).await,
@@ -515,6 +551,20 @@ impl DaemonClient {
 
         Ok(client)
     }
+}
+
+fn retryable_not_ready_ms(err: &anyhow::Error) -> Option<u64> {
+    let rpc = err
+        .chain()
+        .find_map(|e| e.downcast_ref::<DaemonRpcError>())?;
+    if rpc.code != DAEMON_NOT_READY_CODE {
+        return None;
+    }
+    let data = rpc.data.as_ref()?;
+    if data["retryable"].as_bool() != Some(true) {
+        return None;
+    }
+    Some(data["retryAfterMs"].as_u64().unwrap_or(500))
 }
 
 async fn resolve_saved_host(
