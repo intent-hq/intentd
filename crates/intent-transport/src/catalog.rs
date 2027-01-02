@@ -1909,6 +1909,54 @@ const fn mutation(method: &'static str, reason: &'static str) -> PayloadBudget {
     }
 }
 
+/// Mutations an open window sends by itself (read markers, layout, caches,
+/// snapshots, traffic meters), so they do not show that anyone is there.
+const AUTOMATIC_MUTATIONS: &[&str] = &[
+    "accept-changes.prepare",
+    "accept-changes.reconcile",
+    "accept-changes.release",
+    "agent.importableSessions.list",
+    "agent.markSeen",
+    "app.network.fetch",
+    "app.session.attach",
+    "app.session.close",
+    "app.session.open",
+    "client.hello",
+    "desktop.pushFrame",
+    "git.fetch",
+    "host.prepareProviderAdapters",
+    "pr.refresh",
+    "remoteLinkTraffic.start",
+    "remoteLinkTraffic.stop",
+    "remoteMachines.refresh",
+    "repo.warmCache",
+    "sourceControl.checkout.capture",
+    "sourceControl.checkout.release",
+    "sourceControl.checkout.warm",
+    "sourceControl.read.capture",
+    "sourceControl.read.captureScoped",
+    "sourceControl.read.release",
+    "sourceControl.read.releaseScoped",
+    "storage.scan",
+    "terminal.resize",
+    "workspace.markSeen",
+    "workspace.repositoryContext.capture",
+    "workspace.repositoryContext.release",
+    "workspace.setPrimaryClient",
+    "workspace.updateUiContext",
+];
+
+/// Whether a client call of `method` shows that someone is using this daemon
+/// (`intent_core::sandbox_idle`): a change, not a read or a window's own
+/// upkeep.
+pub(crate) fn is_client_use(method: &str) -> bool {
+    let method = canonical_method(method);
+    PAYLOAD_CLASSES
+        .iter()
+        .any(|row| row.method == method && row.class == PayloadClass::Mutation)
+        && !AUTOMATIC_MUTATIONS.contains(&method)
+}
+
 /// Every router and fast-path method, in exactly one payload class, sorted
 /// by method. The golden tests in `catalog/tests.rs` fail when a method in
 /// [`ROUTER_METHODS`] or the fast paths is missing here, listed twice, or

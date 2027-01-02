@@ -519,6 +519,14 @@ const STEPS: &[(&str, Step)] = &[
         "services.background_worker_activity",
         Refused("the sitter's staged updates: an orchestrator is not run by the sitter"),
     ),
+    (
+        "intent_core::sandbox_idle::enable_from_env",
+        Refused("the idle limit of a throwaway `make dev-sandbox-stack` daemon: an orchestrator is never one"),
+    ),
+    (
+        "stop_when_sandbox_idle",
+        Refused("the idle limit of a throwaway `make dev-sandbox-stack` daemon: an orchestrator is never one"),
+    ),
     // Seen by the wider scan: constructors, fields and teardown.
     ("EventBus::new", Wired("EventBus::new")),
     ("PrimaryReverseRegistry::new", Wired("PrimaryReverseRegistry::new")),

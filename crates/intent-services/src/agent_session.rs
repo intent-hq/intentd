@@ -2369,6 +2369,9 @@ pub(crate) struct AgentContextState {
     pub(crate) compactable: bool,
     /// The agent's latest compaction (in memory only).
     pub(crate) compaction: Option<crate::agent_manager::compaction::CompactionTracker>,
+    /// The agent asked to be compacted when its current turn ends
+    /// (`ws.agent.compact`), with its instructions (in memory only).
+    pub(crate) self_compaction: Option<crate::agent_manager::compaction::SelfCompaction>,
     /// `agent:updated` rate state (§6.5): a prompt turn is running, the last
     /// context emit, and a change held back by the in-turn rate.
     pub(crate) turn_open: bool,
@@ -6701,6 +6704,18 @@ impl Services {
             && unwatched_jobs.as_ref().is_some_and(|(generation, jobs)| {
                 self.arm_background_job_reminder(agent_id, generation, jobs, reminder_turn)
             });
+        // The agent asked to be compacted when this turn ends: the worker
+        // compacts it and then continues its work, so the turn's end is not a
+        // completion. A turn that failed, was stopped or asked the user a
+        // question does not continue; the first two also drop the request.
+        let self_compaction = if compaction || !self.self_compaction_requested(agent_id) {
+            false
+        } else if required || !matches!(&result, Ok(stop) if *stop != StopReason::Cancelled) {
+            self.take_self_compaction(agent_id);
+            false
+        } else {
+            !markers.questions_persisted
+        };
         // Abnormal finish reason (PROTOCOL §7): a turn that resolved with a
         // non-`end_turn` stop reason (`refusal`, `max_tokens`,
         // `max_turn_requests`, …) is durably tagged on the assistant row so
@@ -7273,6 +7288,12 @@ impl Services {
                 tracing::info!(
                     agent = %agent_id,
                     "agent:idle suppressed — reminding the agent of its unwatched background jobs",
+                );
+            }
+            Ok(_) if self_compaction => {
+                tracing::debug!(
+                    agent = %agent_id,
+                    "agent:idle suppressed — the agent asked to be compacted and then continues",
                 );
             }
             Ok(stop_reason) if !self.has_ready_to_send(agent_id) => {
@@ -8318,6 +8339,37 @@ impl Services {
             lifecycle.block_count,
             "complete",
         );
+        self.publish_agent_event(workspace_id, agent_id, AGENT_IDLE, data)
+            .await;
+    }
+
+    /// Publish the `agent:idle` a turn held back because the agent had asked
+    /// to be compacted and continued, when the user stopped that compaction.
+    pub(crate) async fn publish_held_back_idle(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+    ) {
+        if self.has_ready_to_send(agent_id) {
+            return;
+        }
+        self.flush_deferred_attention(agent_id, workspace_id).await;
+        let session = self.store.get_agent_session_summary(agent_id).await.ok();
+        let data = self
+            .idle_payload(
+                agent_id,
+                workspace_id,
+                IdlePayloadInput {
+                    reason: "stream_complete",
+                    turn: &IdleTurnFields::default(),
+                    session: session.as_ref(),
+                    include_report: true,
+                    unwatched_jobs: None,
+                },
+            )
+            .await;
+        self.record_group_completion_pre_publish(workspace_id, agent_id, &data)
+            .await;
         self.publish_agent_event(workspace_id, agent_id, AGENT_IDLE, data)
             .await;
     }

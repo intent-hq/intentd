@@ -38,22 +38,23 @@ use serde::{Deserialize, Serialize};
 use crate::config::{
     ACP_NODE_MAX_OLD_SPACE_MB_MAX, ACP_NODE_MAX_OLD_SPACE_MB_MIN,
     DEFAULT_HISTORY_REPLAY_TOOL_CONTENT_CHARS, DEFAULT_HOOKS_MAX_PER_AGENT,
-    DEFAULT_IDLE_REAP_MINUTES, DEFAULT_MAX_CONCURRENT_ADAPTERS, DEFAULT_MAX_DELEGATION_DEPTH,
-    DEFAULT_MAX_SUB_AGENTS, DEFAULT_MAX_TOP_LEVEL_AGENTS, DEFAULT_PR_CACHE_MAX_AGE_SECONDS,
-    DEFAULT_PR_MONITORS_MAX_PER_AGENT, DEFAULT_PR_MONITOR_DEBOUNCE_SECONDS,
-    DEFAULT_PR_MONITOR_HOURLY_REQUEST_BUDGET, DEFAULT_PR_MONITOR_POLL_SECONDS,
-    DEFAULT_PR_MONITOR_QUOTA_SHARE_PERCENT, DEFAULT_REPORT_TO_PARENT_DEBOUNCE_SECONDS,
-    DEFAULT_SERVER_MAX_OUTSTANDING_RPCS, DEFAULT_SHARING_MAX_CONNECTIONS_PER_GUEST,
-    DEFAULT_SHARING_MAX_GUESTS_PER_WORKSPACE, DEFAULT_SHARING_MAX_GUEST_CONNECTIONS,
-    DEFAULT_STREAM_RETENTION_HOURS, DEFAULT_TOOL_PAYLOAD_RETENTION_DAYS,
-    DEFAULT_UPDATES_CHECK_ON_IDLE, DEFAULT_UPDATES_IDLE_CHECK_INTERVAL_MINUTES,
-    DEFAULT_UPDATES_IDLE_GRACE_SECONDS, DEFAULT_WAKE_RESUME_ENABLED,
-    DEFAULT_WAKE_RESUME_THRESHOLD_SECONDS, DEFAULT_WORKSPACE_API_MAX_OUTPUT_CHARS,
-    DEFAULT_WORKSPACE_API_TOON_OUTPUT, HISTORY_REPLAY_TOOL_CONTENT_CHARS_MAX,
-    HISTORY_REPLAY_TOOL_CONTENT_CHARS_MIN, MAX_CONCURRENT_ADAPTERS_LIMIT,
-    MAX_DELEGATION_DEPTH_LIMIT, MAX_SHARING_MAX_GUESTS_PER_WORKSPACE,
-    MIN_UPDATES_IDLE_CHECK_INTERVAL_MINUTES, MIN_UPDATES_IDLE_GRACE_SECONDS,
-    TOOL_PAYLOAD_RETENTION_DAYS_MAX,
+    DEFAULT_IDLE_REAP_MINUTES, DEFAULT_IMAGE_RETENTION_TURNS, DEFAULT_MAX_CONCURRENT_ADAPTERS,
+    DEFAULT_MAX_DELEGATION_DEPTH, DEFAULT_MAX_SUB_AGENTS, DEFAULT_MAX_TOP_LEVEL_AGENTS,
+    DEFAULT_PR_CACHE_MAX_AGE_SECONDS, DEFAULT_PR_MONITORS_MAX_PER_AGENT,
+    DEFAULT_PR_MONITOR_DEBOUNCE_SECONDS, DEFAULT_PR_MONITOR_HOURLY_REQUEST_BUDGET,
+    DEFAULT_PR_MONITOR_POLL_SECONDS, DEFAULT_PR_MONITOR_QUOTA_SHARE_PERCENT,
+    DEFAULT_REPORT_TO_PARENT_DEBOUNCE_SECONDS, DEFAULT_SERVER_MAX_OUTSTANDING_RPCS,
+    DEFAULT_SHARING_MAX_CONNECTIONS_PER_GUEST, DEFAULT_SHARING_MAX_GUESTS_PER_WORKSPACE,
+    DEFAULT_SHARING_MAX_GUEST_CONNECTIONS, DEFAULT_STREAM_RETENTION_HOURS,
+    DEFAULT_TOOL_PAYLOAD_RETENTION_DAYS, DEFAULT_TURN_COMPACT_CLAUDE_THRESHOLD_TOKENS,
+    DEFAULT_TURN_COMPACT_CODEX_THRESHOLD_TOKENS, DEFAULT_UPDATES_CHECK_ON_IDLE,
+    DEFAULT_UPDATES_IDLE_CHECK_INTERVAL_MINUTES, DEFAULT_UPDATES_IDLE_GRACE_SECONDS,
+    DEFAULT_WAKE_RESUME_ENABLED, DEFAULT_WAKE_RESUME_THRESHOLD_SECONDS,
+    DEFAULT_WORKSPACE_API_MAX_OUTPUT_CHARS, DEFAULT_WORKSPACE_API_TOON_OUTPUT,
+    HISTORY_REPLAY_TOOL_CONTENT_CHARS_MAX, HISTORY_REPLAY_TOOL_CONTENT_CHARS_MIN,
+    IMAGE_RETENTION_TURNS_MAX, MAX_CONCURRENT_ADAPTERS_LIMIT, MAX_DELEGATION_DEPTH_LIMIT,
+    MAX_SHARING_MAX_GUESTS_PER_WORKSPACE, MIN_UPDATES_IDLE_CHECK_INTERVAL_MINUTES,
+    MIN_UPDATES_IDLE_GRACE_SECONDS, TOOL_PAYLOAD_RETENTION_DAYS_MAX,
 };
 use crate::config::{
     CONTEXT_THRESHOLD_TOKENS_MAX, CONTEXT_THRESHOLD_TOKENS_MIN, DEFAULT_CONTEXT_THRESHOLD_TOKENS,
@@ -1133,6 +1134,18 @@ pub struct AgentsSettings {
     /// `agents.autoCompactThresholdTokens` — the minimum `contextUsage.used`
     /// for auto-compaction (read live; same range as the prompt threshold).
     pub auto_compact_threshold_tokens: u32,
+    /// `agents.turnCompactEnabled` — whether the daemon compacts a large
+    /// Claude Code or Codex agent between turns (read live).
+    pub turn_compact_enabled: bool,
+    /// `agents.turnCompactClaudeThresholdTokens` — the `contextUsage.used`
+    /// at which a Claude Code agent is compacted between turns (read live).
+    pub turn_compact_claude_threshold_tokens: u32,
+    /// `agents.turnCompactCodexThresholdTokens` — the same for Codex.
+    pub turn_compact_codex_threshold_tokens: u32,
+    /// `agents.imageRetentionTurns` — how many of the newest user turns keep
+    /// their tool images when a session whose prompt cache expired is
+    /// resumed; `0` keeps every image (read at each resume).
+    pub image_retention_turns: u32,
 }
 
 /// `agents.permissionPolicy` values (PROTOCOL §8).
@@ -1180,6 +1193,10 @@ impl Default for AgentsSettings {
             resume_prompt_threshold_tokens: DEFAULT_CONTEXT_THRESHOLD_TOKENS,
             auto_compact_enabled: false,
             auto_compact_threshold_tokens: DEFAULT_CONTEXT_THRESHOLD_TOKENS,
+            turn_compact_enabled: true,
+            turn_compact_claude_threshold_tokens: DEFAULT_TURN_COMPACT_CLAUDE_THRESHOLD_TOKENS,
+            turn_compact_codex_threshold_tokens: DEFAULT_TURN_COMPACT_CODEX_THRESHOLD_TOKENS,
+            image_retention_turns: DEFAULT_IMAGE_RETENTION_TURNS,
         }
     }
 }
@@ -2241,6 +2258,14 @@ impl SettingsFile {
                 "agents.autoCompactThresholdTokens",
                 self.agents.auto_compact_threshold_tokens,
             ),
+            (
+                "agents.turnCompactClaudeThresholdTokens",
+                self.agents.turn_compact_claude_threshold_tokens,
+            ),
+            (
+                "agents.turnCompactCodexThresholdTokens",
+                self.agents.turn_compact_codex_threshold_tokens,
+            ),
         ] {
             if !(CONTEXT_THRESHOLD_TOKENS_MIN..=CONTEXT_THRESHOLD_TOKENS_MAX).contains(&tokens) {
                 return Err(bad(
@@ -2250,6 +2275,15 @@ impl SettingsFile {
                     ),
                 ));
             }
+        }
+        let image_turns = self.agents.image_retention_turns;
+        if image_turns > IMAGE_RETENTION_TURNS_MAX {
+            return Err(bad(
+                "agents.imageRetentionTurns",
+                &format!(
+                    "must be 0 (keep every image) or between 1 and {IMAGE_RETENTION_TURNS_MAX}, got {image_turns}"
+                ),
+            ));
         }
         let cache_hours = self.workspace.repo_cache_refresh_hours;
         if cache_hours > REPO_CACHE_REFRESH_HOURS_MAX {
@@ -2885,6 +2919,17 @@ resumePromptThresholdTokens = 200000
 # (10000-10000000). Read live, no restart required.
 autoCompactEnabled = false
 autoCompactThresholdTokens = 200000
+# Between-turn compaction -- when on, the daemon compacts a Claude Code or
+# Codex agent at the end of a turn that left its context at or above the
+# threshold for its provider, in tokens (10000-10000000). Read live, no
+# restart required.
+turnCompactEnabled = true
+turnCompactClaudeThresholdTokens = 165000
+turnCompactCodexThresholdTokens = 200000
+# Image retention turns -- when a session whose prompt cache has expired is
+# resumed, tool images older than this many user turns are replaced with a
+# short note in the provider's session file (0 keeps every image; max 1000).
+imageRetentionTurns = 5
 
 [events]
 # Stream retention hours -- hours ephemeral events are retained before the
@@ -2906,7 +2951,7 @@ outputMaxBytesPerRun = 52428800
 # Max workspace API output chars -- max characters of one workspace_api tool
 # result before the output is redirected to a file (0 = unlimited; min 1000
 # when non-zero).
-maxOutputChars = 100000
+maxOutputChars = 25000
 # TOON output -- TOON-encode workspace_api tool results (token-efficient)
 # instead of plain JSON.
 toonOutput = true

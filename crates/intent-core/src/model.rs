@@ -2678,6 +2678,26 @@ pub struct SaveAssetResult {
     pub url: String,
 }
 
+/// The reduced copy of a tool-result image that a model is shown
+/// (PROTOCOL §7.1). The stored original is unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelImage {
+    /// Base64 image bytes.
+    pub data: String,
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    pub original_width: u32,
+    pub original_height: u32,
+}
+
+/// Longest edge, in pixels, of an image a tool result shows a model, unless
+/// the call asks for another `maxEdge`.
+pub const MODEL_IMAGE_MAX_EDGE: u32 = 1280;
+
+/// Largest `maxEdge` an agent can ask for.
+pub const MODEL_IMAGE_MAX_EDGE_LIMIT: u32 = 2000;
+
 /// Author stamp on a stored note version (PROTOCOL §5.2 version-history
 /// extensions). Mirrors the FE `VersionAuthor` shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4413,7 +4433,7 @@ pub fn lift_from_principal_id(metadata: Option<&serde_json::Value>) -> Option<Pr
 /// doctrine text or feature defaults change materially; existing sessions keep their stamped version
 /// for life (no upgrade/migration path). Pre-feature rows backfill to "1.0"
 /// (migration 0096).
-pub const CURRENT_HARNESS_VERSION: &str = "3.24";
+pub const CURRENT_HARNESS_VERSION: &str = "3.25";
 
 /// A harness experiment while it is built: registered and admitted
 /// like a released one, but stamped only through the eval-only override
@@ -4459,6 +4479,7 @@ const fn version_is_newer(a: &str, b: &str) -> bool {
 pub const REPOSITORY_GUIDANCE_HARNESS_VERSIONS: &[&str] = &[
     "3.0", "3.1", "3.2", "3.3", "3.4", "3.5", "3.6", "3.7", "3.8", "3.9", "3.10", "3.11", "3.12",
     "3.13", "3.14", "3.15", "3.16", "3.17", "3.18", "3.19", "3.20", "3.21", "3.22", "3.23", "3.24",
+    "3.25",
 ];
 
 /// Harness versions that receive monitor-style repository guidance and the
@@ -4466,7 +4487,7 @@ pub const REPOSITORY_GUIDANCE_HARNESS_VERSIONS: &[&str] = &[
 /// of [`REPOSITORY_GUIDANCE_HARNESS_VERSIONS`] (checked at compile time).
 pub const REPOSITORY_MONITOR_GUIDANCE_HARNESS_VERSIONS: &[&str] = &[
     "3.2", "3.3", "3.4", "3.5", "3.6", "3.7", "3.8", "3.9", "3.10", "3.11", "3.12", "3.13", "3.14",
-    "3.15", "3.16", "3.17", "3.18", "3.19", "3.20", "3.21", "3.22", "3.23", "3.24",
+    "3.15", "3.16", "3.17", "3.18", "3.19", "3.20", "3.21", "3.22", "3.23", "3.24", "3.25",
 ];
 
 const fn const_str_eq(a: &str, b: &str) -> bool {

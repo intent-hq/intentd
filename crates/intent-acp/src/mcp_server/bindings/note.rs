@@ -41,7 +41,7 @@ pub(crate) const PRELUDE: &str = r"
         list: (tag) => host({ method: 'note.list', args: { tag } }),
         listTasks: (id) => host({ method: 'note.listTasks', args: { id } }),
         move: (id, parentId) => host({ method: 'note.move', args: { id, parentId } }),
-        readAsset: (asset) => host({ method: 'note.readAsset', args: { asset } }),
+        readAsset: (asset, opts) => host({ method: 'note.readAsset', args: { asset, ...(opts || {}) } }),
         saveAsset: (asset) => host({ method: 'note.saveAsset', args: asset || {} }),
         setContent: (id, content, confirmReplacement) =>
             host({ method: 'note.setContent', args: { id, content, confirmReplacement } }),
@@ -420,9 +420,23 @@ async fn read_asset(
     args: &Value,
 ) -> Result<Value, String> {
     let asset = req_str(args, "asset").map_err(|_| "Asset ID or URL is required".to_string())?;
+    let max_edge = match args.get("maxEdge") {
+        None | Some(Value::Null) => intent_core::MODEL_IMAGE_MAX_EDGE,
+        Some(value) => value
+            .as_u64()
+            .filter(|edge| *edge > 0)
+            .map(|edge| {
+                u32::try_from(edge)
+                    .unwrap_or(u32::MAX)
+                    .min(intent_core::MODEL_IMAGE_MAX_EDGE_LIMIT)
+            })
+            .ok_or("maxEdge must be a positive integer")?,
+    };
     let r = api.read_asset(ws.clone(), asset).await.map_err(map_err)?;
     // Raster images become a native MCP image block (dispatch passes
     // `__mcpContentItems` through) so the model sees the pixels, not base64.
+    // It sees a reduced copy; the stored asset and the returned `data` keep
+    // the original.
     let image_mime = match r.mime_type.as_str() {
         "image/png" => Some("image/png"),
         "image/jpeg" | "image/jpg" => Some("image/jpeg"),
@@ -430,13 +444,27 @@ async fn read_asset(
         "image/webp" => Some("image/webp"),
         _ => None,
     };
-    let items = image_mime.map(|mime_type| {
-        let meta = json!({ "assetId": r.asset_id, "mimeType": mime_type, "sizeKb": r.size_kb });
-        json!([
-            { "type": "text", "text": meta.to_string() },
-            { "type": "image", "mimeType": mime_type, "data": r.data },
-        ])
-    });
+    let items = match image_mime {
+        Some(mime_type) => {
+            let mut meta =
+                json!({ "assetId": r.asset_id, "mimeType": mime_type, "sizeKb": r.size_kb });
+            let shown = api
+                .shrink_model_image(r.data.clone(), mime_type.to_string(), max_edge)
+                .await;
+            let image = match shown {
+                Some(shown) => {
+                    meta["width"] = json!(shown.original_width);
+                    meta["height"] = json!(shown.original_height);
+                    meta["shownWidth"] = json!(shown.width);
+                    meta["shownHeight"] = json!(shown.height);
+                    json!({ "type": "image", "mimeType": shown.mime_type, "data": shown.data })
+                }
+                None => json!({ "type": "image", "mimeType": mime_type, "data": r.data }),
+            };
+            Some(json!([{ "type": "text", "text": meta.to_string() }, image]))
+        }
+        None => None,
+    };
     // Keep the documented fields so JS callers can still read `data` etc.;
     // dispatch only uses the marker when this value is returned directly.
     let mut value = serde_json::to_value(r).map_err(|e| e.to_string())?;

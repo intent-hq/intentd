@@ -2287,6 +2287,8 @@ async fn cmd_serve_owned(
     // `daemon.mode` read here, once (a later change applies at next start).
     let daemon_mode = resolve_daemon_mode(mode_flag, boot_settings.effective.daemon.mode);
     let node_mode = daemon_mode == intent_core::settings_file::DaemonMode::Node;
+    let sandbox_idle_ttl =
+        intent_core::sandbox_idle::enable_from_env().map_err(|error| anyhow::anyhow!(error))?;
     let orchestrator_mode = daemon_mode == intent_core::settings_file::DaemonMode::Orchestrator;
     if node_mode {
         tracing::info!(
@@ -3430,6 +3432,14 @@ async fn cmd_serve_owned(
             }
         }
     };
+
+    if let Some(ttl) = sandbox_idle_ttl {
+        intent_core::spawn_daemon(stop_when_sandbox_idle(
+            ttl,
+            manager.clone(),
+            shutdown_notify.clone(),
+        ));
+    }
 
     // Wake-triggered auto-resume (sleep-resume Task D). When wakeResume is
     // enabled, subscribe to the suspend detector's resume-event stream and, on
@@ -4894,6 +4904,37 @@ where
         }
     })
     .await
+}
+
+/// Stop a development sandbox nobody uses any more
+/// (`intent_core::sandbox_idle`). A turn still running gets to finish, for at
+/// most one more idle limit; no new background work starts meanwhile.
+async fn stop_when_sandbox_idle(
+    ttl: Duration,
+    manager: Arc<AgentManager>,
+    shutdown: Arc<tokio::sync::Notify>,
+) {
+    let mut expired_at: Option<std::time::Instant> = None;
+    loop {
+        let left = intent_core::sandbox_idle::remaining().unwrap_or(ttl);
+        if left.is_zero() {
+            let waited = expired_at
+                .get_or_insert_with(std::time::Instant::now)
+                .elapsed();
+            if waited >= ttl || manager.list_busy().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        } else {
+            expired_at = None;
+            tokio::time::sleep(left).await;
+        }
+    }
+    tracing::warn!(
+        idle_limit_secs = ttl.as_secs(),
+        "sandbox daemon unused past its idle limit; shutting down"
+    );
+    shutdown.notify_one();
 }
 
 /// Spawn the descendant-tree memory sampler backing `system.status`'s

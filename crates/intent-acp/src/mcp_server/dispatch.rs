@@ -150,7 +150,7 @@ fn workspace_api_timeout_from(raw: Option<&str>) -> Duration {
 
 /// Default for `workspaceApi.maxOutputChars` — mirrors the settings-catalog
 /// default in `intent-services`; used when `settings.get` fails.
-const DEFAULT_MAX_OUTPUT_CHARS: usize = 100_000;
+const DEFAULT_MAX_OUTPUT_CHARS: usize = 25_000;
 
 /// Default for `workspaceApi.toonOutput` — mirrors the settings-catalog
 /// default in `intent-services`; used when `settings.get` fails.

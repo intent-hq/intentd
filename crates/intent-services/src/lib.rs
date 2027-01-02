@@ -116,6 +116,7 @@ mod remote_skills;
 mod retire;
 #[cfg(test)]
 mod saved_credentials_tests;
+mod session_images;
 pub mod session_import;
 /// The §5.5b wire-ID rule, shared by the transport's request validation.
 pub use intent_acp::workers::is_wire_id;
@@ -31287,6 +31288,15 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn shrink_model_image(
+        &self,
+        data: String,
+        mime_type: String,
+        max_edge: u32,
+    ) -> BoxFuture<'_, Option<intent_core::ModelImage>> {
+        Box::pin(provider_images::shrink_for_model(data, mime_type, max_edge))
+    }
+
     fn read_asset_chunk(
         &self,
         workspace_id: WorkspaceId,
@@ -38023,6 +38033,19 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             self.require_agent_member(&agent_id).await?;
             self.agent_snapshot_op(workspace_id, agent_id).await
+        })
+    }
+
+    fn agent_compact_self(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        instructions: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_agent_member(&agent_id).await?;
+            self.agent_compact_self_op(workspace_id, agent_id, instructions)
+                .await
         })
     }
 

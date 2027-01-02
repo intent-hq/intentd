@@ -50,7 +50,7 @@ const BASELINE: &str = "3.9";
 const CANDIDATE: &str = intent_core::CURRENT_HARNESS_VERSION;
 /// The release the candidate replaces, reported for reference only. The gate
 /// stays on [`BASELINE`].
-const PREVIOUS: &str = "3.23";
+const PREVIOUS: &str = "3.24";
 /// The newest harness may carry at most this share of the baseline on the
 /// realistic fixture.
 const REALISTIC_MAX_RATIO: f64 = 0.5;
@@ -85,13 +85,15 @@ const REALISTIC_MAX_RATIO: f64 = 0.5;
 /// 3.20's "Link other agents" section in `common.md` (+373 chars), and
 /// 3.22's isolated sub-agents sentence (+109 chars), and the `ws.secret.*`
 /// capability-map entry mentioning scripts (+10 chars), and Antigravity's
-/// `ANTIGRAVITY_SUBAGENT_PROMPT_NOTE` (+361 chars, antigravity only). Revisit
+/// `ANTIGRAVITY_SUBAGENT_PROMPT_NOTE` (+361 chars, antigravity only), and
+/// `ws.agent.compact` in the capability map (+9 chars). 3.25 lowered the
+/// sub-agent column: those prompts leave out the lead-only sections. Revisit
 /// if either CLI's native load can be confirmed: add it to `native_rules` and
 /// drop its row.
 const REALISTIC_INJECTED_RULES_CEILING: &[(&str, usize, usize)] = &[
-    ("droid", 59_458, 57_522),
-    ("grok", 59_458, 57_522),
-    ("antigravity", 59_819, 57_883),
+    ("droid", 59_467, 49_844),
+    ("grok", 59_467, 49_844),
+    ("antigravity", 59_828, 50_205),
 ];
 
 /// Clean-fixture ceiling per provider: `(provider, top-level chars,
@@ -113,22 +115,24 @@ const REALISTIC_INJECTED_RULES_CEILING: &[(&str, usize, usize)] = &[
 /// and `ws.agent.retireChild` in the capability map (+13 chars),
 /// and the `ws.secret.*` capability-map entry mentioning scripts (+10 chars),
 /// and Antigravity's `ANTIGRAVITY_SUBAGENT_PROMPT_NOTE` (+361 chars,
-/// antigravity only).
+/// antigravity only), and `ws.agent.compact` in the capability map (+9 chars).
+/// 3.25 lowered the sub-agent column: those prompts leave out the lead-only
+/// sections.
 /// Lower each row again as further cuts land.
 const CLEAN_CEILING: &[(&str, usize, usize)] = &[
-    ("auggie", 28_721, 26_785),
-    ("claude-code", 29_000, 27_064),
-    ("codex", 28_721, 26_785),
-    ("cortex", 28_721, 26_785),
-    ("opencode", 28_721, 26_785),
-    ("unsloth", 28_721, 26_785),
-    ("pi", 28_721, 26_785),
-    ("droid", 29_000, 27_064),
-    ("grok", 29_000, 27_064),
-    ("antigravity", 29_361, 27_425),
-    ("cursor", 28_949, 27_013),
-    ("dsh", 28_721, 26_785),
-    ("mock", 28_721, 26_785),
+    ("auggie", 28_730, 19_107),
+    ("claude-code", 29_009, 19_386),
+    ("codex", 28_730, 19_107),
+    ("cortex", 28_730, 19_107),
+    ("opencode", 28_730, 19_107),
+    ("unsloth", 28_730, 19_107),
+    ("pi", 28_730, 19_107),
+    ("droid", 29_009, 19_386),
+    ("grok", 29_009, 19_386),
+    ("antigravity", 29_370, 19_747),
+    ("cursor", 28_958, 19_335),
+    ("dsh", 28_730, 19_107),
+    ("mock", 28_730, 19_107),
 ];
 
 /// Where the fixtures' paths appear to live, so sizes do not depend on the

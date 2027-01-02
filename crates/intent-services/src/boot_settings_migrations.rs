@@ -8,8 +8,8 @@ use intent_store::Store;
 
 use crate::settings::{
     cleanup_retired_settings, import_legacy_settings, migrate_active_provider_setting,
-    migrate_auto_retire_setting, migrate_default_vocabulary, migrate_quick_action_settings,
-    migrate_quick_action_shared_default,
+    migrate_auto_retire_setting, migrate_default_vocabulary, migrate_max_output_chars_default,
+    migrate_quick_action_settings, migrate_quick_action_shared_default,
 };
 use crate::settings_registry::SettingsRegistry;
 
@@ -29,6 +29,8 @@ pub(crate) enum BootSettingsMigration {
     CleanupRetired,
     /// Delete a stored `voice.vocabulary` equal to the retired seed default.
     DefaultVocabulary,
+    /// Unset a `workspaceApi.maxOutputChars` equal to the retired default.
+    MaxOutputCharsDefault,
 }
 
 /// Dependencies:
@@ -39,7 +41,7 @@ pub(crate) enum BootSettingsMigration {
 /// - `QuickActionSharedDefault` reads the default provider; it also reads a
 ///   still-pending `providers.active`, so it survives a failed
 ///   `ActiveProvider` write.
-pub(crate) const BOOT_SETTINGS_MIGRATIONS: [BootSettingsMigration; 7] = [
+pub(crate) const BOOT_SETTINGS_MIGRATIONS: [BootSettingsMigration; 8] = [
     BootSettingsMigration::QuickActionCarryOver,
     BootSettingsMigration::ActiveProvider,
     BootSettingsMigration::QuickActionSharedDefault,
@@ -47,6 +49,7 @@ pub(crate) const BOOT_SETTINGS_MIGRATIONS: [BootSettingsMigration; 7] = [
     BootSettingsMigration::ImportLegacy,
     BootSettingsMigration::CleanupRetired,
     BootSettingsMigration::DefaultVocabulary,
+    BootSettingsMigration::MaxOutputCharsDefault,
 ];
 
 /// Run every boot settings migration in [`BOOT_SETTINGS_MIGRATIONS`] order.
@@ -97,6 +100,9 @@ async fn run_steps(
             }
             BootSettingsMigration::CleanupRetired => cleanup_retired_settings(store).await?,
             BootSettingsMigration::DefaultVocabulary => migrate_default_vocabulary(store).await?,
+            BootSettingsMigration::MaxOutputCharsDefault => {
+                migrate_max_output_chars_default(registry, store).await?;
+            }
         }
     }
     Ok(())

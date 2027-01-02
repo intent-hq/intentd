@@ -869,7 +869,7 @@ async fn workspace_api_settings_round_trip_over_wss() {
         .find(|e| e["path"] == "workspaceApi.maxOutputChars")
         .expect("workspaceApi.maxOutputChars missing from settings.list");
     assert_eq!(chars["type"], json!("number"));
-    assert_eq!(chars["value"], json!(100_000.0));
+    assert_eq!(chars["value"], json!(25_000.0));
     assert_eq!(chars["min"], json!(0.0));
     assert_eq!(chars["max"], json!(10_000_000.0));
     assert_eq!(chars["origin"], json!("default"));
@@ -974,7 +974,7 @@ async fn workspace_api_settings_round_trip_over_wss() {
         json!({"path": "workspaceApi.maxOutputChars"}),
     )
     .await;
-    assert_eq!(resp["result"]["value"], json!(100_000.0));
+    assert_eq!(resp["result"]["value"], json!(25_000.0));
     assert_eq!(resp["result"]["origin"], json!("default"));
     assert!(
         resp["result"]["revision"].as_u64().unwrap() > update_revision,

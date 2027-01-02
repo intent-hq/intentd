@@ -77,6 +77,7 @@ pub mod remote_launch;
 pub mod replay_preview;
 pub mod repo_ref;
 pub mod review_monitor;
+pub mod sandbox_idle;
 pub mod script_lists;
 pub mod script_monitor;
 pub mod script_output;
@@ -217,8 +218,8 @@ pub use model::{
     ExitReason, FileActivity, FileStatus, GitAgentCommitResult, GitBranchStatus, GitBranches,
     GitFileStatus, GitMergeConflicts, GitPullResult, GitStatus, Hook, HookListRow, HookState,
     HookSummary, InitialAgentLaunchFailure, KnownRepo, LineAttributionAuthor,
-    LineAttributionComputeResult, LineAttributionData, LineAttributionInfo, Note, NoteAddInput,
-    NoteAddResult, NoteCreate, NoteCreateResult, NoteDeleteResult, NoteEditInput,
+    LineAttributionComputeResult, LineAttributionData, LineAttributionInfo, ModelImage, Note,
+    NoteAddInput, NoteAddResult, NoteCreate, NoteCreateResult, NoteDeleteResult, NoteEditInput,
     NoteEditLinesInput, NoteEditLinesResult, NoteEditResult, NoteMetadata, NoteMoveResult,
     NoteRestoreVersionResult, NoteSetContentResult, NoteTaskRow, NoteUpdateInput,
     NoteUpdateMetadataResult, NoteVersion, NoteVersionAuthor, NoteVersionSummary, NoteVisibility,
@@ -261,6 +262,7 @@ pub use model::{
     WORKSPACE_LIST_DEFAULT_LIMIT, WORKSPACE_LIST_MAX_LIMIT, WORKSPACE_PULL_REQUESTS_BUDGET_BYTES,
     WORKSPACE_PULL_REQUESTS_DEFAULT_LIMIT, WORKSPACE_PULL_REQUESTS_MAX_LIMIT,
 };
+pub use model::{MODEL_IMAGE_MAX_EDGE, MODEL_IMAGE_MAX_EDGE_LIMIT};
 pub use model::{NEWEST_HARNESS_VERSION, STAGED_HARNESS_VERSION};
 pub use model::{
     TOKEN_USAGE_MAX_AGENTS, TOKEN_USAGE_OTHER_AGENT_ID, WORKSPACE_AGENT_SUMMARY_CAP,

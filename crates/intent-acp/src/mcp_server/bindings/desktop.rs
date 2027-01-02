@@ -36,11 +36,63 @@ pub(crate) async fn dispatch(
         other => return Err(format!("Unknown desktop method: {other}")),
     };
     intent_core::desktop::validate_action(method, args).map_err(|e| e.to_string())?;
-    let result = api
+    let mut result = api
         .desktop_agent_call(workspace.clone(), method.to_string(), args.clone())
         .await
         .map_err(|e| e.to_string())?;
+    shrink_inline_image(api, method, args, &mut result).await;
     Ok(attach_inline_mcp_image(method, result))
+}
+
+/// The display entry that carries a capture's inline image.
+fn captured_display<'a>(method: &str, result: &'a mut Value) -> Option<&'a mut Value> {
+    let shot = match method {
+        "screenshot" => result,
+        "batch" => result.get_mut("screenshot")?,
+        _ => return None,
+    };
+    shot.get_mut("displays")?.get_mut(0)
+}
+
+/// Reduce an inline capture that is larger than the call asked for (a client
+/// that ignores `maxEdge`, or a full-resolution PNG taken for its asset).
+/// `imageWidth` / `imageHeight` follow, so the model still maps the pixels it
+/// sees onto the display's coordinates.
+async fn shrink_inline_image(
+    api: &Arc<dyn WorkspaceApi>,
+    method: &str,
+    args: &Value,
+    result: &mut Value,
+) {
+    let options = match method {
+        "batch" => args.get("captureOptions").unwrap_or(&Value::Null),
+        _ => args,
+    };
+    let max_edge = options
+        .get("maxEdge")
+        .and_then(Value::as_u64)
+        .filter(|edge| *edge > 0)
+        .map_or(intent_core::MODEL_IMAGE_MAX_EDGE, |edge| {
+            u32::try_from(edge)
+                .unwrap_or(u32::MAX)
+                .min(intent_core::MODEL_IMAGE_MAX_EDGE_LIMIT)
+        });
+    let Some(display) = captured_display(method, result) else {
+        return;
+    };
+    let (Some(data), Some(mime_type)) = (display["data"].as_str(), display["mimeType"].as_str())
+    else {
+        return;
+    };
+    let shown = api
+        .shrink_model_image(data.to_string(), mime_type.to_string(), max_edge)
+        .await;
+    if let Some(shown) = shown {
+        display["data"] = Value::String(shown.data);
+        display["mimeType"] = Value::String(shown.mime_type);
+        display["imageWidth"] = json!(shown.width);
+        display["imageHeight"] = json!(shown.height);
+    }
 }
 
 /// Extract inline base64 image bytes from a `screenshot` (or `batch` with trailing

@@ -141,6 +141,7 @@ const COMPARED_SURFACES: &[&str] = &[
     "lineage_note",
     "sender_machine_hint",
     "background_job_reminder",
+    "self_compaction_continuation",
     "setup_in_progress_notice",
     "setup_failed_notice",
     "compose_turn_prompt",
@@ -303,6 +304,7 @@ fn v2_4_matches_v2_3_on_every_other_surface() {
     same!(sender_machine_hint("MacBook Pro", None));
     same!(sender_machine_hint("a mobile phone", Some("MacBook Pro")));
     same!(background_job_reminder(&[("bg-1", Some("npm test"))]));
+    same!(self_compaction_continuation());
     same!(setup_in_progress_notice("Setup Script"));
     same!(setup_failed_notice(Some(3), "Setup Script"));
     same!(setup_failed_notice(None, "Setup Script"));

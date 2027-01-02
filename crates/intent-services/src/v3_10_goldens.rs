@@ -242,7 +242,9 @@ fn composed_in(set: &'static InstructionSet, agent_type: &str) -> String {
         (&off, true),
     ]
     .iter()
-    .map(|(features, plain)| get_instruction_with_common_in(set, agent_type, features, *plain))
+    .map(|(features, plain)| {
+        get_instruction_with_common_in(set, agent_type, features, *plain, false)
+    })
     .collect::<Vec<_>>()
     .join("\n\u{0}\n")
 }
@@ -373,8 +375,8 @@ fn v3_10_doctrine_has_no_time_varying_text() {
 #[test]
 fn v3_10_feature_gates_still_remove_their_sections() {
     let defaults = AgentFeaturesSettings::default();
-    let on = get_instruction_with_common_in(set(), "common", &defaults, false);
-    let off = get_instruction_with_common_in(set(), "common", &gates_off(), false);
+    let on = get_instruction_with_common_in(set(), "common", &defaults, false, false);
+    let off = get_instruction_with_common_in(set(), "common", &gates_off(), false, false);
     for section in [
         "### Task relations during delegation",
         "## Raising Attention",
@@ -392,8 +394,8 @@ fn v3_10_feature_gates_still_remove_their_sections() {
 fn v3_10_plain_folder_drops_forge_sections_and_rewrites_examples() {
     let defaults = AgentFeaturesSettings::default();
     let plain_folder = set().plain_folder.expect("plain-folder doctrine");
-    let git = get_instruction_with_common_in(set(), "interactive", &defaults, false);
-    let plain = get_instruction_with_common_in(set(), "interactive", &defaults, true);
+    let git = get_instruction_with_common_in(set(), "interactive", &defaults, false, false);
+    let plain = get_instruction_with_common_in(set(), "interactive", &defaults, true, false);
     for heading in [
         "## Follow-up Workspaces",
         "## GitHub & Git Operations",
@@ -403,7 +405,8 @@ fn v3_10_plain_folder_drops_forge_sections_and_rewrites_examples() {
         assert!(!plain.contains(heading), "{heading}");
     }
     assert!(plain.contains(plain_folder.note));
-    let breakdown = get_instruction_with_common_in(set(), "task-breakdown", &defaults, false);
+    let breakdown =
+        get_instruction_with_common_in(set(), "task-breakdown", &defaults, false, false);
     for (from, to) in plain_folder.rewrites {
         assert!(
             git.contains(from) || breakdown.contains(from),

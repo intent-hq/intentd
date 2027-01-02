@@ -908,6 +908,10 @@ pub(crate) async fn prepare_message(
         } => (echo_id, method, is_notification),
     };
 
+    if intent_core::sandbox_idle::remaining().is_some() && crate::catalog::is_client_use(method) {
+        intent_core::sandbox_idle::record_use();
+    }
+
     // params: object kept as-is; positional array coerced to {}; absent/null
     // treated as empty; any other scalar is invalid (§3.1).
     let params: Map<String, Value> = match value.get("params") {

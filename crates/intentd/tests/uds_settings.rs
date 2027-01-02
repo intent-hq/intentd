@@ -468,7 +468,7 @@ async fn settings_round_trip_redaction_validation_and_event() {
     let list = rpc(&mut w, &mut r, 18, "settings.list", json!({})).await;
     let chars = entry(&list, "workspaceApi.maxOutputChars");
     assert_eq!(chars["type"], "number");
-    assert_eq!(chars["value"], json!(100_000.0));
+    assert_eq!(chars["value"], json!(25_000.0));
     assert_eq!(chars["min"], json!(0.0));
     assert_eq!(chars["max"], json!(10_000_000.0));
     assert!(chars.get("sensitive").is_none());
@@ -483,7 +483,7 @@ async fn settings_round_trip_redaction_validation_and_event() {
         json!({ "path": "workspaceApi.maxOutputChars" }),
     )
     .await;
-    assert_eq!(got["value"], json!(100_000.0));
+    assert_eq!(got["value"], json!(25_000.0));
     assert_eq!(got["definition"]["type"], "number");
 
     // Catalog validation → -32602, nothing applied.
@@ -545,7 +545,7 @@ async fn settings_round_trip_redaction_validation_and_event() {
         json!({ "path": "workspaceApi.maxOutputChars" }),
     )
     .await;
-    assert_eq!(reset["value"], json!(100_000.0));
+    assert_eq!(reset["value"], json!(25_000.0));
     let _ = read_json(&mut sr).await; // drain the settings:changed event.
     let reset = rpc(
         &mut w,

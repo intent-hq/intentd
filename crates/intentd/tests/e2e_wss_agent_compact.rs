@@ -45,16 +45,16 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
 const TOKEN: &str = "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0";
-const WARMUP: &str = "warmup turn: read the repository";
-const THEN: &str = "then-message after compaction: amber-otter-10787";
-const USED_BEFORE: u64 = 300_000;
-const USED_AFTER: u64 = 8_122;
+pub(crate) const WARMUP: &str = "warmup turn: read the repository";
+pub(crate) const THEN: &str = "then-message after compaction: amber-otter-10787";
+pub(crate) const USED_BEFORE: u64 = 300_000;
+pub(crate) const USED_AFTER: u64 = 8_122;
 const THEN_USED: u64 = 9_500;
 
-type Ws = WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>;
+pub(crate) type Ws = WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>;
 
-struct Daemon {
-    child: GuardedChild,
+pub(crate) struct Daemon {
+    pub(crate) child: GuardedChild,
     data_dir: tempfile::TempDir,
 }
 
@@ -209,7 +209,7 @@ async fn rpc_frame(ws: &mut Ws, id: i64, method: &str, params: Value) -> Value {
     }
 }
 
-async fn wss_rpc(ws: &mut Ws, id: i64, method: &str, params: Value) -> Value {
+pub(crate) async fn wss_rpc(ws: &mut Ws, id: i64, method: &str, params: Value) -> Value {
     let frame = rpc_frame(ws, id, method, params).await;
     assert!(
         frame.get("error").is_none(),
@@ -285,14 +285,14 @@ async fn seed_workspace_only(data_dir: &Path) -> String {
 
 /// One persisted transcript row.
 #[derive(Debug)]
-struct Row {
+pub(crate) struct Row {
     id: String,
     role: String,
     content: Value,
-    metadata: Value,
+    pub(crate) metadata: Value,
 }
 
-async fn transcript(data_dir: &Path, agent: &str) -> Vec<Row> {
+pub(crate) async fn transcript(data_dir: &Path, agent: &str) -> Vec<Row> {
     let options = sqlx::sqlite::SqliteConnectOptions::new()
         .filename(data_dir.join("intentd.db"))
         .read_only(true);
@@ -319,7 +319,7 @@ async fn transcript(data_dir: &Path, agent: &str) -> Vec<Row> {
         .collect()
 }
 
-fn prompts(log: &Path) -> Vec<Value> {
+pub(crate) fn prompts(log: &Path) -> Vec<Value> {
     std::fs::read_to_string(log)
         .unwrap_or_default()
         .lines()
@@ -328,7 +328,7 @@ fn prompts(log: &Path) -> Vec<Value> {
 }
 
 /// The adapter's commands, `compact` included (claude-agent-acp shape).
-fn commands() -> Value {
+pub(crate) fn commands() -> Value {
     json!([
         { "name": "compact", "description": "Clear conversation history but keep a summary in context" },
         { "name": "review", "description": "Review a pull request" }
@@ -376,24 +376,24 @@ fn claude_tool_call(status: &str) -> Value {
     })
 }
 
-struct Fixture {
-    daemon: Daemon,
-    data_dir: PathBuf,
-    workspace: String,
-    agent: String,
-    rpc: Ws,
+pub(crate) struct Fixture {
+    pub(crate) daemon: Daemon,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) workspace: String,
+    pub(crate) agent: String,
+    pub(crate) rpc: Ws,
     sub: Ws,
-    env: Vec<(String, String)>,
+    pub(crate) env: Vec<(String, String)>,
 }
 
 /// How [`Fixture::start_with`] sets up the daemon and the agent.
-struct Setup<'a> {
-    specialist: bool,
+pub(crate) struct Setup<'a> {
+    pub(crate) specialist: bool,
     /// The agent's model (`default` unless a test needs another cache
     /// lifetime).
-    model: &'a str,
+    pub(crate) model: &'a str,
     /// Extra daemon environment.
-    env: Vec<(String, String)>,
+    pub(crate) env: Vec<(String, String)>,
 }
 
 impl Default for Setup<'_> {
@@ -485,7 +485,7 @@ impl Fixture {
         .await
     }
 
-    async fn start_with(test: &str, behavior: &Value, setup: Setup<'_>) -> Option<Self> {
+    pub(crate) async fn start_with(test: &str, behavior: &Value, setup: Setup<'_>) -> Option<Self> {
         let script = gate(test)?;
         let guard = common::test_tempdir_in("/tmp", "itd-wss-compact-");
         let data_dir = guard.path().to_path_buf();
@@ -537,7 +537,7 @@ impl Fixture {
 
     /// Stop the daemon (no graceful shutdown) and start it again on the
     /// same data directory, reconnecting both sockets.
-    async fn restart(&mut self) {
+    pub(crate) async fn restart(&mut self) {
         let _ = self.daemon.child.kill_tree();
         let _ = std::fs::remove_file(self.data_dir.join("intentd.sock"));
         self.daemon.child = spawn_serve(&self.data_dir, &self.env);
@@ -547,7 +547,7 @@ impl Fixture {
     }
 
     /// Events for the agent until (and including) its next `agent:idle`.
-    async fn until_idle(&mut self) -> Vec<Value> {
+    pub(crate) async fn until_idle(&mut self) -> Vec<Value> {
         let mut events = Vec::new();
         loop {
             let event = next_agent_event(&mut self.sub, &self.agent).await;
@@ -561,7 +561,7 @@ impl Fixture {
 
     /// The agent row, once its slot is free (an `agent:idle` is published
     /// while the worker still holds it).
-    async fn idle_row(&mut self) -> Value {
+    pub(crate) async fn idle_row(&mut self) -> Value {
         let mut id = 1000;
         timeout(common::rpc_read_timeout(), async {
             loop {
@@ -685,7 +685,7 @@ impl Fixture {
     }
 
     /// The mock's `session/new` / `session/load` calls, in order.
-    fn sessions(&self) -> Vec<Value> {
+    pub(crate) fn sessions(&self) -> Vec<Value> {
         prompts(&self.data_dir.join("sessions.jsonl"))
     }
 
@@ -747,7 +747,7 @@ impl Fixture {
         );
     }
 
-    fn prompts(&self) -> Vec<Value> {
+    pub(crate) fn prompts(&self) -> Vec<Value> {
         prompts(&self.data_dir.join("prompts.jsonl"))
     }
 }
